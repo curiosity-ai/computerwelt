@@ -23,8 +23,8 @@ internal sealed class WasmModuleCompiler
 {
     static readonly bool s_trace = Environment.GetEnvironmentVariable("COMPUTERWELT_TRACE_WASM_COMPILE") == "1";
 
-    /// <summary>COMPUTERWELT_WASM_COMPILE_LOG=file: appends one line per compiled or declined function (coverage statistics).</summary>
-    static readonly string? s_log = Environment.GetEnvironmentVariable("COMPUTERWELT_WASM_COMPILE_LOG");
+    /// <summary>COMPUTERWELT_WASM_COMPILE_LOG=1: one tab-separated line per compiled or declined function on stderr (coverage statistics).</summary>
+    static readonly bool s_log = Environment.GetEnvironmentVariable("COMPUTERWELT_WASM_COMPILE_LOG") == "1";
     static readonly object s_logLock = new();
     static readonly bool s_disabled = Environment.GetEnvironmentVariable("COMPUTERWELT_WASM_INTERPRETER") == "1";
 
@@ -122,11 +122,11 @@ internal sealed class WasmModuleCompiler
         {
             t_compileDepth--;
         }
-        if (s_log is not null)
+        if (s_log)
         {
             lock (s_logLock)
             {
-                File.AppendAllText(s_log, (result is null ? "bailout\t" + bailout : "compiled") + "\t" + instructions + "\t" + generic + "\t" + code.ILSize + "\t" + System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds.ToString("F3", System.Globalization.CultureInfo.InvariantCulture) + "\n");
+                Console.Error.Write("[wasm-compile]\t" + (result is null ? "bailout\t" + bailout : "compiled") + "\t" + instructions + "\t" + generic + "\t" + code.ILSize + "\t" + System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds.ToString("F3", System.Globalization.CultureInfo.InvariantCulture) + "\n");
             }
         }
         if (s_trace)

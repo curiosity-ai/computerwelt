@@ -120,9 +120,6 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
     /// <summary>The warm call (cpu == 0): returns at once, having had RyuJIT compile f and its clusters.</summary>
     static readonly Action<Delegate> s_warm = static d => ((Func<long, long, long, long, long>)d)(0, 0, 0, 0);
 
-    /// <summary>COMPUTERWELT_JIT_DUMP=dir: writes every module kwemu hands over there (to read them with wasm2wat).</summary>
-    static readonly string? s_dump = Environment.GetEnvironmentVariable("COMPUTERWELT_JIT_DUMP");
-
     WasmRuntime? _runtime;
     TableInstance? _table;
     TableAddr _tableAddr;
@@ -194,7 +191,6 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
             // The guest's bytes are copied before they are decoded: kwemu
             // reuses its emit buffer for the next block.
             byte[] bytes = mem.AsSpan((int)ptr, (int)len).ToArray();
-            if (s_dump is not null) File.WriteAllBytes(Path.Combine(s_dump, $"jit-{Stats.Compiled + Stats.Failed:D5}-slot{slot}.wasm"), bytes);
             bool seen = false;
             // Lazy bodies: the IL compiler reads the wire bytes, so the
             // interpreter's form of the function is never built unless a
@@ -249,7 +245,11 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
                     long ticks = Stopwatch.GetTimestamp() - t2;
                     Interlocked.Add(ref Stats.BackgroundTicks, ticks);
                     Interlocked.Increment(ref Stats.Background);
-                    if (!ok) Interlocked.Increment(ref Stats.Failed);
+                    if (!ok)
+                    {
+                        Interlocked.Increment(ref Stats.Failed);
+                        Warn($"background compile of slot {slot} bailed out; kwemu interprets the block");
+                    }
                 });
             if (!queued && !engine.CompileNow(f))
             {
@@ -345,8 +345,8 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
 
     void Warn(string msg)
     {
-        if (_logged >= MaxLogged) return;
-        _logged++;
-        kernel.Log($"[jit] {msg}{(_logged == MaxLogged ? " (further JIT messages suppressed)" : "")}");
+        int logged = Interlocked.Increment(ref _logged);
+        if (logged > MaxLogged) return;
+        kernel.Log($"[jit] {msg}{(logged == MaxLogged ? " (further JIT messages suppressed)" : "")}");
     }
 }

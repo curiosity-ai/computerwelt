@@ -60,5 +60,5 @@ engine.Attach(instance, wireBytes, sharedCode); // compile its functions lazily
 ```
 
 Set `COMPUTERWELT_WASM_INTERPRETER=1` to interpret everything,
-`COMPUTERWELT_WASM_COMPILE_LOG=path` to log each compiled function (IL
+`COMPUTERWELT_WASM_COMPILE_LOG=1` to log each compiled function to stderr (IL
 size, time, bail-outs).
