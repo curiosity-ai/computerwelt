@@ -577,6 +577,19 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
       decode and restore to the first exec 125 – 170 ms against 320 – 475 ms for a boot
       (bench lock, with the code image); snapshot plus 3 forks to their first exec
       340 – 400 ms.
+- [x] Host file systems (9p mounts; `NineP/`, `Mounts.cs`, `MountSnapshots.cs`; 9p.ts and
+      mounts.ts): a 9P2000.L server on vsock port 564 over any `IFileSystem`, mounted by
+      the guest's `kwbox 9p` with upstream's options (cache=readahead, metatimeout=1000,
+      msize 128 KiB). `WithMount` (at boot, execs wait for it), `MountAsync` /
+      `UnmountAsync` at run time, `Mount.Changed`, `Mount.Stats`, `MountException` codes.
+      Read-only enforced in the server (EROFS). `FsLimits` reach the guest as EFBIG /
+      ENOSPC / ENAMETOOLONG. Fids are invalidated (ESTALE) once their path is removed, so a
+      kept fid cannot reach through a name swapped for a symlink. A mount survives a
+      snapshot with its open files (upstream's `devices.vsock.mounts` JSON, the restore's
+      refusals, the connections kept with `VsockDevice.Keep`, `VsockHost.Adopt`).
+      `RealFileSystem` (host folder) and `ReadOnlyFileSystem` ported for it. A Bash
+      session's own file system mounts, so guest and Bash share one VFS. 16 MB through
+      the mount: read 130 – 210 MB/s, write 75 – 180 MB/s (bench lock).
 - [x] `LinuxSandbox` / `LinuxSandboxBuilder`: `ExecAsync` → `ExecResult` under
       `ExecutionLimits` (124 on timeout, 127 not found, truncation flagged),
       `ImportAsync`/`ExportAsync` over `IFileSystem`, `BashBuilder.WithLinux`.
@@ -591,14 +604,26 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
 - [ ] `ExecAsync` keeps its own tuned path rather than being built on `GuestSubprocess`.
 - [ ] An interactive terminal in `Computerwelt.Cli` (it does not host the Linux sandbox yet).
 
+### Mounts: left
+
+- [ ] Requests of one connection run one at a time (9p.ts runs 16 behind a path gate);
+      fids are found by path only (an `IFileSystem` has no inode numbers, so 9p.ts's
+      lookup by directory identity has nothing to key on, and a restore takes a file at
+      the same path as the same file).
+- [ ] An open file is a path: once the guest unlinks or replaces its name, its reads and
+      writes answer ESTALE (upstream's MemoryFs keeps the orphaned node).
+- [ ] Owners are not kept (uid/gid 1000, chown accepted and ignored, as nodeFs); hard
+      links EPERM; xattrs and device nodes EOPNOTSUPP; access times not settable.
+- [ ] The object-tree shorthand of `mounts` (a plain object as a MemoryFs) is not
+      ported: give an `InMemoryFileSystem`. `MemoryFs.onChange` (host-side changes) has no
+      `IFileSystem` counterpart; `Mount.Changed` reports the guest's changes.
+- [ ] Worker mode (a mount served on the owner while the worker holds the kernel) does
+      not exist here: the server runs in the kernel's process, as inline mode.
+- [ ] `OverlayFileSystem` and `MountableFileSystem` are not ported yet (Phase 3), so
+      they cannot be mounted.
+
 ### Snapshots: left
 
-- [ ] Host file systems (9p mounts) through a snapshot: upstream saves each mount's 9p
-      session with the vsock device (`vsock.mounts`, VsockDevice.onSave) and keeps their
-      connections at the restore (`wasm_driver_vsock_keep`). The hooks are here:
-      `VsockDevice.OnSave` (its value becomes `devices.vsock.mounts`), `VsockDevice.HostBusy`
-      (refuses the snapshot point while a request is in flight), `VsockDevice.Keep` (the
-      connections the restored kernel keeps), and `Kernel.OnRestore` / `Kernel.OnSnapshot`.
 - [ ] Other devices (display, sound, ...): `KernelSnapshot.Devices` keeps what a
       snapshot of another host had, and the device check refuses a mismatch; vsock and
       the network (its MAC, as upstream) save and restore state here.
@@ -843,8 +868,7 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       WIDE_MUL either.
 - [ ] The persisted compiled assembly (above).
 - [x] Lazy decode (above).
-- [ ] SMP, 9p mounts (an `IFileSystem` as a guest mount, rather than copying), the distro
-      images.
+- [ ] SMP, the distro images (9p mounts, the network, pty sessions, snapshots: done).
 
 ### Network  (`Network/`: net.ts, net-policy.ts, net-fetch.ts, js/node/net.ts)
 
@@ -928,8 +952,13 @@ Upstream: `fs/` (~400 KB)
 - [ ] Symlink loop detection + `O_NOFOLLOW`-equivalent resolution rules
 - [ ] `OverlayFileSystem` — copy-on-write lower/upper with whiteouts
 - [ ] `MountableFileSystem` — mount table, longest-prefix routing
-- [ ] `ReadOnlyFileSystem` wrapper
-- [ ] `RealFileSystem` — opt-in host backend with jail root + escape checks
+- [x] `ReadOnlyFileSystem` wrapper (refuses with `ReadOnly`, EROFS, where readonly.rs
+      uses PermissionDenied)
+- [x] `RealFileSystem` — opt-in host backend with jail root + escape checks (realfs.rs:
+      virtual resolution one name at a time, links resolved against the root, no writes
+      through a leaf symlink, no link that could lead out, atomic writes via a temp sibling)
+- [x] `IRandomAccessFileSystem` (port addition): block reads and writes, truncate; the
+      in-memory, read-only and real backends implement it (the 9p server uses it)
 - [ ] `ISearchCapable` fast-path for `grep`/`rg`/`find`
 - [ ] Namespace / `posix.rs` path-resolution conformance suite
       (`tests/support/filesystem_security_conformance.rs` upstream)

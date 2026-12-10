@@ -18,7 +18,7 @@ namespace Computerwelt.Emulation.Bash;
 /// locking removes a large class of ordering bugs.
 /// </para>
 /// </remarks>
-public sealed class InMemoryFileSystem : IFileSystem
+public sealed class InMemoryFileSystem : IRandomAccessFileSystem
 {
     private readonly Lock _gate = new();
     private readonly DirectoryNode _root;
@@ -93,7 +93,7 @@ public sealed class InMemoryFileSystem : IFileSystem
             var node = ResolveExisting(path);
             return node switch
             {
-                FileNode file => ValueTask.FromResult((byte[])file.Content.Clone()),
+                FileNode file => ValueTask.FromResult(file.Content.ToArray()),
                 DirectoryNode => throw FsErrors.IsADirectory(path),
                 _ => throw FsErrors.InvalidArgument(path, "Invalid argument"),
             };
@@ -269,7 +269,7 @@ public sealed class InMemoryFileSystem : IFileSystem
                 throw FsErrors.IsADirectory(from);
             }
 
-            WriteFileLocked(to, (byte[])source.Content.Clone(), append: false, mode: source.Mode);
+            WriteFileLocked(to, source.Content.ToArray(), append: false, mode: source.Mode);
         }
 
         return ValueTask.CompletedTask;
@@ -337,6 +337,81 @@ public sealed class InMemoryFileSystem : IFileSystem
 
         return ValueTask.CompletedTask;
     }
+
+    /// <inheritdoc />
+    public ValueTask<int> ReadAtAsync(VPath path, long offset, Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        lock (_gate)
+        {
+            var file = ResolveFile(path);
+            if (offset >= file.Length)
+            {
+                return ValueTask.FromResult(0);
+            }
+
+            var n = (int)Math.Min(buffer.Length, file.Length - offset);
+            file.Content.Slice((int)offset, n).CopyTo(buffer.Span);
+            return ValueTask.FromResult(n);
+        }
+    }
+
+    /// <inheritdoc />
+    public ValueTask WriteAtAsync(VPath path, long offset, ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentOutOfRangeException.ThrowIfNegative(offset);
+        lock (_gate)
+        {
+            var file = ResolveFile(path);
+            var end = offset + data.Length;
+            var length = Math.Max(file.Length, end);
+            if (length > Limits.MaxFileBytes || length > Array.MaxLength)
+            {
+                throw FsErrors.QuotaExceeded($"file exceeds {Math.Min(Limits.MaxFileBytes, Array.MaxLength)} bytes");
+            }
+
+            var delta = length - file.Length;
+            EnsureCapacity(length, delta, newFile: false);
+            file.SetLength((int)length);
+            data.Span.CopyTo(file.Data.AsSpan((int)offset));
+            file.ModifiedAt = _time.GetUtcNow();
+            _totalBytes += delta;
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    /// <inheritdoc />
+    public ValueTask TruncateAsync(VPath path, long length, CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        ArgumentOutOfRangeException.ThrowIfNegative(length);
+        lock (_gate)
+        {
+            var file = ResolveFile(path);
+            if (length > Limits.MaxFileBytes || length > Array.MaxLength)
+            {
+                throw FsErrors.QuotaExceeded($"file exceeds {Math.Min(Limits.MaxFileBytes, Array.MaxLength)} bytes");
+            }
+
+            var delta = length - file.Length;
+            EnsureCapacity(length, delta, newFile: false);
+            file.SetLength((int)length);
+            file.ModifiedAt = _time.GetUtcNow();
+            _totalBytes += delta;
+        }
+
+        return ValueTask.CompletedTask;
+    }
+
+    private FileNode ResolveFile(VPath path) => ResolveExisting(path) switch
+    {
+        FileNode file => file,
+        DirectoryNode => throw FsErrors.IsADirectory(path),
+        _ => throw FsErrors.InvalidArgument(path, "Invalid argument"),
+    };
 
     private void CreateDirectoryCore(VPath path, bool recursive)
     {
@@ -426,19 +501,19 @@ public sealed class InMemoryFileSystem : IFileSystem
             var file = (FileNode)existing;
             if (append)
             {
-                final = new byte[file.Content.Length + content.Length];
-                file.Content.CopyTo(final, 0);
-                content.CopyTo(final, file.Content.Length);
+                final = new byte[file.Length + content.Length];
+                file.Content.CopyTo(final);
+                content.CopyTo(final, file.Length);
             }
             else
             {
                 final = content;
             }
 
-            delta = final.Length - file.Content.Length;
+            delta = final.Length - file.Length;
             EnsureCapacity(final.Length, delta, newFile: false);
 
-            file.Content = final;
+            file.Replace(final);
             file.ModifiedAt = _time.GetUtcNow();
             if (mode is { } m)
             {
@@ -508,7 +583,7 @@ public sealed class InMemoryFileSystem : IFileSystem
         switch (node)
         {
             case FileNode file:
-                _totalBytes -= file.Content.Length;
+                _totalBytes -= file.Length;
                 _fileCount--;
                 break;
 
@@ -643,11 +718,43 @@ public sealed class InMemoryFileSystem : IFileSystem
 
     private sealed class FileNode(byte[] content, DateTimeOffset now) : Node(now)
     {
-        public byte[] Content { get; set; } = content;
+        /// <summary>The bytes, with room to grow: only the first <see cref="Length"/> are the file's.</summary>
+        public byte[] Data { get; private set; } = content;
+
+        public int Length { get; private set; } = content.Length;
+
+        public ReadOnlySpan<byte> Content => Data.AsSpan(0, Length);
 
         public override FileType Type => FileType.File;
 
-        public override long Size => Content.Length;
+        public override long Size => Length;
+
+        public void Replace(byte[] content)
+        {
+            Data = content;
+            Length = content.Length;
+        }
+
+        /// <summary>
+        /// Makes the file <paramref name="length"/> bytes long: new bytes read as zero. Room
+        /// grows by doubling, so a file written a block at a time is not copied once per block.
+        /// </summary>
+        public void SetLength(int length)
+        {
+            if (length > Data.Length)
+            {
+                var grown = new byte[Math.Max(length, (int)Math.Min(Array.MaxLength, (long)Data.Length * 2))];
+                Content.CopyTo(grown);
+                Data = grown;
+            }
+            else if (length > Length)
+            {
+                // Bytes past the end may hold what a shrink left there.
+                Data.AsSpan(Length, length - Length).Clear();
+            }
+
+            Length = length;
+        }
     }
 
     private sealed class DirectoryNode(DateTimeOffset now) : Node(now)

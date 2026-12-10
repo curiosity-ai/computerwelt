@@ -33,6 +33,12 @@ public sealed record KernelOptions
     /// </summary>
     public NetworkOptions? Network { get; init; }
 
+    /// <summary>
+    /// Host file systems the guest mounts once it takes commands (mounts.ts createKernel({ mounts })):
+    /// execs wait for them, and fail with the first <see cref="MountException"/>. Needs <see cref="Vsock"/>.
+    /// </summary>
+    public IReadOnlyList<MountSpec> Mounts { get; init; } = [];
+
     /// <summary>The console's columns (0: unknown).</summary>
     public int ConsoleColumns { get; init; }
 

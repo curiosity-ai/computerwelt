@@ -97,6 +97,7 @@ public sealed partial class Kernel : IDisposable
         if (options.ConsoleColumns > 0 && options.ConsoleRows > 0) Console.Resize(options.ConsoleColumns, options.ConsoleRows);
         Block = new BlockHost(this, options.Disks);
         VsockDev = new VsockDevice(this, options.Vsock);
+        InitMounts();
         JitHost = new JitHost(this, options.Jit);
         NetDev = new NetDevice(this, options.Network);
     }
@@ -196,11 +197,11 @@ public sealed partial class Kernel : IDisposable
     /// server, so it may be called right after <see cref="BootAsync"/>.
     /// </summary>
     public Task<GuestExecResult> ExecAsync(string file, IReadOnlyList<string>? args = null, GuestExecOptions? options = null, CancellationToken cancellationToken = default) =>
-        Kwtty.ExecAsync(Vsock, file, args, options, cancellationToken);
+        AfterMounts(() => Kwtty.ExecAsync(Vsock, file, args, options, cancellationToken));
 
     /// <summary>Runs <paramref name="script"/> with <c>/bin/sh -c</c> in the guest.</summary>
     public Task<GuestExecResult> RunAsync(string script, GuestExecOptions? options = null, CancellationToken cancellationToken = default) =>
-        Kwtty.ExecAsync(Vsock, "/bin/sh", ["-c", script], options, cancellationToken);
+        AfterMounts(() => Kwtty.ExecAsync(Vsock, "/bin/sh", ["-c", script], options, cancellationToken));
 
     /// <summary>Runs <paramref name="file"/> on a new pty in the guest (no file: a login shell). See <see cref="Kwtty.SpawnPtyAsync"/>.</summary>
     public Task<GuestPty> SpawnPtyAsync(string? file = null, IReadOnlyList<string>? args = null, GuestPtyOptions? options = null, CancellationToken cancellationToken = default) =>
@@ -294,6 +295,7 @@ public sealed partial class Kernel : IDisposable
         InstantiateTime = started.Elapsed;
         StartStack(new KernelStack(Stats), () => runtime.Invoke(entry, []), entryName);
         if (restore is { Input.Length: > 0 }) Console.Write(restore.Input.Span);
+        StartBootMounts();
         return _exited.Task;
     }
 

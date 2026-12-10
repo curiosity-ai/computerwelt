@@ -16,9 +16,10 @@ namespace Computerwelt.Unkernel;
 /// What the guest can reach is what the kernel imports: its own memory, the
 /// disks it was given, the console and vsock to this host. There is no network
 /// device unless the host adds one (<see cref="LinuxSandboxBuilder.WithNetwork(NetworkOptions)"/>),
-/// and then it reaches only the hosts it allows. No host file system and no process: files cross through
-/// <see cref="ImportAsync"/> and <see cref="ExportAsync"/>, over a
-/// Computerwelt <see cref="IFileSystem"/>.
+/// and then it reaches only the hosts it allows. There is no process. Files cross through
+/// <see cref="ImportAsync"/> and <see cref="ExportAsync"/> (copies), or are shared by
+/// <see cref="MountAsync"/> (9p over vsock): either way over a Computerwelt <see cref="IFileSystem"/>,
+/// so a host folder reaches the guest only as a <see cref="RealFileSystem"/> the host built.
 /// </para>
 /// <para>
 /// Two sandboxes share nothing mutable: each has its own kernel, memory and
@@ -185,6 +186,21 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
     }
 
     /// <summary>
+    /// Mounts <paramref name="fileSystem"/> at the guest path <paramref name="guestPath"/>, served
+    /// over 9p: the guest reads and writes it in place (no copy), and a change from either side
+    /// shows on the other within a second. Mount the <see cref="Bash.FileSystem"/> of a shell to
+    /// share one tree between the shell, Python and the guest.
+    /// </summary>
+    public async Task<Mount> MountAsync(string guestPath, IFileSystem fileSystem, bool readOnly = false, CancellationToken cancellationToken = default)
+    {
+        Kernel k = await Ready(cancellationToken).ConfigureAwait(false);
+        return await k.MountAsync(guestPath, fileSystem, new MountOptions { ReadOnly = readOnly }, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>The file systems the guest has mounted now, by guest path (none before the kernel starts).</summary>
+    public IReadOnlyDictionary<string, Mount> Mounts => _kernel?.Mounts ?? new Dictionary<string, Mount>();
+
+    /// <summary>
     /// Copies <paramref name="from"/> (a file or a directory tree) of a
     /// Computerwelt file system into the guest at <paramref name="to"/>.
     /// Symbolic links are copied as links; modes are kept.
@@ -314,6 +330,7 @@ public sealed class LinuxSandboxBuilder
     bool _compile = true;
     NetworkOptions? _network;
     readonly List<(IFileSystem, VPath, string)> _imports = [];
+    readonly List<MountSpec> _mounts = [];
     KernelSnapshot? _restore;
 
     /// <summary>
@@ -390,6 +407,18 @@ public sealed class LinuxSandboxBuilder
         return this;
     }
 
+    /// <summary>
+    /// Mounts <paramref name="fileSystem"/> at <paramref name="guestPath"/> as the guest boots
+    /// (served over 9p, not copied); the first exec waits for it. <paramref name="readOnly"/>:
+    /// every change is refused with EROFS.
+    /// </summary>
+    public LinuxSandboxBuilder WithMount(string guestPath, IFileSystem fileSystem, bool readOnly = false)
+    {
+        ArgumentNullException.ThrowIfNull(fileSystem);
+        _mounts.Add(new MountSpec(MountTable.NormalizeMountPath(guestPath), fileSystem, new MountOptions { ReadOnly = readOnly }));
+        return this;
+    }
+
     /// <summary>Copies a tree of a Computerwelt file system into the guest once it has booted.</summary>
     public LinuxSandboxBuilder WithFiles(IFileSystem fileSystem, VPath from, string to)
     {
@@ -450,6 +479,7 @@ public sealed class LinuxSandboxBuilder
             Compile = _compile,
             ConsoleOutput = console,
             Network = _network,
+            Mounts = [.. _mounts],
         };
         return new LinuxSandbox(options, _limits, new Dictionary<string, string>(_env, StringComparer.Ordinal), _cwd, _user, [.. _imports]);
     }

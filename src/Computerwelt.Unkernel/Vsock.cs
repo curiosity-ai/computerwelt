@@ -22,6 +22,9 @@ public sealed class VsockException(string code, string message) : IOException(me
     public string Code { get; } = code;
 }
 
+/// <summary>A connection a snapshot keeps: its ports and credit counters (vsock.ts VsockConnSnapshot).</summary>
+internal sealed record VsockConnSnapshot(uint LocalPort, uint RemotePort, uint RxCnt, uint FwdCnt, uint SentFwd, uint PeerBufAlloc, uint PeerFwdCnt, uint TxCnt);
+
 /// <summary>Counters of the host's end of vsock.</summary>
 public sealed class VsockStats
 {
@@ -348,6 +351,25 @@ public sealed class VsockHost
             {
                 if (host._knocks.TryGetValue(port, out List<Action>? list) && list.Remove(onKnock) && list.Count == 0) host._knocks.Remove(port);
             }
+        }
+    }
+
+    /// <summary>
+    /// A restore: takes over an established connection a snapshot kept
+    /// (vsock.ts adopt(); the host file systems' 9p sessions), with its
+    /// credit counters, before the kernel runs.
+    /// </summary>
+    internal VsockConnection Adopt(VsockConnSnapshot s)
+    {
+        lock (_gate)
+        {
+            if (_down is not null) throw new VsockException("ECONNABORTED", _down);
+            var c = new VsockConnection(this, s.LocalPort, s.RemotePort, VsockConnection.State.Established);
+            if (_conns.ContainsKey(c.Key)) throw new VsockException("EADDRINUSE", $"vsock connection {s.LocalPort}:{s.RemotePort} exists");
+            c.LoadState(s);
+            _conns[c.Key] = c;
+            Stats.Open = _conns.Count;
+            return c;
         }
     }
 
@@ -932,6 +954,32 @@ public sealed class VsockConnection : IDisposable
         Send(VsockProtocol.OpRst);
         if (_state == State.Connecting) _established.TrySetException(new VsockException("ECONNABORTED", "connect aborted"));
         End(true);
+    }
+
+    /// <summary>At the snapshot point: its ports and credit counters (vsock.ts saveState()), or why it cannot be saved.</summary>
+    internal string? SaveState(out VsockConnSnapshot? saved)
+    {
+        lock (_gate)
+        {
+            saved = null;
+            if (_state != State.Established) return $"the connection is {_state.ToString().ToLowerInvariant()}";
+            if (_rx.Count > 0 || _tx.Count > 0) return "data on the way";
+            if (_shutSent != 0 || _peerShutSend || _peerShutRcv || _closeWanted) return "a shutdown on the way";
+            saved = new VsockConnSnapshot(LocalPort, RemotePort, _rxCnt, _fwdCnt, _sentFwd, _peerBufAlloc, _peerFwdCnt, _txCnt);
+            return null;
+        }
+    }
+
+    /// <summary>A restore: take the saved counters (the connection is established, nothing on the way).</summary>
+    internal void LoadState(VsockConnSnapshot s)
+    {
+        _rxCnt = s.RxCnt;
+        _fwdCnt = s.FwdCnt;
+        _sentFwd = s.SentFwd;
+        _peerBufAlloc = s.PeerBufAlloc;
+        _peerFwdCnt = s.PeerFwdCnt;
+        _txCnt = s.TxCnt;
+        _established.TrySetResult();
     }
 
     internal void Abort(string reason)
