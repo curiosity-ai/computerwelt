@@ -70,6 +70,16 @@ public class SandboxTests(BootedSandbox fixture) : IClassFixture<BootedSandbox>
     }
 
     [Fact]
+    public async Task WithoutANetwork_TheGuestHasNoInterfaceAndNoRoute()
+    {
+        ExecResult r = await Linux.ExecAsync("ls /sys/class/net; ip route; wget -q -T 2 -O - http://10.0.2.2/ 2>&1; echo rc=$?");
+        Assert.Equal("lo\n", r.Stdout.ToString().Split("rc=")[0].Split('\n')[0] + "\n");
+        Assert.DoesNotContain("default", r.Stdout.ToString(), StringComparison.Ordinal);
+        Assert.Contains("rc=1", r.Stdout.ToString(), StringComparison.Ordinal);
+        Assert.Null(Linux.Kernel!.Network);
+    }
+
+    [Fact]
     public async Task AMissingProgram_Is127()
     {
         ExecResult r = await Linux.RunAsync("no-such-program", []);

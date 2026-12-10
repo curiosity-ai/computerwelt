@@ -1,3 +1,5 @@
+using Computerwelt.Unkernel.Network;
+
 namespace Computerwelt.Unkernel;
 
 /// <summary>How a <see cref="Kernel"/> is built (js/core/kernel.ts KernelConfig).</summary>
@@ -23,6 +25,13 @@ public sealed class KernelOptions
 
     /// <summary>Offer kwvsock (AF_VSOCK, guest CID 3, host CID 2): what exec and sessions ride on.</summary>
     public bool Vsock { get; init; } = true;
+
+    /// <summary>
+    /// The guest's network (kwnet): null (the default) gives the guest no network interface.
+    /// With one, the guest gets eth0 and an address by DHCP, and reaches only what
+    /// <see cref="NetworkOptions.AllowedHosts"/> or its policy allows.
+    /// </summary>
+    public NetworkOptions? Network { get; init; }
 
     /// <summary>The console's columns (0: unknown).</summary>
     public int ConsoleColumns { get; init; }

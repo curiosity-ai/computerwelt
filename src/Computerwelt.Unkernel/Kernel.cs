@@ -15,6 +15,7 @@
 // the running thread until a deadline or wake() (WasiHost).
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using Computerwelt.Unkernel.Network;
 using Wacs.Core.Runtime;
 using Wacs.Core.Runtime.Types;
 using Wacs.Core.Types;
@@ -97,6 +98,7 @@ public sealed partial class Kernel : IDisposable
         Block = new BlockHost(this, options.Disks);
         VsockDev = new VsockDevice(this, options.Vsock);
         JitHost = new JitHost(this, options.Jit);
+        NetDev = new NetDevice(this, options.Network);
     }
 
     /// <summary>The console (hvc0).</summary>
@@ -135,6 +137,11 @@ public sealed partial class Kernel : IDisposable
 
     internal JitHost JitHost { get; }
 
+    internal NetDevice NetDev { get; }
+
+    /// <summary>The guest's network (<see cref="KernelOptions.Network"/>), once its driver started; null without one.</summary>
+    public NetStack? Network => NetDev.Stack;
+
     /// <summary>kwemu's JIT tier: what it compiled (<see cref="KernelOptions.Jit"/>).</summary>
     public JitStats Jit => JitHost.Stats;
 
@@ -162,6 +169,7 @@ public sealed partial class Kernel : IDisposable
         }
         _idle.Set();
         VsockDev.Close();
+        NetDev.Close();
         _exited.TrySetResult(res);
     }
 
@@ -489,11 +497,8 @@ public sealed partial class Kernel : IDisposable
         _imports.Add(U, "wasm_cpu_start", (a, r) => r[0] = new Value(-38));
         // kwemu's JIT tier (JitHost.cs).
         JitHost.Register(_imports);
-        // kwnet: without a network device the guest has no interface.
-        _imports.Add(U, "wasm_driver_net_init", (a, r) => r[0] = new Value(-1L));
-        _imports.Add(U, "wasm_driver_net_rx_len", (a, r) => r[0] = new Value(0L));
-        _imports.Add(U, "wasm_driver_net_recv", (a, r) => r[0] = new Value(0L));
-        _imports.Add(U, "wasm_driver_net_send", (a, r) => r[0] = new Value(a[1].Data.Int64));
+        // kwnet: without a network (KernelOptions.Network) the guest has no interface.
+        NetDev.Register(_imports);
         Block.Register(_imports);
         VsockDev.Register(_imports);
         Wasi.Register(_imports);

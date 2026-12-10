@@ -1,5 +1,6 @@
 using Computerwelt.Emulation.Bash;
 using Computerwelt.Emulation.Bash.Builtins;
+using Computerwelt.Unkernel.Network;
 
 namespace Computerwelt.Unkernel;
 
@@ -14,7 +15,8 @@ namespace Computerwelt.Unkernel;
 /// <para>
 /// What the guest can reach is what the kernel imports: its own memory, the
 /// disks it was given, the console and vsock to this host. There is no network
-/// device, no host file system and no process: files cross through
+/// device unless the host adds one (<see cref="LinuxSandboxBuilder.WithNetwork(NetworkOptions)"/>),
+/// and then it reaches only the hosts it allows. No host file system and no process: files cross through
 /// <see cref="ImportAsync"/> and <see cref="ExportAsync"/>, over a
 /// Computerwelt <see cref="IFileSystem"/>.
 /// </para>
@@ -310,6 +312,7 @@ public sealed class LinuxSandboxBuilder
     Action<string>? _log;
     Action<ReadOnlyMemory<byte>>? _console;
     bool _compile = true;
+    NetworkOptions? _network;
     readonly List<(IFileSystem, VPath, string)> _imports = [];
 
     /// <summary>The kernel to run; default the bundled one.</summary>
@@ -394,6 +397,22 @@ public sealed class LinuxSandboxBuilder
         return this;
     }
 
+    /// <summary>
+    /// Gives the guest a network interface (eth0, 10.0.2.15 by DHCP, DNS at 10.0.2.3) that
+    /// reaches only what <paramref name="options"/> allows: nothing, unless
+    /// <see cref="NetworkOptions.AllowedHosts"/> or <see cref="NetworkOptions.Policy"/> says so.
+    /// Without this the guest has no network interface at all.
+    /// </summary>
+    public LinuxSandboxBuilder WithNetwork(NetworkOptions options)
+    {
+        _network = options ?? throw new ArgumentNullException(nameof(options));
+        return this;
+    }
+
+    /// <summary>A network that reaches <paramref name="allowedHosts"/> (<see cref="NetworkOptions.AllowedHosts"/>'s patterns) and nothing else.</summary>
+    public LinuxSandboxBuilder WithNetwork(params string[] allowedHosts) =>
+        WithNetwork(new NetworkOptions { AllowedHosts = [.. allowedHosts] });
+
     /// <summary>Interpret every kernel function rather than compile them to IL (slow; for diagnosis).</summary>
     public LinuxSandboxBuilder WithoutCompilation()
     {
@@ -414,6 +433,7 @@ public sealed class LinuxSandboxBuilder
             Log = _log,
             Compile = _compile,
             ConsoleOutput = console,
+            Network = _network,
         };
         return new LinuxSandbox(options, _limits, new Dictionary<string, string>(_env, StringComparer.Ordinal), _cwd, _user, [.. _imports]);
     }
