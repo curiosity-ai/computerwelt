@@ -345,16 +345,15 @@ public sealed partial class Kernel : IDisposable
     {
         Interlocked.Increment(ref Stats.StacksStarted);
         long started = Stopwatch.GetTimestamp();
-        lock (_switchLock)
+        StackThread? kept;
+        lock (_switchLock) _idleThreads.TryPop(out kept);
+        if (kept is not null)
         {
-            if (_idleThreads.TryPop(out StackThread? kept))
-            {
-                // The caller parks or ends right after (a switch): wake the
-                // kept thread on the CPU it frees, as KernelStack.Resume does.
-                KernelAffinity.PinToCurrentCpu(kept.Tid);
-                kept.Assign(stack, body, what, started, pinned: true);
-                return;
-            }
+            // The caller parks or ends right after (a switch): wake the
+            // kept thread on the CPU it frees, as KernelStack.Resume does.
+            KernelAffinity.PinToCurrentCpu(kept.Tid);
+            kept.Assign(stack, body, what, started, pinned: true);
+            return;
         }
         var thread = new StackThread();
         thread.Assign(stack, body, what, started, pinned: false);
@@ -381,6 +380,7 @@ public sealed partial class Kernel : IDisposable
                 Interlocked.Add(ref Stats.StackStartTicks, Stopwatch.GetTimestamp() - started);
                 if (pinned) KernelAffinity.Unpin();
                 stack.Tid = thread.Tid;
+                stack.Gate = thread.Gate;
                 t_stack = stack;
                 try
                 {
@@ -415,6 +415,7 @@ public sealed partial class Kernel : IDisposable
         finally
         {
             _runtime!.ReleaseExecContext();
+            thread.Gate.Dispose();
         }
     }
 
@@ -443,27 +444,28 @@ public sealed partial class Kernel : IDisposable
     long SwitchTo(long prev, long next, bool isNew, bool prevDead)
     {
         KernelStack cur = t_stack ?? throw new InvalidOperationException("wasm_switch_to outside a kernel stack");
+        KernelStack? resume = null, stale = null;
         lock (_switchLock)
         {
             ThrowIfExited();
             Stats.Switches++;
             if (!prevDead) _parked[prev] = cur;
-            if (isNew)
-            {
-                // A task struct reused: whatever was parked under it is gone.
-                if (_parked.Remove(next, out KernelStack? stale)) stale.Drop();
-                FuncAddr retFromFork = _retFromFork;
-                StartStack(new KernelStack(Stats), () => _runtime!.Invoke(retFromFork, [new Value(prev), new Value(next)]), "ret_from_fork");
-            }
-            else if (_parked.Remove(next, out KernelStack? resume))
-            {
-                KernelAffinity.PinToCurrentCpu(resume.Tid);
-                resume.Resume(prev);
-            }
-            else
-            {
-                Fatal($"switch to unknown task 0x{next:x}");
-            }
+            // A task struct reused: whatever was parked under it is gone.
+            if (isNew) _parked.Remove(next, out stale);
+            else if (!_parked.Remove(next, out resume)) Fatal($"switch to unknown task 0x{next:x}");
+        }
+        // Wake the next stack outside the lock: pinned to this CPU, it
+        // preempts this thread at once, and would find the lock still held.
+        stale?.Drop();
+        if (isNew)
+        {
+            FuncAddr retFromFork = _retFromFork;
+            StartStack(new KernelStack(Stats), () => _runtime!.Invoke(retFromFork, [new Value(prev), new Value(next)]), "ret_from_fork");
+        }
+        else if (resume is not null)
+        {
+            KernelAffinity.PinToCurrentCpu(resume.Tid);
+            resume.Resume(prev);
         }
         if (prevDead) throw new StackDroppedException();
         return cur.Park();
@@ -517,28 +519,21 @@ public sealed partial class Kernel : IDisposable
 internal sealed class KernelStack(KernelStats stats)
 {
     readonly KernelStats _stats = stats;
-    readonly object _lock = new();
     long _resumeWith;
     long _resumedAt;
     int _signaled;
-    bool _sleeping;
     volatile bool _dropped;
 
     /// <summary>The OS thread id (Linux), for <see cref="KernelAffinity"/>.</summary>
     public int Tid;
 
+    /// <summary>The wake-up of the thread the stack runs on (set before it runs).</summary>
+    public ThreadGate Gate = null!;
+
     /// <summary>Blocks until resumed; the task that switched to this one.</summary>
     public long Park()
     {
-        lock (_lock)
-        {
-            while (Volatile.Read(ref _signaled) == 0)
-            {
-                _sleeping = true;
-                Monitor.Wait(_lock);
-            }
-            _sleeping = false;
-        }
+        while (Volatile.Read(ref _signaled) == 0) Gate.Wait();
         _signaled = 0;
         Interlocked.Add(ref _stats.HandoffTicks, Stopwatch.GetTimestamp() - _resumedAt);
         KernelAffinity.Unpin();
@@ -549,10 +544,7 @@ internal sealed class KernelStack(KernelStats stats)
     void Signal()
     {
         Volatile.Write(ref _signaled, 1);
-        lock (_lock)
-        {
-            if (_sleeping) Monitor.Pulse(_lock);
-        }
+        Gate.Set();
     }
 
     public void Resume(long prev)
@@ -582,10 +574,13 @@ internal sealed class StackThread
     Action? _body;
     string? _what;
     long _started;
-    bool _pinned, _quit, _sleeping;
+    bool _pinned, _quit;
 
     /// <summary>The OS thread id (Linux), for <see cref="KernelAffinity"/>.</summary>
     public int Tid;
+
+    /// <summary>The thread's wake-up, for its idle waits and for the stacks it runs.</summary>
+    public readonly ThreadGate Gate = new();
 
     public void Assign(KernelStack stack, Action body, string what, long started, bool pinned)
     {
@@ -596,40 +591,38 @@ internal sealed class StackThread
             _what = what;
             _started = started;
             _pinned = pinned;
-            if (_sleeping) Monitor.Pulse(_lock);
         }
+        Gate.Set();
     }
 
     /// <summary>Ends the thread once it is idle (the kernel exited).</summary>
     public void Quit()
     {
-        lock (_lock)
-        {
-            _quit = true;
-            if (_sleeping) Monitor.Pulse(_lock);
-        }
+        lock (_lock) _quit = true;
+        Gate.Set();
     }
 
     /// <summary>Waits for the next stack; false when the thread is to end.</summary>
     public bool Take([NotNullWhen(true)] out KernelStack? stack, [NotNullWhen(true)] out Action? body, [NotNullWhen(true)] out string? what, out long started, out bool pinned)
     {
-        lock (_lock)
+        for (;;)
         {
-            while (_body is null && !_quit)
+            lock (_lock)
             {
-                _sleeping = true;
-                Monitor.Wait(_lock);
+                if (_body is not null || _quit)
+                {
+                    stack = _stack;
+                    body = _body;
+                    what = _what;
+                    started = _started;
+                    pinned = _pinned;
+                    _stack = null;
+                    _body = null;
+                    _what = null;
+                    return body is not null && stack is not null && what is not null;
+                }
             }
-            _sleeping = false;
-            stack = _stack;
-            body = _body;
-            what = _what;
-            started = _started;
-            pinned = _pinned;
-            _stack = null;
-            _body = null;
-            _what = null;
-            return body is not null && stack is not null && what is not null;
+            Gate.Wait();
         }
     }
 }
