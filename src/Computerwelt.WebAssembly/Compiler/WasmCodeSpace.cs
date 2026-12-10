@@ -64,7 +64,46 @@ namespace Computerwelt.WebAssembly.Compiler
         {
             il.Complete();
             Type type = ((TypeBuilder)method.DeclaringType!).CreateType();
-            return type.GetMethod(method.Name, BindingFlags.Public | BindingFlags.Static)!;
+            MethodInfo created = type.GetMethod(method.Name, BindingFlags.Public | BindingFlags.Static)!;
+            Prepare(created);
+            return created;
+        }
+
+        // RyuJIT compiles a method on its first call, on the calling thread.
+        // A function compiled ahead of its first call (a callee of the
+        // function being compiled) is JIT-compiled here in the background
+        // meanwhile; a call that comes first waits for that compile or does it.
+        static readonly System.Collections.Concurrent.ConcurrentQueue<RuntimeMethodHandle> s_prepare = new();
+        static readonly SemaphoreSlim s_prepareSignal = new(0);
+        static int s_prepareStarted;
+
+        static void Prepare(MethodInfo method)
+        {
+            s_prepare.Enqueue(method.MethodHandle);
+            s_prepareSignal.Release();
+            if (Interlocked.Exchange(ref s_prepareStarted, 1) == 0)
+            {
+                new Thread(PrepareLoop) { IsBackground = true, Name = "wasm code prepare", Priority = ThreadPriority.BelowNormal }.Start();
+            }
+        }
+
+        static void PrepareLoop()
+        {
+            while (true)
+            {
+                s_prepareSignal.Wait();
+                if (s_prepare.TryDequeue(out RuntimeMethodHandle handle))
+                {
+                    try
+                    {
+                        System.Runtime.CompilerServices.RuntimeHelpers.PrepareMethod(handle);
+                    }
+                    catch (Exception)
+                    {
+                        // The first call compiles it, and reports what went wrong.
+                    }
+                }
+            }
         }
     }
 }

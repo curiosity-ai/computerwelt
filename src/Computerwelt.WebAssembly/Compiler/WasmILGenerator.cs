@@ -11,6 +11,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Threading;
 
 namespace Computerwelt.WebAssembly.Compiler;
 
@@ -27,13 +28,38 @@ internal sealed class WasmILGenerator : ILGenerator
 
         (int, int) Resolve(object member) => member switch
         {
-            MethodInfo m => (m.IsGenericMethod || m.DeclaringType is { IsGenericType: true } ? 0 : Module.GetMethodMetadataToken(m), CallStackChange(m, m.GetParameters().Length, m.ReturnType)),
-            ConstructorInfo c => (c.DeclaringType is { IsGenericType: true } ? 0 : Module.GetMethodMetadataToken(c), CallStackChange(c, c.GetParameters().Length, typeof(void))),
-            FieldInfo f => (Module.GetFieldMetadataToken(f), 0),
-            Type t => (Module.GetTypeMetadataToken(t), 0),
+            MethodInfo m => (IsInstantiation(m) ? TokenFromIL(il => il.Emit(OpCodes.Call, m)) : Module.GetMethodMetadataToken(m),
+                CallStackChange(m, m.GetParameters().Length, m.ReturnType)),
+            ConstructorInfo c => (IsInstantiation(c) ? TokenFromIL(il => il.Emit(OpCodes.Newobj, c)) : Module.GetMethodMetadataToken(c),
+                CallStackChange(c, c.GetParameters().Length, typeof(void))),
+            FieldInfo f => (f.DeclaringType is { IsGenericType: true } ? TokenFromIL(il => il.Emit(OpCodes.Ldsfld, f)) : Module.GetFieldMetadataToken(f), 0),
+            Type t => (t.IsGenericType || t.HasElementType ? TokenFromIL(il => il.Emit(OpCodes.Castclass, t)) : Module.GetTypeMetadataToken(t), 0),
             string s => (Module.GetStringMetadataToken(s), 0),
             _ => throw new NotSupportedException(member.GetType().Name),
         };
+
+        static bool IsInstantiation(MethodBase m) => m.IsGenericMethod || m.DeclaringType is { IsGenericType: true };
+
+        int _scratch;
+
+        /// <summary>
+        /// A token the module's public API does not make (a generic
+        /// instantiation: MethodSpec, a member of a TypeSpec): the runtime's
+        /// generator makes it for the one instruction of a method of its own,
+        /// never called, whose body is then read back.
+        /// </summary>
+        int TokenFromIL(Action<ILGenerator> emit)
+        {
+            int n = Interlocked.Increment(ref _scratch);
+            TypeBuilder type = Module.DefineType("<token>" + n.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                TypeAttributes.NotPublic | TypeAttributes.Sealed | TypeAttributes.Abstract);
+            MethodBuilder method = type.DefineMethod("M", MethodAttributes.Private | MethodAttributes.Static, typeof(void), Type.EmptyTypes);
+            ILGenerator il = method.GetILGenerator();
+            emit(il);
+            il.Emit(OpCodes.Ret);
+            byte[] body = type.CreateType().GetMethod("M", BindingFlags.NonPublic | BindingFlags.Static)!.GetMethodBody()!.GetILAsByteArray()!;
+            return BitConverter.ToInt32(body, 1);
+        }
     }
 
     static int CallStackChange(MethodBase m, int parameters, Type returnType) =>
@@ -140,23 +166,11 @@ internal sealed class WasmILGenerator : ILGenerator
 
     public override void Emit(OpCode opcode, FieldInfo field)
     {
-        if (field.DeclaringType is { IsGenericType: true })
-        {
-            Track(opcode, StackChange(opcode));
-            _inner.Emit(opcode, field);
-            return;
-        }
         EmitToken(opcode, _tokens.Get(field).Token, StackChange(opcode));
     }
 
     public override void Emit(OpCode opcode, ConstructorInfo con)
     {
-        if (con.DeclaringType is { IsGenericType: true })
-        {
-            Track(opcode, opcode.Value == OpCodes.Newobj.Value ? _tokens.Get(con).StackChange + 1 : _tokens.Get(con).StackChange - 1);
-            _inner.Emit(opcode, con);
-            return;
-        }
         (int token, int change) = _tokens.Get(con);
         // newobj pushes the object; a call to a base constructor pops it.
         EmitToken(opcode, token, opcode.Value == OpCodes.Newobj.Value ? change + 1 : change - 1);
@@ -175,13 +189,6 @@ internal sealed class WasmILGenerator : ILGenerator
         {
             _inner.Emit(opcode, meth);
             throw new NotSupportedException("a call to another method being built");
-        }
-        if (meth.IsGenericMethod || meth.DeclaringType is { IsGenericType: true })
-        {
-            // A method instantiation (MethodSpec) the module's public token API does not make.
-            Track(opcode, opcode.StackBehaviourPop == StackBehaviour.Varpop ? _tokens.Get(meth).StackChange : StackChange(opcode));
-            _inner.Emit(opcode, meth);
-            return;
         }
         (int token, int change) = _tokens.Get(meth);
         EmitToken(opcode, token, opcode.StackBehaviourPop == StackBehaviour.Varpop ? change : StackChange(opcode));
