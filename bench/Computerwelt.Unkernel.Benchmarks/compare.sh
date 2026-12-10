@@ -8,14 +8,19 @@
 # The SDK needs JSPI: Node 24 with --experimental-wasm-jspi (the default
 # NODE_FLAGS), or a Node where it has shipped (NODE_FLAGS=""). NODE picks
 # the binary.
+#
+# The C# side runs as built (--no-build): build it, then build/build-image.sh --no-build,
+# before calling this. A build here would give Computerwelt.WebAssembly a new identity
+# after every commit, and the code image built for the old one would be refused, which
+# turns the first-boot row into a measurement of compiling the kernel at run time.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 rounds="${1:-3}"
 out="$(mktemp -d)"
 node="${NODE:-node}"
 flags="${NODE_FLAGS---experimental-wasm-jspi}"
-dotnet run -c Release --project "$here" -- --rounds "$rounds" > "$out/cs.jsonl"
-dotnet run -c Release --project "$here" -- --rounds "$rounds" --no-jit > "$out/csnojit.jsonl"
+dotnet run -c Release --no-build --project "$here" -- --rounds "$rounds" > "$out/cs.jsonl"
+dotnet run -c Release --no-build --project "$here" -- --rounds "$rounds" --no-jit > "$out/csnojit.jsonl"
 "$node" $flags "$here/node/bench.mjs" --rounds "$rounds" > "$out/node.jsonl"
 "$node" $flags "$here/node/bench.mjs" --rounds "$rounds" --no-jit > "$out/nodejit.jsonl"
 cat "$out"/*.jsonl > "$out/all.jsonl"
