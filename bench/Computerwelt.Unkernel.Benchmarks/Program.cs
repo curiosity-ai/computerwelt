@@ -2,7 +2,7 @@
 // measurement, in the same shape node/bench.mjs prints for the original
 // unkernel SDK, so the two can be put side by side (compare.sh).
 //
-//   dotnet run -c Release -- [--kernel path.wasm] [--rounds N] [--interpret]
+//   dotnet run -c Release -- [--kernel path.wasm] [--rounds N] [--interpret] [--filter name-substring]
 using System.Diagnostics;
 using System.Text.Json;
 using Computerwelt.Unkernel;
@@ -10,6 +10,7 @@ using Computerwelt.Unkernel;
 string? kernelPath = null;
 int rounds = 3;
 bool interpret = false;
+string? filter = null;
 for (int i = 0; i < args.Length; i++)
 {
     switch (args[i])
@@ -17,6 +18,7 @@ for (int i = 0; i < args.Length; i++)
         case "--kernel": kernelPath = args[++i]; break;
         case "--rounds": rounds = int.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
         case "--interpret": interpret = true; break;
+        case "--filter": filter = args[++i]; break;
         default: Console.Error.WriteLine($"unknown argument {args[i]}"); return 2;
     }
 }
@@ -42,6 +44,7 @@ for (int round = 1; round <= rounds; round++)
 
     foreach (Workload w in workloads)
     {
+        if (filter is not null && !w.Name.Contains(filter, StringComparison.Ordinal)) continue;
         int repeat = Math.Max(1, w.Repeat);
         byte[] input = new byte[w.InputBytes];
         sw.Restart();

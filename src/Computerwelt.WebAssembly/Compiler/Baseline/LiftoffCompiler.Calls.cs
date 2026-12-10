@@ -123,7 +123,7 @@ internal sealed partial class LiftoffCompiler
         if (target == _rootCode)
         {
             _asm.PopToStackWithPrefix(sig.Params.Length, () => _il.Emit(OpCodes.Ldarg_0));
-            EmitCall(OpCodes.Call, _method, sig, tail);
+            EmitCall(OpCodes.Call, _rootMethod, sig, tail);
             return;
         }
         // Code that may tier up is called through its slot, which the

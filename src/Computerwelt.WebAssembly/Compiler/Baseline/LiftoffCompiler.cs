@@ -85,6 +85,8 @@ internal sealed partial class LiftoffCompiler
     readonly InstructionBase[] _instructions;
 
     readonly DynamicMethod _method;
+    /// <summary>The function's own method (a region's method is not: LiftoffCompiler.Outlining.cs).</summary>
+    readonly DynamicMethod _rootMethod;
     readonly ILGenerator _il;
     readonly LiftoffAssembler _asm;
     readonly List<object> _constants;
@@ -164,17 +166,20 @@ internal sealed partial class LiftoffCompiler
         string name = "wasm-function[" + code.FunctionIndex.ToString(System.Globalization.CultureInfo.InvariantCulture) + "]";
         _method = new DynamicMethod(name, sig.ReturnType, sig.MethodParameterTypes, typeof(LiftoffCompiler).Module, skipVisibility: true);
         _il = _method.GetILGenerator(Math.Max(256, _offsets.Length * 24));
-        _asm = new LiftoffAssembler(_il);
-        _asm.LoadNaN = (kind, bits) =>
-        {
-            object boxed = kind == WasmKind.F32 ? (object)BitConverter.Int32BitsToSingle((int)bits) : BitConverter.Int64BitsToDouble(bits);
-            int k = AddConstant(boxed);
-            _il.Emit(OpCodes.Ldarg_0);
-            _il.Emit(OpCodes.Ldfld, s_codeConstants);
-            _il.Emit(OpCodes.Ldc_I4, k);
-            _il.Emit(OpCodes.Ldelem_Ref);
-            _il.Emit(OpCodes.Unbox_Any, WasmKinds.ClrType(kind));
-        };
+        _asm = new LiftoffAssembler(_il) { LoadNaN = EmitLoadOpaqueConstant };
+        _rootMethod = _method;
+    }
+
+    /// <summary>Loads a float constant RyuJIT must not see (LiftoffAssembler.IsOpaqueConstant) from the constants.</summary>
+    void EmitLoadOpaqueConstant(WasmKind kind, long bits)
+    {
+        object boxed = kind == WasmKind.F32 ? (object)BitConverter.Int32BitsToSingle((int)bits) : BitConverter.Int64BitsToDouble(bits);
+        int k = AddConstant(boxed);
+        _il.Emit(OpCodes.Ldarg_0);
+        _il.Emit(OpCodes.Ldfld, s_codeConstants);
+        _il.Emit(OpCodes.Ldc_I4, k);
+        _il.Emit(OpCodes.Ldelem_Ref);
+        _il.Emit(OpCodes.Unbox_Any, WasmKinds.ClrType(kind));
     }
 
     /// <summary>
@@ -398,6 +403,7 @@ internal sealed partial class LiftoffCompiler
             _asm.Locals[i] = _il.DeclareLocal(WasmKinds.ClrType(_localKinds[i]));
         }
 
+        _regions = PlanRegions();
         ScanFunction();
         EmitPrologue(locals, parameters.Length);
         if (_collectFeedback)
@@ -444,17 +450,30 @@ internal sealed partial class LiftoffCompiler
         };
         _control.Add(function);
 
-        while (_control.Count > 0)
+        DecodeUntil(0);
+        if (_instIndex != _offsets.Length) Unsupported("instruction count does not match the interpreter's");
+    }
+
+    /// <summary>Decodes instructions until the control stack is down to <paramref name="height"/> entries.</summary>
+    void DecodeUntil(int height)
+    {
+        while (_control.Count > height)
         {
             if (_instIndex >= _offsets.Length || _offsets[_instIndex] != _pos)
             {
                 Unsupported("instruction offsets do not match the interpreter's");
             }
-            DecodeInstruction();
+            if (_regions is not null && OutlinedRegionAt(_instIndex) is { } region)
+            {
+                EmitOutlinedRegion(region);
+            }
+            else
+            {
+                DecodeInstruction();
+            }
             _instIndex++;
             _asm.ReleaseTemps();
         }
-        if (_instIndex != _offsets.Length) Unsupported("instruction count does not match the interpreter's");
     }
 
     /// <summary>Whether a function has call_indirect, call_ref or their tail-call forms.</summary>
@@ -638,8 +657,11 @@ internal sealed partial class LiftoffCompiler
                 if (node != _plan) functions.Add((FunctionInstance)_data.Code[node.FunctionIndex].Function);
             }
         }
-        foreach (FunctionInstance f in functions)
+        for (int fi = 0; fi < functions.Count; fi++)
         {
+            FunctionInstance f = functions[fi];
+            // The function's own instructions inside outlined regions are the regions' to load.
+            bool outlining = fi == 0 && _regions is not null;
             int functionIndex = (int)f.Index.Value;
             uint[] offsets = f.Definition.InstructionOffsets;
             int callIndex = 0;
@@ -656,35 +678,51 @@ internal sealed partial class LiftoffCompiler
                     int p = pos + 1;
                     typeIndex = (int)ReadLeb(ref p);
                     int table = (int)ReadLeb(ref p);
-                    if (!_tableElements.ContainsKey(table))
-                    {
-                        LocalBuilder elements = _il.DeclareLocal(typeof(List<Value>));
-                        _il.Emit(OpCodes.Ldloc, _dataLocal);
-                        _il.Emit(OpCodes.Ldfld, s_dataTables);
-                        _il.Emit(OpCodes.Ldc_I4, table);
-                        _il.Emit(OpCodes.Ldelem_Ref);
-                        _il.Emit(OpCodes.Ldfld, s_tableElements);
-                        _il.Emit(OpCodes.Stloc, elements);
-                        _tableElements[table] = elements;
-                    }
+                    if (!(outlining && IsOutlined(i))) EnsureTableElements(table);
                 }
                 var site = new WasmCallSite(slot, typeIndex);
-                LocalBuilder local = _il.DeclareLocal(typeof(WasmCallSite));
-                _il.Emit(OpCodes.Ldarg_0);
-                _il.Emit(OpCodes.Ldfld, s_codeConstants);
                 int siteConstant = AddConstant(site);
-                if (f == _function && _collectFeedback)
+                if (fi == 0 && _collectFeedback)
                 {
                     _code.Feedback!.Sites[i] = site;
                     _feedbackSites.Add((i, siteConstant));
                 }
-                _il.Emit(OpCodes.Ldc_I4, siteConstant);
-                _il.Emit(OpCodes.Ldelem_Ref);
-                _il.Emit(OpCodes.Castclass, typeof(WasmCallSite));
-                _il.Emit(OpCodes.Stloc, local);
-                _callSites[(functionIndex, i)] = (local, site);
+                if (outlining)
+                {
+                    // The site's region loads it (LiftoffCompiler.Outlining.cs).
+                    _siteConstants[i] = siteConstant;
+                    if (IsOutlined(i)) continue;
+                }
+                _callSites[(functionIndex, i)] = (EmitLoadCallSite(siteConstant), site);
             }
         }
+    }
+
+    /// <summary>Loads the call site in constants[<paramref name="siteConstant"/>] into a new IL local.</summary>
+    LocalBuilder EmitLoadCallSite(int siteConstant)
+    {
+        LocalBuilder local = _il.DeclareLocal(typeof(WasmCallSite));
+        _il.Emit(OpCodes.Ldarg_0);
+        _il.Emit(OpCodes.Ldfld, s_codeConstants);
+        _il.Emit(OpCodes.Ldc_I4, siteConstant);
+        _il.Emit(OpCodes.Ldelem_Ref);
+        _il.Emit(OpCodes.Castclass, typeof(WasmCallSite));
+        _il.Emit(OpCodes.Stloc, local);
+        return local;
+    }
+
+    /// <summary>Loads table <paramref name="table"/>'s elements into an IL local (once per method).</summary>
+    void EnsureTableElements(int table)
+    {
+        if (_tableElements.ContainsKey(table)) return;
+        LocalBuilder elements = _il.DeclareLocal(typeof(List<Value>));
+        _il.Emit(OpCodes.Ldloc, _dataLocal);
+        _il.Emit(OpCodes.Ldfld, s_dataTables);
+        _il.Emit(OpCodes.Ldc_I4, table);
+        _il.Emit(OpCodes.Ldelem_Ref);
+        _il.Emit(OpCodes.Ldfld, s_tableElements);
+        _il.Emit(OpCodes.Stloc, elements);
+        _tableElements[table] = elements;
     }
 
     uint ReadLeb(ref int p)
@@ -1055,6 +1093,11 @@ internal sealed partial class LiftoffCompiler
         if (_inline is not null)
         {
             InlinedReturn();
+            return;
+        }
+        if (_region is not null)
+        {
+            RegionReturn();
             return;
         }
         WasmKind[] results = ControlAt(_control.Count - 1).Results;
