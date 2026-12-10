@@ -195,8 +195,12 @@ public static partial class RuntimeWasm
         if ((ulong)index < (ulong)elements.Count && site.ExpectedType is { } seenType)
         {
             long ptr = CollectionsMarshal.AsSpan(elements)[(int)index].Data.Ptr;
-            if ((ulong)ptr <= int.MaxValue && code.Engine.FindCode(new FuncAddr((int)ptr)) is { } known &&
-                ReferenceEquals(known.LastMatchedType, seenType) && known.Instance != code.Instance)
+            // Equal hashes: what DefType.Matches accepts first. kwemu's blocks are
+            // each a module of their own, so a block's type is another object
+            // at every site that calls it (the kernel's, and with chaining each
+            // block's), and one cached type would not do.
+            if ((ulong)ptr <= int.MaxValue && code.Engine.FindCode(new FuncAddr((int)ptr)) is { DefType: { } actual } known &&
+                (ReferenceEquals(known.LastMatchedType, seenType) || actual.Hash == seenType.Hash) && known.Instance != code.Instance)
             {
                 site.RecordOther(ptr, known);
                 return known.Entry;
@@ -218,8 +222,8 @@ public static partial class RuntimeWasm
             Trap(MessageTemplate.WasmTrapNullFunc, code, pc);
         }
         WasmCode target = data.Engine.CodeAt(r.GetFuncAddr(data.Module.Types));
-        DefType expected = data.Module.Types[(TypeIdx)(uint)site.TypeIndex];
-        if (!ReferenceEquals(target.LastMatchedType, expected))
+        DefType expected = site.ExpectedType ?? data.Module.Types[(TypeIdx)(uint)site.TypeIndex];
+        if (!ReferenceEquals(target.LastMatchedType, expected) && (target.DefType is not { } d || d.Hash != expected.Hash))
         {
             bool matches = target.DefType is { } actual
                 ? actual.Matches(expected, data.Module.Types)

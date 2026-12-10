@@ -56,6 +56,13 @@ namespace Wacs.Core.Types
         public override int GetHashCode() => _computedHash;
 
         /// <summary>
+        /// Computerwelt: <see cref="GetHashCode"/> without the virtual call. Equal
+        /// hashes are what <see cref="Matches"/> accepts first (the canonical type
+        /// identity WACS uses), so a call_indirect's check can compare them.
+        /// </summary>
+        public int Hash => _computedHash;
+
+        /// <summary>
         /// https://webassembly.github.io/gc/core/bikeshed/index.html#defined-types⑤
         /// https://webassembly.github.io/gc/core/bikeshed/index.html#rolling-and-unrolling①
         /// </summary>

@@ -68,7 +68,8 @@ public sealed class WasmCallSite
     /// <summary><see cref="Record"/> of a target that cannot be inlined (another instance's function, not an import of the caller's).</summary>
     internal void RecordOther(long ptr, WasmCode target)
     {
-        Flush();
+        if (CachedCase >= 0) Flush();
+        else Hits = 0;
         CachedPtr = ptr;
         CachedTarget = target;
         CachedCase = -1;

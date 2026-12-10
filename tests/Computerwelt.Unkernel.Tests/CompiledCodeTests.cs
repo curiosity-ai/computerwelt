@@ -251,3 +251,125 @@ public class RegionWarmerTests
         Assert.Equal(Expected(7), runtime.Invoke(f, [new Value(7L)])[0].Data.Int64);
     }
 }
+
+/// <summary>
+/// call_indirect into functions of other instances (kwemu's compiled blocks are each a
+/// module of their own): the signature check compares types structurally across
+/// modules, and still traps on a mismatch after other targets were cached.
+/// </summary>
+public class CrossInstanceCallTests
+{
+    // (type (func (param i64) (result i64)))
+    // (table (export "t") 8 funcref) (func (export "run") (param i32) (result i64)
+    //   i64.const 5  local.get 0  call_indirect (type 0))
+    static readonly byte[] Caller = WasmBytes.Module(
+        types: [[0x60, 0x01, 0x7e, 0x01, 0x7e], [0x60, 0x01, 0x7f, 0x01, 0x7e]],
+        imports: [],
+        functions: [1],
+        tables: [[0x70, 0x00, 0x08]],
+        exports: [WasmBytes.Export("run", 0, 0), WasmBytes.Export("t", 1, 0)],
+        bodies: [[0x00, 0x42, 0x05, 0x20, 0x00, 0x11, 0x00, 0x00, 0x0b]]);
+
+    // (import "env" "table" (table 8 funcref)) (func (export "f") (param i64) (result i64) local.get 0 i64.const k i64.add)
+    static byte[] Callee(int k) => WasmBytes.Module(
+        types: [[0x60, 0x01, 0x7e, 0x01, 0x7e]],
+        imports: [WasmBytes.Import("env", "table", [0x01, 0x70, 0x00, 0x08])],
+        functions: [0],
+        tables: [],
+        exports: [WasmBytes.Export("f", 0, 0)],
+        bodies: [[0x00, 0x20, 0x00, 0x42, (byte)k, 0x7c, 0x0b]]);
+
+    // (func (export "f") (param i32) (result i32) local.get 0): another signature.
+    static readonly byte[] Mismatched = WasmBytes.Module(
+        types: [[0x60, 0x01, 0x7f, 0x01, 0x7f]],
+        imports: [WasmBytes.Import("env", "table", [0x01, 0x70, 0x00, 0x08])],
+        functions: [0],
+        tables: [],
+        exports: [WasmBytes.Export("f", 0, 0)],
+        bodies: [[0x00, 0x20, 0x00, 0x0b]]);
+
+    [Fact]
+    public void TargetsInOtherInstances_AreCheckedByTheirTypesStructure()
+    {
+        var runtime = new WasmRuntime();
+        WasmEngine engine = WasmEngine.Get(runtime);
+        ModuleInstance caller = runtime.InstantiateModule(BinaryModuleParser.ParseWasm(Caller, lazyFunctionBodies: true), [], new RuntimeOptions());
+        engine.Attach(caller, Caller);
+        FuncAddr run = default;
+        TableAddr table = default;
+        foreach (ExportInstance e in caller.Exports)
+        {
+            if (e.Value is ExternalValue.Function f) run = f.Address;
+            if (e.Value is ExternalValue.Table t) table = t.Address;
+        }
+        Assert.True(engine.CompileNow(run));
+        var callees = new List<FuncAddr>();
+        foreach (byte[] wasm in new[] { Callee(1), Callee(2), Mismatched })
+        {
+            ModuleInstance m = runtime.InstantiateModule(BinaryModuleParser.ParseWasm(wasm, lazyFunctionBodies: true), [table], new RuntimeOptions());
+            engine.Attach(m, wasm);
+            foreach (ExportInstance e in m.Exports)
+            {
+                if (e.Value is ExternalValue.Function f)
+                {
+                    Assert.True(engine.CompileNow(f.Address));
+                    callees.Add(f.Address);
+                }
+            }
+        }
+        // A function of a single-function module collects no feedback: no target can be inlined into it.
+        Assert.Null(engine.FindCode(callees[0])!.Feedback);
+        List<Value> elements = runtime.RuntimeStore[table].Elements;
+        for (int i = 0; i < 3; i++) elements[i + 1] = new Value(Wacs.Core.Types.Defs.ValType.FuncRef, callees[i].Value);
+        for (int round = 0; round < 3; round++)
+        {
+            Assert.Equal(6, runtime.Invoke(run, [new Value(1)])[0].Data.Int64);
+            Assert.Equal(7, runtime.Invoke(run, [new Value(2)])[0].Data.Int64);
+            Assert.ThrowsAny<TrapException>(() => runtime.Invoke(run, [new Value(3)]));
+            Assert.Equal(7, runtime.Invoke(run, [new Value(2)])[0].Data.Int64);
+        }
+    }
+}
+
+/// <summary>Builds small wasm modules for the tests.</summary>
+internal static class WasmBytes
+{
+    public static byte[] Export(string name, byte kind, int index) => [.. Name(name), kind, .. Uleb(index)];
+
+    public static byte[] Import(string module, string name, byte[] desc) => [.. Name(module), .. Name(name), .. desc];
+
+    public static byte[] Module(byte[][] types, byte[][] imports, int[] functions, byte[][] tables, byte[][] exports, byte[][] bodies)
+    {
+        var wasm = new List<byte> { 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 };
+        Section(wasm, 1, types);
+        if (imports.Length > 0) Section(wasm, 2, imports);
+        Section(wasm, 3, [.. functions.Select(f => Uleb(f))]);
+        if (tables.Length > 0) Section(wasm, 4, tables);
+        Section(wasm, 7, exports);
+        Section(wasm, 10, [.. bodies.Select(b => (byte[])[.. Uleb(b.Length), .. b])]);
+        return [.. wasm];
+    }
+
+    static void Section(List<byte> wasm, byte id, byte[][] items)
+    {
+        var body = new List<byte>(Uleb(items.Length));
+        foreach (byte[] item in items) body.AddRange(item);
+        wasm.Add(id);
+        wasm.AddRange(Uleb(body.Count));
+        wasm.AddRange(body);
+    }
+
+    static byte[] Name(string s) => [.. Uleb(s.Length), .. System.Text.Encoding.UTF8.GetBytes(s)];
+
+    public static byte[] Uleb(int v)
+    {
+        var bytes = new List<byte>();
+        do
+        {
+            byte b = (byte)(v & 0x7f);
+            v >>= 7;
+            bytes.Add(v != 0 ? (byte)(b | 0x80) : b);
+        } while (v != 0);
+        return [.. bytes];
+    }
+}
