@@ -480,7 +480,34 @@ public sealed class WasmCode : ICompiledFunctionCode
         }
     }
 
-    internal void Compile()
+    internal void Compile() => Compile(null);
+
+    /// <summary>
+    /// Set by <see cref="WasmEngine.Release"/>: nothing calls the function any
+    /// more, so a background compile of it need not run.
+    /// </summary>
+    internal volatile bool Released;
+
+    /// <summary>
+    /// Replaces the lazy stub with <paramref name="placeholder"/> until a
+    /// background compile installs the code (<see cref="WasmEngine.CompileInBackground"/>).
+    /// </summary>
+    internal bool SetPlaceholder(Delegate placeholder)
+    {
+        lock (this)
+        {
+            if (State != WasmCodeState.Lazy || Compiling || placeholder.GetType() != Signature.DelegateType) return false;
+            SetEntry(placeholder);
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Compiles the function (once); <paramref name="warm"/>, if given, is
+    /// called with the compiled entry before it is installed (to have RyuJIT
+    /// compile it on this thread rather than at the first call).
+    /// </summary>
+    internal void Compile(Action<Delegate>? warm)
     {
         lock (this)
         {
@@ -509,6 +536,17 @@ public sealed class WasmCode : ICompiledFunctionCode
                 function.NotCompilable = true;
                 SetEntry(Signature.CreateValueStub(this));
                 return;
+            }
+            if (warm is not null)
+            {
+                try
+                {
+                    warm(compiled);
+                }
+                catch (Exception e) when (e is not OutOfMemoryException)
+                {
+                    // Warming is only a call made early: the code is installed all the same.
+                }
             }
             State = WasmCodeState.Compiled;
             SetEntry(compiled);

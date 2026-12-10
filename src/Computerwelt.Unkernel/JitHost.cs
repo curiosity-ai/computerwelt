@@ -67,6 +67,9 @@ public sealed class JitStats
     /// <summary>Of <see cref="CompileTicks"/>: decoding and validating, instantiating, generating code.</summary>
     public long DecodeTicks, InstantiateTicks, CodegenTicks;
 
+    /// <summary>Blocks compiled on the background thread, and the time that took there (not the kernel's).</summary>
+    public long Background, BackgroundTicks;
+
     /// <summary>Total compile time.</summary>
     public TimeSpan CompileTime => Stopwatch.GetElapsedTime(0, CompileTicks);
 
@@ -74,7 +77,8 @@ public sealed class JitStats
     public override string ToString() =>
         $"compiled {Compiled} (cache {CacheHits}), live {Live} (max {MaxLive}), freed {Freed}, failed {Failed}, " +
         $"{Bytes / 1024} KiB, {CompileTime.TotalMilliseconds:F0} ms (decode {Ms(DecodeTicks)}, instantiate {Ms(InstantiateTicks)}, " +
-        $"codegen {Ms(CodegenTicks)}; max {Stopwatch.GetElapsedTime(0, MaxCompileTicks).TotalMilliseconds:F2} ms)";
+        $"codegen {Ms(CodegenTicks)}; max {Stopwatch.GetElapsedTime(0, MaxCompileTicks).TotalMilliseconds:F2} ms; " +
+        $"background {Background}, {Ms(BackgroundTicks)} ms)";
 
     static string Ms(long ticks) => Stopwatch.GetElapsedTime(0, ticks).TotalMilliseconds.ToString("F0", System.Globalization.CultureInfo.InvariantCulture);
 }
@@ -101,6 +105,23 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
     const double CostSlowUsPerKiB = 68, CostNormalUsPerKiB = 54;
 
     public JitStats Stats { get; } = new() { Enabled = enabled };
+
+    /// <summary>kw_host_jit_compile flags bit 0: f(x, 0, irqp, jl) returns 0 at once.</summary>
+    const int CompileWarm = 1;
+
+    /// <summary>COMPUTERWELT_JIT_BACKGROUND=0: compile every block inside the import.</summary>
+    static readonly bool s_background = Environment.GetEnvironmentVariable("COMPUTERWELT_JIT_BACKGROUND") != "0";
+
+    /// <summary>What a slot runs while its block compiles: kwemu's stub's result, handed back at op 0 with jl untouched.</summary>
+    static long Pending(long x, long cpu, long irqp, long jl) => jl << 8;
+
+    static readonly Func<long, long, long, long, long> s_pending = Pending;
+
+    /// <summary>The warm call (cpu == 0): returns at once, having had RyuJIT compile f and its clusters.</summary>
+    static readonly Action<Delegate> s_warm = static d => ((Func<long, long, long, long, long>)d)(0, 0, 0, 0);
+
+    /// <summary>COMPUTERWELT_JIT_DUMP=dir: writes every module kwemu hands over there (to read them with wasm2wat).</summary>
+    static readonly string? s_dump = Environment.GetEnvironmentVariable("COMPUTERWELT_JIT_DUMP");
 
     WasmRuntime? _runtime;
     TableInstance? _table;
@@ -173,6 +194,7 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
             // The guest's bytes are copied before they are decoded: kwemu
             // reuses its emit buffer for the next block.
             byte[] bytes = mem.AsSpan((int)ptr, (int)len).ToArray();
+            if (s_dump is not null) File.WriteAllBytes(Path.Combine(s_dump, $"jit-{Stats.Compiled + Stats.Failed:D5}-slot{slot}.wasm"), bytes);
             bool seen = false;
             // Lazy bodies: the IL compiler reads the wire bytes, so the
             // interpreter's form of the function is never built unless a
@@ -209,12 +231,27 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
             WasmEngine engine = WasmEngine.Get(_runtime);
             engine.Attach(instance, bytes, shared);
             if (seen) Stats.CacheHits++;
-            // Compiled now, inside the import, whatever the flags say: the JS
-            // host's warm call (flags bit 0) does that for V8, and a block the
-            // compiler cannot take is better left to kwemu's own interpreter
-            // than run in this engine's.
-            _ = flags;
-            if (!engine.CompileNow(f))
+            // V8 compiles a block with Liftoff inside the import (the JS host's
+            // warm call, flags bit 0), in about a millisecond; RyuJIT takes
+            // 10-20 ms over the IL of one, which on the kernel's thread cost
+            // more than the compiled blocks saved. So a block not compiled
+            // before is compiled on a background thread, and until it is
+            // installed the slot runs a stand-in for kwemu's stub ("handed back
+            // at op 0", which kwemu answers by interpreting the block): the
+            // slot already names f, so installing the code is the engine's
+            // atomic entry swap, not a table write from another thread.
+            // A block the compiler cannot take is better left to kwemu's own
+            // interpreter than run in this engine's: a synchronous compile
+            // that bails out is refused, a background one keeps the stand-in.
+            bool queued = !seen && (flags & CompileWarm) != 0 && s_background &&
+                engine.CompileInBackground(f, s_pending, s_warm, ok =>
+                {
+                    long ticks = Stopwatch.GetTimestamp() - t2;
+                    Interlocked.Add(ref Stats.BackgroundTicks, ticks);
+                    Interlocked.Increment(ref Stats.Background);
+                    if (!ok) Interlocked.Increment(ref Stats.Failed);
+                });
+            if (!queued && !engine.CompileNow(f))
             {
                 engine.Release(instance);
                 throw new InvalidOperationException("the IL compiler bailed out");
@@ -241,7 +278,7 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
-            Stats.Failed++;
+            Interlocked.Increment(ref Stats.Failed);
             Warn($"compile into slot {slot} failed: {e.Message}");
             return -1;
         }
@@ -282,7 +319,7 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
         }
         catch (InvalidOperationException e)
         {
-            Stats.Failed++;
+            Interlocked.Increment(ref Stats.Failed);
             Warn(e.Message);
         }
         finally

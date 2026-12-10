@@ -170,6 +170,37 @@ public sealed class WasmEngine
     }
 
     /// <summary>
+    /// Computerwelt: compiles the function at <paramref name="address"/> on a
+    /// background thread, if it is still waiting for its first call. Until its
+    /// code is installed, calls to it run <paramref name="placeholder"/> (a
+    /// delegate of the function's signature type, which the caller knows to be
+    /// a correct stand-in). <paramref name="warm"/> is called on the background
+    /// thread with the compiled entry before it is installed, and
+    /// <paramref name="completed"/> once the compile ended (true: compiled).
+    /// False: nothing was queued (the function is not lazy, or the placeholder
+    /// does not fit it).
+    /// </summary>
+    public bool CompileInBackground(FuncAddr address, Delegate placeholder, Action<Delegate>? warm = null, Action<bool>? completed = null)
+    {
+        WasmCode? code = FindCode(address);
+        if (code is not { State: WasmCodeState.Lazy, Instance: not null } || !code.SetPlaceholder(placeholder)) return false;
+        WasmBackgroundCompiler.Enqueue(() =>
+        {
+            bool ok = false;
+            try
+            {
+                if (!code.Released) code.Compile(warm);
+                ok = code.State == WasmCodeState.Compiled;
+            }
+            finally
+            {
+                completed?.Invoke(ok);
+            }
+        });
+        return true;
+    }
+
+    /// <summary>
     /// Computerwelt: forgets a module instance nothing will call again (a freed
     /// JIT block), so its functions and their code can be collected. Its
     /// addresses are never reused; a call through one traps.
@@ -181,7 +212,11 @@ public sealed class WasmEngine
             foreach (FuncAddr address in instance.FuncAddrs)
             {
                 if (address.Value < 0 || !Store.Contains(address) || Store[address] is not FunctionInstance f || f.Module != instance) continue;
-                if ((uint)address.Value < (uint)_code.Length) _code[address.Value] = null;
+                if ((uint)address.Value < (uint)_code.Length)
+                {
+                    if (_code[address.Value] is { } released) released.Released = true;
+                    _code[address.Value] = null;
+                }
                 Store.ReplaceFunction(address, new HostFunction(("released", "function"), f.Type,
                     static (_, _, _) => throw new TrapException("call to a released function")));
             }
