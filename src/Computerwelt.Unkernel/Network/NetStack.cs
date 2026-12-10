@@ -47,6 +47,14 @@ public sealed class NetStats
     public long Dns;
     /// <summary>Connections, flows and lookups the policy refused.</summary>
     public long Refused;
+    /// <summary>Connections taken over by HTTP interception (<see cref="NetworkOptions.HttpInterception"/>).</summary>
+    public long HttpConnections;
+    /// <summary>Intercepted requests forwarded upstream.</summary>
+    public long HttpRequests;
+    /// <summary>Intercepted requests a deny rule answered.</summary>
+    public long HttpDenied;
+    /// <summary>Intercepted requests and connections that failed: a malformed request (4xx), an upstream that failed (502), a refused connection.</summary>
+    public long HttpErrors;
 }
 
 /// <summary>

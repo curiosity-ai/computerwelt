@@ -40,6 +40,8 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
     Task? _started;
     // Set inside BootAsync: the imports it runs must not wait for the boot they are part of.
     readonly AsyncLocal<bool> _booting = new();
+    // What programs get: the trust variables of HTTP interception (set at boot), then the host's.
+    IReadOnlyDictionary<string, string> _execEnv;
 
     internal LinuxSandbox(KernelOptions kernelOptions, ExecutionLimits limits, IReadOnlyDictionary<string, string> env, string? cwd, string? user,
         IReadOnlyList<(IFileSystem, VPath, string)> imports)
@@ -50,6 +52,7 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
         _cwd = cwd;
         _user = user;
         _imports = imports;
+        _execEnv = env;
     }
 
     /// <summary>A sandbox with the defaults: the bundled kernel, 256 MiB.</summary>
@@ -101,13 +104,32 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
         if (first == exited)
             throw new InvalidOperationException($"the kernel exited while booting: {exited.Result.Reason} (code {exited.Result.Code})", exited.Result.Error);
         await ready.ConfigureAwait(false);
+        if (_kernelOptions.Network?.HttpInterception is { InstallCertificate: true } http) await InstallInterceptionTrustAsync(k, http).ConfigureAwait(false);
         foreach ((IFileSystem fs, VPath from, string to) in _imports) await ImportAsync(fs, from, to).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Makes the guest trust the HTTP interception CA (<see cref="HttpInterceptionOptions.InstallCertificate"/>),
+    /// as root, and gives its programs the trust variables the host did not set itself. Run at
+    /// every boot, a restore included: it changes nothing where the CA is installed already.
+    /// </summary>
+    async Task InstallInterceptionTrustAsync(Kernel k, HttpInterceptionOptions http)
+    {
+        TimeSpan timeout = TimeSpan.FromMinutes(1);
+        Dictionary<string, string> trust = await GuestTrust.InstallAsync(async (script, args, input) =>
+        {
+            GuestExecResult r = await k.ExecAsync("/bin/sh", ["-c", script, .. args],
+                new GuestExecOptions { User = "root", WorkingDirectory = "/", Input = input, Timeout = timeout, ConnectTimeout = timeout }).ConfigureAwait(false);
+            return (r.Status, System.Text.Encoding.UTF8.GetString(r.StdoutBytes), r.Stderr);
+        }, HttpInterceptionState.Of(http).Authority).ConfigureAwait(false);
+        foreach ((string key, string value) in _env) trust[key] = value;
+        _execEnv = trust;
     }
 
     GuestExecOptions Options(ReadOnlyMemory<byte> input, string? cwd = null) => new()
     {
         Input = input,
-        Environment = _env,
+        Environment = _execEnv,
         WorkingDirectory = cwd ?? _cwd,
         User = _user,
         MaxBuffer = (int)Math.Min(_limits.MaxOutputBytes, int.MaxValue),
@@ -450,6 +472,8 @@ public sealed class LinuxSandboxBuilder
     public LinuxSandboxBuilder WithNetwork(NetworkOptions options)
     {
         _network = options ?? throw new ArgumentNullException(nameof(options));
+        // Invalid rules fail here, not at boot; the CA is made now when the host gave none.
+        if (options.HttpInterception is { } http) _ = HttpInterceptionState.Of(http);
         return this;
     }
 

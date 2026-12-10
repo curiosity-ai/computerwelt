@@ -129,6 +129,15 @@ public sealed record NetworkOptions
     /// </summary>
     public IReadOnlyDictionary<string, HttpMessageHandler> HttpRoutes { get; init; } = new Dictionary<string, HttpMessageHandler>();
 
+    /// <summary>
+    /// Intercept the guest's HTTP and HTTPS on the sniffed ports (<see cref="Sniff"/>) and
+    /// apply header rules to each request: set, add or remove headers (an auth token the
+    /// guest never sees), or deny. Null (the default): no interception, connections are
+    /// carried as they are. A connection must still be allowed by <see cref="AllowedHosts"/>
+    /// or <see cref="Policy"/>; the rules act on its requests.
+    /// </summary>
+    public HttpInterceptionOptions? HttpInterception { get; init; }
+
     /// <summary>The transport; default the host's sockets and resolver (<see cref="DirectBackend"/>). The policy is in front of it either way.</summary>
     public INetBackend? Backend { get; init; }
 

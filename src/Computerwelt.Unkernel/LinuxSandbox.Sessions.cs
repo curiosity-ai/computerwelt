@@ -51,7 +51,7 @@ public sealed partial class LinuxSandbox
     /// <summary>The sandbox's environment, directory, user and limits under <paramref name="o"/> (its record type kept).</summary>
     GuestSpawnOptions Apply(GuestSpawnOptions o)
     {
-        Dictionary<string, string> env = new(_env, StringComparer.Ordinal);
+        Dictionary<string, string> env = new(_execEnv, StringComparer.Ordinal);
         if (o.Environment is not null)
             foreach ((string key, string value) in o.Environment) env[key] = value;
         return o with
