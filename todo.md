@@ -566,8 +566,8 @@ like-for-like column.
 
 | workload | C# (IL tier) | node-nojit | node (kwemu JIT) |
 |---|---|---|---|
-| boot to first exec, first kernel in the process | 8,969 | 186 | 202 |
-| boot to first exec, later kernels | 1,584 – 2,074 | 136 | 137 |
+| boot to first exec, first kernel in the process | 4,161 – 4,862 (was 8,969) | 186 | 202 |
+| boot to first exec, later kernels | 337 – 615 (was 1,584 – 2,074) | 136 | 137 |
 | `exec true` (latency) | 6 – 8 | 1.1 | 1.2 |
 | shell loop, 20k iterations | 5,204 | 2,218 | 904 |
 | 50 × fork+exec `/bin/true` | 103 | 14 | 17 |
@@ -582,38 +582,48 @@ is about 40× slower than the IL tier.
 
 ### Caching compiled code
 
-What a kernel costs before it runs, and what is reused:
+What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
 
-| | first kernel | later kernels in the process |
-|---|---|---|
-| decode the module (WACS) | 0.8 s | 1.2 – 1.4 s |
-| instantiate | 1.5 s | 0.25 – 0.7 s |
-| compile to IL | 3,681 functions, 13 MB of IL, 1.7 s | none: taken from `WasmSharedCode` |
-| RyuJIT | every compiled method | none: the methods are shared |
-| guest boot (its own uptime) | 3.7 s (compiling as it goes) | 0.4 – 0.7 s |
+| | before | now: first kernel | now: later kernels |
+|---|---|---|---|
+| decode the module (WACS) | 0.8 – 1.3 s per kernel | 50 – 90 ms, once per process | none: shared |
+| instantiate | 0.25 – 1.6 s | 80 – 130 ms | 20 – 30 ms |
+| boot to first exec | 9.3 s, then 1.5 – 2.3 s | 4.2 – 4.9 s | 0.34 – 0.6 s |
+| heap after boot, besides guest memory | about 290 MB per kernel | about 80 MB | |
 
-- **In the process: done.** Every function compiled for one kernel serves every later
-  kernel of the module, the call_indirect feedback versions included. Tier-ups compiled
-  from feedback stay per instance, because their speculation is that instance's.
-- **Decode and instantiate cannot be shared** as WACS stands: linking caches the
-  instance's memory in each memory instruction. That is about 1.5 – 2 s per kernel, now
-  most of a warm boot. Next: decode lazily (function bodies on first interpretation; the
-  IL compiler reads the wire bytes itself), or link memory through the frame.
-- **Across processes: not done.** The IL is `DynamicMethod`s, which cannot be saved. The
-  compiler emits through an `ILGenerator`, so it could emit the same bodies into a
-  `PersistedAssemblyBuilder` instead: one static method per function, the constants
-  serialized (boxed NaNs, `Value`s, call sites as slot and type index; the instance-specific
-  kinds are not shared anyway), the `skipVisibility` access replaced by
-  `IgnoresAccessChecksTo` or public members. Built in the pipeline and ReadyToRun-compiled
-  into the package, it would take the 1.7 s of IL generation and the RyuJIT time out of a
-  cold start: about 7 s of the 9 s first boot.
+- **Decode once, link lazily.** `KernelModule` decodes with
+  `BinaryModuleParser.ParseWasm(bytes, lazyFunctionBodies: true)`: the function bodies
+  stay undecoded, an instance decodes a body when it uses it and links it (for the
+  interpreter) on its first interpreted call. The decoded module is then not changed by
+  instantiation, so every kernel shares it. The IL tier compiles from the wire bytes, so
+  with it a kernel links nothing (no function bails out) and the interpreter's millions
+  of instruction objects are never made.
+- **Tier0 first.** A `DynamicMethod` is compiled fully optimized on its first call;
+  compiled functions that serve every instance (`WasmSharedCode.TieredJit`) are emitted
+  instead as static methods of a dynamic assembly (`WasmCodeSpace`), which RyuJIT tiers:
+  Tier0 first, optimized in the background when hot, OSR for hot loops. That took the
+  JIT of the first boot from about 7 s to 2.5 s with the same steady-state speed. Their
+  `WasmILGenerator` caches metadata tokens (the runtime's generator resolves one per
+  emit, which cost seconds), and a background thread JIT-compiles each method as its
+  type is created. Code of one instance (tier-ups, instance-specific constants) stays a
+  `DynamicMethod`, so those types are only ever made once per module.
+- **Left in the first boot:** IL generation (about 1.2 s), Tier0 JIT on the boot thread
+  of what the background thread has not reached (about 1 s), `TypeBuilder.CreateType`
+  (about 0.2 ms per function, 0.75 s), and the guest's own work.
+- **Across processes: not done.** The methods are now in a `ModuleBuilder`, so emitting
+  the same bodies into a `PersistedAssemblyBuilder` is a small step for the IL; what it
+  needs is the constants (`WasmCode.Constants`: boxed NaNs, call sites as slot and type
+  index, handler tag lists, defined types) recorded as recipes that a loading instance
+  rebuilds, and a cache key (module hash, compiler version). Loaded from disk it saves
+  the IL generation and `CreateType`; ReadyToRun-compiled in the pipeline it saves the
+  JIT too: most of the 4 s first boot.
 
 ### Not yet
 
 - [ ] kwemu's JIT (`kw_host_jit_*`): the kernel emits wasm for hot aarch64 code; compiling
       those modules with this engine is the largest speed-up left (2.4 – 5× on Node).
 - [ ] The persisted compiled assembly (above).
-- [ ] Lazy decode (above).
+- [x] Lazy decode (above).
 - [ ] SMP, snapshots, 9p mounts (an `IFileSystem` as a guest mount, rather than copying),
       the network, pty sessions, the distro images.
 - [ ] The pipeline's kernel build has not run end to end here: this environment cannot
