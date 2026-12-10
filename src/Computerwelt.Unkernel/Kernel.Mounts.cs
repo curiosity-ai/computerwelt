@@ -30,8 +30,12 @@ public sealed partial class Kernel
     public Task<Mount> MountAsync(string path, IFileSystem fileSystem, MountOptions? options = null, CancellationToken cancellationToken = default) =>
         MountTable.MountAsync(path, fileSystem, options, cancellationToken);
 
-    /// <summary>An exec waits for the boot mounts, and fails with the first that failed.</summary>
-    Task<GuestExecResult> AfterMounts(Func<Task<GuestExecResult>> exec) => _mountTable is { } t ? t.Gate(exec) : exec();
+    /// <summary>An exec waits for the boot mounts and the boot commands, and fails with the first that failed.</summary>
+    Task<GuestExecResult> AfterMounts(Func<Task<GuestExecResult>> exec)
+    {
+        Func<Task<GuestExecResult>> run = _commandTable is { } c ? () => c.Gate(exec) : exec;
+        return _mountTable is { } t ? t.Gate(run) : run();
+    }
 
     /// <summary>The boot mounts a restore left to mount (those not in the snapshot); null without a restore.</summary>
     IReadOnlyList<MountSpec>? _restMounts;

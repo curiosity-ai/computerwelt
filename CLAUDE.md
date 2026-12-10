@@ -117,6 +117,7 @@ Liftoff IL compiler, vendored from the V8Sharp port).
 | `net.ts`, `net-policy.ts`, `net-fetch.ts`, `js/node/net.ts` | `Network/` | kwnet and the user-mode TCP/IP stack; the direct backend over host sockets, always behind the allowlist / policy (`NetworkOptions`) |
 | `jit.ts` | `JitHost.cs` | kwemu's JIT tier: a wasm module per hot aarch64 block, compiled and installed in the kernel's table |
 | `9p.ts`, `mounts.ts` | `NineP/`, `Mounts.cs`, `Kernel.Mounts.cs`, `MountSnapshots.cs` | host file systems in the guest: a 9P2000.L server over any `IFileSystem`, `WithMount`/`MountAsync`, through snapshots |
+| `commands.ts` | `Commands.cs`, `Kernel.Commands.cs`, `BuiltinCommands.cs`, `GuestMountView.cs` | host commands: guest programs (`/run/kw/bin/NAME`, kwcmd on vsock 1020) answered by host code; the Bash half's `IBuiltin`s run for them |
 | — | `LinuxSandbox.cs`, `LinuxSandbox.Sessions.cs` | the facade, in `Bash`'s shape: `ExecResult`, `ExecutionLimits`, `IFileSystem` import/export, `WithLinux` |
 | `snapshot.ts` | `Snapshot.cs`, `KernelSnapshots.cs`, `LinuxSandbox.Snapshots.cs` | save, restore and fork a machine: the park handshake, upstream's KWSNAP1 encoding, the restore's checks |
 | — | `KernelImage.cs` | the kernel's code compiled ahead of time: an assembly the package carries, ReadyToRun |
@@ -126,8 +127,9 @@ imports — its memory, the disks it was given, the console and vsock to this ho
 network only when the host adds one, reaching only the hosts it allows — and the
 kernel is a module in this process, not a process. A mount widens that by exactly one
 `IFileSystem`: the 9p server answers within it, and `RealFileSystem` is the only route to
-host files. `build/build-kernel.sh` builds the
-kernel from `.reference/unkernel`; the pipeline embeds it. `build/build-image.sh` then
+host files. A host command widens it by exactly the code the host registered: the guest
+can run only those names, and a builtin run for it sees only the mounted file systems.
+`build/build-kernel.sh` builds the kernel from `.reference/unkernel`; the pipeline embeds it. `build/build-image.sh` then
 compiles the functions a training run of it calls into `Computerwelt.Unkernel.Image.dll`
 (`KernelImage`), which the package carries: without it the first kernel in a process spends
 seconds compiling. An image is refused by any other build of `Computerwelt.WebAssembly`, so
@@ -370,6 +372,7 @@ not already have.
 | `BashBuilder.WithExtension` | `IShellExtension` | a set of commands granted as one unit |
 | `BashBuilder.WithCommandResolver` | `ICommandResolver` | consulted **last**, so it can never shadow a function, a command or a script; its names are not enumerable |
 | `BashBuilder.WithoutBuiltin` | a name | applied after every registration, so it loses to nothing; the name is absent, not refusing |
+| `LinuxSandboxBuilder.WithBuiltin` / `WithExtension` / `WithoutBuiltin` / `WithCommand` | `IBuiltin`, a delegate, an `IShellExtension`, or a low-level `HostCommand` | the same commands as a guest program on `PATH`; the builtin's filesystem is only the host's mounts at their guest paths, under the sandbox's limits; the guest can run only registered names |
 | `PythonRunner.Libraries` / `PythonOptions.Libraries` | `PythonLibrary` | built **per run**, on first import; written in C# (`FromFactory`, `FromFunctions`) or in Python (`FromSource`) |
 | `PythonRunner.HostFunctions` / `PythonOptions.HostFunctions` | `Func<PythonHostContext, PyObject[], PyObject>` | a C# function in the program's globals, handed the run's environment |
 | `PythonRunner.ExternalFunctions` | `Func<PyObject[], PyObject>` | the same, for host code that needs no environment |

@@ -590,6 +590,21 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
       `RealFileSystem` (host folder) and `ReadOnlyFileSystem` ported for it. A Bash
       session's own file system mounts, so guest and Bash share one VFS. 16 MB through
       the mount: read 130 – 210 MB/s, write 75 – 180 MB/s (bench lock).
+- [x] Host commands (`Commands.cs`, `Kernel.Commands.cs`; commands.ts): host code the guest
+      runs as programs, `/run/kw/bin/NAME` links made by `kwbox cmd sync` through kwtty, kwcmd's
+      frames on vsock port 1020 (ARG/ENV/START, STDIN pulls, DATA/STDERR, EXIT with a status or a
+      signal, ERROR for a name the host does not have). `KernelOptions.Commands`,
+      `Kernel.AddCommandAsync`/`RemoveCommandAsync`, `HostCommandContext` (arguments, env, cwd,
+      pid/uid/gid, tty flags and size, stdin on demand, stdout/stderr streams, cancellation when
+      the guest process dies), a throw → `NAME: message` and exit 1, `HostCommandException`
+      codes. The Bash bridge: `LinuxSandboxBuilder.WithBuiltin` (an `IBuiltin` or a delegate),
+      `WithBuiltins`, `WithExtension`, `WithoutBuiltin`, `WithCommand`; `LinuxSandbox.AddBuiltinAsync`,
+      `AddCommandAsync`, `RemoveCommandAsync`; `HostCommands.FromBuiltin`. A builtin runs with a
+      `BuiltinContext` per guest process whose file system is the host's mounts at their guest
+      paths and nothing else (`GuestMountView`), stdin read whole (none on a terminal), under the
+      sandbox's limits (timeout 124; `MaxOutputBytes` on stdin, stdout and stderr fails the command
+      with a message). Commands carry into a fork and are re-linked by a restore's builder. About
+      1 ms per call from a guest shell loop (100 calls 100 ms; 100 `/bin/true` 72 ms).
 - [x] `LinuxSandbox` / `LinuxSandboxBuilder`: `ExecAsync` → `ExecResult` under
       `ExecutionLimits` (124 on timeout, 127 not found, truncation flagged),
       `ImportAsync`/`ExportAsync` over `IFileSystem`, `BashBuilder.WithLinux`.
@@ -621,6 +636,20 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
       not exist here: the server runs in the kernel's process, as inline mode.
 - [ ] `OverlayFileSystem` and `MountableFileSystem` are not ported yet (Phase 3), so
       they cannot be mounted.
+
+### Host commands: left
+
+- [ ] A builtin's stdin is read whole before it runs (a Bash builtin takes it whole), so a host
+      command whose stdin is a pipe that never ends waits for it (redirect `</dev/null`); on a
+      terminal it gets none. The low-level `HostCommand` reads on demand, as upstream.
+- [ ] A builtin has no shell hooks (`xargs`, `find -exec`, `timeout CMD` fail, saying so): there
+      is no shell on the host side to run the inner command in.
+- [ ] No `WithCommandResolver` counterpart: the guest needs every name as a link, so the names
+      must be enumerable before a guest process can run one.
+- [ ] Upstream's `string`/`Uint8Array` return shorthand (written to stdout) is not ported: a
+      handler writes to `Stdout` and returns a status.
+- [ ] `SpawnAsync`/`SpawnPtyAsync` do not wait for the boot commands (nor for the boot mounts);
+      `ExecAsync`/`RunAsync` and the sandbox's `StartAsync` do.
 
 ### Snapshots: left
 

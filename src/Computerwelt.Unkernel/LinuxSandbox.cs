@@ -281,6 +281,35 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
         if (r.ExitCode != 0) throw new IOException($"linux: {path}: {r.Stderr.ToString().TrimEnd()}");
     }
 
+    /// <summary>The host commands the guest has now, by name (none before the kernel starts).</summary>
+    public IReadOnlyCollection<string> Commands => (IReadOnlyCollection<string>?)_kernel?.Commands.Keys ?? [];
+
+    /// <summary>
+    /// Adds <paramref name="builtin"/> as a host command at run time (<see cref="LinuxSandboxBuilder.WithBuiltin(IBuiltin)"/>
+    /// at boot): a guest process that runs its name runs it here, under this sandbox's limits.
+    /// Completes once the guest has the name on PATH.
+    /// </summary>
+    public Task AddBuiltinAsync(IBuiltin builtin, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(builtin);
+        return AddCommandAsync(builtin.Name, HostCommands.FromBuiltin(builtin, _limits), cancellationToken);
+    }
+
+    /// <summary>Adds a host command at run time (<see cref="Kernel.AddCommandAsync"/>).</summary>
+    public async Task AddCommandAsync(string name, HostCommand handler, CancellationToken cancellationToken = default)
+    {
+        HostCommandTable.CheckName(name);
+        Kernel k = await Ready(cancellationToken).ConfigureAwait(false);
+        await k.AddCommandAsync(name, handler, null, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>Removes a host command: the name leaves the guest's PATH. A guest process running it goes on.</summary>
+    public async Task RemoveCommandAsync(string name, CancellationToken cancellationToken = default)
+    {
+        Kernel k = await Ready(cancellationToken).ConfigureAwait(false);
+        await k.RemoveCommandAsync(name, null, cancellationToken).ConfigureAwait(false);
+    }
+
     /// <summary>
     /// A <c>linux</c> command for a <see cref="Bash"/> session: <c>linux CMD [ARGS...]</c>
     /// runs CMD in this machine, with the command's stdin, and returns its output
@@ -331,6 +360,9 @@ public sealed class LinuxSandboxBuilder
     NetworkOptions? _network;
     readonly List<(IFileSystem, VPath, string)> _imports = [];
     readonly List<MountSpec> _mounts = [];
+    readonly Dictionary<string, IBuiltin> _builtins = new(StringComparer.Ordinal);
+    readonly Dictionary<string, HostCommand> _commands = new(StringComparer.Ordinal);
+    readonly HashSet<string> _withheld = new(StringComparer.Ordinal);
     KernelSnapshot? _restore;
 
     /// <summary>
@@ -419,6 +451,77 @@ public sealed class LinuxSandboxBuilder
         return this;
     }
 
+    /// <summary>
+    /// Registers a host command (<see cref="BashBuilder.WithBuiltin(IBuiltin)"/>'s counterpart):
+    /// the guest gets <c>/run/kw/bin/NAME</c>, first on PATH, and a guest process that runs it
+    /// runs <paramref name="builtin"/> here, the same shared instance, with a
+    /// <see cref="BuiltinContext"/> of its own (<see cref="HostCommands.FromBuiltin"/>): the
+    /// guest's arguments, environment and working directory, its stdin, the host file systems
+    /// mounted in the guest (<see cref="WithMount"/>) and nothing else, under
+    /// <see cref="WithLimits"/>. A later registration of a name replaces an earlier one. The name
+    /// must be a file name (letters, digits, <c>. _ + -</c>, not starting with <c>.</c> or <c>-</c>).
+    /// </summary>
+    public LinuxSandboxBuilder WithBuiltin(IBuiltin builtin)
+    {
+        ArgumentNullException.ThrowIfNull(builtin);
+        HostCommandTable.CheckName(builtin.Name);
+        _commands.Remove(builtin.Name);
+        _builtins[builtin.Name] = builtin;
+        return this;
+    }
+
+    /// <summary>Registers a host command implemented by a delegate (a <see cref="DelegateBuiltin"/>).</summary>
+    public LinuxSandboxBuilder WithBuiltin(string name, Func<BuiltinContext, CancellationToken, ValueTask<ExecResult>> run, string? llmHint = null, string? help = null) =>
+        WithBuiltin(new DelegateBuiltin(name, run, llmHint, help));
+
+    /// <summary>Registers a host command implemented by a synchronous delegate (a <see cref="DelegateBuiltin"/>).</summary>
+    public LinuxSandboxBuilder WithBuiltin(string name, Func<BuiltinContext, ExecResult> run, string? llmHint = null, string? help = null) =>
+        WithBuiltin(new DelegateBuiltin(name, run, llmHint, help));
+
+    /// <summary>Registers several host commands. A later name replaces an earlier one.</summary>
+    public LinuxSandboxBuilder WithBuiltins(params IBuiltin[] builtins) => WithBuiltins((IEnumerable<IBuiltin>)builtins);
+
+    /// <summary>Registers several host commands. A later name replaces an earlier one.</summary>
+    public LinuxSandboxBuilder WithBuiltins(IEnumerable<IBuiltin> builtins)
+    {
+        ArgumentNullException.ThrowIfNull(builtins);
+        foreach (IBuiltin b in builtins) WithBuiltin(b);
+        return this;
+    }
+
+    /// <summary>Registers an extension's commands as one unit (<see cref="BashBuilder.WithExtension"/>'s counterpart).</summary>
+    public LinuxSandboxBuilder WithExtension(IShellExtension extension)
+    {
+        ArgumentNullException.ThrowIfNull(extension);
+        return WithBuiltins(extension.Builtins);
+    }
+
+    /// <summary>
+    /// Registers a host command in the low-level form (<see cref="KernelOptions.Commands"/>):
+    /// the handler reads stdin as it goes, streams stdout and stderr, and sees the guest
+    /// process's pid, uid, terminal and cancellation. It runs under no limit of the sandbox's:
+    /// it is host code, and enforces what it needs.
+    /// </summary>
+    public LinuxSandboxBuilder WithCommand(string name, HostCommand handler)
+    {
+        HostCommandTable.CheckName(name);
+        ArgumentNullException.ThrowIfNull(handler);
+        _builtins.Remove(name);
+        _commands[name] = handler;
+        return this;
+    }
+
+    /// <summary>
+    /// Withholds a host command (<see cref="BashBuilder.WithoutBuiltin"/>'s counterpart): applied
+    /// after every registration, so it wins over an extension that contributes the name.
+    /// </summary>
+    public LinuxSandboxBuilder WithoutBuiltin(string name)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(name);
+        _withheld.Add(name);
+        return this;
+    }
+
     /// <summary>Copies a tree of a Computerwelt file system into the guest once it has booted.</summary>
     public LinuxSandboxBuilder WithFiles(IFileSystem fileSystem, VPath from, string to)
     {
@@ -468,6 +571,9 @@ public sealed class LinuxSandboxBuilder
     public LinuxSandbox Build()
     {
         Action<ReadOnlyMemory<byte>>? console = _console;
+        var commands = new Dictionary<string, HostCommand>(_commands, StringComparer.Ordinal);
+        foreach ((string name, IBuiltin b) in _builtins) commands[name] = HostCommands.FromBuiltin(b, _limits);
+        foreach (string name in _withheld) commands.Remove(name);
         var options = new KernelOptions
         {
             Module = _module,
@@ -480,6 +586,7 @@ public sealed class LinuxSandboxBuilder
             ConsoleOutput = console,
             Network = _network,
             Mounts = [.. _mounts],
+            Commands = commands,
         };
         return new LinuxSandbox(options, _limits, new Dictionary<string, string>(_env, StringComparer.Ordinal), _cwd, _user, [.. _imports]);
     }

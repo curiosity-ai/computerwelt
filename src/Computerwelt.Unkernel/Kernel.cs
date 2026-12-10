@@ -98,6 +98,7 @@ public sealed partial class Kernel : IDisposable
         Block = new BlockHost(this, options.Disks);
         VsockDev = new VsockDevice(this, options.Vsock);
         InitMounts();
+        HostCommandTable.Check(options.Commands, options.Vsock);
         JitHost = new JitHost(this, options.Jit);
         NetDev = new NetDevice(this, options.Network);
     }
@@ -296,6 +297,7 @@ public sealed partial class Kernel : IDisposable
         StartStack(new KernelStack(Stats), () => runtime.Invoke(entry, []), entryName);
         if (restore is { Input.Length: > 0 }) Console.Write(restore.Input.Span);
         StartBootMounts();
+        StartBootCommands();
         return _exited.Task;
     }
 

@@ -39,6 +39,14 @@ public sealed record KernelOptions
     /// </summary>
     public IReadOnlyList<MountSpec> Mounts { get; init; } = [];
 
+    /// <summary>
+    /// Host commands (commands.ts createKernel({ commands })): names to handlers the guest runs
+    /// as programs, linked in <c>/run/kw/bin</c> (first on PATH) once kwtty answers. Execs wait
+    /// for the links, and fail with the <see cref="HostCommandException"/> if making them failed.
+    /// Needs <see cref="Vsock"/>. With <see cref="Restore"/>, the snapshot's links are replaced by these.
+    /// </summary>
+    public IReadOnlyDictionary<string, HostCommand> Commands { get; init; } = new Dictionary<string, HostCommand>();
+
     /// <summary>The console's columns (0: unknown).</summary>
     public int ConsoleColumns { get; init; }
 

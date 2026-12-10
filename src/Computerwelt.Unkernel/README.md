@@ -187,6 +187,87 @@ Measured (32 MiB through the gateway to a loopback server, `nc` in the guest, un
 bench lock, 2026-12-10): download 31.6 MB/s here, 38.4 MB/s on Node; upload from a pipe
 21.7 MB/s here, 32.1 MB/s on Node (an upload from a file reached 160 MB/s here).
 
+## Host commands
+
+```csharp
+await using var linux = LinuxSandbox.CreateBuilder()
+    .WithMount("/mnt/work", bash.FileSystem)
+    .WithBuiltin(new JqBuiltin())                                       // a command of the Bash half
+    .WithExtension(new TicketsExtension())                              // an IShellExtension, as one unit
+    .WithBuiltin("greet", ctx => ExecResult.Ok($"hi {ctx.Arguments[0]}\n"))  // a DelegateBuiltin
+    .WithCommand("upper", async c =>                                    // the low-level form
+    {
+        var buf = new byte[4096];
+        for (int n; (n = await c.Stdin.ReadAsync(buf, c.CancellationToken)) > 0;)
+            await c.Stdout.WriteAsync(Encoding.ASCII.GetBytes(Encoding.ASCII.GetString(buf, 0, n).ToUpperInvariant()), c.CancellationToken);
+        return 0;                                                       // or HostCommandResult.Killed("TERM")
+    })
+    .Build();
+
+await linux.ExecAsync("cd /mnt/work && jq -r .name data.json | upper; greet you");
+await linux.AddBuiltinAsync(new DelegateBuiltin("late", ctx => ExecResult.Ok("late\n")));  // RemoveCommandAsync too
+```
+
+`js/core/commands.ts` (`Commands.cs`, `Kernel.Commands.cs`): the reverse of exec. Each
+name becomes `/run/kw/bin/NAME`, a link to the guest's `kwbox`, first on `PATH`, made by
+`kwbox cmd sync NAME...` run as root through kwtty whenever the set changes. A guest
+process that runs it is a real process (`kwcmd` under that name) that connects to vsock
+port 1020 here and relays: its arguments, environment, working directory, pid, uid, gid
+and terminal flags and size arrive first, stdin is read only as the host reads it (a
+pull per read, so a command leaves alone what it does not read), stdout and stderr are
+written back as they come, and the handler's result ends the process: an exit status,
+or a signal it dies by. A throw prints `NAME: message` on its stderr and exits 1; when
+the guest process is killed the connection ends and the handler's `CancellationToken`
+fires. Builder commands are linked at boot and execs wait for them; `Kernel.AddCommandAsync`
+/ `RemoveCommandAsync` (and the sandbox's) change the set at run time. Errors are
+`HostCommandException` with upstream's codes (`EINVAL` for a name that is not a file
+name, or `kwbox`/`kwcmd`; `ENODEV` without vsock; `ENOENT` without kwbox in the guest;
+`ETIMEDOUT`). A trivial command costs about 1 ms per call from a guest shell loop
+(100 calls, against 0.7 ms for `/bin/true`).
+
+`WithBuiltin` and `WithExtension` take the Bash half's own types, so the commands a
+host registers with `BashBuilder` register here unchanged (`HostCommands.FromBuiltin`
+is the adapter). The same shared instance runs for every guest process, with a
+`BuiltinContext` of its own: the guest's name and arguments; a fresh `ShellState` whose
+working directory is the guest's and whose exported variables are the guest's
+environment; its stdin read to the end before it runs (a Bash builtin takes its input
+whole), or none when stdin is a terminal, as in Bash with nothing piped; no shell hooks
+(there is no shell to call back into: `xargs` or `find -exec` fail, saying so); and the
+sandbox's `ExecutionLimits`: the timeout (exit 124, cancelled also when the guest
+process dies), and `MaxOutputBytes` on stdin, stdout and stderr each, past which the
+command fails with a message rather than passing on a silent prefix. Its `ExecResult`
+goes back as bytes. `WithoutBuiltin` withholds a name after every registration, as in
+Bash. There is no `WithCommandResolver`: the guest needs every name as a link before
+it can run it, so names must be enumerable.
+
+The builtin's file system is the guest's namespace restricted to the host's mounts: each
+`IFileSystem` given to `WithMount` / `MountAsync` appears at its guest path, read-only
+where the mount is, and every other path is absent (`ENOENT`, "not on a host file system
+mounted in the guest"); the directories above a mount point are read-only and list only
+the mount points. So a path means the same to the guest and to the builtin, relative or
+absolute (`cd /mnt/work && jq . data.json` and `jq . /mnt/work/data.json` read the same
+file, which is `/data.json` of the mounted file system), and a builtin reaches exactly
+the file systems the guest was already given, never the guest's own files nor anything
+of the host's. Paths are normalized lexically before they are looked up, so `..` cannot
+climb out of a mount, and a symbolic link inside one resolves inside its `IFileSystem`.
+With no mounts the file system is empty: a builtin that needs storage fails as on a
+missing file. `HostCommandContext.FileSystem` is the same view for the low-level form.
+
+The authority stays the host's: the guest runs only names the host registered (a link
+the guest makes itself, `kwbox cmd sync evil`, or `kwbox cmd run evil` reaches the host
+and is answered "the host does not provide this command", exit 127), a handler is code
+the host wrote, and nothing in the guest can add one. Everything the guest sends (name,
+arguments, cwd, pid, uid) is a claim any guest process can make by connecting to port
+1020, so treat it as input, never as identity. A low-level `WithCommand` handler runs
+under no limit of the sandbox's: it is host code and enforces what it needs.
+
+Commands are host state, as upstream: a snapshot keeps the guest's links but not the
+handlers. A restore built with `FromSnapshot(...).WithBuiltin(...)` links its own set
+(`kwbox cmd sync` replaces the snapshot's links), so a name the restored machine no
+longer has disappears from `PATH`; `LinuxSandbox.Fork` gives each fork the sandbox's
+commands as they are at the fork. A command running at the snapshot point has its
+connection reset in the restored machine (the guest process exits 126).
+
 ## Mount host files
 
 ```csharp
@@ -248,8 +329,9 @@ Reading a 16 MB file through the mount runs at 130 – 210 MB/s, writing one at
 
 Only what the kernel imports: its own memory (a managed array), the disks it
 was given, the console, and vsock to this host, where the only servers are the
-host's own kwtty client and the 9p server of the file systems it was given
-(`WithMount`), each confined to its `IFileSystem`; and the network only when the host
+host's own kwtty client, the 9p server of the file systems it was given
+(`WithMount`), each confined to its `IFileSystem`, and the host commands it was given
+(above), which answer only the names the host registered; and the network only when the host
 adds one (above), and then only the hosts it allows. No other host file system and no
 host process. Two sandboxes share nothing mutable; compiled code is shared
 between kernels of one module, and holds no state of either.
@@ -267,6 +349,7 @@ between kernels of one module, and holds no state of either.
 | `js/core/net.ts`, `net-policy.ts`, `net-fetch.ts`, `js/node/net.ts` | `NetStack`, `NetPolicyBackend`, `NetRoutes`, `DirectBackend` (`Network/`) |
 | the event loop under net.ts | `NetLoop`: a serial executor drained by whichever thread posts first |
 | `js/core/9p.ts`, `mounts.ts` | `P9Server` (`NineP/`), `MountTable`, `Mount` |
+| `js/core/commands.ts` | `HostCommandTable`, `HostCommand`, `HostCommandContext`; `HostCommands.FromBuiltin` for the Bash half's `IBuiltin` |
 | V8 (Liftoff, TurboFan) | the WACS interpreter and the Liftoff IL compiler |
 
 kwemu's JIT tier is the host's (`JitHost`, js/core/jit.ts): kwemu hands over a
