@@ -203,32 +203,33 @@ public class JitTests
     const string Script = "seq 1 20000 | sort -r | md5sum; i=0; while [ $i -lt 3000 ]; do i=$((i+1)); done; echo $i";
     const string Expected = "c7345da82422f5bbfb30e41a05540dc3  -\n3000\n";
 
-    static async Task<(GuestExecResult Result, JitStats Jit)> Run(bool jit)
+    static async Task<(GuestExecResult Result, JitStats Jit, string Log)> Run(bool jit)
     {
-        using var k = new Kernel(new KernelOptions { Jit = jit, Log = _ => { } });
+        var log = new System.Collections.Concurrent.ConcurrentQueue<string>();
+        using var k = new Kernel(new KernelOptions { Jit = jit, Log = m => { if (m.StartsWith("[jit]", StringComparison.Ordinal)) log.Enqueue(m); } });
         Task<ExitResult> exited = k.BootAsync();
         await k.ExecAsync("true", options: new GuestExecOptions { ConnectTimeout = TimeSpan.FromMinutes(2) });
         GuestExecResult r = await k.RunAsync(Script, options: new GuestExecOptions { Timeout = TimeSpan.FromMinutes(5) });
         k.Stop("test");
         await exited;
-        return (r, k.Jit);
+        return (r, k.Jit, string.Join("\n", log));
     }
 
     [Fact]
     public async Task CompiledGuestCode_ComputesWhatTheInterpreterDoes()
     {
-        var (r, jit) = await Run(jit: true);
+        var (r, jit, log) = await Run(jit: true);
         Assert.Equal(0, r.ExitCode);
         Assert.Equal(Expected, r.Stdout);
         Assert.True(jit.Requested);
         Assert.True(jit.Compiled > 0, jit.ToString());
-        Assert.Equal(0, jit.Failed);
+        Assert.True(jit.Failed == 0, $"{jit}\n{log}");
     }
 
     [Fact]
     public async Task WithoutTheJit_NothingIsCompiled()
     {
-        var (r, jit) = await Run(jit: false);
+        var (r, jit, _) = await Run(jit: false);
         Assert.Equal(Expected, r.Stdout);
         Assert.True(jit.Requested);
         Assert.Equal(0, jit.Compiled);

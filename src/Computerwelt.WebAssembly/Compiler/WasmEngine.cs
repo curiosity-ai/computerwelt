@@ -178,7 +178,7 @@ public sealed class WasmEngine
     /// delegate of the function's signature type, which the caller knows to be
     /// a correct stand-in). <paramref name="warm"/> is called on the background
     /// thread with the compiled entry before it is installed, and
-    /// <paramref name="completed"/> once the compile ended (true: compiled).
+    /// <paramref name="completed"/> once the compile ended (true: compiled, or released first).
     /// False: nothing was queued (the function is not lazy, or the placeholder
     /// does not fit it).
     /// </summary>
@@ -191,8 +191,10 @@ public sealed class WasmEngine
             bool ok = false;
             try
             {
+                // A function released before its turn (kwemu freed the block)
+                // is not a failed compile: nothing will call it.
                 if (!code.Released) code.Compile(warm);
-                ok = code.State == WasmCodeState.Compiled;
+                ok = code.Released || code.State == WasmCodeState.Compiled;
             }
             finally
             {

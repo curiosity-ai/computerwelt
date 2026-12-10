@@ -560,25 +560,40 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
 
 ### Measured  (`bench/Computerwelt.Unkernel.Benchmarks/compare.sh`, 4 vCPU, ms)
 
-The same workloads through this host and through unkernel's own Node SDK (V8, Node 24),
-with and without kwemu's JIT (`--no-jit`), second round, one session:
+The same workloads through this host and through unkernel's own Node SDK (V8, Node 24
+with `--experimental-wasm-jspi`), with and without kwemu's JIT (`--no-jit`), third round,
+one session under the bench lock, nothing else running:
 
 | workload | C# (kwemu JIT) | C# `--no-jit` | node (kwemu JIT) | node `--no-jit` |
 |---|---|---|---|---|
-| boot to first exec, first kernel in the process | 4,513 | 3,772 | 194 | 183 |
-| boot to first exec, later kernels | 450 | 357 | 141 | 138 |
-| `exec true` (latency) | 8.5 | 9 | 1.1 | 1.1 |
-| shell loop, 20k iterations | 2,472 | 3,721 | 856 | 2,178 |
-| 50 × fork+exec `/bin/true` | 93 | 68 | 15 | 15 |
-| `seq 1 100000 \| sort -r \| md5sum` | 4,657 | 9,239 | 1,718 | 4,266 |
-| gzip -1, 4 MB | 816 | 2,229 | 220 | 1,166 |
-| 16 MB out of the guest | 802 | 4,282 | 500 | 1,920 |
-| 16 MB into the guest | 642 | 3,669 | 393 | 1,732 |
+| boot to first exec, first kernel in the process | 4,787 | 4,234 | 294 | 196 |
+| boot to first exec, later kernels | 432 | 497 | 160 | 146 |
+| `exec true` (latency) | 12.5 | 8.9 | 1.4 | 1.7 |
+| shell loop, 20k iterations | 2,568 | 3,765 | 965 | 2,234 |
+| 50 × fork+exec `/bin/true` | 110 | 76 | 27 | 17 |
+| `seq 1 100000 \| sort -r \| md5sum` | 5,110 | 9,419 | 1,912 | 4,538 |
+| gzip -1, 4 MB | 823 | 2,388 | 235 | 1,257 |
+| 16 MB out of the guest | 894 | 4,603 | 516 | 2,231 |
+| 16 MB into the guest | 677 | 3,993 | 404 | 1,813 |
 
-Without kwemu's JIT the kernel runs 1.7 – 2.2× slower than on V8; with it, 1.6 – 3.7×
-(kwemu's JIT gives V8 2.5×, this host 1.5×, on the shell loop). Before the round of
+Without kwemu's JIT the kernel runs 1.7 – 2.2× slower than on V8; with it, 1.6 – 3.5× on
+the throughput rows (kwemu's JIT gives V8 2.3×, this host 1.5×, on the shell loop).
+Latency rows (exec, fork+exec, first boot) are 4 – 16× and 25× behind. Before the round of
 compiled-code work below these were 4,143 / 11,579 / 3,713 (shell loop, seq, gzip,
 `--no-jit`) and kwemu's JIT gave nothing (shell loop 5,850 with it).
+
+### Not at parity yet: where the remaining gap is
+
+- [ ] Per JIT block entry: `CallIndirectMiss` (~10% of block time), the delegate call
+      into a DynamicMethod (~5%), a thread-static lookup for the frames in every
+      prologue, and region calls in blocks still over budget (guest registers live
+      everywhere, ~20 copied each way).
+- [ ] First boot (4.8 s vs 0.3 s): decoding, instantiation and RyuJIT over the kernel's
+      hot set; `TypeBuilder.CreateType` alone is ~5%. An ahead-of-time assembly built in
+      the pipeline (see the caching notes) is the route that removes most of it.
+- [ ] Exec and fork latency (8 – 12 ms vs 1.4 ms): tiering of the code space; the
+      package's `buildTransitive` props set `CallCountingDelayMs=0` for consumers.
+- [ ] kwemu's tail-call and chaining capabilities (`KW_JIT_TAIL=1`) measured no faster.
 
 ### Compiled code: what RyuJIT gets, and what it costs
 
