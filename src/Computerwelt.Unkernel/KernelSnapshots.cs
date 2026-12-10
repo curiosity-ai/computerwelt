@@ -47,9 +47,8 @@ public sealed partial class Kernel
 
     /// <summary>
     /// Called with each snapshot at its consistent point, before a commit or
-    /// the result: where a host component adds its own state (the detachable
-    /// terminal sessions, <see cref="KernelSnapshot.Ttys"/>; a device's entry
-    /// in <see cref="KernelSnapshot.Devices"/>). Runs on the kernel's thread,
+    /// the result: where a host component adds its own state (a device's
+    /// entry in <see cref="KernelSnapshot.Devices"/>). Runs on the kernel's thread,
     /// every task parked.
     /// </summary>
     internal Action<KernelSnapshot>? OnSnapshot;
@@ -211,6 +210,9 @@ public sealed partial class Kernel
         }
         var snap = new KernelSnapshot(Fingerprint, 1, false, memory, freeBytes, Wasi.MonotonicMs, Console.Size,
             Console.PendingInput(), disks, SaveDevices(), contents, readOnly);
+        // The detachable sessions open now (upstream KernelInstance's onSnapshot):
+        // the restored guest keeps them through its connection reset.
+        foreach (TtySessionSnapshot t in Kwtty.DetachableSessions(Vsock)) snap.Ttys.Add(t);
         try
         {
             OnSnapshot?.Invoke(snap);
@@ -328,6 +330,10 @@ public sealed partial class Kernel
     {
         if (d["vsock"] is JsonObject v) VsockDev.RestoreState(v);
     }
+
+    /// <summary>Takes over a detachable pty session as a snapshot recorded it (<see cref="KernelSnapshot.Ttys"/>).</summary>
+    public Task<GuestPty> AttachPtyAsync(TtySessionSnapshot session, GuestAttachOptions? options = null, CancellationToken cancellationToken = default) =>
+        Kwtty.AttachPtyAsync(Vsock, session, options, cancellationToken);
 
     /// <summary>boot()'s checks of KernelOptions.Restore, before anything is allocated.</summary>
     void CheckRestore(KernelSnapshot s)

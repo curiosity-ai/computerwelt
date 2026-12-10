@@ -27,12 +27,6 @@ namespace Computerwelt.Unkernel;
 /// <param name="Stamp">What changes when another program writes the disk (a file's size and mtime), if known.</param>
 public sealed record DiskSnapshotState(string Name, string Identity, long Gen, string? Stamp = null);
 
-/// <summary>
-/// A detachable terminal session open at the snapshot point (js/core/tty.ts
-/// TtySessionSnapshot), which the restored guest keeps for an attach.
-/// </summary>
-public sealed record TtySessionSnapshot(string Id, int Pid, int Pts, int Cols, int Rows);
-
 /// <summary>How a <see cref="SnapshotOptions.Hold"/> ends: the kernel goes on, or stops at the snapshot.</summary>
 public enum SnapshotHoldDecision
 {
@@ -194,9 +188,10 @@ public sealed class KernelSnapshot
     public JsonObject Devices { get; }
 
     /// <summary>
-    /// The detachable terminal sessions open at the snapshot point, which the
-    /// restored guest keeps. Filled by whatever hosts them (at the snapshot
-    /// point, through Kernel.OnSnapshot); empty when there were none.
+    /// The detachable terminal sessions (<see cref="GuestPtyOptions.Detachable"/>)
+    /// open at the snapshot point, which the restored guest keeps: take each
+    /// over with <see cref="LinuxSandbox.AttachTerminalAsync(TtySessionSnapshot, GuestAttachOptions?, CancellationToken)"/>
+    /// within its detach timeout. Empty when there were none.
     /// </summary>
     public IList<TtySessionSnapshot> Ttys { get; } = [];
 
@@ -277,7 +272,7 @@ public sealed class KernelSnapshot
                     w.WriteString("id", t.Id);
                     w.WriteNumber("pid", t.Pid);
                     w.WriteNumber("pts", t.Pts);
-                    w.WriteNumber("cols", t.Cols);
+                    w.WriteNumber("cols", t.Columns);
                     w.WriteNumber("rows", t.Rows);
                     w.WriteEndObject();
                 }

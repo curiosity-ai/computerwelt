@@ -77,6 +77,53 @@ public class SnapshotTests(SnapshotMachine machine, ITestOutputHelper output) : 
         Assert.True(uptime >= savedUptime, $"uptime {uptime} s after a snapshot at {savedUptime} s");
     }
 
+    [Fact]
+    public async Task ADetachableTerminal_SurvivesTheRestore_AndIsTakenOverByAttach()
+    {
+        KernelSnapshot snap;
+        string id;
+        await using (LinuxSandbox linux = Builder().Build())
+        {
+            GuestPty sh = await linux.OpenTerminalAsync("sh", [], new GuestPtyOptions { Detachable = true, DetachTimeout = TimeSpan.FromSeconds(60), Columns = 100, Rows = 30 });
+            id = sh.SessionId!;
+            await sh.WriteAsync("x=kept; echo set-$x\n");
+            await ReadUntil(sh, "set-kept\r\n");
+            snap = await linux.SnapshotAsync(new SnapshotOptions { Stop = true });
+        }
+        TtySessionSnapshot saved = Assert.Single(snap.Ttys);
+        Assert.Equal((id, 100, 30), (saved.Id, saved.Columns, saved.Rows));
+        KernelSnapshot decoded = KernelSnapshot.Decode(snap.Encode());
+        Assert.Equal(saved, Assert.Single(decoded.Ttys));
+
+        await using LinuxSandbox restored = Builder().FromSnapshot(decoded).Build();
+        await using GuestPty again = await restored.AttachTerminalAsync(decoded.Ttys[0]);
+        Assert.Equal(saved.Pid, again.Pid);
+        await again.WriteAsync("echo $x-after-restore\n");
+        await ReadUntil(again, "kept-after-restore\r\n");
+    }
+
+    static async Task<string> ReadUntil(GuestPty pty, string text)
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+        var seen = new StringBuilder();
+        var buf = new byte[4096];
+        while (!seen.ToString().Contains(text, StringComparison.Ordinal))
+        {
+            int n;
+            try
+            {
+                n = await pty.ReadAsync(buf, cts.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                throw new TimeoutException($"no \"{text}\" in: {seen}");
+            }
+            if (n == 0) throw new EndOfStreamException($"the pty ended before \"{text}\": {seen}");
+            seen.Append(Encoding.UTF8.GetString(buf, 0, n));
+        }
+        return seen.ToString();
+    }
+
     /// <summary>
     /// Between this host and unkernel's own Node SDK (the same kernel build):
     /// with COMPUTERWELT_UNKERNEL_XHOST set to a directory, restores
