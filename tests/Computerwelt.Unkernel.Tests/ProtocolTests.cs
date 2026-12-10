@@ -85,6 +85,52 @@ public class ProtocolTests
         Assert.Throws<ArgumentException>(() => Kwtty.EncodeOpen("ls", [], new GuestExecOptions { User = "a:b" }));
     }
 
+    static List<(int Tag, string Value)> Options(byte[] open)
+    {
+        var opts = new List<(int Tag, string Value)>();
+        for (int at = 10; at < open.Length;)
+        {
+            int n = open[at + 1] | (open[at + 2] << 8);
+            opts.Add((open[at], Convert.ToHexString(open, at + 3, n)));
+            at += 3 + n;
+        }
+        return opts;
+    }
+
+    static string Hex(string s) => Convert.ToHexString(Encoding.UTF8.GetBytes(s));
+
+    [Fact]
+    public void KwttyPtyOpen_HasTheSizeTermAndDetach()
+    {
+        byte[] open = Kwtty.EncodeOpen(null, [], Kwtty.EncodeSize(100, 30, 7, 9), null, null, null, false, null, ("abc", TimeSpan.FromSeconds(2)));
+        // max_version 1, then rows, cols, xpixel, ypixel (struct winsize order).
+        Assert.Equal("0100" + "1E00" + "6400" + "0700" + "0900", Convert.ToHexString(open, 0, 10));
+        // No ARG: a login shell. DETACH: u32 timeout ms, then the id, not critical.
+        Assert.Equal([(Kwtty.OptTerm, Hex("xterm-256color")), (Kwtty.OptUser, ""), (Kwtty.OptDetach, "D0070000" + Hex("abc"))], Options(open));
+        Assert.Throws<ArgumentException>(() => Kwtty.EncodeOpen("sh", [], new byte[8], null, null, null, true, null, ("abc", null)));
+        Assert.Throws<ArgumentException>(() => Kwtty.EncodeOpen("sh", [], new byte[8], null, null, null, false, null, ("a b", null)));
+        Assert.Throws<ArgumentException>(() => Kwtty.EncodeOpen("sh", [], new byte[8], "bad\nterm", null, null, false, null, null));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Kwtty.EncodeSize(70000, 24, 0, 0));
+    }
+
+    [Fact]
+    public void KwttyAttach_IsCriticalWithReplay()
+    {
+        byte[] open = Kwtty.EncodeAttach("s-1", Kwtty.EncodeSize(80, 24, 0, 0), true);
+        Assert.Equal([(Kwtty.OptAttach | 0x80, Hex("s-1")), (Kwtty.OptReplay, "")], Options(open));
+        Assert.Equal([(Kwtty.OptAttach | 0x80, Hex("s-1"))], Options(Kwtty.EncodeAttach("s-1", new byte[8], false)));
+    }
+
+    [Fact]
+    public void KwttyStartFailures_AreTold()
+    {
+        Assert.Equal(("exec", "ENOENT"), Kwtty.StartFailure("exec nope: No such file or directory"));
+        Assert.Equal(("chdir", "ENOTDIR"), Kwtty.StartFailure("chdir /etc/passwd: Not a directory"));
+        Assert.Equal(("user", (string?)null), Kwtty.StartFailure("no user bob"));
+        Assert.Equal(("exec", (string?)null), Kwtty.StartFailure("exec x: Something new"));
+        Assert.Null(Kwtty.StartFailure("ENOENT: no session"));
+    }
+
     [Fact]
     public void Disks_ReadWhatWasWritten()
     {
