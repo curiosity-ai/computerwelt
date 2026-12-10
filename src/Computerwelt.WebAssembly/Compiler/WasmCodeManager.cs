@@ -837,6 +837,9 @@ public sealed class WasmSharedCode
     /// </summary>
     public bool TieredJit { get; init; }
 
+    /// <summary>Where tiered functions are emitted (a persisted space: WasmCodeImage).</summary>
+    internal WasmCodeSpace Space { get; init; } = WasmCodeSpace.Runtime;
+
     /// <summary>Whether a function is emitted as a tiered method: its code was shared before, or it has not been compiled.</summary>
     internal bool EmitTiered(int functionIndex) => TieredJit && !_notTiered.ContainsKey(functionIndex);
 
@@ -845,7 +848,30 @@ public sealed class WasmSharedCode
 
     public int Count => _functions.Count;
 
-    public Entry? TryGet(int functionIndex) => _functions.TryGetValue(functionIndex, out Entry? e) ? e : null;
+    internal IEnumerable<KeyValuePair<int, Entry>> Entries => _functions;
+
+    // The functions of a code image (WasmCodeImage), resolved to their methods on first use.
+    Assembly? _image;
+    IReadOnlyDictionary<int, WasmCodeImage.ImageFunction>? _imageFunctions;
+
+    /// <summary>The functions a loaded code image holds (0: none loaded).</summary>
+    public int ImageFunctions => _imageFunctions?.Count ?? 0;
+
+    internal void AttachImage(Assembly image, IReadOnlyDictionary<int, WasmCodeImage.ImageFunction> functions)
+    {
+        _image = image;
+        _imageFunctions = functions;
+    }
+
+    public Entry? TryGet(int functionIndex)
+    {
+        if (_functions.TryGetValue(functionIndex, out Entry? e)) return e;
+        if (_imageFunctions is { } image && image.TryGetValue(functionIndex, out WasmCodeImage.ImageFunction? f))
+        {
+            return _functions.GetOrAdd(functionIndex, f.Resolve(_image!));
+        }
+        return null;
+    }
 
     public void Add(int functionIndex, Entry entry) => _functions.TryAdd(functionIndex, entry);
 

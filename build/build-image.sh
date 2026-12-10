@@ -1,0 +1,67 @@
+#!/usr/bin/env bash
+# Builds Computerwelt.Unkernel.Image.dll, the bundled kernel's code compiled
+# ahead of time (src/Computerwelt.Unkernel/KernelImage.cs), which
+# Computerwelt.Unkernel packs next to itself.
+#
+#   build/build-image.sh [--no-build] [--configuration Release]
+#
+# 1. The image builder boots the kernel Computerwelt.Unkernel embeds, runs a
+#    training workload, and writes the functions it compiled as an IL
+#    assembly (artifacts/image/il/).
+# 2. crossgen2 (ReadyToRun) compiles that assembly to machine code for this
+#    machine's runtime identifier (artifacts/image/). On another OS or
+#    architecture the runtime ignores the machine code and compiles the IL.
+#
+# The image is valid only with the Computerwelt.WebAssembly it was built
+# against (KernelImage refuses any other build), so it is built after the
+# solution and packed from the same binaries: --no-build uses them as they
+# are. crossgen2 comes from the NuGet package the builder's restore downloads.
+set -euo pipefail
+
+repo="$(cd "$(dirname "$0")/.." && pwd)"
+config=Release
+build=1
+while [ $# -gt 0 ]; do
+	case "$1" in
+		--no-build) build=0 ;;
+		-c|--configuration) config="$2"; shift ;;
+		*) echo "unknown argument: $1" >&2; exit 2 ;;
+	esac
+	shift
+done
+
+tool="$repo/build/Computerwelt.Unkernel.ImageBuilder"
+il="$repo/artifacts/image/il/Computerwelt.Unkernel.Image.dll"
+out="$repo/artifacts/image/Computerwelt.Unkernel.Image.dll"
+engine="$repo/src/Computerwelt.WebAssembly/bin/$config/net11.0/Computerwelt.WebAssembly.dll"
+
+if [ "$build" = 1 ]; then
+	dotnet build -c "$config" "$tool"
+fi
+
+dotnet "$tool/bin/$config/net11.0/Computerwelt.Unkernel.ImageBuilder.dll" "$il"
+
+rid="$(dotnet msbuild "$tool" -getProperty:NETCoreSdkRuntimeIdentifier)"
+version="$(dotnet msbuild "$tool" -getProperty:BundledNETCoreAppPackageVersion)"
+packages="${NUGET_PACKAGES:-$HOME/.nuget/packages}"
+crossgen="$packages/microsoft.netcore.app.crossgen2.${rid,,}/$version/tools/crossgen2"
+[ -x "$crossgen" ] || crossgen="$crossgen.dll"
+framework="$(dotnet --list-runtimes | awk -v v="$version" '$1 == "Microsoft.NETCore.App" && $2 == v { gsub(/[\[\]]/, "", $3); print $3 "/" $2 }')"
+if [ -z "$framework" ] || [ ! -d "$framework" ]; then
+	echo "build-image: no Microsoft.NETCore.App $version runtime to compile against" >&2
+	exit 1
+fi
+case "$rid" in
+	linux-*) os=linux ;;
+	osx-*) os=osx ;;
+	win-*) os=windows ;;
+	*) echo "build-image: unknown runtime identifier $rid" >&2; exit 1 ;;
+esac
+arch="${rid##*-}"
+
+run_crossgen() {
+	if [[ "$crossgen" == *.dll ]]; then dotnet "$crossgen" "$@"; else "$crossgen" "$@"; fi
+}
+run_crossgen "$il" -o "$out.tmp" -r "$framework/*.dll" -r "$engine" --targetos "$os" --targetarch "$arch" -O
+mv "$out.tmp" "$out"
+ls -la "$il" "$out"

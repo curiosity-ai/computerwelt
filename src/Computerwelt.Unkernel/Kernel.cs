@@ -223,6 +223,52 @@ public sealed partial class Kernel : IDisposable
     {
         if (Interlocked.Exchange(ref _booted, 1) != 0) throw new InvalidOperationException("the kernel was booted already");
         var started = Stopwatch.StartNew();
+        (WasmRuntime runtime, ModuleInstance instance, ReadOnlyMemory<byte>? initrd) = Instantiate(started);
+
+        long Global(string name)
+        {
+            foreach (ExportInstance e in instance.Exports)
+            {
+                if (e.Name == name && e.Value is ExternalValue.Global g) return runtime.RuntimeStore[g.Address].Value.Data.Int64;
+            }
+            throw new InvalidOperationException("missing export " + name);
+        }
+        FuncAddr Func(string name)
+        {
+            foreach (ExportInstance e in instance.Exports)
+            {
+                if (e.Name == name && e.Value is ExternalValue.Function f) return f.Address;
+            }
+            throw new InvalidOperationException("missing export " + name);
+        }
+
+        _irqAddr = Global("wasm_host_irqs");
+        Fingerprint = Memory.CString(Global("linux_banner"), 512).Trim();
+        if (initrd is { Length: > 0 } r2)
+        {
+            long memSize = Memory.Length;
+            long start = (memSize - r2.Length) / 4096 * 4096;
+            long kernelEnd = Global("_end");
+            if (start < kernelEnd + 32 * 1024 * 1024)
+                throw new InvalidOperationException($"not enough memory for the {r2.Length / 1048576.0:F1} MiB initrd (have {memSize / 1048576} MiB)");
+        }
+        // Console input that arrived before the IRQ word was known.
+        if (Console.InputQueued > 0 || Console.Size != 0) Memory.OrU32(_irqAddr, 1 << IrqConsole);
+
+        _retFromFork = Func("ret_from_fork");
+        FuncAddr entry = Func("_start");
+        InstantiateTime = started.Elapsed;
+        StartStack(new KernelStack(Stats), () => runtime.Invoke(entry, []), "_start");
+        return _exited.Task;
+    }
+
+    /// <summary>
+    /// Decodes, instantiates and attaches the compiler and the JIT host, without
+    /// running anything (BootAsync's first half; KernelImage compiles into an
+    /// instance made this way).
+    /// </summary>
+    internal (WasmRuntime Runtime, ModuleInstance Instance, ReadOnlyMemory<byte>? Initrd) Instantiate(Stopwatch started)
+    {
         KernelModule kmod = _opts.Module ?? KernelModules.Bundled;
         if (kmod.IsMemory64)
             throw new NotSupportedException("this host runs the lowered kernel (vmlinux32.wasm, 32-bit memory); the wasm64 vmlinux is not supported");
@@ -270,42 +316,7 @@ public sealed partial class Kernel : IDisposable
         }
 
         JitHost.Attach(runtime, instance, memAddr, kmod.JitCache);
-
-        long Global(string name)
-        {
-            foreach (ExportInstance e in instance.Exports)
-            {
-                if (e.Name == name && e.Value is ExternalValue.Global g) return runtime.RuntimeStore[g.Address].Value.Data.Int64;
-            }
-            throw new InvalidOperationException("missing export " + name);
-        }
-        FuncAddr Func(string name)
-        {
-            foreach (ExportInstance e in instance.Exports)
-            {
-                if (e.Name == name && e.Value is ExternalValue.Function f) return f.Address;
-            }
-            throw new InvalidOperationException("missing export " + name);
-        }
-
-        _irqAddr = Global("wasm_host_irqs");
-        Fingerprint = Memory.CString(Global("linux_banner"), 512).Trim();
-        if (initrd is { Length: > 0 } r2)
-        {
-            long memSize = Memory.Length;
-            long start = (memSize - r2.Length) / 4096 * 4096;
-            long kernelEnd = Global("_end");
-            if (start < kernelEnd + 32 * 1024 * 1024)
-                throw new InvalidOperationException($"not enough memory for the {r2.Length / 1048576.0:F1} MiB initrd (have {memSize / 1048576} MiB)");
-        }
-        // Console input that arrived before the IRQ word was known.
-        if (Console.InputQueued > 0 || Console.Size != 0) Memory.OrU32(_irqAddr, 1 << IrqConsole);
-
-        _retFromFork = Func("ret_from_fork");
-        FuncAddr entry = Func("_start");
-        InstantiateTime = started.Elapsed;
-        StartStack(new KernelStack(Stats), () => runtime.Invoke(entry, []), "_start");
-        return _exited.Task;
+        return (runtime, instance, initrd);
     }
 
     /// <summary>

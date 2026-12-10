@@ -66,6 +66,7 @@ internal sealed partial class LiftoffCompiler
         {
             CountingILGenerator c => c.Stats,
             WasmILGenerator w => w.Stats,
+            PersistedILGenerator p => p.Stats,
             _ => throw new InvalidOperationException("an IL generator that does not count"),
         };
         double load = stats.Load(_il.ILOffset, _parameterCount);
@@ -75,7 +76,7 @@ internal sealed partial class LiftoffCompiler
     /// <summary>Drops the methods of a compile that is done again.</summary>
     void Abandon()
     {
-        if (_method is MethodBuilder builder) WasmCodeSpace.Abandon(builder);
+        if (_method is MethodBuilder builder) _data.SharedCode.Space.Abandon(builder);
     }
 
     /// <summary>The smallest region worth a method of its own.</summary>
@@ -707,7 +708,7 @@ internal sealed partial class LiftoffCompiler
         // A region's method is of its function's kind: the two call each other.
         if (caller._method is MethodBuilder)
         {
-            (_method, _il) = WasmCodeSpace.DefineMethod(name, typeof(int), [.. types], ilSize);
+            (_method, _il) = _data.SharedCode.Space.DefineMethod(name, typeof(int), [.. types], ilSize);
         }
         else
         {
@@ -921,7 +922,7 @@ internal sealed partial class LiftoffCompiler
             throw;
         }
         MethodInfo regionMethod = compiler._method is MethodBuilder builder
-            ? WasmCodeSpace.Finish(builder, (WasmILGenerator)compiler._il)
+            ? _data.SharedCode.Space.Finish(builder, compiler._il)
             : compiler._method;
         _genericCount += compiler._genericCount;
         _instanceSpecific |= compiler._instanceSpecific;

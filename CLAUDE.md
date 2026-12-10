@@ -114,12 +114,18 @@ Liftoff IL compiler, vendored from the V8Sharp port).
 | `block.ts` | `Block.cs` | kwblk disks |
 | `vsock.ts` | `Vsock.cs` | kwvsock: connections, credit flow control |
 | `tty.ts` (pipes) | `Tty.cs` | kwtty: run a program, collect its output |
+| `jit.ts` | `JitHost.cs` | kwemu's JIT tier: a wasm module per hot aarch64 block, compiled and installed in the kernel's table |
 | — | `LinuxSandbox.cs` | the facade, in `Bash`'s shape: `ExecResult`, `ExecutionLimits`, `IFileSystem` import/export, `WithLinux` |
+| — | `KernelImage.cs` | the kernel's code compiled ahead of time: an assembly the package carries, ReadyToRun |
 
 The sandbox rules hold here by construction: the guest reaches only what the kernel
 imports — its memory, the disks it was given, the console and vsock to this host — and the
 kernel is a module in this process, not a process. `build/build-kernel.sh` builds the
-kernel from `.reference/unkernel`; the pipeline embeds it.
+kernel from `.reference/unkernel`; the pipeline embeds it. `build/build-image.sh` then
+compiles the functions a training run of it calls into `Computerwelt.Unkernel.Image.dll`
+(`KernelImage`), which the package carries: without it the first kernel in a process spends
+seconds compiling. An image is refused by any other build of `Computerwelt.WebAssembly`, so
+it is made from the binaries that are packed.
 
 ### Python — `src/Computerwelt.Emulation.Python/`
 
@@ -212,6 +218,7 @@ samples/
 .reference/monty/            vendored monty source (read-only)
 .reference/unkernel/         vendored unkernel source: the kernel build and the JS host (read-only)
 build/build-kernel.sh        builds unkernel.wasm from it (needs clang 22, Zig 0.16, Node)
+build/build-image.sh         compiles the kernel's code ahead of time (Computerwelt.Unkernel.ImageBuilder, crossgen2)
 ```
 
 ## The spec suites are the acceptance criteria
@@ -324,7 +331,8 @@ corpora. The solution needs the .NET 11 SDK, because `Computerwelt.WebAssembly` 
 `Computerwelt.Unkernel` target net11.0 (every other project stays on net10.0). Building
 `Computerwelt.Unkernel` embeds the kernel: `artifacts/kernel/unkernel.wasm` when
 `build/build-kernel.sh` made one, otherwise the pinned npm release, downloaded once and
-checked by SHA-256 (`/p:UnkernelDownload=false` turns that off).
+checked by SHA-256 (`/p:UnkernelDownload=false` turns that off). It also copies and packs
+`artifacts/image/Computerwelt.Unkernel.Image.dll` when `build/build-image.sh` made one.
 
 `.devops/build-nuget.yml` is an Azure DevOps pipeline on a push to `main`, and it is the
 only thing that publishes — there is no other build definition, so nothing releases by

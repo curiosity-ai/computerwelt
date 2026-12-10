@@ -560,27 +560,28 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
 
 ### Measured  (`bench/Computerwelt.Unkernel.Benchmarks/compare.sh`, 4 vCPU, ms)
 
-The same workloads through this host and through unkernel's own Node SDK (V8, Node 24
-with `--experimental-wasm-jspi`), with and without kwemu's JIT (`--no-jit`), third round,
-one session under the bench lock, nothing else running:
+The same workloads through this host (with the code image, below) and through unkernel's
+own Node SDK (V8, Node 24 with `--experimental-wasm-jspi`), with and without kwemu's JIT
+(`--no-jit`), third round, one session under the bench lock, nothing else running:
 
 | workload | C# (kwemu JIT) | C# `--no-jit` | node (kwemu JIT) | node `--no-jit` |
 |---|---|---|---|---|
-| boot to first exec, first kernel in the process | 4,787 | 4,234 | 294 | 196 |
-| boot to first exec, later kernels | 432 | 497 | 160 | 146 |
-| `exec true` (latency) | 12.5 | 8.9 | 1.4 | 1.7 |
-| shell loop, 20k iterations | 2,568 | 3,765 | 965 | 2,234 |
-| 50 × fork+exec `/bin/true` | 110 | 76 | 27 | 17 |
-| `seq 1 100000 \| sort -r \| md5sum` | 5,110 | 9,419 | 1,912 | 4,538 |
-| gzip -1, 4 MB | 823 | 2,388 | 235 | 1,257 |
-| 16 MB out of the guest | 894 | 4,603 | 516 | 2,231 |
-| 16 MB into the guest | 677 | 3,993 | 404 | 1,813 |
+| boot to first exec, first kernel in the process | 756 | 619 | 182 | 195 |
+| boot to first exec, later kernels | 446 | 316 | 145 | 148 |
+| `exec true` (latency) | 8.2 | 9 | 1.1 | 1.3 |
+| shell loop, 20k iterations | 2,424 | 3,246 | 886 | 2,183 |
+| 50 × fork+exec `/bin/true` | 171 | 74 | 16 | 15 |
+| `seq 1 100000 \| sort -r \| md5sum` | 4,637 | 8,246 | 1,853 | 4,423 |
+| gzip -1, 4 MB | 826 | 2,103 | 225 | 1,163 |
+| 16 MB out of the guest | 961 | 4,412 | 524 | 1,913 |
+| 16 MB into the guest | 590 | 3,442 | 413 | 1,815 |
 
-Without kwemu's JIT the kernel runs 1.7 – 2.2× slower than on V8; with it, 1.6 – 3.5× on
-the throughput rows (kwemu's JIT gives V8 2.3×, this host 1.5×, on the shell loop).
-Latency rows (exec, fork+exec, first boot) are 4 – 16× and 25× behind. Before the round of
-compiled-code work below these were 4,143 / 11,579 / 3,713 (shell loop, seq, gzip,
-`--no-jit`) and kwemu's JIT gave nothing (shell loop 5,850 with it).
+Without kwemu's JIT the kernel runs 1.5 – 2.3× slower than on V8; with it, 1.4 – 3.7× on
+the throughput rows (kwemu's JIT gives V8 2.5×, this host 1.3×, on the shell loop). The
+first boot is 4× V8's (it was 16 – 25× before the code image: 4,787 / 4,234); exec and
+fork+exec are 5 – 10×. Before the round of compiled-code work below the throughput rows
+were 4,143 / 11,579 / 3,713 (shell loop, seq, gzip, `--no-jit`) and kwemu's JIT gave
+nothing (shell loop 5,850 with it).
 
 ### Not at parity yet: where the remaining gap is
 
@@ -588,9 +589,10 @@ compiled-code work below these were 4,143 / 11,579 / 3,713 (shell loop, seq, gzi
       into a DynamicMethod (~5%), a thread-static lookup for the frames in every
       prologue, and region calls in blocks still over budget (guest registers live
       everywhere, ~20 copied each way).
-- [ ] First boot (4.8 s vs 0.3 s): decoding, instantiation and RyuJIT over the kernel's
-      hot set; `TypeBuilder.CreateType` alone is ~5%. An ahead-of-time assembly built in
-      the pipeline (see the caching notes) is the route that removes most of it.
+- [x] First boot 4.8 s → 0.75 s: the code image (`KernelImage`, below).
+- [ ] First boot, the rest (0.75 s vs 0.18 s): decode 50 ms, instantiate 90 ms, then the
+      boot itself, in ReadyToRun code (no cross-assembly inlining until a method is hot
+      enough for tier 1) and in the functions the training did not reach.
 - [ ] Exec and fork latency (8 – 12 ms vs 1.4 ms): tiering of the code space; the
       package's `buildTransitive` props set `CallCountingDelayMs=0` for consumers.
 - [ ] kwemu's tail-call and chaining capabilities (`KW_JIT_TAIL=1`) measured no faster.
@@ -684,13 +686,29 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
 - **Left in the first boot:** IL generation (about 1.2 s), Tier0 JIT on the boot thread
   of what the background thread has not reached (about 1 s), `TypeBuilder.CreateType`
   (about 0.2 ms per function, 0.75 s), and the guest's own work.
-- **Across processes: not done.** The methods are now in a `ModuleBuilder`, so emitting
-  the same bodies into a `PersistedAssemblyBuilder` is a small step for the IL; what it
-  needs is the constants (`WasmCode.Constants`: boxed NaNs, call sites as slot and type
-  index, handler tag lists, defined types) recorded as recipes that a loading instance
-  rebuilds, and a cache key (module hash, compiler version). Loaded from disk it saves
-  the IL generation and `CreateType`; ReadyToRun-compiled in the pipeline it saves the
-  JIT too: most of the 4 s first boot.
+- **Across processes: the code image** (`WasmCodeImage`, `KernelImage`,
+  `build/build-image.sh`). The image builder boots the kernel twice (kwemu's JIT on and
+  off) through `KernelImage.DefaultTraining`, then compiles the 3,880 functions those
+  compiled (4,094 with what compile-ahead adds) into a `PersistedAssemblyBuilder`, with a
+  manifest of each function's method, constants (floats, call sites, default values:
+  every function of this kernel's had only those), direct callees and feedback sites.
+  crossgen2 compiles it to machine code; the package carries it (44 MB, 24 MB of the
+  compressed package with the kernel). A kernel of that module installs a function from
+  it on the first call, as code another instance compiled. Building it takes about 20 s.
+
+  | first kernel, boot to first exec | ms |
+  |---|---|
+  | no image | 4,800 |
+  | IL image (no machine code) | 3,400 |
+  | ReadyToRun image | 1,250 |
+  | ReadyToRun image, TieredPGO off | 760 (620 `--no-jit`) |
+
+  TieredPGO is off for applications of the package (`buildTransitive/`): with it, a hot
+  ReadyToRun method is recompiled with instrumentation first, and a function that loops
+  for long from one call stays there (gzip 4 MB settled at 1.55 s, not 0.9 s).
+  Functions compiled at run time call image functions directly only when the image is
+  the one its name binds to (`WasmCodeSpace.CanCallDirectly`): a test loads a second
+  image from bytes, whose calls by name reached the first one's methods.
 
 ### Not yet
 

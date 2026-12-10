@@ -1,0 +1,25 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Builds the kernel's code image (KernelImage.BuildAsync): build/build-image.sh runs it,
+       then compiles the image to machine code (ReadyToRun). -->
+  <Import Project="../../src/Computerwelt.WebAssembly/buildTransitive/Computerwelt.WebAssembly.props" />
+  <Import Project="../../src/Computerwelt.Unkernel/buildTransitive/Computerwelt.Unkernel.props" />
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CA1303;CA1852</NoWarn>
+  </PropertyGroup>
+
+  <!-- crossgen2 for this SDK's runtime, which build/build-image.sh compiles the image with. -->
+  <ItemGroup>
+    <PackageDownload Include="Microsoft.NETCore.App.Crossgen2.$(NETCoreSdkRuntimeIdentifier)" Version="[$(BundledNETCoreAppPackageVersion)]" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/Computerwelt.Unkernel/Computerwelt.Unkernel.csproj" />
+  </ItemGroup>
+
+</Project>

@@ -140,6 +140,20 @@ jobs:
       projects: '$(solution)'
       arguments: '-c $(buildConfiguration) --no-restore /p:Version=$(targetVersion) /p:UnkernelDownload=false /p:UnkernelRequired=true'
 
+  # The kernel's code compiled ahead of time (src/Computerwelt.Unkernel/KernelImage.cs):
+  # boots the kernel just built, runs a training workload, writes the functions it compiled
+  # as an assembly and compiles that to machine code (crossgen2, downloaded by the restore).
+  # It must come from the same build as the packages (an image is refused by any other
+  # Computerwelt.WebAssembly), hence --no-build, and it is packed with Computerwelt.Unkernel.
+  - task: Bash@3
+    displayName: 'Build the kernel code image'
+    inputs:
+      targetType: 'inline'
+      workingDirectory: '$(Build.SourcesDirectory)'
+      script: |
+        set -euo pipefail
+        build/build-image.sh --no-build --configuration $(buildConfiguration)
+
   # Everything, including both ratcheted conformance suites and the agent-operation suite.
   # The ratchets are the release gate they were built to be: tests/spec/baseline.json fails
   # the run if any spec file regresses, and Computerwelt.AgentTests is absolute. A package
@@ -151,9 +165,12 @@ jobs:
       projects: '$(solution)'
       arguments: '-c $(buildConfiguration) --no-build'
       publishTestResults: true
+    env:
+      # The kernel tests run on the image the package carries.
+      COMPUTERWELT_UNKERNEL_IMAGE: '$(Build.SourcesDirectory)/artifacts/image/Computerwelt.Unkernel.Image.dll'
 
   # Packs the solution: the library projects pack (Computerwelt.Unkernel with the kernel
-  # built above, and Computerwelt.WebAssembly, the engine it runs on), the two CLIs and the six test
+  # built above and its code image, and Computerwelt.WebAssembly, the engine it runs on), the two CLIs and the six test
   # projects opt out with IsPackable.
   - task: DotNetCoreCLI@2
     displayName: 'pack'
@@ -162,7 +179,7 @@ jobs:
       packagesToPack: '$(solution)'
       versioningScheme: 'off'
       configuration: '$(buildConfiguration)'
-      buildProperties: 'Version="$(targetVersion)"'
+      buildProperties: 'Version="$(targetVersion)";UnkernelImageRequired=true'
       nobuild: true
       packDirectory: '$(Build.ArtifactStagingDirectory)'
 

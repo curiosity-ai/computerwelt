@@ -16,6 +16,9 @@
     <Project Path="bench/Computerwelt.Benchmarks/Computerwelt.Benchmarks.csproj" />
     <Project Path="bench/Computerwelt.Unkernel.Benchmarks/Computerwelt.Unkernel.Benchmarks.csproj" />
   </Folder>
+  <Folder Name="/build/">
+    <Project Path="build/Computerwelt.Unkernel.ImageBuilder/Computerwelt.Unkernel.ImageBuilder.csproj" />
+  </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Computerwelt.AgentTests/Computerwelt.AgentTests.csproj" />
     <Project Path="tests/Computerwelt.Emulation.Bash.SpecTests/Computerwelt.Emulation.Bash.SpecTests.csproj" />

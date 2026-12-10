@@ -111,7 +111,29 @@
     </Task>
   </UsingTask>
 
+  <!--
+    The kernel's code compiled ahead of time (KernelImage): Computerwelt.Unkernel.Image.dll, which
+    build/build-image.sh makes from this build (it must be the same Computerwelt.WebAssembly: the
+    image is refused by any other). It goes next to this assembly, in the package and in the output
+    of projects that reference this one. Without it kernels compile their code as they run.
+    /p:UnkernelImage=path picks another; /p:UnkernelImageRequired=true (the release pipeline) makes
+    its absence an error.
+  -->
+  <PropertyGroup>
+    <UnkernelImage Condition="'$(UnkernelImage)' == '' And Exists('$(UnkernelRoot)artifacts/image/Computerwelt.Unkernel.Image.dll')">$(UnkernelRoot)artifacts/image/Computerwelt.Unkernel.Image.dll</UnkernelImage>
+  </PropertyGroup>
+
+  <ItemGroup Condition="'$(UnkernelImage)' != ''">
+    <None Include="$(UnkernelImage)" Link="Computerwelt.Unkernel.Image.dll" Visible="false"
+          CopyToOutputDirectory="PreserveNewest" Pack="true" PackagePath="lib/$(TargetFramework)/" />
+  </ItemGroup>
+
+  <Target Name="CheckUnkernelImage" BeforeTargets="GenerateNuspec">
+    <Error Condition="'$(UnkernelImageRequired)' == 'true' And '$(UnkernelImage)' == ''" Text="UnkernelImageRequired: no code image to pack (run build/build-image.sh after the build)" />
+  </Target>
+
   <ItemGroup>
+    <None Include="buildTransitive/Computerwelt.Unkernel.props" Pack="true" PackagePath="buildTransitive/" />
     <None Include="README.md" Pack="true" PackagePath="\" Condition="Exists('README.md')" />
   </ItemGroup>
 

@@ -135,9 +135,8 @@ internal sealed partial class LiftoffCompiler
         }
         // Code that may tier up is called through its slot, which the
         // tier-up patches (V8: the jump table).
-        // A method of a dynamic assembly cannot call a DynamicMethod (it has no token).
         if (target.State == WasmCodeState.Compiled && target.Method is { } method && target.Instance == _data &&
-            !target.MayTierUp && (method is not DynamicMethod || _method is DynamicMethod))
+            !target.MayTierUp && WasmCodeSpace.CanCallDirectly(_method, method))
         {
             if (!target.Shareable) _instanceSpecific = true;
             _directCallees.Add(funcIndex);

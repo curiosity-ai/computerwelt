@@ -41,7 +41,42 @@ public sealed class KernelModule
     /// booted from it in this process: the first kernel compiles a function,
     /// the later ones reuse its code (and its machine code).
     /// </summary>
-    internal Computerwelt.WebAssembly.Compiler.WasmSharedCode SharedCode { get; } = new() { TieredJit = true };
+    Computerwelt.WebAssembly.Compiler.WasmSharedCode? _sharedCode;
+    readonly object _sharedLock = new();
+
+    /// <summary>
+    /// The compiled code every kernel of this module shares: what the first
+    /// kernels compiled, and the precompiled code image when one was made for
+    /// this module (<see cref="KernelImage"/>).
+    /// </summary>
+    internal Computerwelt.WebAssembly.Compiler.WasmSharedCode SharedCode
+    {
+        get
+        {
+            lock (_sharedLock) return _sharedCode ??= KernelImage.SharedCodeFor(this, out _imageStatus);
+        }
+    }
+
+    /// <summary>Compiles this module's functions into <paramref name="code"/> (KernelImage.Build) instead.</summary>
+    internal void UseSharedCode(Computerwelt.WebAssembly.Compiler.WasmSharedCode code)
+    {
+        lock (_sharedLock) _sharedCode = code;
+    }
+
+    string? _imageStatus;
+
+    /// <summary>
+    /// Whether the kernels of this module run precompiled code
+    /// (<see cref="KernelImage"/>): the number of functions, or why not.
+    /// Known once a kernel of the module was booted.
+    /// </summary>
+    public string? CodeImage
+    {
+        get
+        {
+            lock (_sharedLock) return _imageStatus;
+        }
+    }
 
     /// <summary>kwemu's compiled blocks, shared by every kernel of this module.</summary>
     internal JitCodeCache JitCache { get; } = new();

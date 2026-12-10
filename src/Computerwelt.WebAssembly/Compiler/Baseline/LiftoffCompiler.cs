@@ -185,7 +185,7 @@ internal sealed partial class LiftoffCompiler
         int ilSize = Math.Max(256, _offsets.Length * 24);
         if (!tierUp && _data.SharedCode.EmitTiered(code.FunctionIndex))
         {
-            (_method, _il) = WasmCodeSpace.DefineMethod(name, sig.ReturnType, sig.MethodParameterTypes, ilSize);
+            (_method, _il) = _data.SharedCode.Space.DefineMethod(name, sig.ReturnType, sig.MethodParameterTypes, ilSize);
         }
         else
         {
@@ -261,7 +261,7 @@ internal sealed partial class LiftoffCompiler
         code.Constants = [.. compiler._constants];
         if (compiler._method is MethodBuilder builder)
         {
-            code.Method = WasmCodeSpace.Finish(builder, (WasmILGenerator)compiler._il);
+            code.Method = compiler._data.SharedCode.Space.Finish(builder, compiler._il);
             // Code of one instance is not kept for good: the next instances
             // compile it as a DynamicMethod.
             if (compiler._instanceSpecific) code.Instance!.SharedCode.NotTiered(code.FunctionIndex);
@@ -289,6 +289,9 @@ internal sealed partial class LiftoffCompiler
         // takes it gets feedback of its own (WasmCode.InstallShared).
         code.Shareable = !compiler._instanceSpecific && !tierUp;
         code.ILSize = compiler._il.ILOffset;
+        // A persisted code space's methods are saved, not run (WasmCodeImage):
+        // the function's entry stays the interpreter's.
+        if (compiler._data.SharedCode.Space.IsPersisted) return code.Signature.CreateValueStub(code);
         return code.Method.CreateDelegate(code.Signature.DelegateType, code);
     }
 

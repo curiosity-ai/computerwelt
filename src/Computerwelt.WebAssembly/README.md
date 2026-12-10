@@ -47,6 +47,19 @@ It is two things, both vendored from V8Sharp (the C# port of V8):
   (`LiftoffCompiler.Outlining.cs`); `ILStats` measures every emitted method,
   and a function with one over a limit is compiled again with a smaller
   outlining budget.
+- **Code images** (`WasmCodeImage`). The shared code can be emitted into a
+  `PersistedAssemblyBuilder` instead (`WasmCodeImage.CreateBuilder`; the
+  methods are recorded by `PersistedILGenerator` and written when finished,
+  so an abandoned compile leaves a method that throws rather than a broken
+  assembly) and saved with a manifest: per function, its method, its
+  constants, its direct callees and its feedback sites. `WasmCodeImage.Load`
+  installs it into the `WasmSharedCode` of a later process, which then takes
+  those functions as code another instance compiled. Only constants made from
+  the module alone can be saved (floats, call sites, default values); a
+  function with another, and every function calling it directly, is left
+  out. An image is refused for another module or another build of this
+  engine. Compiled to machine code with crossgen2, it takes RyuJIT out of the
+  first run too.
 - **Lazy function bodies** (`BinaryModuleParser.ParseWasm(bytes,
   lazyFunctionBodies: true)`, WACS): an instance decodes a body when it
   uses it and links it on its first interpreted call, so one decoded module
