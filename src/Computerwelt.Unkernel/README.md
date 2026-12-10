@@ -36,6 +36,8 @@ code 124, a missing program 127).
 | `OpenTerminalAsync(file, args, GuestPtyOptions)` | a program (default a login shell) on a pty of its own: `GuestPty` |
 | `AttachTerminalAsync(sessionId)` | take over a detachable terminal |
 | `SpawnAsync(file, args, GuestSpawnOptions)` | a program on pipes, streaming: `GuestSubprocess` |
+| `SnapshotAsync(SnapshotOptions)` | save the running machine: `KernelSnapshot` |
+| `LinuxSandboxBuilder.FromSnapshot(snapshot)`, `Fork(snapshot, n)`, `ForkAsync(n)` | resume a saved machine, or several |
 | `Kernel` | the low level: console, vsock (`Kernel.Vsock`: connect, listen), exit status, stats |
 
 ## Terminals and streaming programs
@@ -78,12 +80,61 @@ With `GuestPtyOptions.Detachable` the guest keeps the session (program and pty) 
 its connection is reset under it, for `DetachTimeout` (default 60 s), and
 `AttachTerminalAsync(pty.SessionId)` takes it over: the same pid and pty, with the
 last 64 KiB of output replayed first; a connection that still had it ends `Lost`. Only
-a snapshot restore resets a connection that way (a host close hangs the session up),
-so until snapshots are ported an attach is a takeover of a live session.
-`TtySessionSnapshot` is what a snapshot records of one (`Kwtty.DetachableSessions`).
+a snapshot restore resets a connection that way (a host close hangs the session up), so
+a detachable terminal is what survives a restore: the snapshot lists it
+(`KernelSnapshot.Ttys`), and `AttachTerminalAsync(snapshot.Ttys[0])` takes it over in
+the restored machine.
 
 Keystroke echo (the pty's line discipline) round-trips in about 0.13 ms, a line
 through `cat` in 0.2 – 0.4 ms (median, steady state).
+
+## Save and restore a machine
+
+```csharp
+await using GuestPty sh = await linux.OpenTerminalAsync(options: new GuestPtyOptions { Detachable = true });
+KernelSnapshot snap = await linux.SnapshotAsync(new SnapshotOptions
+{
+    Commit = (s, ct) => File.WriteAllBytesAsync("vm.snap", s.Encode(), ct),   // stored, then stopped
+});
+
+KernelSnapshot saved = KernelSnapshot.Decode(await File.ReadAllBytesAsync("vm.snap"));
+await using LinuxSandbox restored = LinuxSandbox.CreateBuilder().FromSnapshot(saved).Build();
+await using GuestPty again = await restored.AttachTerminalAsync(saved.Ttys[0]);
+
+LinuxSandbox[] forks = await linux.ForkAsync(4);   // four machines from this point; this one runs on
+```
+
+`js/core/snapshot.ts` and the snapshot half of `kernel.ts` (`Snapshot.cs`,
+`KernelSnapshots.cs`). The kernel parks every task (`arch/wasm/kernel/park.c`), so a
+snapshot is the guest's memory, without its free pages and (when it stops) its clean
+file cache, plus a few host values: the idle base shell in a 256 MiB guest is 17 MiB,
+taken in about 50 ms with `Stop` (which drops the caches first). `SnapshotAsync()` alone lets the machine run on, `Stop`
+stops it, and `Commit` stops it only once the commit has stored the snapshot, so a
+failed save (`SnapshotCommitException`, also after `CommitTimeout`) never loses the
+machine; `Hold` then decides whether it stops or goes on. A restore needs the same
+kernel build, the same devices and CPU count and the same disks, unwritten since, or
+it is refused with the reason (`SnapshotException`). The guest's monotonic clock goes
+on from the snapshot; vsock connections are reset (an exec in progress fails), except
+that the guest keeps detachable terminals for an attach.
+
+`Encode` writes upstream's format (`KWSNAP1`), byte for byte: a snapshot the Node
+host saved restores here, and one saved here restores there, with the same kernel.
+
+Disks are not in the encoding, as upstream: the snapshot records each disk's identity
+and write generation (`ISnapshotDisk`). In this process it also keeps a read-only view
+of each disk's content at the snapshot point, which upstream does not need: a
+`MemoryDisk` or a `CowDisk` freezes its content at a seal (a block written later is
+copied first), so `ForkDisks()` gives each fork a `CowDisk` of its own over the
+snapshot's disks, and a fork's disk becomes a disk of its own at its first write.
+A decoded snapshot has none: restore it with its machine's own disks. A read-only
+`FileDisk` takes part (identified by its size and mtime); a writable one is refused.
+Each restore and each fork copies the saved memory into a managed array of its own
+(no page sharing).
+
+Decoding the 17 MiB and restoring to the first exec takes 125 – 170 ms, against
+320 – 475 ms for a boot to the first exec in the same process (with the code image,
+three runs under the bench lock, 2026-12-10); a snapshot of a running machine and 3
+forks of it to their first exec take 340 – 400 ms.
 
 ## What the guest can reach
 
@@ -111,7 +162,7 @@ thread; kwemu interprets the block until its code is installed) and installs in
 the kernel's function table. `KernelOptions.Jit` turns it off; `Kernel.Jit`
 counts what it did.
 
-Not ported (yet): SMP, snapshots, 9p mounts, the network, CONNECT (`connectGuest`),
+Not ported (yet): SMP, 9p mounts, the network, CONNECT (`connectGuest`),
 display, sound and the other devices.
 
 ## Speed

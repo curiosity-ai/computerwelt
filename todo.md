@@ -43,7 +43,8 @@ the script that opened it stops caring. See "The browser add-on" below.
 that runs unkernel (Linux 7.3 compiled to wasm, aarch64 user space) on a managed wasm
 engine, `Computerwelt.WebAssembly`. It boots the bundled base shell, runs programs through
 kwtty over vsock, and takes `Bash`'s shapes (`ExecResult`, `ExecutionLimits`, `IFileSystem`,
-`WithLinux`), with pty sessions and streaming subprocesses. See "The Linux sandbox" below.
+`WithLinux`), with pty sessions, streaming subprocesses, and snapshots (save, restore,
+fork). See "The Linux sandbox" below.
 
 The one remaining fixture is a documented divergence, not a gap — see below.
 
@@ -560,6 +561,21 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
       ENOBUFS); the token kills the program. `LinuxSandbox.OpenTerminalAsync`,
       `AttachTerminalAsync`, `SpawnAsync`. Keystroke echo 0.13 ms, a line through `cat`
       0.2 – 0.4 ms.
+- [x] Snapshots (`Snapshot.cs`, `KernelSnapshots.cs`; snapshot.ts and kernel.ts): the
+      wasm_snapshot_point handshake (park, copy the memory without free pages, seal the
+      disks; `Stop`, `Commit` with its timeout, `Hold`, `DropCaches`), `KernelSnapshot`
+      with upstream's KWSNAP1 encoding (checked both ways against the Node SDK with the
+      same kernel: a Node snapshot restores here and re-encodes byte for byte, one of
+      ours restores in Node), the restore's refusals (kernel build, CPUs, disks, devices)
+      with upstream's messages, `KernelOptions.Restore` entering at kw_resume, the guest
+      clock carried on, vsock connections reset, detachable terminals kept
+      (`KernelSnapshot.Ttys`, `AttachTerminalAsync(TtySessionSnapshot)`). Fork:
+      `Kernel.Fork`, `LinuxSandbox.Fork`/`ForkAsync`, `LinuxSandboxBuilder.FromSnapshot`;
+      `MemoryDisk` and `CowDisk` freeze at a seal so each fork gets a `CowDisk` over the
+      snapshot's disks. 17 MiB for the idle 256 MiB base shell, taken in about 50 ms;
+      decode and restore to the first exec 125 – 170 ms against 320 – 475 ms for a boot
+      (bench lock, with the code image); snapshot plus 3 forks to their first exec
+      340 – 400 ms.
 - [x] `LinuxSandbox` / `LinuxSandboxBuilder`: `ExecAsync` → `ExecResult` under
       `ExecutionLimits` (124 on timeout, 127 not found, truncation flagged),
       `ImportAsync`/`ExportAsync` over `IFileSystem`, `BashBuilder.WithLinux`.
@@ -569,16 +585,29 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
 
 ### kwtty: left
 
-- [ ] Detachable sessions through a snapshot: `TtySessionSnapshot` and
-      `Kwtty.DetachableSessions(VsockHost)` (internal; tty.ts ttySessions()) are the hook a
-      snapshot needs to record them (KernelSnapshot.ttys); a restore then resets their
-      connections and `AttachPtyAsync(snapshot)` takes them over. Until then the guest never
-      detaches a session (only kwvsock's restore notifier resets a connection that way; a
-      host close or RST hangs it up), so attach is only a takeover of a live session.
 - [ ] CONNECT (connectGuest: a raw stream to a TCP port on the guest's loopback) and the
       default-user probe of distro images (watchDefaultUser): the base shell is root's.
 - [ ] `ExecAsync` keeps its own tuned path rather than being built on `GuestSubprocess`.
 - [ ] An interactive terminal in `Computerwelt.Cli` (it does not host the Linux sandbox yet).
+
+### Snapshots: left
+
+- [ ] Host file systems (9p mounts) through a snapshot: upstream saves each mount's 9p
+      session with the vsock device (`vsock.mounts`, VsockDevice.onSave) and keeps their
+      connections at the restore (`wasm_driver_vsock_keep`). The hooks are here:
+      `VsockDevice.OnSave` (its value becomes `devices.vsock.mounts`), `VsockDevice.HostBusy`
+      (refuses the snapshot point while a request is in flight), `VsockDevice.Keep` (the
+      connections the restored kernel keeps), and `Kernel.OnRestore` / `Kernel.OnSnapshot`.
+- [ ] Other devices (network MAC, display, sound, ...): `KernelSnapshot.Devices` keeps
+      what a snapshot of another host had, and the device check refuses a mismatch; only
+      vsock saves and restores state here.
+- [ ] SMP and wasm64 snapshots: refused (this host runs the UP, 32-bit kernel).
+- [ ] A writable `FileDisk` in a snapshot (upstream keeps its generation in a
+      `<image>.kwsnap` sidecar file); refused here. A read-only one's stamp has the mtime
+      in 100 ns units, so it does not match a stamp the Node host made for the same file.
+- [ ] Memory pages are not shared between forks (each restore copies the used chunks).
+- [ ] With `Stop`, the kernel stack unwinds at the snapshot point instead of answering 0
+      and ending at the next suspension point: nothing at all runs after the copy.
 
 ### Measured  (`bench/Computerwelt.Unkernel.Benchmarks/compare.sh`, 4 vCPU, ms)
 

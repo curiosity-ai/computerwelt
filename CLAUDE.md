@@ -116,6 +116,7 @@ Liftoff IL compiler, vendored from the V8Sharp port).
 | `tty.ts` | `Tty.cs`, `TtySessions.cs` | kwtty: run a program and collect its output; pty sessions, attach, streaming subprocesses |
 | `jit.ts` | `JitHost.cs` | kwemu's JIT tier: a wasm module per hot aarch64 block, compiled and installed in the kernel's table |
 | — | `LinuxSandbox.cs`, `LinuxSandbox.Sessions.cs` | the facade, in `Bash`'s shape: `ExecResult`, `ExecutionLimits`, `IFileSystem` import/export, `WithLinux` |
+| `snapshot.ts` | `Snapshot.cs`, `KernelSnapshots.cs`, `LinuxSandbox.Snapshots.cs` | save, restore and fork a machine: the park handshake, upstream's KWSNAP1 encoding, the restore's checks |
 | — | `KernelImage.cs` | the kernel's code compiled ahead of time: an assembly the package carries, ReadyToRun |
 
 The sandbox rules hold here by construction: the guest reaches only what the kernel
