@@ -187,11 +187,11 @@ public sealed partial class Kernel : IDisposable
     /// server, so it may be called right after <see cref="BootAsync"/>.
     /// </summary>
     public Task<GuestExecResult> ExecAsync(string file, IReadOnlyList<string>? args = null, GuestExecOptions? options = null, CancellationToken cancellationToken = default) =>
-        Kwtty.ExecAsync(Vsock, file, args, options, cancellationToken);
+        AfterMounts(() => Kwtty.ExecAsync(Vsock, file, args, options, cancellationToken));
 
     /// <summary>Runs <paramref name="script"/> with <c>/bin/sh -c</c> in the guest.</summary>
     public Task<GuestExecResult> RunAsync(string script, GuestExecOptions? options = null, CancellationToken cancellationToken = default) =>
-        Kwtty.ExecAsync(Vsock, "/bin/sh", ["-c", script], options, cancellationToken);
+        AfterMounts(() => Kwtty.ExecAsync(Vsock, "/bin/sh", ["-c", script], options, cancellationToken));
 
     /// <summary>Sets a host IRQ bit in wasm_host_irqs and wakes the kernel.</summary>
     internal void RaiseIrq(int bit)
@@ -268,6 +268,7 @@ public sealed partial class Kernel : IDisposable
         FuncAddr entry = Func("_start");
         InstantiateTime = started.Elapsed;
         StartStack(new KernelStack(Stats), () => runtime.Invoke(entry, []), "_start");
+        StartBootMounts();
         return _exited.Task;
     }
 

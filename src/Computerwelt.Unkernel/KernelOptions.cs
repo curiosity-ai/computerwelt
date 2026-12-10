@@ -24,6 +24,12 @@ public sealed class KernelOptions
     /// <summary>Offer kwvsock (AF_VSOCK, guest CID 3, host CID 2): what exec and sessions ride on.</summary>
     public bool Vsock { get; init; } = true;
 
+    /// <summary>
+    /// Host file systems the guest mounts once it takes commands (mounts.ts createKernel({ mounts })):
+    /// execs wait for them, and fail with the first <see cref="MountException"/>. Needs <see cref="Vsock"/>.
+    /// </summary>
+    public IReadOnlyList<MountSpec> Mounts { get; init; } = [];
+
     /// <summary>The console's columns (0: unknown).</summary>
     public int ConsoleColumns { get; init; }
 
