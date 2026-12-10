@@ -38,6 +38,7 @@ code 124, a missing program 127).
 | `SpawnAsync(file, args, GuestSpawnOptions)` | a program on pipes, streaming: `GuestSubprocess` |
 | `SnapshotAsync(SnapshotOptions)` | save the running machine: `KernelSnapshot` |
 | `LinuxSandboxBuilder.FromSnapshot(snapshot)`, `Fork(snapshot, n)`, `ForkAsync(n)` | resume a saved machine, or several |
+| `LinuxSandboxBuilder.WithMount(path, IFileSystem, readOnly)`, `MountAsync(...)` | a Computerwelt file system mounted in the guest, live: `Mount` |
 | `Kernel` | the low level: console, vsock (`Kernel.Vsock`: connect, listen), exit status, stats |
 
 ## Terminals and streaming programs
@@ -136,12 +137,70 @@ Decoding the 17 MiB and restoring to the first exec takes 125 – 170 ms, agains
 three runs under the bench lock, 2026-12-10); a snapshot of a running machine and 3
 forks of it to their first exec take 340 – 400 ms.
 
+## Mount host files
+
+```csharp
+var bash = Bash.CreateBuilder().Build();                     // its file system, shared below
+await using var linux = LinuxSandbox.CreateBuilder()
+    .WithMount("/mnt/work", bash.FileSystem)                 // read-write, mounted as it boots
+    .WithMount("/mnt/src", new RealFileSystem("/home/me/src"), readOnly: true)
+    .Build();
+
+await linux.ExecAsync("make -C /mnt/src O=/mnt/work");      // the guest's writes land in bash's VFS
+Mount m = await linux.MountAsync("/mnt/scratch", new InMemoryFileSystem());
+m.Changed += c => Console.WriteLine($"{c.Kind} {c.Path}");   // what the guest changed
+await m.UnmountAsync();
+```
+
+`js/core/9p.ts` and `mounts.ts` (`NineP/`, `Mounts.cs`, `MountSnapshots.cs`): a
+9P2000.L server on vsock port 564 whose backend is any `IFileSystem`, and the guest's
+`kwbox 9p NAME PATH [ro]`, run as root through kwtty, which mounts it with upstream's
+options (`cache=readahead,metatimeout=1000`, msize 128 KiB). Nothing is copied: the
+guest reads and writes the file system itself, so Bash, Python and Linux can share one
+VFS. The guest reuses names and attributes for up to 1 s, so a change the host makes
+shows within that; each guest `write(2)` reaches the file system before it returns.
+
+Mounts given to the builder are mounted at boot, before the first exec runs (an exec
+fails with the mount's error when one fails); `MountAsync` mounts at run time, and
+`UnmountAsync` (or `umount` in the guest) ends it. Errors are `MountException` with
+upstream's codes (`EBUSY` for a path mounted twice or busy at unmount, `EINVAL` for a
+bad path, `ENOTDIR`, `ENODEV` without vsock, `ETIMEDOUT`).
+
+The containment is the `IFileSystem`'s: the server resolves every request to a path
+inside it, refuses `..` past the root, and never follows a symlink itself (the guest
+resolves links, within the mount). A read-only mount answers every change with
+`EROFS` in the server, whatever flags the guest remounts it with. The file system's
+`FsLimits` reach the guest as errors: past `MaxFileBytes` `EFBIG`, past
+`MaxTotalBytes` or `MaxFiles` `ENOSPC`, a name or path too long or too deep
+`ENAMETOOLONG`; never a short write. `RealFileSystem(root, mode)` is the one way to
+put host files in front of the guest: it resolves every name itself, one component at
+a time, so a link on the host that points outside the folder resolves inside it, and
+it refuses to create a link that could lead out.
+
+Owners are not kept (an `IFileSystem` has none): files show as uid/gid 1000 and
+`chown` is accepted and ignored, as upstream's Node backend. Hard links answer `EPERM`,
+extended attributes and device nodes `EOPNOTSUPP`. An open file is a path: it follows
+the guest's renames, but once the guest unlinks or replaces its name its reads and
+writes answer `ESTALE` (upstream's in-memory backend keeps the orphaned node).
+
+A mount survives a snapshot with its open files, as upstream: the snapshot carries each
+mount's path, whether it is read-only, and its 9p session (fids, and the vsock
+connection's counters) in upstream's JSON (`devices.vsock.mounts`), and a restore must
+be given a file system at each saved path, read-only as it was, or it is refused. The
+files themselves are not in the snapshot: the restore serves whatever the given file
+system holds, and opens the open files again by path (one that is gone answers
+`ESTALE`). Builder mounts that were not in the snapshot are mounted as at boot.
+
+Reading a 16 MB file through the mount runs at 130 – 210 MB/s, writing one at
+75 – 180 MB/s (an `InMemoryFileSystem`, two runs under the bench lock, 2026-12-10).
+
 ## What the guest can reach
 
 Only what the kernel imports: its own memory (a managed array), the disks it
-was given, the console, and vsock to this host, where the only server is the
-host's own kwtty client. There is no network device, no host file system and
-no host process. Two sandboxes share nothing mutable; compiled code is shared
+was given, the console, and vsock to this host, where the only servers are the
+host's own kwtty client and the 9p server of the file systems it was given
+(`WithMount`), each confined to its `IFileSystem`. There is no network device,
+no other host file system and no host process. Two sandboxes share nothing mutable; compiled code is shared
 between kernels of one module, and holds no state of either.
 
 ## How it runs
@@ -154,6 +213,7 @@ between kernels of one module, and holds no state of either.
 | `js/core/vsock.ts` | `VsockDevice`, `VsockHost`, `VsockConnection` |
 | `js/core/tty.ts` | `Kwtty` (exec), `GuestPty`, `GuestSubprocess` |
 | `js/core/block.ts` | `BlockHost`, `IBlockDevice` |
+| `js/core/9p.ts`, `mounts.ts` | `P9Server` (`NineP/`), `MountTable`, `Mount` |
 | V8 (Liftoff, TurboFan) | the WACS interpreter and the Liftoff IL compiler |
 
 kwemu's JIT tier is the host's (`JitHost`, js/core/jit.ts): kwemu hands over a
@@ -162,7 +222,7 @@ thread; kwemu interprets the block until its code is installed) and installs in
 the kernel's function table. `KernelOptions.Jit` turns it off; `Kernel.Jit`
 counts what it did.
 
-Not ported (yet): SMP, 9p mounts, the network, CONNECT (`connectGuest`),
+Not ported (yet): SMP, the network, CONNECT (`connectGuest`),
 display, sound and the other devices.
 
 ## Speed

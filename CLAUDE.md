@@ -115,13 +115,16 @@ Liftoff IL compiler, vendored from the V8Sharp port).
 | `vsock.ts` | `Vsock.cs` | kwvsock: connections, credit flow control |
 | `tty.ts` | `Tty.cs`, `TtySessions.cs` | kwtty: run a program and collect its output; pty sessions, attach, streaming subprocesses |
 | `jit.ts` | `JitHost.cs` | kwemu's JIT tier: a wasm module per hot aarch64 block, compiled and installed in the kernel's table |
+| `9p.ts`, `mounts.ts` | `NineP/`, `Mounts.cs`, `Kernel.Mounts.cs`, `MountSnapshots.cs` | host file systems in the guest: a 9P2000.L server over any `IFileSystem`, `WithMount`/`MountAsync`, through snapshots |
 | — | `LinuxSandbox.cs`, `LinuxSandbox.Sessions.cs` | the facade, in `Bash`'s shape: `ExecResult`, `ExecutionLimits`, `IFileSystem` import/export, `WithLinux` |
 | `snapshot.ts` | `Snapshot.cs`, `KernelSnapshots.cs`, `LinuxSandbox.Snapshots.cs` | save, restore and fork a machine: the park handshake, upstream's KWSNAP1 encoding, the restore's checks |
 | — | `KernelImage.cs` | the kernel's code compiled ahead of time: an assembly the package carries, ReadyToRun |
 
 The sandbox rules hold here by construction: the guest reaches only what the kernel
 imports — its memory, the disks it was given, the console and vsock to this host — and the
-kernel is a module in this process, not a process. `build/build-kernel.sh` builds the
+kernel is a module in this process, not a process. A mount widens that by exactly one
+`IFileSystem`: the 9p server answers within it, and `RealFileSystem` is the only route to
+host files. `build/build-kernel.sh` builds the
 kernel from `.reference/unkernel`; the pipeline embeds it. `build/build-image.sh` then
 compiles the functions a training run of it calls into `Computerwelt.Unkernel.Image.dll`
 (`KernelImage`), which the package carries: without it the first kernel in a process spends
