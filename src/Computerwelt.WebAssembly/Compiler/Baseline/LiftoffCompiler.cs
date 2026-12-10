@@ -649,7 +649,7 @@ internal sealed partial class LiftoffCompiler
     static readonly FieldInfo s_framesReturns = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Returns))!;
     static readonly FieldInfo s_memoryData = typeof(MemoryInstance).GetField(nameof(MemoryInstance.Data))!;
     static readonly MethodInfo s_memoryByteLength = typeof(MemoryInstance).GetProperty(nameof(MemoryInstance.ByteLength))!.GetMethod!;
-    static readonly MethodInfo s_hasPendingInterrupts = typeof(StackGuard).GetProperty(nameof(StackGuard.HasPendingInterrupts))!.GetMethod!;
+    static readonly FieldInfo s_stackGuardPending = typeof(StackGuard).GetField(nameof(StackGuard._pending), BindingFlags.NonPublic | BindingFlags.Instance)!;
 
     /// <summary>
     /// The frame setup (LiftoffCompiler::StartFunction and the stack check of
@@ -1024,7 +1024,9 @@ internal sealed partial class LiftoffCompiler
         Label skip = _il.DefineLabel();
         _il.Emit(OpCodes.Ldloc, _dataLocal);
         _il.Emit(OpCodes.Ldfld, s_dataStackGuard);
-        _il.Emit(OpCodes.Call, s_hasPendingInterrupts);
+        // StackGuard.HasPendingInterrupts, inline.
+        _il.Emit(OpCodes.Volatile);
+        _il.Emit(OpCodes.Ldfld, s_stackGuardPending);
         _il.Emit(OpCodes.Brfalse, skip);
         EmitRuntimeCall(nameof(RuntimeWasm.HandleInterrupts));
         ReloadMemories();

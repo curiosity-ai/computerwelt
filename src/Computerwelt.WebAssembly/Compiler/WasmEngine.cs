@@ -42,7 +42,9 @@ public sealed class WasmCompilerFlags
 /// <summary>Interrupts for running wasm (V8's StackGuard, reduced to one hook).</summary>
 public sealed class StackGuard
 {
-    int _pending;
+    // Read by compiled code directly (LiftoffCompiler.EmitInterruptCheck): a
+    // call to the getter is not inlined into Tier0 code.
+    internal int _pending;
 
     /// <summary>Called on the wasm thread when an interrupt was requested.</summary>
     public Action? OnInterrupt;
