@@ -1,0 +1,18 @@
+<Project>
+
+  <!--
+    Tiered compilation of compiled wasm (Compiler/WasmCodeSpace.cs). The runtime starts
+    counting calls to Tier0 methods only once no method has been called for the first time
+    in the last TC_CallCountingDelayMs (100 ms by default). A kernel boot or a program's
+    first run calls new wasm functions for seconds without such a pause, so its hot
+    functions stay at Tier0 until it ends and are optimized late (exec latency and fork+exec
+    were 30-50% slower for the first rounds). 0 starts counting at a method's first call.
+    The setting is the application's, so this file is in the package to set it for the
+    application that references the engine; set ComputerweltWasmCallCountingDelay to keep
+    the runtime's default.
+  -->
+  <ItemGroup Condition="'$(ComputerweltWasmCallCountingDelay)' != 'false'">
+    <RuntimeHostConfigurationOption Include="System.Runtime.TieredCompilation.CallCountingDelayMs" Value="0" />
+  </ItemGroup>
+
+</Project>

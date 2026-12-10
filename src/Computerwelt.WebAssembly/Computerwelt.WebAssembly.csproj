@@ -24,6 +24,7 @@
 
   <ItemGroup>
     <None Include="LICENSE;NOTICE;README.md" Pack="true" PackagePath="\" />
+    <None Include="buildTransitive/Computerwelt.WebAssembly.props" Pack="true" PackagePath="buildTransitive/" />
   </ItemGroup>
 
   <ItemGroup>

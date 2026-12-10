@@ -1,5 +1,8 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
+  <!-- What the engine's package sets for an application (a project reference does not import it). -->
+  <Import Project="../../src/Computerwelt.WebAssembly/buildTransitive/Computerwelt.WebAssembly.props" />
+
   <PropertyGroup>
     <TargetFramework>net11.0</TargetFramework>
     <RootNamespace>Computerwelt.Unkernel.Tests</RootNamespace>

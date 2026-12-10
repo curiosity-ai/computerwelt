@@ -36,7 +36,17 @@ It is two things, both vendored from V8Sharp (the C# port of V8):
   emitted as static methods of a dynamic assembly (through
   `WasmILGenerator`, which caches metadata tokens), JIT-compiled at Tier0
   first and in the background; V8Sharp's `DynamicMethod`s are compiled fully
-  optimized on their first call.
+  optimized on their first call. The package sets the application's
+  `System.Runtime.TieredCompilation.CallCountingDelayMs` to 0
+  (`buildTransitive/`; `ComputerweltWasmCallCountingDelay=false` keeps the
+  runtime's 100 ms): the runtime counts calls only after a pause in first
+  calls, and a boot has none, so hot functions stayed at Tier0 past it.
+- **Methods RyuJIT optimizes.** RyuJIT compiles a method over its limits
+  (60000 bytes of IL, 20000 instructions, 2000 blocks or locals, 8000 local
+  references) with MinOpts. Large functions are split into region methods
+  (`LiftoffCompiler.Outlining.cs`); `ILStats` measures every emitted method,
+  and a function with one over a limit is compiled again with a smaller
+  outlining budget.
 - **Lazy function bodies** (`BinaryModuleParser.ParseWasm(bytes,
   lazyFunctionBodies: true)`, WACS): an instance decodes a body when it
   uses it and links it on its first interpreted call, so one decoded module
