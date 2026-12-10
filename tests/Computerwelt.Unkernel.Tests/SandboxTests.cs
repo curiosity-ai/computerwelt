@@ -200,8 +200,11 @@ public class KernelLifecycleTests
 
 public class JitTests
 {
-    const string Script = "seq 1 20000 | sort -r | md5sum; i=0; while [ $i -lt 3000 ]; do i=$((i+1)); done; echo $i";
-    const string Expected = "c7345da82422f5bbfb30e41a05540dc3  -\n3000\n";
+    // gzip and sha256sum run kwemu's NEON code: compiled as wasm SIMD.
+    const string Script = "seq 1 20000 | sort -r | md5sum; i=0; while [ $i -lt 3000 ]; do i=$((i+1)); done; echo $i; " +
+        "seq 1 30000 | gzip -1 | md5sum; seq 1 30000 | gzip -6 | gunzip | md5sum; seq 1 30000 | sha256sum";
+    const string Expected = "c7345da82422f5bbfb30e41a05540dc3  -\n3000\n9091514c54cbec7833381b55da065a32  -\n" +
+        "0a61f0919f546ce04fc119b028b88a2e  -\n5bc81dbc42fe0b86fd1c103f37dfa3de5bd7e8a1767fd1bd4a2471aa8be7a06e  -\n";
 
     static async Task<(GuestExecResult Result, JitStats Jit, string Log)> Run(bool jit)
     {

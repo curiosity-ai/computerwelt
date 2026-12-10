@@ -168,7 +168,11 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
             return 0;
         }
         int caps = CapAvailable | CapMem32 | CapTable;
-        if (Environment.GetEnvironmentVariable("KW_JIT_SIMD") == "1") caps |= CapSimd;
+        // The IL compiler takes fixed-width SIMD (jit.ts offers it wherever
+        // the engine validates its probe). Without it kwemu emits a call to
+        // its interpreter for every NEON instruction: gzip -1 of 4 MB ran
+        // 2.6x as long. KW_JIT_SIMD=0 turns it off.
+        if (Environment.GetEnvironmentVariable("KW_JIT_SIMD") != "0") caps |= CapSimd;
         if (Environment.GetEnvironmentVariable("KW_JIT_V2") == "1") caps |= CapV2;
         if (Environment.GetEnvironmentVariable("KW_JIT_TAIL") == "1")
         {
