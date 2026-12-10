@@ -681,6 +681,9 @@ public sealed class WasmInstanceData : ICompiledModule
     {
         t_context = runtime.GetExecContext();
         t_contextRuntime = runtime;
+        // Contexts are kept by managed thread id, which a new thread can
+        // reuse: the native stack limit is of the thread that found it.
+        t_context.CompiledFrames.StackLimit = nuint.MaxValue;
         return t_context;
     }
 

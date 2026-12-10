@@ -121,6 +121,159 @@ internal sealed partial class LiftoffCompiler
         _il.MarkLabel(inBounds);
     }
 
+    // ---- Bounds checks implied by earlier ones ---------------------------------
+    //
+    // Computerwelt: V8 needs no bounds check with guard regions; this port
+    // compares every access with the memory's size. Code that addresses
+    // memory from a local it never writes (kwemu's compiled blocks load and
+    // store the guest registers at fixed offsets from the cpu pointer) does
+    // without most of them: the first access checks the extent of the run
+    // of accesses that follows it with nothing observable in between (a
+    // trap there is a trap at the first access), and a later access within
+    // an extent already checked, by code that ran before it on every path
+    // (earlier at the same or an outer block level), is not checked again.
+    // Memories never shrink, so a check stays true.
+
+    readonly record struct BoundsFact(int Memory, int Local, long Extent, int Depth);
+
+    readonly List<BoundsFact> _boundsFacts = [];
+    /// <summary>Per local, whether the function writes it (null: no checks are elided).</summary>
+    bool[]? _localWritten;
+
+    bool[] WrittenLocals()
+    {
+        var written = new bool[_localKinds.Length];
+        foreach (uint offset in _offsets)
+        {
+            byte op = _bytes[(int)offset];
+            if (op is not (0x21 or 0x22)) continue;
+            int p = (int)offset + 1;
+            uint l = ReadLeb(ref p);
+            if (l < written.Length) written[l] = true;
+        }
+        return written;
+    }
+
+    /// <summary>Facts checked inside the block an else, catch or end leaves.</summary>
+    void DropBoundsFacts()
+    {
+        int depth = _control.Count;
+        _boundsFacts.RemoveAll(f => f.Depth >= depth);
+    }
+
+    /// <summary>The local the address (under <paramref name="under"/> values) is read from, if it is never written; else -1.</summary>
+    int KnownBase(int under, int memory, ulong offset)
+    {
+        if (_localWritten is null || IsMemory64(memory) || offset >= 1UL << 32) return -1;
+        VarState a = _asm.Stack[^(under + 1)];
+        if (a.Location != VarState.Loc.Local || _localWritten[(int)a.Value]) return -1;
+        return (int)a.Value;
+    }
+
+    /// <summary>The bounds check, or the address alone where it is implied.</summary>
+    void CheckedAddress(int memory, ulong offset, int size, LocalBuilder address, int baseLocal, bool store)
+    {
+        if (baseLocal < 0)
+        {
+            BoundsCheck(memory, offset, size, address);
+            return;
+        }
+        long extent = (long)offset + size;
+        foreach (BoundsFact f in _boundsFacts)
+        {
+            if (f.Memory == memory && f.Local == baseLocal && f.Extent >= extent)
+            {
+                _il.Emit(OpCodes.Conv_U8);
+                if (offset != 0)
+                {
+                    _il.Emit(OpCodes.Ldc_I8, (long)offset);
+                    _il.Emit(OpCodes.Add);
+                }
+                _il.Emit(OpCodes.Stloc, address);
+                return;
+            }
+        }
+        // A store's effect comes before the accesses after it: it checks only itself.
+        long max = store ? extent : RunExtent(memory, baseLocal, extent);
+        if (max - (long)offset > int.MaxValue) max = extent;
+        BoundsCheck(memory, offset, (int)(max - (long)offset), address);
+        _boundsFacts.Add(new BoundsFact(memory, baseLocal, max, _control.Count));
+    }
+
+    /// <summary>
+    /// The extent the accesses from <paramref name="baseLocal"/> reach in
+    /// the run of instructions after this one that have no effect a trap
+    /// would hide (pure operations, local writes and loads; a store ends
+    /// the run and is its last access).
+    /// </summary>
+    long RunExtent(int memory, int baseLocal, long extent)
+    {
+        const int kMaxRun = 256;
+        bool wide = _localKinds[baseLocal] == WasmKind.I64;
+        for (int j = _instIndex + 1, end = Math.Min(_offsets.Length, _instIndex + kMaxRun); j < end; j++)
+        {
+            int pos = (int)_offsets[j];
+            byte op = _bytes[pos];
+            if (op is >= 0x28 and <= 0x3e)
+            {
+                int p = pos + 1;
+                uint align = ReadLeb(ref p);
+                int m = (align & 0x40) != 0 ? (int)ReadLeb(ref p) : 0;
+                ulong offset = ReadLeb64(ref p);
+                bool store = op >= 0x36;
+                if (m == memory && offset < 1UL << 32 && AddressIsLocal(j, store ? 2 : 1, baseLocal, wide))
+                {
+                    extent = Math.Max(extent, (long)offset + AccessSize(op));
+                }
+                if (store) break;
+                continue;
+            }
+            if (!IsPureOp(op)) break;
+        }
+        return extent;
+    }
+
+    /// <summary>Whether the address of access <paramref name="j"/> is local.get of the local (wrapped if it is an i64).</summary>
+    bool AddressIsLocal(int j, int operands, int local, bool wide)
+    {
+        int k = j - 1;
+        if (operands == 2)
+        {
+            // The value: one instruction that pushes without popping.
+            if (k < 0 || _bytes[(int)_offsets[k]] is not (0x20 or 0x23 or 0x41 or 0x42 or 0x43 or 0x44)) return false;
+            k--;
+        }
+        if (wide)
+        {
+            if (k < 1 || _bytes[(int)_offsets[k]] != 0xa7) return false;
+            k--;
+        }
+        if (k < 0 || _bytes[(int)_offsets[k]] != 0x20) return false;
+        int p = (int)_offsets[k] + 1;
+        return ReadLeb(ref p) == (uint)local;
+    }
+
+    static int AccessSize(byte op) => op switch
+    {
+        0x29 or 0x2b or 0x37 or 0x39 => 8,
+        0x28 or 0x2a or 0x34 or 0x35 or 0x36 or 0x38 or 0x3e => 4,
+        0x2e or 0x2f or 0x32 or 0x33 or 0x3b or 0x3d => 2,
+        _ => 1,
+    };
+
+    /// <summary>Operations that cannot trap or have an effect outside the frame.</summary>
+    static bool IsPureOp(byte op) => op switch
+    {
+        0x01 or 0x1a or 0x1b or 0x20 or 0x21 or 0x22 or 0x23 => true,
+        >= 0x41 and <= 0x44 => true,
+        >= 0x6d and <= 0x70 => false, // i32.div, i32.rem
+        >= 0x7f and <= 0x82 => false, // i64.div, i64.rem
+        >= 0xa8 and <= 0xab => false, // i32.trunc_f*
+        >= 0xae and <= 0xb1 => false, // i64.trunc_f*
+        >= 0x45 and <= 0xc4 => true,
+        _ => false,
+    };
+
     /// <summary>Pushes a managed pointer to memory[address].</summary>
     void EmitMemoryPointer(int memory, LocalBuilder address)
     {
@@ -171,10 +324,11 @@ internal sealed partial class LiftoffCompiler
             _ => throw new LiftoffBailout("memory opcode"),
         };
         LocalBuilder address = _asm.Temp(WasmKind.I64);
+        int baseLocal = KnownBase(store ? 1 : 0, memory, offset);
         if (!store)
         {
             _asm.PopToStack(1);
-            BoundsCheck(memory, offset, size, address);
+            CheckedAddress(memory, offset, size, address, baseLocal, store);
             EmitMemoryPointer(memory, address);
             _il.Emit(OpCodes.Unaligned, (byte)1);
             _il.Emit(op);
@@ -185,7 +339,7 @@ internal sealed partial class LiftoffCompiler
         _asm.PopToStack(2);
         LocalBuilder value = _asm.Temp(kind);
         _il.Emit(OpCodes.Stloc, value);
-        BoundsCheck(memory, offset, size, address);
+        CheckedAddress(memory, offset, size, address, baseLocal, store);
         EmitMemoryPointer(memory, address);
         _il.Emit(OpCodes.Ldloc, value);
         if (extend is { } x) _il.Emit(x);

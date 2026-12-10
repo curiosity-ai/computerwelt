@@ -58,12 +58,22 @@ public static partial class RuntimeWasm
 
     /// <summary>
     /// The stack check of a function's prologue (Runtime_WasmStackGuard): the
-    /// frame count reached its limit, or it is time to check the native stack.
+    /// frame count reached its limit, or the frame was entered at native
+    /// stack address <paramref name="address"/> (0: not known) below its
+    /// thread's <see cref="CompiledFrames.StackLimit"/>.
+    /// TryEnsureSufficientExecutionStack keeps 64 KiB or more in reserve, so
+    /// a frame entered up to 16 KiB below an address where it succeeded has
+    /// room for the frames of functions of fewer than 1024 locals (the ones
+    /// that check this way).
     /// </summary>
-    public static void StackCheck(WasmCode code, int sp)
+    public static void StackCheck(WasmCode code, int sp, nuint address)
     {
+        const uint kStackWindow = 16 * 1024;
         WasmInstanceData data = code.Instance!;
-        if ((uint)sp >= (uint)data.Frames.Limit || !RuntimeHelpers.TryEnsureSufficientExecutionStack())
+        CompiledFrames frames = data.Frames;
+        bool room = RuntimeHelpers.TryEnsureSufficientExecutionStack();
+        if (room && address > kStackWindow) frames.StackLimit = address - kStackWindow;
+        if ((uint)sp >= (uint)frames.Limit || !room)
         {
             // V8 reports the overflow at the entry of the function that
             // could not be entered (WasmRuntimeException.CalleeFuncAddr).

@@ -500,6 +500,8 @@ internal sealed partial class LiftoffCompiler
         _localKinds = [.. parameters, .. locals];
         _asm.ParamCount = parameters.Length;
         _asm.Locals = new LocalBuilder?[_localKinds.Length];
+        _asm.LocalKinds = _localKinds;
+        _localWritten = WrittenLocals();
         for (int i = parameters.Length; i < _localKinds.Length; i++)
         {
             _asm.Locals[i] = _il.DeclareLocal(WasmKinds.ClrType(_localKinds[i]));
@@ -640,6 +642,8 @@ internal sealed partial class LiftoffCompiler
     static readonly FieldInfo s_dataGlobals = typeof(WasmInstanceData).GetField(nameof(WasmInstanceData.Globals))!;
     static readonly FieldInfo s_framesSp = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Sp))!;
     static readonly FieldInfo s_framesLimit = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Limit))!;
+    static readonly FieldInfo s_framesStackLimit = typeof(CompiledFrames).GetField(nameof(CompiledFrames.StackLimit))!;
+    static readonly MethodInfo s_stackCheck = typeof(RuntimeWasm).GetMethod(nameof(RuntimeWasm.StackCheck), [typeof(WasmCode), typeof(int), typeof(nuint)])!;
     static readonly FieldInfo s_framesFunc = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Func))!;
     static readonly FieldInfo s_framesPc = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Pc))!;
     static readonly FieldInfo s_framesReturns = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Returns))!;
@@ -668,28 +672,39 @@ internal sealed partial class LiftoffCompiler
         il.Emit(OpCodes.Ldloc, _framesLocal);
         il.Emit(OpCodes.Ldfld, s_framesSp);
         il.Emit(OpCodes.Stloc, _spLocal);
-        // The stack check: the frame count against the limit, and every few
-        // frames the native stack (TryEnsureSufficientExecutionStack keeps
-        // 64 KiB or more in reserve): every 16th frame for small frames, every
-        // 4th for frames of up to 1024 locals (about 8 KiB each), every frame
-        // for bigger ones.
-        Label overflow = il.DefineLabel();
+        // The stack check: the frame count against the limit, and the
+        // native stack pointer (the address of a local) against the limit
+        // the last check left (RuntimeWasm.StackCheck); a function of 1024
+        // locals or more (frames of 8 KiB and up) asks the runtime each time.
+        Label slow = il.DefineLabel();
         Label checkedStack = il.DefineLabel();
-        il.Emit(OpCodes.Ldloc, _spLocal);
-        il.Emit(OpCodes.Ldloc, _framesLocal);
-        il.Emit(OpCodes.Ldfld, s_framesLimit);
-        il.Emit(OpCodes.Bge_Un, overflow);
-        if (_totalLocals < 1024)
+        LocalBuilder? probe = _totalLocals < 1024 ? il.DeclareLocal(typeof(int)) : null;
+        if (probe is not null)
         {
+            il.Emit(OpCodes.Ldloca, probe);
+            il.Emit(OpCodes.Conv_U);
+            il.Emit(OpCodes.Ldloc, _framesLocal);
+            il.Emit(OpCodes.Ldfld, s_framesStackLimit);
+            il.Emit(OpCodes.Blt_Un, slow);
             il.Emit(OpCodes.Ldloc, _spLocal);
-            il.Emit(OpCodes.Ldc_I4, _totalLocals < 64 ? 15 : 3);
-            il.Emit(OpCodes.And);
-            il.Emit(OpCodes.Brtrue, checkedStack);
+            il.Emit(OpCodes.Ldloc, _framesLocal);
+            il.Emit(OpCodes.Ldfld, s_framesLimit);
+            il.Emit(OpCodes.Blt_Un, checkedStack);
         }
-        il.MarkLabel(overflow);
+        il.MarkLabel(slow);
         il.Emit(OpCodes.Ldarg_0);
         il.Emit(OpCodes.Ldloc, _spLocal);
-        il.Emit(OpCodes.Call, RuntimeWasm.Method(nameof(RuntimeWasm.StackCheck)));
+        if (probe is not null)
+        {
+            il.Emit(OpCodes.Ldloca, probe);
+            il.Emit(OpCodes.Conv_U);
+        }
+        else
+        {
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Conv_U);
+        }
+        il.Emit(OpCodes.Call, s_stackCheck);
         il.MarkLabel(checkedStack);
         // frames.Sp = sp + 1; frames.Func[sp] = address.
         il.Emit(OpCodes.Ldloc, _framesLocal);
@@ -875,6 +890,19 @@ internal sealed partial class LiftoffCompiler
         {
             byte b = _bytes[p++];
             result |= (uint)(b & 0x7f) << shift;
+            if ((b & 0x80) == 0) return result;
+            shift += 7;
+        }
+    }
+
+    ulong ReadLeb64(ref int p)
+    {
+        ulong result = 0;
+        int shift = 0;
+        while (true)
+        {
+            byte b = _bytes[p++];
+            if (shift < 64) result |= (ulong)(b & 0x7f) << shift;
             if ((b & 0x80) == 0) return result;
             shift += 7;
         }
@@ -1315,6 +1343,7 @@ internal sealed partial class LiftoffCompiler
 
     void DecodeInstruction()
     {
+        if (_boundsFacts.Count != 0 && _bytes[_pos] is 0x05 or 0x07 or 0x0b or 0x18 or 0x19) DropBoundsFacts();
         byte opcode = ReadU8();
         switch (opcode)
         {

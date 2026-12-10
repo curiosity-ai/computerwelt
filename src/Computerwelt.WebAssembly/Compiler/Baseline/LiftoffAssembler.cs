@@ -47,6 +47,8 @@ internal sealed class LiftoffAssembler(ILGenerator il)
 {
     public readonly ILGenerator IL = il;
     public readonly List<VarState> Stack = new(64);
+    /// <summary>The kinds of the wasm locals (null: i32.wrap_i64 of a local is not deferred).</summary>
+    public WasmKind[]? LocalKinds;
 
     readonly Dictionary<int, LocalBuilder> _slots = [];
     readonly List<LocalBuilder>[] _temps = [[], [], [], [], [], []];
@@ -179,6 +181,8 @@ internal sealed class LiftoffAssembler(ILGenerator il)
                 break;
             case VarState.Loc.Local:
                 LoadLocal((int)v.Value);
+                // An i64 local read as an i32 (i32.wrap_i64 of local.get).
+                if (v.Kind == WasmKind.I32 && LocalKinds is { } kinds && kinds[(int)v.Value] == WasmKind.I64) IL.Emit(OpCodes.Conv_I4);
                 break;
             default:
                 throw new InvalidOperationException("value is on the IL stack");

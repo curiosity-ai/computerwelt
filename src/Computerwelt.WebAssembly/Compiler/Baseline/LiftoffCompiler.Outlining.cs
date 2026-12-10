@@ -664,6 +664,9 @@ internal sealed partial class LiftoffCompiler
         _siteConstants = caller._siteConstants;
         _collectFeedback = caller._collectFeedback;
         _cacheMemories = caller._cacheMemories && region.AccessesMemory;
+        _localWritten = caller._localWritten;
+        // What the caller checked at the call is checked in the region (it runs after).
+        foreach (BoundsFact f in caller._boundsFacts) _boundsFacts.Add(f with { Depth = 0 });
         _memoriesFixed = caller._memoriesFixed;
         _localKinds = caller._localKinds;
         _totalLocals = caller._totalLocals;
@@ -741,6 +744,7 @@ internal sealed partial class LiftoffCompiler
         // The locals: IL locals of the region's, copied in from the arguments.
         _asm.ParamCount = 0;
         _asm.Locals = new LocalBuilder?[_localKinds.Length];
+        _asm.LocalKinds = _localKinds;
         int arg = 3;
         foreach (int l in r.InLocals)
         {

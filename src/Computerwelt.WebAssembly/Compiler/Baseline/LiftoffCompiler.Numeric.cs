@@ -300,7 +300,16 @@ internal sealed partial class LiftoffCompiler
             case 0xa5: Helper(2, nameof(RuntimeWasm.F64Max), D); return;
             case 0xa6: Helper(2, nameof(RuntimeWasm.F64CopySign), D); return;
             // conversions
-            case 0xa7: Convert(OpCodes.Conv_I4, I); return;
+            case 0xa7:
+                // Of a local: stays a reference to the local (an address
+                // whose base is known to the bounds checks).
+                if (_asm.LocalKinds is not null && _asm.Stack[^1] is { Location: VarState.Loc.Local, Kind: WasmKind.I64 } wide)
+                {
+                    _asm.Stack[^1] = VarState.OfLocal(I, (int)wide.Value);
+                    return;
+                }
+                Convert(OpCodes.Conv_I4, I);
+                return;
             case 0xa8: Helper(1, nameof(RuntimeWasm.I32TruncF32S), I, withPc: true); return;
             case 0xa9: Helper(1, nameof(RuntimeWasm.I32TruncF32U), I, withPc: true); return;
             case 0xaa: Helper(1, nameof(RuntimeWasm.I32TruncF64S), I, withPc: true); return;

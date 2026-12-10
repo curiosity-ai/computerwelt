@@ -60,6 +60,12 @@ namespace Wacs.Core.Runtime
         /// <summary>The frame count at which entering another frame overflows.</summary>
         public int Limit = MaxFrames;
 
+        /// <summary>
+        /// The native stack address above which a compiled frame has room
+        /// enough without asking the runtime (the maximum: not known).
+        /// </summary>
+        public nuint StackLimit = nuint.MaxValue;
+
         /// <summary>Extra results of a multi-value return (results 1..n-1; result 0 is the return value).</summary>
         public Value[] Returns = new Value[64];
 
