@@ -508,18 +508,44 @@ internal sealed partial class LiftoffCompiler
                 return size;
             }
             bool Inside(RegionCandidate c) => c.Start >= start && c.End <= end && c != self && !(self is not null && c.Start == self.Start && c.End == self.End);
-            // The biggest regions that fit, first.
-            foreach (RegionCandidate c in candidates)
+            bool Free(RegionCandidate c)
             {
-                if (Remaining() <= _budget) break;
-                if (c.Size > _budget || !Inside(c)) continue;
-                bool overlaps = false;
+                if (c.Size > _budget || !Inside(c)) return false;
                 foreach (RegionCandidate m in mine)
                 {
-                    if (c.Start <= m.End && m.Start <= c.End) { overlaps = true; break; }
+                    if (c.Start <= m.End && m.Start <= c.End) return false;
                 }
-                if (overlaps || !Valid(c)) continue;
-                mine.Add(c);
+                return Valid(c);
+            }
+            // The biggest regions that fit, first; but where the biggest is
+            // most of the method (a loop's whole body, say, which would then
+            // copy its locals in and out on every iteration), the smallest
+            // that takes the method under the budget (a tenth of the budget
+            // at least, so that the call costs little against its work).
+            while (Remaining() > _budget)
+            {
+                int remaining = Remaining();
+                RegionCandidate? pick = null;
+                foreach (RegionCandidate c in candidates)
+                {
+                    if (Free(c))
+                    {
+                        pick = c;
+                        break;
+                    }
+                }
+                if (pick is null) break;
+                if (pick.Size > remaining * 3 / 4)
+                {
+                    int needed = Math.Max(remaining - _budget, _budget / 10);
+                    // Candidates are sorted biggest first: the last free one at least `needed` is the smallest.
+                    foreach (RegionCandidate c in candidates)
+                    {
+                        if (c.Size < needed) break;
+                        if (c.Size < pick.Size && Free(c)) pick = c;
+                    }
+                }
+                mine.Add(pick);
             }
             // Then regions that need splitting themselves, smallest first (the
             // biggest would be most of this method, moved to another).
