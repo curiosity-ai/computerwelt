@@ -261,7 +261,7 @@ public sealed partial class Kernel : IDisposable
             engine.Attach(instance, kmod.WireBytes, kmod.SharedCode);
         }
 
-        JitHost.Attach(runtime, instance, memAddr);
+        JitHost.Attach(runtime, instance, memAddr, kmod.JitCache);
 
         long Global(string name)
         {

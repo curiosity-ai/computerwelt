@@ -109,6 +109,7 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
     /// <summary>slot -> the function it held before its first compile (kwemu's stub), and the module installed there.</summary>
     readonly Dictionary<int, (Value Original, ModuleInstance Module)> _saved = [];
     int _logged;
+    JitCodeCache? _cache;
     bool _slow;
 
     public void Register(HostImports imports)
@@ -122,8 +123,9 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
     static long Ptr(in Value v) => v.Type == ValType.I64 ? v.Data.Int64 : (uint)v.Data.Int32;
 
     /// <summary>Binds to the kernel instance's function table; after instantiation, before _start.</summary>
-    public void Attach(WasmRuntime runtime, ModuleInstance instance, MemAddr memory)
+    public void Attach(WasmRuntime runtime, ModuleInstance instance, MemAddr memory, JitCodeCache? cache)
     {
+        _cache = cache;
         _runtime = runtime;
         _memory = memory;
         foreach (ExportInstance e in instance.Exports)
@@ -171,10 +173,12 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
             // The guest's bytes are copied before they are decoded: kwemu
             // reuses its emit buffer for the next block.
             byte[] bytes = mem.AsSpan((int)ptr, (int)len).ToArray();
+            bool seen = false;
             // Lazy bodies: the IL compiler reads the wire bytes, so the
             // interpreter's form of the function is never built unless a
             // validation or a fallback needs it.
             WasmModule module = BinaryModuleParser.ParseWasm(bytes, lazyFunctionBodies: true);
+            WasmSharedCode? shared = _cache?.Get(bytes, out seen);
             long t1 = Stopwatch.GetTimestamp();
             Stats.DecodeTicks += t1 - t0;
             var imports = new IAddress?[module.Imports.Length];
@@ -191,7 +195,8 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
             // Validated: the bytes come from guest-writable memory, and an
             // invalid module must be a refused compile, not a fault in the IL
             // the compiler would emit for it.
-            ModuleInstance instance = _runtime.InstantiateModule(module, imports, new RuntimeOptions { SkipModuleValidation = false });
+            // A module equal to one that was validated already need not be again.
+            ModuleInstance instance = _runtime.InstantiateModule(module, imports, new RuntimeOptions { SkipModuleValidation = seen });
             FuncAddr f = default;
             bool found = false;
             foreach (ExportInstance e in instance.Exports)
@@ -202,7 +207,8 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
             long t2 = Stopwatch.GetTimestamp();
             Stats.InstantiateTicks += t2 - t1;
             WasmEngine engine = WasmEngine.Get(_runtime);
-            engine.Attach(instance, bytes);
+            engine.Attach(instance, bytes, shared);
+            if (seen) Stats.CacheHits++;
             // Compiled now, inside the import, whatever the flags say: the JS
             // host's warm call (flags bit 0) does that for V8, and a block the
             // compiler cannot take is better left to kwemu's own interpreter

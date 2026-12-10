@@ -43,6 +43,9 @@ public sealed class KernelModule
     /// </summary>
     internal Computerwelt.WebAssembly.Compiler.WasmSharedCode SharedCode { get; } = new() { TieredJit = true };
 
+    /// <summary>kwemu's compiled blocks, shared by every kernel of this module.</summary>
+    internal JitCodeCache JitCache { get; } = new();
+
     /// <summary>Loads a module from its bytes (validated when it is decoded for a kernel).</summary>
     public static KernelModule FromBytes(byte[] bytes)
     {
