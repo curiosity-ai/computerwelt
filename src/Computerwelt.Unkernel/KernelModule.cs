@@ -9,8 +9,8 @@ namespace Computerwelt.Unkernel;
 /// <summary>
 /// A kernel module: vmlinux32.wasm, or the unkernel bundle of it (the base
 /// initramfs, its command line and the data disk template in custom sections).
-/// Parsed once; any number of <see cref="Kernel"/>s boot from it, each with
-/// its own decoded copy (the engine links instructions in place).
+/// Parsed once; any number of <see cref="Kernel"/>s boot from it, sharing
+/// its decoded module and its compiled code.
 /// </summary>
 public sealed class KernelModule
 {
@@ -41,7 +41,7 @@ public sealed class KernelModule
     /// booted from it in this process: the first kernel compiles a function,
     /// the later ones reuse its code (and its machine code).
     /// </summary>
-    internal Computerwelt.WebAssembly.Compiler.WasmSharedCode SharedCode { get; } = new();
+    internal Computerwelt.WebAssembly.Compiler.WasmSharedCode SharedCode { get; } = new() { TieredJit = true };
 
     /// <summary>Loads a module from its bytes (validated when it is decoded for a kernel).</summary>
     public static KernelModule FromBytes(byte[] bytes)
@@ -73,11 +73,21 @@ public sealed class KernelModule
     /// <summary>moduleIsSharedMemory: a guess from wasm atomics (an SMP or KW_SHARED_MEMORY kernel).</summary>
     public bool IsSharedMemory => Feature("atomics") ?? false;
 
-    /// <summary>Decodes a fresh copy of the module for one instance.</summary>
+    Module? _decoded;
+    readonly object _decodeLock = new();
+
+    /// <summary>
+    /// The decoded module, shared by every kernel booted from this one: its
+    /// function bodies are decoded per instance and only when used (the IL
+    /// tier compiles from the wire bytes, so most never are), which leaves
+    /// the decoded module unchanged by instantiation.
+    /// </summary>
     internal Module Decode()
     {
-        using var stream = new MemoryStream(WireBytes, writable: false);
-        return BinaryModuleParser.ParseWasm(stream);
+        lock (_decodeLock)
+        {
+            return _decoded ??= BinaryModuleParser.ParseWasm(WireBytes, lazyFunctionBodies: true);
+        }
     }
 
     bool? Feature(string feature)

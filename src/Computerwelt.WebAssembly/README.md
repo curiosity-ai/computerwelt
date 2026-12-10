@@ -13,7 +13,9 @@ It is two things, both vendored from V8Sharp (the C# port of V8):
 - **`Computerwelt.WebAssembly.Compiler`**, V8Sharp's port of V8's Liftoff
   baseline compiler (and its inlining heuristics) to IL: each wasm function
   is compiled on its first call to a `DynamicMethod`, which RyuJIT then
-  compiles to machine code. A function the compiler cannot take falls back
+  compiles to machine code; code shared by every instance of a module
+  (`WasmSharedCode.TieredJit`) goes to a static method of a dynamic
+  assembly instead, which RyuJIT tiers (`WasmCodeSpace`). A function the compiler cannot take falls back
   to the interpreter, one function at a time.
 
 ## What changed from V8Sharp
@@ -30,6 +32,15 @@ It is two things, both vendored from V8Sharp (the C# port of V8):
   instance-specific through the `WasmCode` it is called with; call sites
   (their inline caches) are per instance, and a function installed from the
   shared code installs the functions it calls directly first.
+- **Tiered methods.** With `WasmSharedCode.TieredJit` the shared code is
+  emitted as static methods of a dynamic assembly (through
+  `WasmILGenerator`, which caches metadata tokens), JIT-compiled at Tier0
+  first and in the background; V8Sharp's `DynamicMethod`s are compiled fully
+  optimized on their first call.
+- **Lazy function bodies** (`BinaryModuleParser.ParseWasm(bytes,
+  lazyFunctionBodies: true)`, WACS): an instance decodes a body when it
+  uses it and links it on its first interpreted call, so one decoded module
+  serves every instance.
 
 ## Using it
 

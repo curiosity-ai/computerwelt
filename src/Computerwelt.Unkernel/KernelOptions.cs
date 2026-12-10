@@ -45,6 +45,13 @@ public sealed class KernelOptions
     /// </summary>
     public bool Compile { get; init; } = true;
 
+    /// <summary>
+    /// Offer kwemu's JIT tier (default): hot guest code is compiled to small
+    /// wasm modules, which this host compiles to IL. False: kwemu interprets
+    /// everything.
+    /// </summary>
+    public bool Jit { get; init; } = true;
+
     /// <summary>Skip validating the module when it is instantiated (a trusted, bundled kernel).</summary>
     public bool SkipValidation { get; init; } = true;
 }

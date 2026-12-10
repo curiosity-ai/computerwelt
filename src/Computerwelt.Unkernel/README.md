@@ -64,8 +64,8 @@ display, sound and the other devices.
 Against unkernel's own Node SDK on the same machine
 (`bench/Computerwelt.Unkernel.Benchmarks/compare.sh`): guest code runs 2.3 – 3.6× slower
 than on V8 without kwemu's JIT (this host does not have that JIT yet). The first kernel in
-a process boots in about 9 s, because it compiles every function it calls; later kernels
-take that code and boot in about 2 s. `todo.md` has the table and what is left to cache.
+a process boots in about 4.5 s, because it compiles every function it calls; later kernels
+share the decoded module and that code and boot in about 0.4 s. `todo.md` has the table and what is left to cache.
 
 ## The kernel in the package
 

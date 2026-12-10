@@ -4,13 +4,20 @@
 # round's times (the steady state) and the first boot.
 #
 #   UNKERNEL_PKG=/path/to/unkernel/package bench/Computerwelt.Unkernel.Benchmarks/compare.sh [rounds]
+#
+# The SDK needs JSPI: Node 24 with --experimental-wasm-jspi (the default
+# NODE_FLAGS), or a Node where it has shipped (NODE_FLAGS=""). NODE picks
+# the binary.
 set -euo pipefail
 here="$(cd "$(dirname "$0")" && pwd)"
 rounds="${1:-3}"
 out="$(mktemp -d)"
+node="${NODE:-node}"
+flags="${NODE_FLAGS---experimental-wasm-jspi}"
 dotnet run -c Release --project "$here" -- --rounds "$rounds" > "$out/cs.jsonl"
-node "$here/node/bench.mjs" --rounds "$rounds" > "$out/node.jsonl"
-node "$here/node/bench.mjs" --rounds "$rounds" --no-jit > "$out/nodejit.jsonl"
+dotnet run -c Release --project "$here" -- --rounds "$rounds" --no-jit > "$out/csnojit.jsonl"
+"$node" $flags "$here/node/bench.mjs" --rounds "$rounds" > "$out/node.jsonl"
+"$node" $flags "$here/node/bench.mjs" --rounds "$rounds" --no-jit > "$out/nodejit.jsonl"
 cat "$out"/*.jsonl > "$out/all.jsonl"
 node -e '
 const rows = require("fs").readFileSync(process.argv[1], "utf8").trim().split("\n").map(JSON.parse);

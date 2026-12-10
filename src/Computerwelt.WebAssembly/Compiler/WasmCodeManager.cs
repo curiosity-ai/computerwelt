@@ -354,7 +354,7 @@ public sealed class WasmCode : ICompiledFunctionCode
     public int[] DirectCallees = [];
 
     /// <summary>The compiled method (for direct calls from functions compiled later).</summary>
-    public DynamicMethod? Method;
+    public MethodInfo? Method;
 
     /// <summary>The last type a call_indirect matched this function against (the check's cache).</summary>
     public DefType? LastMatchedType;
@@ -782,9 +782,25 @@ public sealed class WasmInstanceData : ICompiledModule
 public sealed class WasmSharedCode
 {
     /// <summary>A compiled function: the method and the constants it reads.</summary>
-    public sealed record Entry(DynamicMethod Method, object[] Constants, int[] DirectCallees, (int Instruction, int Constant)[]? FeedbackSites);
+    public sealed record Entry(MethodInfo Method, object[] Constants, int[] DirectCallees, (int Instruction, int Constant)[]? FeedbackSites);
 
     readonly ConcurrentDictionary<int, Entry> _functions = new();
+    readonly ConcurrentDictionary<int, bool> _notTiered = new();
+
+    /// <summary>
+    /// Emit functions as methods of a dynamic assembly, which RyuJIT tiers
+    /// (a quick first compile, an optimized one when hot), rather than as
+    /// DynamicMethods, which it compiles optimized on the first call
+    /// (WasmCodeSpace). Those methods are never unloaded: set it only on
+    /// code shared for the lifetime of the module.
+    /// </summary>
+    public bool TieredJit { get; init; }
+
+    /// <summary>Whether a function is emitted as a tiered method: its code was shared before, or it has not been compiled.</summary>
+    internal bool EmitTiered(int functionIndex) => TieredJit && !_notTiered.ContainsKey(functionIndex);
+
+    /// <summary>A function whose code turned out to be its instance's (or bailed out): later instances emit it as a DynamicMethod.</summary>
+    internal void NotTiered(int functionIndex) => _notTiered.TryAdd(functionIndex, true);
 
     public int Count => _functions.Count;
 
