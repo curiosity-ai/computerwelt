@@ -184,6 +184,7 @@ public static class Kwtty
             _end += data.Length;
         }
 
+        /// <summary>The next whole frame; its payload is valid until the next <see cref="Push"/>.</summary>
         public bool Next(out byte type, out byte flags, out ReadOnlyMemory<byte> payload)
         {
             type = flags = 0;
@@ -193,10 +194,56 @@ public static class Kwtty
             if (_end - _start < HeaderSize + n) return false;
             type = _buf[_start];
             flags = _buf[_start + 1];
-            payload = _buf.AsSpan(_start + HeaderSize, n).ToArray();
+            payload = _buf.AsMemory(_start + HeaderSize, n);
             _start += HeaderSize + n;
             if (_start == _end) _start = _end = 0;
             return true;
+        }
+    }
+
+    /// <summary>
+    /// What a program printed: chunks that never move, joined once at the
+    /// end (a MemoryStream doubles and copies, which for 16 MB of output is
+    /// 64 MB of large-object allocations).
+    /// </summary>
+    sealed class OutputBuffer
+    {
+        const int ChunkSize = 1 << 20;
+        readonly List<byte[]> _full = [];
+        byte[] _cur = [];
+        int _at;
+
+        public long Length { get; private set; }
+
+        public void Write(ReadOnlySpan<byte> data)
+        {
+            while (!data.IsEmpty)
+            {
+                if (_at == _cur.Length)
+                {
+                    if (_cur.Length > 0) _full.Add(_cur);
+                    _cur = new byte[Length == 0 ? Math.Max(data.Length, 4096) : ChunkSize];
+                    _at = 0;
+                }
+                int n = Math.Min(data.Length, _cur.Length - _at);
+                data[..n].CopyTo(_cur.AsSpan(_at));
+                _at += n;
+                Length += n;
+                data = data[n..];
+            }
+        }
+
+        public byte[] ToArray()
+        {
+            var all = new byte[Length];
+            int at = 0;
+            foreach (byte[] c in _full)
+            {
+                c.CopyTo(all, at);
+                at += c.Length;
+            }
+            _cur.AsSpan(0, _at).CopyTo(all.AsSpan(at));
+            return all;
         }
     }
 
@@ -246,7 +293,7 @@ public static class Kwtty
         var buf = new byte[64 * 1024];
         try
         {
-            _ = conn.WriteAsync(open);
+            _ = conn.Write(open);
             int pid;
             using (var openCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken))
             {
@@ -303,14 +350,24 @@ public static class Kwtty
         }
     }
 
-    /// <summary>stdin: DATA frames of at most 4096 bytes, then EOF. A failure means the program ended first (EPIPE).</summary>
+    /// <summary>
+    /// stdin: DATA frames of at most 4096 bytes, then EOF, all queued at once
+    /// as tty.ts's sendData does (the guest's credit paces them). A failure
+    /// means the program ended first (EPIPE).
+    /// </summary>
     static async Task FeedAsync(VsockConnection conn, ReadOnlyMemory<byte> input)
     {
+        Task last = Task.CompletedTask;
+        for (int i = 0; i < input.Length; i += MaxWrite)
+        {
+            last = conn.Write(Frame(Data, input.Span.Slice(i, Math.Min(MaxWrite, input.Length - i))));
+            if (last.IsFaulted) break;
+        }
+        if (!last.IsFaulted) last = conn.Write(Frame(Eof, default));
+        // The frames go out in order and fail together: the last one's end is all of theirs.
         try
         {
-            for (int i = 0; i < input.Length; i += MaxWrite)
-                await conn.WriteAsync(Frame(Data, input.Span.Slice(i, Math.Min(MaxWrite, input.Length - i)))).ConfigureAwait(false);
-            await conn.WriteAsync(Frame(Eof, default)).ConfigureAwait(false);
+            await last.ConfigureAwait(false);
         }
         catch (VsockException)
         {
@@ -319,13 +376,13 @@ public static class Kwtty
 
     static async Task<GuestExecResult> Collect(VsockConnection conn, FrameParser parser, byte[] buf, int pid, GuestExecOptions o, CancellationToken ct)
     {
-        var stdout = new MemoryStream();
-        var stderr = new MemoryStream();
+        var stdout = new OutputBuffer();
+        var stderr = new OutputBuffer();
         bool outCut = false, errCut = false;
         GuestProcessException? failure = null;
         void Kill()
         {
-            _ = conn.WriteAsync(Frame(SignalFrame, "KILL"u8, FlagCritical)).ContinueWith(static _ => { }, TaskScheduler.Default);
+            _ = conn.Write(Frame(SignalFrame, "KILL"u8, FlagCritical)).ContinueWith(static _ => { }, TaskScheduler.Default);
         }
         void Fail(GuestProcessException e)
         {
@@ -350,7 +407,7 @@ public static class Kwtty
                         case Data:
                         case Stderr:
                         {
-                            MemoryStream dst = type == Data ? stdout : stderr;
+                            OutputBuffer dst = type == Data ? stdout : stderr;
                             if (failure is not null || p.IsEmpty) break;
                             if (dst.Length + p.Length > o.MaxBuffer && o.TruncateOutput)
                             {
@@ -366,7 +423,7 @@ public static class Kwtty
                                 break;
                             }
                             dst.Write(p.Span);
-                            (type == Data ? o.OnStdout : o.OnStderr)?.Invoke(p);
+                            (type == Data ? o.OnStdout : o.OnStderr)?.Invoke(p.ToArray());
                             break;
                         }
                         case Exit:

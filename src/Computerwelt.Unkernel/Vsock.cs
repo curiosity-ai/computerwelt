@@ -448,7 +448,7 @@ public sealed class VsockConnection : IDisposable
     readonly TaskCompletionSource _established = new(TaskCreationOptions.RunContinuationsAsynchronously);
     readonly TaskCompletionSource<bool> _closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
     // Receiving.
-    readonly Queue<byte[]> _rx = new();
+    readonly Queue<ArraySegment<byte>> _rx = new(); // payloads, in the packets they came in
     int _rxHeadAt;
     long _rxBytes;
     uint _rxCnt, _fwdCnt, _sentFwd;
@@ -510,7 +510,7 @@ public sealed class VsockConnection : IDisposable
                 else Violation("an unexpected RESPONSE");
                 break;
             case VsockProtocol.OpRw:
-                if (h.Len > 0) Data(pkt.AsSpan(VsockProtocol.HeaderSize, (int)h.Len));
+                if (h.Len > 0) Data(new ArraySegment<byte>(pkt, VsockProtocol.HeaderSize, (int)h.Len));
                 break;
             case VsockProtocol.OpShutdown:
                 if ((h.Flags & VsockProtocol.ShutdownSend) != 0)
@@ -570,23 +570,23 @@ public sealed class VsockConnection : IDisposable
         ResetLocked();
     }
 
-    void Data(ReadOnlySpan<byte> bytes)
+    void Data(ArraySegment<byte> bytes)
     {
         if (_state is not (State.Established or State.Closing)) return;
-        if (_rxBytes + bytes.Length > _host.BufferSize)
+        if (_rxBytes + bytes.Count > _host.BufferSize)
         {
-            Violation($"{bytes.Length} bytes beyond the credit given");
+            Violation($"{bytes.Count} bytes beyond the credit given");
             return;
         }
-        _rxCnt = unchecked(_rxCnt + (uint)bytes.Length);
-        _host.Stats.BytesIn += bytes.Length;
+        _rxCnt = unchecked(_rxCnt + (uint)bytes.Count);
+        _host.Stats.BytesIn += bytes.Count;
         if (_readCancelled || _readDone)
         {
-            Consume(bytes.Length);
+            Consume(bytes.Count);
             return;
         }
-        _rx.Enqueue(bytes.ToArray());
-        _rxBytes += bytes.Length;
+        _rx.Enqueue(bytes);
+        _rxBytes += bytes.Count;
         Pump();
     }
 
@@ -631,13 +631,13 @@ public sealed class VsockConnection : IDisposable
                 {
                     int n = 0;
                     Span<byte> dst = buffer.Span;
-                    while (n < dst.Length && _rx.TryPeek(out byte[]? chunk))
+                    while (n < dst.Length && _rx.TryPeek(out ArraySegment<byte> chunk))
                     {
-                        int take = Math.Min(chunk.Length - _rxHeadAt, dst.Length - n);
+                        int take = Math.Min(chunk.Count - _rxHeadAt, dst.Length - n);
                         chunk.AsSpan(_rxHeadAt, take).CopyTo(dst[n..]);
                         n += take;
                         _rxHeadAt += take;
-                        if (_rxHeadAt == chunk.Length)
+                        if (_rxHeadAt == chunk.Count)
                         {
                             _rx.Dequeue();
                             _rxHeadAt = 0;
@@ -665,17 +665,24 @@ public sealed class VsockConnection : IDisposable
     /// <summary>Sends <paramref name="data"/>; completes once all of it is sent (the guest's credit permitting).</summary>
     public Task WriteAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default)
     {
+        Task done = Write(data.IsEmpty ? [] : data.ToArray());
+        return cancellationToken.CanBeCanceled && !done.IsCompleted ? done.WaitAsync(cancellationToken) : done;
+    }
+
+    /// <summary><see cref="WriteAsync"/> of a buffer the caller hands over (no copy is taken).</summary>
+    internal Task Write(byte[] data)
+    {
         lock (_gate)
         {
             if (_resetErr is not null) return Task.FromException(_resetErr);
             if (_peerShutRcv) return Task.FromException(new VsockException("EPIPE", "the guest shut down its receiving side"));
             if (_state == State.Closed || (_shutSent & VsockProtocol.ShutdownSend) != 0 || _closeWanted)
                 return Task.FromException(new VsockException("EPIPE", "the connection is closed"));
-            if (data.IsEmpty) return Task.CompletedTask;
-            var item = new TxItem(data.ToArray(), new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            if (data.Length == 0) return Task.CompletedTask;
+            var item = new TxItem(data, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
             _tx.Enqueue(item);
             Flush();
-            return cancellationToken.CanBeCanceled ? item.Done.Task.WaitAsync(cancellationToken) : item.Done.Task;
+            return item.Done.Task;
         }
     }
 
