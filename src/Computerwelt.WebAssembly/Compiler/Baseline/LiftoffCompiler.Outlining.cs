@@ -481,7 +481,10 @@ internal sealed partial class LiftoffCompiler
         }
         else
         {
-            var method = new DynamicMethod(name, typeof(int), [.. types], typeof(LiftoffCompiler).Module, skipVisibility: true);
+            var method = new DynamicMethod(name, typeof(int), [.. types], typeof(LiftoffCompiler).Module, skipVisibility: true)
+            {
+                InitLocals = false,
+            };
             _method = method;
             _il = method.GetILGenerator(ilSize);
         }

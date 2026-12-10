@@ -177,7 +177,10 @@ internal sealed partial class LiftoffCompiler
         }
         else
         {
-            var method = new DynamicMethod(name, sig.ReturnType, sig.MethodParameterTypes, typeof(LiftoffCompiler).Module, skipVisibility: true);
+            var method = new DynamicMethod(name, sig.ReturnType, sig.MethodParameterTypes, typeof(LiftoffCompiler).Module, skipVisibility: true)
+            {
+                InitLocals = false,
+            };
             _method = method;
             _il = method.GetILGenerator(ilSize);
         }
@@ -593,17 +596,20 @@ internal sealed partial class LiftoffCompiler
         il.Emit(OpCodes.Ldfld, s_framesSp);
         il.Emit(OpCodes.Stloc, _spLocal);
         // The stack check: the frame count against the limit, and every few
-        // frames (every frame for big frames) the native stack.
+        // frames the native stack (TryEnsureSufficientExecutionStack keeps
+        // 64 KiB or more in reserve): every 16th frame for small frames, every
+        // 4th for frames of up to 1024 locals (about 8 KiB each), every frame
+        // for bigger ones.
         Label overflow = il.DefineLabel();
         Label checkedStack = il.DefineLabel();
         il.Emit(OpCodes.Ldloc, _spLocal);
         il.Emit(OpCodes.Ldloc, _framesLocal);
         il.Emit(OpCodes.Ldfld, s_framesLimit);
         il.Emit(OpCodes.Bge_Un, overflow);
-        if (_totalLocals < 64)
+        if (_totalLocals < 1024)
         {
             il.Emit(OpCodes.Ldloc, _spLocal);
-            il.Emit(OpCodes.Ldc_I4, 15);
+            il.Emit(OpCodes.Ldc_I4, _totalLocals < 64 ? 15 : 3);
             il.Emit(OpCodes.And);
             il.Emit(OpCodes.Brtrue, checkedStack);
         }
@@ -647,16 +653,51 @@ internal sealed partial class LiftoffCompiler
             ReloadMemories(entry: true);
         }
 
-        // Locals of reference and vector types start as their default values
-        // (numeric ones are zero, as IL locals are).
+        // The locals start as their default values. The method does not
+        // zero its IL locals (InitLocals is off: RyuJIT then zeroes the
+        // frame of a method with many locals at every call, a loop of stores
+        // that cost kwemu's JIT blocks, entered millions of times, a tenth of
+        // their time), so the wasm locals are set here, where RyuJIT sees
+        // the stores and drops those the code overwrites. Every other IL local
+        // (stack slots, temporaries) is written before it is read.
         for (int i = 0; i < locals.Length; i++)
         {
-            WasmKind kind = locals[i];
-            // Numeric and vector locals are zero, as IL locals are.
-            if (kind != WasmKind.Ref) continue;
-            ValType type = _function.Locals[i];
-            EmitLoadConstantValue(AddConstant(new Value(type)));
-            il.Emit(OpCodes.Stloc, _asm.Locals[paramCount + i]!);
+            LocalBuilder local = _asm.Locals[paramCount + i]!;
+            switch (locals[i])
+            {
+                case WasmKind.I32:
+                    il.Emit(OpCodes.Ldc_I4_0);
+                    break;
+                case WasmKind.I64:
+                    il.Emit(OpCodes.Ldc_I4_0);
+                    il.Emit(OpCodes.Conv_I8);
+                    break;
+                case WasmKind.F32:
+                    il.Emit(OpCodes.Ldc_R4, 0f);
+                    break;
+                case WasmKind.F64:
+                    il.Emit(OpCodes.Ldc_R8, 0d);
+                    break;
+                case WasmKind.S128:
+                    il.Emit(OpCodes.Ldloca, local);
+                    il.Emit(OpCodes.Initobj, WasmKinds.ClrType(WasmKind.S128));
+                    continue;
+                default:
+                    EmitLoadConstantValue(AddConstant(new Value(_function.Locals[i])));
+                    break;
+            }
+            il.Emit(OpCodes.Stloc, local);
+        }
+        // The flag a tail call sets for the exception filters of its frame.
+        foreach (uint offset in _offsets)
+        {
+            if (_bytes[offset] is 0x12 or 0x13 or 0x15)
+            {
+                _tailCallFlag = il.DeclareLocal(typeof(bool));
+                il.Emit(OpCodes.Ldc_I4_0);
+                il.Emit(OpCodes.Stloc, _tailCallFlag);
+                break;
+            }
         }
     }
 

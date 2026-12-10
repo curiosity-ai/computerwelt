@@ -56,6 +56,8 @@ namespace Computerwelt.WebAssembly.Compiler
             TypeBuilder type = tokens.Module.DefineType("F" + n.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.Abstract);
             MethodBuilder method = type.DefineMethod(name, MethodAttributes.Public | MethodAttributes.Static, returnType, parameterTypes);
+            // The compiler initializes the locals that need it (LiftoffCompiler.EmitPrologue).
+            method.InitLocals = false;
             tokens.Builders[method] = (returnType == typeof(void) ? 0 : 1) - parameterTypes.Length;
             return (method, new WasmILGenerator(tokens, method, returnType, parameterTypes, ilSize));
         }
