@@ -37,7 +37,17 @@ using Label = System.Reflection.Emit.Label;
 namespace Computerwelt.WebAssembly.Compiler.Baseline;
 
 /// <summary>Thrown to abandon compilation (V8: LiftoffCompiler::unsupported).</summary>
-internal sealed class LiftoffBailout(string reason) : Exception(reason);
+internal sealed class LiftoffBailout(string reason) : Exception(reason)
+{
+    /// <summary>The calls the failed compile had inlined (it is tried again without inlining).</summary>
+    public int InlinedCount;
+}
+
+/// <summary>A method of the function came out over RyuJIT's MinOpts limits (<see cref="ILStats"/>).</summary>
+internal sealed class OverLimits(double load, string what) : Exception(what)
+{
+    public double Load { get; } = load;
+}
 
 internal sealed partial class LiftoffCompiler
 {
@@ -155,8 +165,10 @@ internal sealed partial class LiftoffCompiler
     bool _returnLabelUsed;
     LocalBuilder? _returnValue;
 
-    LiftoffCompiler(WasmCode code, bool tierUp)
+    LiftoffCompiler(WasmCode code, bool tierUp, int budget, bool enforceLimits)
     {
+        _budget = budget;
+        _enforceLimits = enforceLimits;
         _code = code;
         _rootCode = code;
         _tierUp = tierUp;
@@ -182,8 +194,9 @@ internal sealed partial class LiftoffCompiler
                 InitLocals = false,
             };
             _method = method;
-            _il = method.GetILGenerator(ilSize);
+            _il = new CountingILGenerator(method.GetILGenerator(ilSize));
         }
+        _parameterCount = sig.MethodParameterTypes.Length;
         _asm = new LiftoffAssembler(_il) { LoadNaN = EmitLoadOpaqueConstant };
         _rootMethod = _method;
     }
@@ -213,17 +226,17 @@ internal sealed partial class LiftoffCompiler
     /// </summary>
     public static Delegate? Compile(WasmCode code, bool tierUp, out string? bailout, out int instructions, out int generic)
     {
-        var compiler = new LiftoffCompiler(code, tierUp);
-        instructions = compiler._offsets.Length;
+        LiftoffCompiler compiler;
+        instructions = code.Function is FunctionInstance fi ? fi.Definition.InstructionOffsets.Length : 0;
         generic = 0;
         bool inlining = InliningEnabled(code.Instance!);
         try
         {
-            compiler.CompileFunction(inlining);
+            compiler = CompileWithinLimits(code, tierUp, inlining);
         }
         catch (LiftoffBailout e)
         {
-            if (!inlining || compiler._plan is null || compiler._plan.InlinedCount == 0)
+            if (!inlining || e.InlinedCount == 0)
             {
                 bailout = e.Message;
                 code.Instance!.SharedCode.NotTiered(code.FunctionIndex);
@@ -232,10 +245,9 @@ internal sealed partial class LiftoffCompiler
             // An inlined callee bailed out: compile without inlining (its
             // calls then run it in the interpreter, as V8 calls code it
             // could not inline).
-            compiler = new LiftoffCompiler(code, tierUp);
             try
             {
-                compiler.CompileFunction(inlining: false);
+                compiler = CompileWithinLimits(code, tierUp, inlining: false);
             }
             catch (LiftoffBailout e2)
             {
@@ -278,6 +290,66 @@ internal sealed partial class LiftoffCompiler
         code.Shareable = !compiler._instanceSpecific && !tierUp;
         code.ILSize = compiler._il.ILOffset;
         return code.Method.CreateDelegate(code.Signature.DelegateType, code);
+    }
+
+    /// <summary>
+    /// Compiles the function into methods RyuJIT optimizes: a method that
+    /// comes out over its MinOpts limits (<see cref="ILStats"/>) has the
+    /// function compiled again with a smaller outlining budget, in
+    /// proportion to how far over it was. The last attempt is kept whatever
+    /// it measures (a region that cannot be split further).
+    /// </summary>
+    static LiftoffCompiler CompileWithinLimits(WasmCode code, bool tierUp, bool inlining)
+    {
+        const int kMaxAttempts = 5;
+        int budget = OutlineBudget;
+        // The attempt that measured best, kept if none is within the limits:
+        // past some point a smaller budget makes the root larger (each region
+        // call copies its locals), so retrying further only costs compile time.
+        int bestBudget = budget;
+        double bestLoad = double.MaxValue;
+        bool last = false;
+        for (int attempt = 1; ; attempt++)
+        {
+            var compiler = new LiftoffCompiler(code, tierUp, budget, enforceLimits: !last && attempt < kMaxAttempts)
+            {
+                _maxILForInlining = kMaxILForInlining >> (attempt - 1),
+            };
+            try
+            {
+                compiler.CompileFunction(inlining);
+                if (s_traceRegions && (last || attempt == kMaxAttempts)) Console.Error.WriteLine($"[wasm-outline] function #{code.FunctionIndex}: kept over RyuJIT's limits, budget {budget}");
+                return compiler;
+            }
+            catch (OverLimits over)
+            {
+                compiler.Abandon();
+                if (over.Load < bestLoad * 0.97)
+                {
+                    bestLoad = over.Load;
+                    bestBudget = budget;
+                    int smaller = (int)(Math.Min(budget, compiler._offsets.Length) * 0.9 / over.Load);
+                    budget = Math.Max(kMinOutlinedRegion * 4, Math.Min(smaller, budget * 3 / 4));
+                    last = budget == bestBudget;
+                }
+                else
+                {
+                    // No better than an earlier attempt: compile that one for good.
+                    budget = bestBudget;
+                    last = true;
+                }
+                if (s_traceRegions)
+                {
+                    Console.Error.WriteLine($"[wasm-outline] function #{code.FunctionIndex}: a method is over RyuJIT's limits ({over.Message}); budget {budget}");
+                }
+            }
+            catch (LiftoffBailout e)
+            {
+                compiler.Abandon();
+                e.InlinedCount = compiler._plan?.InlinedCount ?? 0;
+                throw;
+            }
+        }
     }
 
     /// <summary>Whether to print V8's --trace-wasm-inlining (for the tier-up compile, V8's TurboFan compile).</summary>
@@ -461,6 +533,7 @@ internal sealed partial class LiftoffCompiler
             EmitLeaveFrame();
             _il.Emit(OpCodes.Ret);
         }
+        CheckLimits();
     }
 
     /// <summary>

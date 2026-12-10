@@ -65,6 +65,7 @@ internal sealed partial class LiftoffCompiler
         _method = caller._method;
         _rootMethod = caller._rootMethod;
         _il = caller._il;
+        _maxILForInlining = caller._maxILForInlining;
         _asm = new LiftoffAssembler(_il) { LoadNaN = caller._asm.LoadNaN };
         _dataLocal = caller._dataLocal;
         _framesLocal = caller._framesLocal;

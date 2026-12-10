@@ -50,7 +50,33 @@ internal sealed partial class LiftoffCompiler
 
     static int ReadBudget() =>
         int.TryParse(Environment.GetEnvironmentVariable("COMPUTERWELT_WASM_OUTLINE_BUDGET"), System.Globalization.NumberStyles.Integer,
-            System.Globalization.CultureInfo.InvariantCulture, out int budget) ? budget : 5000;
+            System.Globalization.CultureInfo.InvariantCulture, out int budget) ? budget : 10000;
+
+    /// <summary>This compile's budget (smaller than <see cref="OutlineBudget"/> after a method came out over RyuJIT's limits).</summary>
+    readonly int _budget;
+    /// <summary>Whether a method over RyuJIT's limits fails the compile (all but the last attempt).</summary>
+    readonly bool _enforceLimits;
+    int _parameterCount;
+
+    /// <summary>Throws <see cref="OverLimits"/> if this method is over RyuJIT's MinOpts limits.</summary>
+    void CheckLimits()
+    {
+        if (!_enforceLimits) return;
+        ILStats stats = _il switch
+        {
+            CountingILGenerator c => c.Stats,
+            WasmILGenerator w => w.Stats,
+            _ => throw new InvalidOperationException("an IL generator that does not count"),
+        };
+        double load = stats.Load(_il.ILOffset, _parameterCount);
+        if (load > 1) throw new OverLimits(load, $"{_method.Name}: {_il.ILOffset} bytes of IL, {stats}");
+    }
+
+    /// <summary>Drops the methods of a compile that is done again.</summary>
+    void Abandon()
+    {
+        if (_method is MethodBuilder builder) WasmCodeSpace.Abandon(builder);
+    }
 
     /// <summary>The smallest region worth a method of its own.</summary>
     const int kMinOutlinedRegion = 40;
@@ -174,7 +200,7 @@ internal sealed partial class LiftoffCompiler
     Dictionary<int, List<OutlinedRegion>>? PlanRegions()
     {
         int n = _offsets.Length;
-        if (_inline is not null || n <= OutlineBudget) return null;
+        if (_inline is not null || n <= _budget) return null;
         int localCount = _localKinds.Length;
         int functionResults = _function.Type.ResultType.Types.Length;
         int savedPos = _pos;
@@ -357,8 +383,8 @@ internal sealed partial class LiftoffCompiler
             // The biggest regions that fit, first.
             foreach (RegionCandidate c in candidates)
             {
-                if (Remaining() <= OutlineBudget) break;
-                if (c.Size > OutlineBudget || !Inside(c)) continue;
+                if (Remaining() <= _budget) break;
+                if (c.Size > _budget || !Inside(c)) continue;
                 bool overlaps = false;
                 foreach (RegionCandidate m in mine)
                 {
@@ -373,8 +399,8 @@ internal sealed partial class LiftoffCompiler
             for (int ci = candidates.Count - 1; ci >= 0; ci--)
             {
                 RegionCandidate c = candidates[ci];
-                if (Remaining() <= OutlineBudget) break;
-                if (c.Size <= OutlineBudget || !Inside(c)) continue;
+                if (Remaining() <= _budget) break;
+                if (c.Size <= _budget || !Inside(c)) continue;
                 bool overlaps = false;
                 foreach (RegionCandidate m in big)
                 {
@@ -458,6 +484,9 @@ internal sealed partial class LiftoffCompiler
         _offsets = caller._offsets;
         _instructionObjects = caller._instructionObjects;
         _rootMethod = caller._rootMethod;
+        _budget = caller._budget;
+        _enforceLimits = caller._enforceLimits;
+        _maxILForInlining = caller._maxILForInlining;
         _region = region;
         _regions = caller._regions;
         _siteConstants = caller._siteConstants;
@@ -486,8 +515,9 @@ internal sealed partial class LiftoffCompiler
                 InitLocals = false,
             };
             _method = method;
-            _il = method.GetILGenerator(ilSize);
+            _il = new CountingILGenerator(method.GetILGenerator(ilSize));
         }
+        _parameterCount = types.Count;
         _asm = new LiftoffAssembler(_il) { LoadNaN = EmitLoadOpaqueConstant };
     }
 
@@ -673,6 +703,15 @@ internal sealed partial class LiftoffCompiler
     {
         var compiler = new LiftoffCompiler(this, r);
         compiler.CompileRegion();
+        try
+        {
+            compiler.CheckLimits();
+        }
+        catch (OverLimits)
+        {
+            compiler.Abandon();
+            throw;
+        }
         MethodInfo regionMethod = compiler._method is MethodBuilder builder
             ? WasmCodeSpace.Finish(builder, (WasmILGenerator)compiler._il)
             : compiler._method;

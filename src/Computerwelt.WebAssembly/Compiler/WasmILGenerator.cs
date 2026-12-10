@@ -99,8 +99,12 @@ internal sealed class WasmILGenerator : ILGenerator
         _inner.Emit(OpCodes.Throw);
     }
 
+    /// <summary>What RyuJIT counts of the body (LiftoffCompiler.Outlining.cs).</summary>
+    public readonly ILStats Stats = new();
+
     void Track(OpCode op, int stackChange)
     {
+        Stats.Op(op);
         _depth += stackChange;
         if (_depth < 0)
         {
@@ -155,9 +159,9 @@ internal sealed class WasmILGenerator : ILGenerator
 
     public override void Emit(OpCode opcode, double arg) { Track(opcode, StackChange(opcode)); _inner.Emit(opcode, arg); }
 
-    public override void Emit(OpCode opcode, Label label) { Track(opcode, StackChange(opcode)); _inner.Emit(opcode, label); }
+    public override void Emit(OpCode opcode, Label label) { Track(opcode, StackChange(opcode)); Stats.Target(label); _inner.Emit(opcode, label); }
 
-    public override void Emit(OpCode opcode, Label[] labels) { Track(opcode, StackChange(opcode)); _inner.Emit(opcode, labels); }
+    public override void Emit(OpCode opcode, Label[] labels) { Track(opcode, StackChange(opcode)); foreach (Label l in labels) Stats.Target(l); _inner.Emit(opcode, labels); }
 
     public override void Emit(OpCode opcode, LocalBuilder local) { Track(opcode, StackChange(opcode)); _inner.Emit(opcode, local); }
 
@@ -218,11 +222,19 @@ internal sealed class WasmILGenerator : ILGenerator
     public override void EmitCalli(OpCode opcode, System.Runtime.InteropServices.CallingConvention unmanagedCallConv, Type? returnType, Type[]? parameterTypes) =>
         throw new NotSupportedException("calli");
 
-    public override LocalBuilder DeclareLocal(Type localType, bool pinned) => _inner.DeclareLocal(localType, pinned);
+    public override LocalBuilder DeclareLocal(Type localType, bool pinned)
+    {
+        Stats.Local();
+        return _inner.DeclareLocal(localType, pinned);
+    }
 
     public override Label DefineLabel() => _inner.DefineLabel();
 
-    public override void MarkLabel(Label loc) => _inner.MarkLabel(loc);
+    public override void MarkLabel(Label loc)
+    {
+        Stats.Mark(loc);
+        _inner.MarkLabel(loc);
+    }
 
     public override Label BeginExceptionBlock() => _inner.BeginExceptionBlock();
 

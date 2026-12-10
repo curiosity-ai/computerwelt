@@ -62,7 +62,7 @@ internal sealed partial class LiftoffCompiler
     /// the function's own try blocks, whose handlers must not see what the
     /// callee throws (the callee replaces the frame that has them).
     /// </summary>
-    bool MayInline(bool tail) => (!tail || _inline is not null || _tryDepth == 0) && _il.ILOffset < kMaxILForInlining;
+    bool MayInline(bool tail) => (!tail || _inline is not null || _tryDepth == 0) && _il.ILOffset < _maxILForInlining;
 
     /// <summary>
     /// No more inlining once the method has this much IL: RyuJIT compiles
@@ -72,6 +72,13 @@ internal sealed partial class LiftoffCompiler
     /// instruction here.
     /// </summary>
     const int kMaxILForInlining = 30_000;
+
+    /// <summary>
+    /// <see cref="kMaxILForInlining"/>, halved at each attempt after a method
+    /// came out over RyuJIT's limits (CompileWithinLimits): a region small in
+    /// wasm can be big in IL through what was inlined into it.
+    /// </summary>
+    int _maxILForInlining = kMaxILForInlining;
 
     /// <summary>Set during a return_call made as a call (inside an exception region).</summary>
     LocalBuilder? _tailCallFlag;

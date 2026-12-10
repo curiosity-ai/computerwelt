@@ -62,6 +62,9 @@ namespace Computerwelt.WebAssembly.Compiler
             return (method, new WasmILGenerator(tokens, method, returnType, parameterTypes, ilSize));
         }
 
+        /// <summary>Forgets a method whose body was not finished (its compile is done again, differently).</summary>
+        public static void Abandon(MethodBuilder method) => Tokens.Builders.TryRemove(method, out _);
+
         /// <summary>Gives the method its body and creates its type; the method to call.</summary>
         public static MethodInfo Finish(MethodBuilder method, WasmILGenerator il)
         {
