@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: mizchi <miz404@gmail.com>
+Date: Tue, 8 Dec 2026 08:01:42 +0000
+Subject: [PATCH] sched/fair: kw_fork_local=, keep a fork child on its parent's
+ CPU
+
+An arch that holds tasks on their CPU (ARCH_TASKS_STAY_ON_CPU) runs each
+CPU in a host thread, where a wakeup across CPUs costs a host thread's
+wakeup and a moved task a fresh stack. kw_fork_local=1, the default,
+starts a child process on the parent's CPU while the parent is all that
+CPU runs (a parent that forks and waits), and leaves new threads and
+the children of a busy parent to SD_BALANCE_FORK; 2 keeps every child
+local, 0 is upstream's placement. A child the parent does not wait for
+has not run when an idle CPU's balance pulls it.
+---
+ kernel/sched/fair.c | 34 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -46,6 +46,7 @@
+ #include <linux/interrupt.h>
+ #include <linux/memory-tiers.h>
+ #include <linux/mempolicy.h>
++#include <linux/moduleparam.h>
+ #include <linux/mutex_api.h>
+ #include <linux/profile.h>
+ #include <linux/psi.h>
+@@ -9916,6 +9917,35 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu)
+ 	return target;
+ }
+ 
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
++/*
++ * Where a fork child starts (kw_fork_local=, writable at run time): 0 the
++ * idlest CPU (SD_BALANCE_FORK, as upstream); 1, the default, a child
++ * process on the parent's CPU when the parent is all it runs, so a parent
++ * that forks and waits keeps the child and the wakeup at its exit on one
++ * CPU, and the idlest CPU otherwise (also for new threads, which run
++ * beside the one that made them); 2 a child always on the parent's CPU.
++ * On an arch whose CPUs are host threads a wakeup across CPUs costs a host
++ * thread's wakeup, and a moved task a fresh stack and its compiled code,
++ * far more than on hardware. A child that the parent does not wait for
++ * has not run yet when an idle CPU's balance pulls it, so it moves for
++ * free, at worst a tick later.
++ */
++static int kw_fork_local = 1;
++core_param(kw_fork_local, kw_fork_local, int, 0644);
++
++static bool stay_fork_local(struct task_struct *p, int cpu)
++{
++	int mode = READ_ONCE(kw_fork_local);
++
++	if (!mode || !cpumask_test_cpu(cpu, p->cpus_ptr))
++		return false;
++	if (mode == 2)
++		return true;
++	return !same_thread_group(p, current) && this_rq()->nr_running <= 1;
++}
++#endif
++
+ /*
+  * select_task_rq_fair: Select target runqueue for the waking task in domains
+  * that have the relevant SD flag set. In practice, this is SD_BALANCE_WAKE,
+@@ -9941,6 +9971,10 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
+ 	 * required for stable ->cpus_allowed
+ 	 */
+ 	lockdep_assert_held(&p->pi_lock);
++#ifdef CONFIG_ARCH_TASKS_STAY_ON_CPU
++	if ((wake_flags & WF_FORK) && stay_fork_local(p, cpu))
++		return cpu;
++#endif
+ 	if (wake_flags & WF_TTWU) {
+ 		record_wakee(p);
+ 

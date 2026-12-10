@@ -1,0 +1,50 @@
+namespace Computerwelt.Unkernel;
+
+/// <summary>How a <see cref="Kernel"/> is built (js/core/kernel.ts KernelConfig).</summary>
+public sealed class KernelOptions
+{
+    /// <summary>The kernel; default: the bundled one (<see cref="KernelModules.Bundled"/>).</summary>
+    public KernelModule? Module { get; init; }
+
+    /// <summary>Guest RAM in MiB (a managed array: at most 2047). Default 256.</summary>
+    public int MemoryMiB { get; init; } = 256;
+
+    /// <summary>The command line; default: the module's bundled one.</summary>
+    public string? Cmdline { get; init; }
+
+    /// <summary>Appended to the command line.</summary>
+    public string? AppendCmdline { get; init; }
+
+    /// <summary>The initramfs; default: the module's bundled one.</summary>
+    public ReadOnlyMemory<byte>? Initrd { get; init; }
+
+    /// <summary>kwblk disks: /dev/wda, wdb, ...</summary>
+    public IReadOnlyList<IBlockDevice> Disks { get; init; } = [];
+
+    /// <summary>Offer kwvsock (AF_VSOCK, guest CID 3, host CID 2): what exec and sessions ride on.</summary>
+    public bool Vsock { get; init; } = true;
+
+    /// <summary>The console's columns (0: unknown).</summary>
+    public int ConsoleColumns { get; init; }
+
+    /// <summary>The console's rows (0: unknown).</summary>
+    public int ConsoleRows { get; init; }
+
+    /// <summary>Receives the console's output (also <see cref="Kernel.Console"/>'s event).</summary>
+    public Action<ReadOnlyMemory<byte>>? ConsoleOutput { get; init; }
+
+    /// <summary>Host diagnostics; default: standard error.</summary>
+    public Action<string>? Log { get; init; }
+
+    /// <summary>Log the imports this host does not provide (they are stubbed).</summary>
+    public bool LogMissingImports { get; init; }
+
+    /// <summary>
+    /// Compile the kernel's functions to IL on their first call (default),
+    /// rather than interpret every one of them.
+    /// </summary>
+    public bool Compile { get; init; } = true;
+
+    /// <summary>Skip validating the module when it is instantiated (a trusted, bundled kernel).</summary>
+    public bool SkipValidation { get; init; } = true;
+}

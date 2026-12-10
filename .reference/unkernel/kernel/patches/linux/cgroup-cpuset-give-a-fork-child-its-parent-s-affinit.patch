@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: martin brook <martin.brook100@googlemail.com>
+Date: Sat, 5 Dec 2026 19:02:31 +0000
+Subject: [PATCH] cgroup/cpuset: give a fork child its parent's affinity, not
+ its CPU
+
+cpuset_fork() gives a child that stays in its parent's cpuset the
+parent's cpus_ptr as its affinity. While the parent is in a
+migrate_disable() section and has switched out at least once, cpus_ptr
+points at cpumask_of() the CPU it is held on, so the child's cpus_mask
+becomes that one CPU, and sched_getaffinity() (nproc, os.cpu_count()
+users, thread pools) sees a single CPU for good.
+
+Upstream this needs a fork inside migrate_disable(), which is rare. With
+ARCH_TASKS_STAY_ON_CPU every user task is held on the CPU that holds its
+stack, so on wasm every fork in a non-root cpuset (systemd puts each
+service in one, with the cpuset controller on) pinned the child: under
+GNOME OS on 4 CPUs, the shell had 0-3 and each command it ran 1 CPU.
+
+Use the parent's cpus_mask, which is what the parent's affinity is and
+what sched_getaffinity() reports for it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ kernel/cgroup/cpuset.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/cgroup/cpuset.c b/kernel/cgroup/cpuset.c
+--- a/kernel/cgroup/cpuset.c
++++ b/kernel/cgroup/cpuset.c
+@@ -4004,7 +4004,12 @@ static void cpuset_fork(struct task_struct *task)
+ 		if (cs == &top_cpuset)
+ 			return;
+ 
+-		set_cpus_allowed_ptr(task, current->cpus_ptr);
++		/*
++		 * The parent's affinity, not cpus_ptr: under migrate_disable()
++		 * that is only the CPU the parent last ran on, and the child
++		 * would keep it as its affinity.
++		 */
++		set_cpus_allowed_ptr(task, &current->cpus_mask);
+ 		/*
+ 		 * A cpuset.mems update can update current->mems_allowed
+ 		 * concurrently, so retry it again if it really happens.

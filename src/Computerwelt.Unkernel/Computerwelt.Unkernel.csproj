@@ -1,0 +1,118 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>Computerwelt.Unkernel</RootNamespace>
+    <AssemblyName>Computerwelt.Unkernel</AssemblyName>
+    <PackageId>Computerwelt.Unkernel</PackageId>
+    <Description>A real Linux kernel (unkernel: Linux compiled to WebAssembly, running aarch64 user space) hosted in pure managed C#, for the Computerwelt sandbox.</Description>
+    <PackageLicenseExpression>MIT AND GPL-2.0-only</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Computerwelt.WebAssembly/Computerwelt.WebAssembly.csproj" />
+    <ProjectReference Include="../Computerwelt.Emulation.Bash/Computerwelt.Emulation.Bash.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Computerwelt.Unkernel.Tests" />
+    <InternalsVisibleTo Include="Computerwelt.Unkernel.Benchmarks" />
+  </ItemGroup>
+
+  <!--
+    The kernel: unkernel.wasm, embedded as the resource Computerwelt.Unkernel.unkernel.wasm
+    (KernelModules.Bundled). Where it comes from, first match wins:
+      1. $(UnkernelWasm), when set (a path to a bundle);
+      2. artifacts/kernel/unkernel.wasm, what build/build-kernel.sh builds from
+         .reference/unkernel (the pipeline does this);
+      3. the pinned prebuilt release on npm, downloaded once to artifacts/kernel/npm/ and
+         checked against its SHA-256, so a clean clone builds without the kernel toolchain.
+         /p:UnkernelDownload=false turns this off, and the assembly then carries no kernel
+         (/p:UnkernelRequired=true makes that an error: the release pipeline sets both, so a
+         published package always carries the kernel built from .reference/unkernel).
+  -->
+  <PropertyGroup>
+    <UnkernelRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../'))</UnkernelRoot>
+    <UnkernelBuilt>$(UnkernelRoot)artifacts/kernel/unkernel.wasm</UnkernelBuilt>
+    <UnkernelNpmVersion>0.3.0-261208-e33fa0c</UnkernelNpmVersion>
+    <UnkernelNpmUrl>https://registry.npmjs.org/unkernel/-/unkernel-$(UnkernelNpmVersion).tgz</UnkernelNpmUrl>
+    <UnkernelNpmSha256>0b150f2c66cba963174b7a90ff82a08b4a1e536b022313e19a893f5f78a24926</UnkernelNpmSha256>
+    <UnkernelNpmDir>$(UnkernelRoot)artifacts/kernel/npm/$(UnkernelNpmVersion)/</UnkernelNpmDir>
+    <UnkernelDownload Condition="'$(UnkernelDownload)' == ''">true</UnkernelDownload>
+  </PropertyGroup>
+
+  <Target Name="ResolveUnkernelWasm" BeforeTargets="PrepareForBuild;AssignTargetPaths">
+    <PropertyGroup>
+      <_UnkernelWasm Condition="'$(UnkernelWasm)' != ''">$(UnkernelWasm)</_UnkernelWasm>
+      <_UnkernelWasm Condition="'$(_UnkernelWasm)' == '' And Exists('$(UnkernelBuilt)')">$(UnkernelBuilt)</_UnkernelWasm>
+      <_UnkernelFetch Condition="'$(_UnkernelWasm)' == '' And '$(UnkernelDownload)' == 'true'">true</_UnkernelFetch>
+    </PropertyGroup>
+    <CallTarget Targets="FetchUnkernelWasm" Condition="'$(_UnkernelFetch)' == 'true' And !Exists('$(UnkernelNpmDir)unkernel.wasm')" />
+    <PropertyGroup>
+      <_UnkernelWasm Condition="'$(_UnkernelFetch)' == 'true'">$(UnkernelNpmDir)unkernel.wasm</_UnkernelWasm>
+    </PropertyGroup>
+    <Error Condition="'$(UnkernelWasm)' != '' And !Exists('$(UnkernelWasm)')" Text="UnkernelWasm: $(UnkernelWasm) does not exist" />
+    <Error Condition="'$(_UnkernelWasm)' == '' And '$(UnkernelRequired)' == 'true'" Text="UnkernelRequired: no kernel to embed (run build/build-kernel.sh, or set UnkernelWasm)" />
+    <Warning Condition="'$(_UnkernelWasm)' == ''" Text="Computerwelt.Unkernel is built without a kernel (no artifacts/kernel/unkernel.wasm, and UnkernelDownload is off): KernelModules.Bundled will throw." />
+    <Message Importance="high" Condition="'$(_UnkernelWasm)' != ''" Text="Computerwelt.Unkernel embeds $(_UnkernelWasm)" />
+    <ItemGroup Condition="'$(_UnkernelWasm)' != ''">
+      <EmbeddedResource Include="$(_UnkernelWasm)" LogicalName="Computerwelt.Unkernel.unkernel.wasm" WithCulture="false" Type="Non-Resx" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="FetchUnkernelWasm">
+    <DownloadFile SourceUrl="$(UnkernelNpmUrl)" DestinationFolder="$(UnkernelNpmDir)" DestinationFileName="unkernel.tgz" Retries="3" />
+    <GetFileHash Files="$(UnkernelNpmDir)unkernel.tgz" Algorithm="SHA256" HashEncoding="hex">
+      <Output TaskParameter="Hash" PropertyName="_UnkernelTgzHash" />
+    </GetFileHash>
+    <Error Condition="'$(_UnkernelTgzHash.ToLowerInvariant())' != '$(UnkernelNpmSha256)'" Text="$(UnkernelNpmUrl): SHA-256 $(_UnkernelTgzHash), expected $(UnkernelNpmSha256)" />
+    <ExtractUnkernelWasm Archive="$(UnkernelNpmDir)unkernel.tgz" Destination="$(UnkernelNpmDir)unkernel.wasm" />
+    <Delete Files="$(UnkernelNpmDir)unkernel.tgz" />
+  </Target>
+
+  <!-- package/dist/unkernel.wasm out of the npm tarball (ustar in gzip): MSBuild has no tar task,
+       and the inline task compiles against netstandard, which has no System.Formats.Tar. -->
+  <UsingTask TaskName="ExtractUnkernelWasm" TaskFactory="RoslynCodeTaskFactory" AssemblyFile="$(MSBuildToolsPath)/Microsoft.Build.Tasks.Core.dll">
+    <ParameterGroup>
+      <Archive ParameterType="System.String" Required="true" />
+      <Destination ParameterType="System.String" Required="true" />
+    </ParameterGroup>
+    <Task>
+      <Using Namespace="System.IO" />
+      <Using Namespace="System.IO.Compression" />
+      <Using Namespace="System.Text" />
+      <Code Type="Fragment" Language="cs"><![CDATA[
+        var data = new MemoryStream();
+        using (var file = File.OpenRead(Archive))
+        using (var gz = new GZipStream(file, CompressionMode.Decompress))
+            gz.CopyTo(data);
+        byte[] t = data.ToArray();
+        bool found = false;
+        for (int at = 0; at + 512 <= t.Length && t[at] != 0; )
+        {
+            string name = Encoding.ASCII.GetString(t, at, 100).TrimEnd('\0');
+            string prefix = Encoding.ASCII.GetString(t, at + 345, 155).TrimEnd('\0');
+            if (prefix.Length > 0) name = prefix + "/" + name;
+            long size = Convert.ToInt64(Encoding.ASCII.GetString(t, at + 124, 12).Trim('\0', ' ').PadLeft(1, '0'), 8);
+            if (name == "package/dist/unkernel.wasm")
+            {
+                string tmp = Destination + ".tmp";
+                using (var o = File.Create(tmp)) o.Write(t, at + 512, (int)size);
+                if (File.Exists(Destination)) File.Delete(Destination);
+                File.Move(tmp, Destination);
+                found = true;
+                break;
+            }
+            at += 512 + (int)((size + 511) / 512 * 512);
+        }
+        if (!found) Log.LogError(Archive + ": no package/dist/unkernel.wasm");
+      ]]></Code>
+    </Task>
+  </UsingTask>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" Condition="Exists('README.md')" />
+  </ItemGroup>
+
+</Project>

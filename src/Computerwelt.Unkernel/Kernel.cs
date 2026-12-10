@@ -1,0 +1,448 @@
+// Port of js/core/kernel.ts (Kernel): one kernel instance, its imports, task
+// switching, IRQs and its exit.
+//
+// Each kernel task runs on its own wasm stack. The JavaScript host switches
+// between them with JSPI: `wasm_switch_to` is a suspending import that parks
+// the current stack on a promise and resumes (or starts, through the
+// promising export `ret_from_fork`) the next one. A managed host has no
+// JSPI, so a wasm stack is an OS thread here (KernelStack): the engine keeps
+// one execution context per thread, so each thread's interpreter frames and
+// operands are that task's stack. Exactly one of them runs at a time:
+// `wasm_switch_to` releases the next task's thread and blocks the current one
+// until some later switch releases it again, which makes the threads
+// coroutines. Idle and yield need no suspension at all: poll_oneoff blocks
+// the running thread until a deadline or wake() (WasiHost).
+using System.Diagnostics;
+using Wacs.Core.Runtime;
+using Wacs.Core.Runtime.Types;
+using Wacs.Core.Types;
+using Wacs.Core.Types.Defs;
+using WasmModule = Wacs.Core.Module;
+
+namespace Computerwelt.Unkernel;
+
+/// <summary>Counters of a running kernel.</summary>
+public sealed class KernelStats
+{
+    /// <summary>Task switches (wasm_switch_to).</summary>
+    public long Switches;
+    /// <summary>Idle waits (poll_oneoff that had to wait).</summary>
+    public long Idles;
+    /// <summary>Periodic yields (sched_yield).</summary>
+    public long Yields;
+    /// <summary>Kernel stacks started (one OS thread each).</summary>
+    public long StacksStarted;
+}
+
+/// <summary>
+/// One kernel instance. <see cref="BootAsync"/> completes with an
+/// <see cref="ExitResult"/> when the kernel halts, panics, traps, hits a host
+/// invariant or is stopped.
+/// </summary>
+public sealed partial class Kernel : IDisposable
+{
+    internal const int IrqConsole = 1;
+    internal const int IrqNet = 2;
+    internal const int IrqBlock = 3;
+    internal const int IrqSync = 4;
+    internal const int IrqVsock = 6;
+    const int Enodev = 19;
+
+    /// <summary>The thread stack of a kernel task: interpreter and compiled frames run on it.</summary>
+    const int TaskThreadStackSize = 16 << 20;
+
+    readonly KernelOptions _opts;
+    readonly TaskCompletionSource<ExitResult> _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    readonly Dictionary<long, KernelStack> _parked = [];
+    readonly object _switchLock = new();
+    readonly ManualResetEventSlim _idle = new(false);
+    readonly HostImports _imports = new();
+    WasmRuntime? _runtime;
+    FuncAddr _retFromFork;
+    long _irqAddr = -1;
+    volatile ExitResult? _result;
+    int _booted;
+
+    [ThreadStatic] static KernelStack? t_stack;
+
+    /// <summary>Creates a kernel from its options; <see cref="BootAsync"/> starts it.</summary>
+    public Kernel(KernelOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        _opts = options;
+        Console = new KernelConsole(this);
+        if (options.ConsoleOutput is { } consoleOutput) Console.Output += b => consoleOutput(b.ToArray());
+        Log = options.Log ?? (m => System.Console.Error.WriteLine(m));
+        if (options.ConsoleColumns > 0 && options.ConsoleRows > 0) Console.Resize(options.ConsoleColumns, options.ConsoleRows);
+        Block = new BlockHost(this, options.Disks);
+        VsockDev = new VsockDevice(this, options.Vsock);
+    }
+
+    /// <summary>The console (hvc0).</summary>
+    public KernelConsole Console { get; }
+
+    /// <summary>Counters.</summary>
+    public KernelStats Stats { get; } = new();
+
+    /// <summary>The kernel build (its linux_banner), once instantiated.</summary>
+    public string Fingerprint { get; private set; } = "";
+
+    /// <summary>Completes with the first exit.</summary>
+    public Task<ExitResult> Exited => _exited.Task;
+
+    /// <summary>The exit, once there is one.</summary>
+    public ExitResult? Result => _result;
+
+    /// <summary>Time spent decoding the module.</summary>
+    public TimeSpan DecodeTime { get; private set; }
+
+    /// <summary>Time spent instantiating the decoded module.</summary>
+    public TimeSpan InstantiateOnlyTime { get; private set; }
+
+    /// <summary>Wall-clock time from the call of <see cref="BootAsync"/> to kernel entry.</summary>
+    public TimeSpan InstantiateTime { get; private set; }
+
+    internal Action<string> Log { get; }
+
+    internal GuestMemory Memory { get; private set; } = null!;
+
+    internal WasiHost Wasi { get; private set; } = null!;
+
+    internal BlockHost Block { get; }
+
+    internal VsockDevice VsockDev { get; }
+
+    /// <summary>The host's end of vsock: connect to the guest's ports, or listen for its connections.</summary>
+    public VsockHost Vsock => VsockDev.Host;
+
+    internal void ThrowIfExited()
+    {
+        if (_result is not null) throw new StackDroppedException();
+    }
+
+    /// <summary>Records the exit (the first one wins), and unwinds every parked stack.</summary>
+    internal void Exit(ExitResult res)
+    {
+        lock (_switchLock)
+        {
+            if (_result is not null) return;
+            _result = res;
+            foreach (KernelStack s in _parked.Values) s.Drop();
+            _parked.Clear();
+        }
+        _idle.Set();
+        VsockDev.Close();
+        _exited.TrySetResult(res);
+    }
+
+    internal void Fatal(string msg)
+    {
+        Log("[host] fatal: " + msg);
+        Exit(new ExitResult(255, msg, ExitKind.Fatal));
+    }
+
+    /// <summary>
+    /// Stops the kernel for good. The exit is recorded at once; the kernel
+    /// itself ends at its next suspension point (an idle wait, a periodic
+    /// yield or a task switch, at most about 20 ms of guest work away). The
+    /// guest is not told, so unflushed disk writes are lost.
+    /// </summary>
+    public void Stop(string reason = "stopped by the host", int code = 0) =>
+        Exit(new ExitResult(code, reason, ExitKind.Stopped));
+
+    /// <summary>
+    /// Runs <paramref name="file"/> (looked up in PATH when it has no "/")
+    /// with <paramref name="args"/> in the guest, through kwtty on vsock,
+    /// and returns what it printed and how it ended. Waits for the guest's
+    /// server, so it may be called right after <see cref="BootAsync"/>.
+    /// </summary>
+    public Task<GuestExecResult> ExecAsync(string file, IReadOnlyList<string>? args = null, GuestExecOptions? options = null, CancellationToken cancellationToken = default) =>
+        Kwtty.ExecAsync(Vsock, file, args, options, cancellationToken);
+
+    /// <summary>Runs <paramref name="script"/> with <c>/bin/sh -c</c> in the guest.</summary>
+    public Task<GuestExecResult> RunAsync(string script, GuestExecOptions? options = null, CancellationToken cancellationToken = default) =>
+        Kwtty.ExecAsync(Vsock, "/bin/sh", ["-c", script], options, cancellationToken);
+
+    /// <summary>Sets a host IRQ bit in wasm_host_irqs and wakes the kernel.</summary>
+    internal void RaiseIrq(int bit)
+    {
+        if (_result is null && _irqAddr >= 0) Memory.OrU32(_irqAddr, 1 << bit);
+        Wake();
+    }
+
+    internal void ClearIrqBits(int bits)
+    {
+        if (_irqAddr >= 0) Memory.AndU32(_irqAddr, ~bits);
+    }
+
+    /// <summary>Ends an idle wait (poll_oneoff).</summary>
+    internal void Wake() => _idle.Set();
+
+    /// <summary>Before poll_oneoff looks for ready events.</summary>
+    internal void ArmIdle() => _idle.Reset();
+
+    internal void IdleWait(TimeSpan timeout) => _idle.Wait(timeout);
+
+    /// <summary>sched_yield: the kernel's periodic yield while user code is busy.</summary>
+    internal void Yield() => Thread.Yield();
+
+    /// <summary>Every monotonic clock read (the end of every slice): host polling.</summary>
+    internal void Poll()
+    {
+    }
+
+    internal void ConsoleWrite(ReadOnlySpan<byte> bytes) => Console.Emit(bytes);
+
+    /// <summary>
+    /// Instantiates and boots. Completes with the <see cref="ExitResult"/>
+    /// when the kernel halts; throws if it cannot start (memory,
+    /// instantiation, initrd size).
+    /// </summary>
+    public Task<ExitResult> BootAsync()
+    {
+        if (Interlocked.Exchange(ref _booted, 1) != 0) throw new InvalidOperationException("the kernel was booted already");
+        var started = Stopwatch.StartNew();
+        KernelModule kmod = _opts.Module ?? KernelModules.Bundled;
+        if (kmod.IsMemory64)
+            throw new NotSupportedException("this host runs the lowered kernel (vmlinux32.wasm, 32-bit memory); the wasm64 vmlinux is not supported");
+        if (kmod.IsSharedMemory)
+            throw new NotSupportedException("this host runs the UP kernel; an SMP kernel (shared memory) is not supported");
+
+        ReadOnlyMemory<byte>? initrd = _opts.Initrd ?? kmod.BundledInitrd;
+        string cmdline = _opts.Cmdline ?? kmod.BundledCmdline ?? "";
+        if (_opts.AppendCmdline is { Length: > 0 } extra) cmdline = cmdline.Length == 0 ? extra : cmdline + " " + extra;
+
+        WasmModule module = kmod.Decode();
+        DecodeTime = started.Elapsed;
+        var runtime = _runtime = new WasmRuntime(new RuntimeAttributes
+        {
+            // The kernel's own stack is in linear memory (__stack_pointer);
+            // the engine's frames are the wasm call depth of one task.
+            MaxCallStack = 16384,
+        });
+
+        int mib = _opts.MemoryMiB;
+        long pages = (long)mib * 1024 * 1024 / 65536;
+        if (pages * 65536 > Array.MaxLength)
+            throw new ArgumentOutOfRangeException(nameof(KernelOptions.MemoryMiB), mib, "guest memory is a managed array: at most 2047 MiB");
+        MemAddr memAddr = runtime.AllocateMemory(new MemoryType(new Limits(AddrType.I32, pages, pages)));
+        var memInstance = runtime.RuntimeStore[memAddr];
+        Memory = new GuestMemory(memInstance.Data);
+
+        var files = new Dictionary<string, ReadOnlyMemory<byte>>(StringComparer.Ordinal);
+        if (initrd is { Length: > 0 } rd) files["initrd"] = rd;
+        Wasi = new WasiHost(this, cmdline.Length > 0 ? ["vmlinux", cmdline] : ["vmlinux"], files);
+
+        RegisterImports();
+        var missing = new List<string>();
+        IAddress?[] imports = _imports.Resolve(runtime, module, memAddr, missing);
+        if (missing.Count > 0 && _opts.LogMissingImports) Log("[host] warning: unresolved imports: " + string.Join(", ", missing));
+        ModuleInstance instance = runtime.InstantiateModule(module, imports,
+            new RuntimeOptions { SkipModuleValidation = _opts.SkipValidation });
+        InstantiateOnlyTime = started.Elapsed - DecodeTime;
+        if (_opts.Compile)
+        {
+            // The IL tier (V8Sharp's Liftoff port): functions compile to IL on
+            // their first call, which RyuJIT compiles to machine code.
+            var engine = Computerwelt.WebAssembly.Compiler.WasmEngine.Get(runtime);
+            engine.Attach(instance, kmod.WireBytes, kmod.SharedCode);
+        }
+
+        long Global(string name)
+        {
+            foreach (ExportInstance e in instance.Exports)
+            {
+                if (e.Name == name && e.Value is ExternalValue.Global g) return runtime.RuntimeStore[g.Address].Value.Data.Int64;
+            }
+            throw new InvalidOperationException("missing export " + name);
+        }
+        FuncAddr Func(string name)
+        {
+            foreach (ExportInstance e in instance.Exports)
+            {
+                if (e.Name == name && e.Value is ExternalValue.Function f) return f.Address;
+            }
+            throw new InvalidOperationException("missing export " + name);
+        }
+
+        _irqAddr = Global("wasm_host_irqs");
+        Fingerprint = Memory.CString(Global("linux_banner"), 512).Trim();
+        if (initrd is { Length: > 0 } r2)
+        {
+            long memSize = Memory.Length;
+            long start = (memSize - r2.Length) / 4096 * 4096;
+            long kernelEnd = Global("_end");
+            if (start < kernelEnd + 32 * 1024 * 1024)
+                throw new InvalidOperationException($"not enough memory for the {r2.Length / 1048576.0:F1} MiB initrd (have {memSize / 1048576} MiB)");
+        }
+        // Console input that arrived before the IRQ word was known.
+        if (Console.InputQueued > 0 || Console.Size != 0) Memory.OrU32(_irqAddr, 1 << IrqConsole);
+
+        _retFromFork = Func("ret_from_fork");
+        FuncAddr entry = Func("_start");
+        InstantiateTime = started.Elapsed;
+        StartStack(new KernelStack(), () => runtime.Invoke(entry, []), "_start");
+        return _exited.Task;
+    }
+
+    /// <summary>
+    /// Runs <paramref name="body"/> on a new kernel stack (a thread of its
+    /// own). The stack ends when its body returns (a fatal host invariant:
+    /// kernel tasks never return), throws StackDroppedException (dropped),
+    /// or traps.
+    /// </summary>
+    void StartStack(KernelStack stack, Action body, string what)
+    {
+        Interlocked.Increment(ref Stats.StacksStarted);
+        var thread = new Thread(() =>
+        {
+            t_stack = stack;
+            try
+            {
+                body();
+                Fatal(what + " returned");
+            }
+            catch (StackDroppedException)
+            {
+            }
+            catch (Exception e) when (IsStackDropped(e))
+            {
+            }
+            catch (Exception e)
+            {
+                OnTrap(e);
+            }
+            finally
+            {
+                t_stack = null;
+                _runtime!.ReleaseExecContext();
+            }
+        }, TaskThreadStackSize)
+        {
+            IsBackground = true,
+            Name = "unkernel task",
+        };
+        thread.Start();
+    }
+
+    static bool IsStackDropped(Exception e)
+    {
+        for (Exception? x = e; x is not null; x = x.InnerException)
+        {
+            if (x is StackDroppedException) return true;
+        }
+        return false;
+    }
+
+    void OnTrap(Exception e)
+    {
+        if (_result is not null) return;
+        Log("[host] wasm trap: " + e.Message);
+        Exit(new ExitResult(254, e.Message, ExitKind.Trap, e));
+    }
+
+    /// <summary>
+    /// wasm_switch_to(prev, next, isNew, prevDead): park the current task's
+    /// stack (unless it is dead) and run <paramref name="next"/>, starting it
+    /// on a fresh stack through ret_from_fork when it is new. Returns the
+    /// task that switched back to this one.
+    /// </summary>
+    long SwitchTo(long prev, long next, bool isNew, bool prevDead)
+    {
+        KernelStack cur = t_stack ?? throw new InvalidOperationException("wasm_switch_to outside a kernel stack");
+        lock (_switchLock)
+        {
+            ThrowIfExited();
+            Stats.Switches++;
+            if (!prevDead) _parked[prev] = cur;
+            if (isNew)
+            {
+                // A task struct reused: whatever was parked under it is gone.
+                if (_parked.Remove(next, out KernelStack? stale)) stale.Drop();
+                FuncAddr retFromFork = _retFromFork;
+                StartStack(new KernelStack(), () => _runtime!.Invoke(retFromFork, [new Value(prev), new Value(next)]), "ret_from_fork");
+            }
+            else if (_parked.Remove(next, out KernelStack? resume))
+            {
+                resume.Resume(prev);
+            }
+            else
+            {
+                Fatal($"switch to unknown task 0x{next:x}");
+            }
+        }
+        if (prevDead) throw new StackDroppedException();
+        return cur.Park();
+    }
+
+    void RegisterImports()
+    {
+        const string U = "unkernel";
+        var k = this;
+        _imports.Add(U, "wasm_switch_to", (a, r) =>
+            r[0] = new Value(k.SwitchTo(a[0].Data.Int64, a[1].Data.Int64, a[2].Data.Int32 != 0, a[3].Data.Int32 != 0)));
+        _imports.Add(U, "wasm_snapshot_point", (a, r) => r[0] = new Value(-16)); // EBUSY: snapshots are not supported yet
+        _imports.Add(U, "wasm_dump_stacktrace", (a, r) =>
+        {
+            long buf = a[0].Data.Int64, max = a[1].Data.Int64;
+            if (max > 0) k.Memory.Data[buf] = 0;
+        });
+        _imports.Add(U, "wasm_driver_console_size", (a, r) => r[0] = new Value(k.Console.Size));
+        _imports.Add(U, "wasm_init_flag", (a, r) => r[0] = new Value(0L));
+        _imports.Add(U, "wasm_cpu_count", (a, r) => r[0] = new Value(1));
+        _imports.Add(U, "wasm_cpu_start", (a, r) => r[0] = new Value(-38));
+        // kwemu's JIT tier: caps 0 gives the interpreter only.
+        _imports.Add(U, "kw_host_jit_caps", (a, r) => r[0] = new Value(0));
+        _imports.Add(U, "kw_host_jit_free", (a, r) => { });
+        _imports.Add(U, "kw_host_jit_compile", (a, r) => r[0] = new Value(-1));
+        // kwnet: without a network device the guest has no interface.
+        _imports.Add(U, "wasm_driver_net_init", (a, r) => r[0] = new Value(-1L));
+        _imports.Add(U, "wasm_driver_net_rx_len", (a, r) => r[0] = new Value(0L));
+        _imports.Add(U, "wasm_driver_net_recv", (a, r) => r[0] = new Value(0L));
+        _imports.Add(U, "wasm_driver_net_send", (a, r) => r[0] = new Value(a[1].Data.Int64));
+        Block.Register(_imports);
+        VsockDev.Register(_imports);
+        Wasi.Register(_imports);
+        _ = Enodev;
+    }
+
+    /// <summary>Stops the kernel if it still runs.</summary>
+    public void Dispose()
+    {
+        if (_result is null && _booted != 0) Stop("disposed");
+        _idle.Dispose();
+    }
+}
+
+/// <summary>
+/// One kernel task's wasm stack: an OS thread that runs only while the task
+/// does, and otherwise waits in <see cref="Park"/> (the JSPI suspension of the
+/// JavaScript host).
+/// </summary>
+internal sealed class KernelStack
+{
+    readonly SemaphoreSlim _go = new(0, 1);
+    long _resumeWith;
+    volatile bool _dropped;
+
+    /// <summary>Blocks until resumed; the task that switched to this one.</summary>
+    public long Park()
+    {
+        _go.Wait();
+        if (_dropped) throw new StackDroppedException();
+        return _resumeWith;
+    }
+
+    public void Resume(long prev)
+    {
+        _resumeWith = prev;
+        _go.Release();
+    }
+
+    /// <summary>Unwinds the stack: its Park throws and it runs no kernel code.</summary>
+    public void Drop()
+    {
+        _dropped = true;
+        _go.Release();
+    }
+}

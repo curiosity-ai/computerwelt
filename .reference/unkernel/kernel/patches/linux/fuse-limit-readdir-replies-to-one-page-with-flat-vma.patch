@@ -1,0 +1,39 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: minchenlee <110967458+minchenlee@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 13:18:16 +0800
+Subject: [PATCH] fuse: limit readdir replies to one page with flat vmalloc
+
+FUSE maps READDIR and READDIRPLUS replies with vm_map_ram(). The bulk
+page allocator may return scattered pages, which VMALLOC_FLAT cannot
+map. The directory read then fails with ENOMEM despite free memory.
+
+Use one page for the reply with VMALLOC_FLAT. Subsequent getdents calls
+continue from the last accepted directory offset. A server that allows
+names longer than about 4000 bytes (name_max above a page) cannot fit
+such an entry in one page; that is left for a contiguous allocation.
+---
+ fs/fuse/readdir.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/fs/fuse/readdir.c b/fs/fuse/readdir.c
+--- a/fs/fuse/readdir.c
++++ b/fs/fuse/readdir.c
+@@ -389,11 +389,16 @@ static int fuse_readdir_uncached(struct file *file, struct dir_context *ctx)
+ 	struct fuse_io_args ia = {};
+ 	struct fuse_args_pages *ap = &ia.ap;
+ 	void *buf;
+-	size_t bufsize = clamp((unsigned int) ctx->count, PAGE_SIZE, fc->max_pages << PAGE_SHIFT);
++	size_t bufsize = PAGE_SIZE;
+ 	u64 attr_version = 0, evict_ctr = 0;
+ 	bool locked;
+-	struct page **pages = fuse_readdir_alloc_buf(ap, &bufsize);
++	struct page **pages;
+ 
++	/* Flat vmalloc can only map physically contiguous pages. */
++	if (!IS_ENABLED(CONFIG_VMALLOC_FLAT))
++		bufsize = clamp((unsigned int) ctx->count, PAGE_SIZE,
++				fc->max_pages << PAGE_SHIFT);
++	pages = fuse_readdir_alloc_buf(ap, &bufsize);
+ 	if (!pages)
+ 		return -ENOMEM;
+ 

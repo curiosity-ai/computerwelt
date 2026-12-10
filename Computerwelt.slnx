@@ -6,6 +6,8 @@
     <Project Path="src/Computerwelt.Emulation.Python.Cli/Computerwelt.Emulation.Python.Cli.csproj" />
     <Project Path="src/Computerwelt.Emulation.Python/Computerwelt.Emulation.Python.csproj" />
     <Project Path="src/Computerwelt.Playwright/Computerwelt.Playwright.csproj" />
+    <Project Path="src/Computerwelt.WebAssembly/Computerwelt.WebAssembly.csproj" />
+    <Project Path="src/Computerwelt.Unkernel/Computerwelt.Unkernel.csproj" />
   </Folder>
   <Folder Name="/samples/">
     <Project Path="samples/Computerwelt.Sample.Extensibility/Computerwelt.Sample.Extensibility.csproj" />
@@ -21,5 +23,6 @@
     <Project Path="tests/Computerwelt.Emulation.Python.SpecTests/Computerwelt.Emulation.Python.SpecTests.csproj" />
     <Project Path="tests/Computerwelt.Emulation.Python.Tests/Computerwelt.Emulation.Python.Tests.csproj" />
     <Project Path="tests/Computerwelt.Playwright.Tests/Computerwelt.Playwright.Tests.csproj" />
+    <Project Path="tests/Computerwelt.Unkernel.Tests/Computerwelt.Unkernel.Tests.csproj" />
   </Folder>
 </Solution>

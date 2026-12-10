@@ -1,0 +1,436 @@
+using Computerwelt.Emulation.Bash;
+using Computerwelt.Emulation.Bash.Builtins;
+
+namespace Computerwelt.Unkernel;
+
+/// <summary>
+/// A Linux machine in the sandbox: a real kernel (unkernel) with aarch64 user
+/// space, run in this process on the managed WebAssembly engine. The shape is
+/// <see cref="Bash"/>'s: built once by a <see cref="LinuxSandboxBuilder"/>,
+/// then <see cref="ExecAsync(string, CancellationToken)"/> takes a script and
+/// returns an <see cref="ExecResult"/> under the same <see cref="ExecutionLimits"/>.
+/// </summary>
+/// <remarks>
+/// <para>
+/// What the guest can reach is what the kernel imports: its own memory, the
+/// disks it was given, the console and vsock to this host. There is no network
+/// device, no host file system and no process: files cross through
+/// <see cref="ImportAsync"/> and <see cref="ExportAsync"/>, over a
+/// Computerwelt <see cref="IFileSystem"/>.
+/// </para>
+/// <para>
+/// Two sandboxes share nothing mutable: each has its own kernel, memory and
+/// disks. Compiled code is shared between kernels of one module (it holds no
+/// state of either).
+/// </para>
+/// </remarks>
+public sealed class LinuxSandbox : IAsyncDisposable, IDisposable
+{
+    readonly KernelOptions _kernelOptions;
+    readonly ExecutionLimits _limits;
+    readonly IReadOnlyDictionary<string, string> _env;
+    readonly string? _cwd;
+    readonly string? _user;
+    readonly IReadOnlyList<(IFileSystem Fs, VPath From, string To)> _imports;
+    readonly SemaphoreSlim _startLock = new(1, 1);
+    Kernel? _kernel;
+    Task? _started;
+    // Set inside BootAsync: the imports it runs must not wait for the boot they are part of.
+    readonly AsyncLocal<bool> _booting = new();
+
+    internal LinuxSandbox(KernelOptions kernelOptions, ExecutionLimits limits, IReadOnlyDictionary<string, string> env, string? cwd, string? user,
+        IReadOnlyList<(IFileSystem, VPath, string)> imports)
+    {
+        _kernelOptions = kernelOptions;
+        _limits = limits;
+        _env = env;
+        _cwd = cwd;
+        _user = user;
+        _imports = imports;
+    }
+
+    /// <summary>A sandbox with the defaults: the bundled kernel, 256 MiB.</summary>
+    public static LinuxSandbox Create() => new LinuxSandboxBuilder().Build();
+
+    /// <summary>A builder.</summary>
+    public static LinuxSandboxBuilder CreateBuilder() => new();
+
+    /// <summary>The limits every <see cref="ExecAsync(string, CancellationToken)"/> runs under.</summary>
+    public ExecutionLimits Limits => _limits;
+
+    /// <summary>The kernel, once <see cref="StartAsync"/> has begun.</summary>
+    public Kernel? Kernel => _kernel;
+
+    /// <summary>
+    /// Boots the kernel and waits until the guest takes commands (its kwtty
+    /// server answers). Called by the first exec when not called before.
+    /// </summary>
+    public Task StartAsync(CancellationToken cancellationToken = default)
+    {
+        Task? t = _started;
+        return t ?? StartSlowAsync(cancellationToken);
+    }
+
+    async Task StartSlowAsync(CancellationToken cancellationToken)
+    {
+        await _startLock.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            _started ??= BootAsync();
+        }
+        finally
+        {
+            _startLock.Release();
+        }
+        await _started.WaitAsync(cancellationToken).ConfigureAwait(false);
+    }
+
+    async Task BootAsync()
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        var k = new Kernel(_kernelOptions);
+        _kernel = k;
+        _booting.Value = true;
+        Task<ExitResult> exited = k.BootAsync();
+        // The first exec waits for the guest's server: that is "booted".
+        Task<GuestExecResult> ready = k.ExecAsync("true", null, new GuestExecOptions { ConnectTimeout = TimeSpan.FromMinutes(5) });
+        Task first = await Task.WhenAny(ready, exited).ConfigureAwait(false);
+        if (first == exited)
+            throw new InvalidOperationException($"the kernel exited while booting: {exited.Result.Reason} (code {exited.Result.Code})", exited.Result.Error);
+        await ready.ConfigureAwait(false);
+        foreach ((IFileSystem fs, VPath from, string to) in _imports) await ImportAsync(fs, from, to).ConfigureAwait(false);
+    }
+
+    GuestExecOptions Options(ReadOnlyMemory<byte> input, string? cwd = null) => new()
+    {
+        Input = input,
+        Environment = _env,
+        WorkingDirectory = cwd ?? _cwd,
+        User = _user,
+        MaxBuffer = (int)Math.Min(_limits.MaxOutputBytes, int.MaxValue),
+        TruncateOutput = true,
+        Timeout = _limits.Timeout,
+    };
+
+    async Task<Kernel> Ready(CancellationToken ct)
+    {
+        if (_booting.Value) return _kernel!;
+        await StartAsync(ct).ConfigureAwait(false);
+        return _kernel!;
+    }
+
+    /// <summary>Runs <paramref name="script"/> with <c>/bin/sh -c</c> in the guest.</summary>
+    public ValueTask<ExecResult> ExecAsync(string script, CancellationToken cancellationToken = default) =>
+        ExecAsync(script, ReadOnlyMemory<byte>.Empty, cancellationToken);
+
+    /// <summary>Runs <paramref name="script"/> with <c>/bin/sh -c</c> in the guest, with <paramref name="stdin"/>.</summary>
+    public async ValueTask<ExecResult> ExecAsync(string script, ReadOnlyMemory<byte> stdin, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(script);
+        if (script.Length > _limits.MaxInputBytes)
+            return ExecResult.Error($"linux: the script is {script.Length} bytes (MaxInputBytes is {_limits.MaxInputBytes})\n", ExitCodes.Usage);
+        return await RunAsync("/bin/sh", ["-c", script], stdin, null, cancellationToken).ConfigureAwait(false);
+    }
+
+    /// <summary>
+    /// Runs <paramref name="file"/> (looked up in PATH when it has no "/") with
+    /// <paramref name="args"/> in the guest. A program the guest cannot start
+    /// is exit code 127 (not found) or 126, as a shell reports it; a limit
+    /// reached is an <see cref="ExecResult"/> with exit code 124 (timeout).
+    /// </summary>
+    public async ValueTask<ExecResult> RunAsync(string file, IReadOnlyList<string> args, ReadOnlyMemory<byte> stdin = default, string? workingDirectory = null,
+        CancellationToken cancellationToken = default)
+    {
+        Kernel k = await Ready(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            GuestExecResult r = await k.ExecAsync(file, args, Options(stdin, workingDirectory), cancellationToken).ConfigureAwait(false);
+            return new ExecResult
+            {
+                Stdout = StreamData.FromBytes(r.StdoutBytes),
+                Stderr = StreamData.FromBytes(r.StderrBytes),
+                ExitCode = r.Status,
+                StdoutTruncated = r.StdoutTruncated,
+                StderrTruncated = r.StderrTruncated,
+            };
+        }
+        catch (GuestProcessException e) when (e.Code == "EREMOTE" && e.Message.StartsWith("kwtty: exec ", StringComparison.Ordinal))
+        {
+            int code = e.Message.EndsWith("No such file or directory", StringComparison.Ordinal) ? ExitCodes.NotFound : ExitCodes.NotExecutable;
+            return ExecResult.Error($"linux: {e.Message["kwtty: ".Length..]}\n", code);
+        }
+        catch (GuestProcessException e) when (e.Code == "ETIMEDOUT" && !cancellationToken.IsCancellationRequested)
+        {
+            return ExecResult.Error($"linux: {file}: timed out after {_limits.Timeout.TotalSeconds:0.###}s\n", 124);
+        }
+    }
+
+    /// <summary>Writes <paramref name="content"/> to <paramref name="guestPath"/>, creating its directory.</summary>
+    public async ValueTask WriteFileAsync(string guestPath, ReadOnlyMemory<byte> content, int mode = 0b110_100_100, CancellationToken cancellationToken = default)
+    {
+        ExecResult r = await RunAsync("/bin/sh", ["-c", "mkdir -p \"$(dirname \"$1\")\" && cat > \"$1\" && chmod \"$2\" \"$1\"", "sh", guestPath, Convert.ToString(mode & 0xfff, 8)],
+            content, "/", cancellationToken).ConfigureAwait(false);
+        if (r.ExitCode != 0) throw new IOException($"linux: writing {guestPath}: {r.Stderr.ToString().TrimEnd()}");
+    }
+
+    /// <summary>Reads <paramref name="guestPath"/>.</summary>
+    public async ValueTask<byte[]> ReadFileAsync(string guestPath, CancellationToken cancellationToken = default)
+    {
+        Kernel k = await Ready(cancellationToken).ConfigureAwait(false);
+        GuestExecResult r = await k.ExecAsync("cat", ["--", guestPath], Options(default, "/") with { TruncateOutput = false, Timeout = null }, cancellationToken).ConfigureAwait(false);
+        if (r.Status != 0) throw new IOException($"linux: reading {guestPath}: {r.Stderr.TrimEnd()}");
+        return r.StdoutBytes;
+    }
+
+    /// <summary>
+    /// Copies <paramref name="from"/> (a file or a directory tree) of a
+    /// Computerwelt file system into the guest at <paramref name="to"/>.
+    /// Symbolic links are copied as links; modes are kept.
+    /// </summary>
+    public async ValueTask ImportAsync(IFileSystem fileSystem, VPath from, string to, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(fileSystem);
+        FileMetadata m = await fileSystem.StatLinkAsync(from, cancellationToken).ConfigureAwait(false);
+        switch (m.Type)
+        {
+            case FileType.File:
+                await WriteFileAsync(to, await fileSystem.ReadFileAsync(from, cancellationToken).ConfigureAwait(false), m.Mode, cancellationToken).ConfigureAwait(false);
+                break;
+            case FileType.Symlink:
+            {
+                string target = await fileSystem.ReadSymlinkAsync(from, cancellationToken).ConfigureAwait(false);
+                await Check(RunAsync("/bin/sh", ["-c", "mkdir -p \"$(dirname \"$2\")\" && ln -sfn \"$1\" \"$2\"", "sh", target, to], default, "/", cancellationToken), to).ConfigureAwait(false);
+                break;
+            }
+            case FileType.Directory:
+                await Check(RunAsync("mkdir", ["-p", "--", to], default, "/", cancellationToken), to).ConfigureAwait(false);
+                foreach (DirectoryEntry e in await fileSystem.ReadDirectoryAsync(from, cancellationToken).ConfigureAwait(false))
+                    await ImportAsync(fileSystem, from.Join(e.Name), to.TrimEnd('/') + "/" + e.Name, cancellationToken).ConfigureAwait(false);
+                break;
+            default:
+                break; // a FIFO has no content to carry
+        }
+    }
+
+    /// <summary>
+    /// Copies <paramref name="from"/> (a file or a directory tree) out of the
+    /// guest into a Computerwelt file system at <paramref name="to"/>, under
+    /// that file system's limits.
+    /// </summary>
+    public async ValueTask ExportAsync(string from, IFileSystem fileSystem, VPath to, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(fileSystem);
+        // One listing: type, mode (octal) and path relative to `from`, NUL-separated.
+        ExecResult list = await RunAsync("/bin/sh", ["-c", """
+            cd -- "$1" 2>/dev/null || { [ -e "$1" ] && printf 'f %s .\0' "$(stat -c %a -- "$1")"; exit; }
+            find . -mindepth 1 | while IFS= read -r p; do
+              if [ -L "$p" ]; then printf 'l %s %s\0' "$(readlink -- "$p")" "$p"
+              elif [ -d "$p" ]; then printf 'd %s %s\0' "$(stat -c %a -- "$p")" "$p"
+              elif [ -f "$p" ]; then printf 'f %s %s\0' "$(stat -c %a -- "$p")" "$p"; fi
+            done
+            """, "sh", from], default, "/", cancellationToken).ConfigureAwait(false);
+        if (list.ExitCode != 0 || list.StdoutTruncated) throw new IOException($"linux: listing {from}: {list.Stderr.ToString().TrimEnd()}");
+        string[] items = list.Stdout.ToString().Split('\0', StringSplitOptions.RemoveEmptyEntries);
+        if (items.Length == 0) throw new FileNotFoundException($"linux: {from}: No such file or directory");
+        if (items is [var single] && single.EndsWith(" .", StringComparison.Ordinal))
+        {
+            await fileSystem.WriteFileAsync(to, await ReadFileAsync(from, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+            return;
+        }
+        await fileSystem.CreateDirectoryAsync(to, true, cancellationToken).ConfigureAwait(false);
+        foreach (string item in items)
+        {
+            char kind = item[0];
+            int sp = item.IndexOf(' ', 2);
+            if (kind == 'l')
+            {
+                // A link target may hold spaces; the path is what follows the last " ./".
+                int at = item.LastIndexOf(" ./", StringComparison.Ordinal);
+                await fileSystem.CreateSymlinkAsync(item[2..at], to.Join(item[(at + 3)..]), cancellationToken).ConfigureAwait(false);
+                continue;
+            }
+            int mode = Convert.ToInt32(item[2..sp], 8);
+            VPath dst = to.Join(item[(sp + 3)..]);
+            if (kind == 'd') await fileSystem.CreateDirectoryAsync(dst, true, cancellationToken).ConfigureAwait(false);
+            else await fileSystem.WriteFileAsync(dst, await ReadFileAsync(from.TrimEnd('/') + "/" + item[(sp + 3)..], cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+            await fileSystem.ChangeModeAsync(dst, mode, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    static async Task Check(ValueTask<ExecResult> run, string path)
+    {
+        ExecResult r = await run.ConfigureAwait(false);
+        if (r.ExitCode != 0) throw new IOException($"linux: {path}: {r.Stderr.ToString().TrimEnd()}");
+    }
+
+    /// <summary>
+    /// A <c>linux</c> command for a <see cref="Bash"/> session: <c>linux CMD [ARGS...]</c>
+    /// runs CMD in this machine, with the command's stdin, and returns its output
+    /// and status. Registered with <see cref="UnkernelExtensions.WithLinux"/>.
+    /// </summary>
+    public IBuiltin AsBuiltin(string name = "linux") => new DelegateBuiltin(name, async (ctx, ct) =>
+    {
+        if (ctx.Arguments.Count == 0) return ExecResult.Usage(name, "usage: " + name + " COMMAND [ARG]...");
+        IReadOnlyList<string> a = ctx.Arguments;
+        string[] rest = new string[a.Count - 1];
+        for (int i = 1; i < a.Count; i++) rest[i - 1] = a[i];
+        return await RunAsync(a[0], rest, ctx.Stdin?.Memory ?? default, null, ct).ConfigureAwait(false);
+    }, llmHint: name + " CMD [ARGS...]: run a command on a real Linux machine (aarch64, busybox-style tools); its files are separate from this shell's", help: "usage: " + name + " COMMAND [ARG]...\nRuns COMMAND in the Linux sandbox and prints its output.\n");
+
+    bool _disposed;
+
+    /// <summary>Stops the kernel. Disk writes not flushed by the guest are lost.</summary>
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _kernel?.Dispose();
+        _startLock.Dispose();
+    }
+
+    /// <inheritdoc/>
+    public ValueTask DisposeAsync()
+    {
+        Dispose();
+        return ValueTask.CompletedTask;
+    }
+}
+
+/// <summary>Builds a <see cref="LinuxSandbox"/>, as <see cref="BashBuilder"/> builds a <see cref="Bash"/>.</summary>
+public sealed class LinuxSandboxBuilder
+{
+    KernelModule? _module;
+    int _memoryMiB = 256;
+    string? _appendCmdline;
+    readonly List<IBlockDevice> _disks = [];
+    ExecutionLimits _limits = ExecutionLimits.Default;
+    readonly Dictionary<string, string> _env = new(StringComparer.Ordinal);
+    string? _cwd;
+    string? _user;
+    Action<string>? _log;
+    Action<ReadOnlyMemory<byte>>? _console;
+    bool _compile = true;
+    readonly List<(IFileSystem, VPath, string)> _imports = [];
+
+    /// <summary>The kernel to run; default the bundled one.</summary>
+    public LinuxSandboxBuilder WithKernel(KernelModule module)
+    {
+        _module = module ?? throw new ArgumentNullException(nameof(module));
+        return this;
+    }
+
+    /// <summary>Guest RAM in MiB (16 to 2047). Default 256.</summary>
+    public LinuxSandboxBuilder WithMemory(int mebibytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(mebibytes, 16);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(mebibytes, 2047);
+        _memoryMiB = mebibytes;
+        return this;
+    }
+
+    /// <summary>Adds a disk: /dev/wda, /dev/wdb, ... in the order added.</summary>
+    public LinuxSandboxBuilder WithDisk(IBlockDevice disk)
+    {
+        ArgumentNullException.ThrowIfNull(disk);
+        if (_disks.Count == 16) throw new InvalidOperationException("at most 16 disks (/dev/wda to /dev/wdp)");
+        _disks.Add(disk);
+        return this;
+    }
+
+    /// <summary>Appended to the kernel command line.</summary>
+    public LinuxSandboxBuilder WithKernelArguments(string args)
+    {
+        _appendCmdline = _appendCmdline is null ? args : _appendCmdline + " " + args;
+        return this;
+    }
+
+    /// <summary>The limits every exec runs under: <see cref="ExecutionLimits.Timeout"/>, <see cref="ExecutionLimits.MaxOutputBytes"/> and <see cref="ExecutionLimits.MaxInputBytes"/> apply.</summary>
+    public LinuxSandboxBuilder WithLimits(ExecutionLimits limits)
+    {
+        _limits = limits ?? throw new ArgumentNullException(nameof(limits));
+        return this;
+    }
+
+    /// <summary>An environment variable every program gets.</summary>
+    public LinuxSandboxBuilder WithEnvironmentVariable(string name, string value)
+    {
+        _env[name] = value;
+        return this;
+    }
+
+    /// <summary>The working directory of every program. Default the user's home.</summary>
+    public LinuxSandboxBuilder WithWorkingDirectory(string path)
+    {
+        _cwd = path;
+        return this;
+    }
+
+    /// <summary>The guest user programs run as. Default the image's default user (root on the base shell).</summary>
+    public LinuxSandboxBuilder WithUsername(string username)
+    {
+        _user = username;
+        return this;
+    }
+
+    /// <summary>Copies a tree of a Computerwelt file system into the guest once it has booted.</summary>
+    public LinuxSandboxBuilder WithFiles(IFileSystem fileSystem, VPath from, string to)
+    {
+        ArgumentNullException.ThrowIfNull(fileSystem);
+        _imports.Add((fileSystem, from, to));
+        return this;
+    }
+
+    /// <summary>Where host diagnostics go; default standard error.</summary>
+    public LinuxSandboxBuilder WithLog(Action<string> log)
+    {
+        _log = log;
+        return this;
+    }
+
+    /// <summary>Receives the kernel's console (boot messages, and the console shell).</summary>
+    public LinuxSandboxBuilder WithConsoleOutput(Action<ReadOnlyMemory<byte>> output)
+    {
+        _console = output;
+        return this;
+    }
+
+    /// <summary>Interpret every kernel function rather than compile them to IL (slow; for diagnosis).</summary>
+    public LinuxSandboxBuilder WithoutCompilation()
+    {
+        _compile = false;
+        return this;
+    }
+
+    /// <summary>The sandbox. Nothing boots until its first use (or <see cref="LinuxSandbox.StartAsync"/>).</summary>
+    public LinuxSandbox Build()
+    {
+        Action<ReadOnlyMemory<byte>>? console = _console;
+        var options = new KernelOptions
+        {
+            Module = _module,
+            MemoryMiB = _memoryMiB,
+            AppendCmdline = _appendCmdline,
+            Disks = [.. _disks],
+            Log = _log,
+            Compile = _compile,
+            ConsoleOutput = console,
+        };
+        return new LinuxSandbox(options, _limits, new Dictionary<string, string>(_env, StringComparer.Ordinal), _cwd, _user, [.. _imports]);
+    }
+}
+
+/// <summary>Configuration points for the Linux sandbox on the rest of Computerwelt.</summary>
+public static class UnkernelExtensions
+{
+    /// <summary>
+    /// Adds the <c>linux</c> command to a shell: <c>linux uname -a</c> runs
+    /// <c>uname -a</c> on <paramref name="sandbox"/>. The machine is the
+    /// host's, shared by every session the builder makes; it boots on first use.
+    /// </summary>
+    public static BashBuilder WithLinux(this BashBuilder builder, LinuxSandbox sandbox, string name = "linux")
+    {
+        ArgumentNullException.ThrowIfNull(builder);
+        ArgumentNullException.ThrowIfNull(sandbox);
+        return builder.WithBuiltin(sandbox.AsBuiltin(name));
+    }
+}
