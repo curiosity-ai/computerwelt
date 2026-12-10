@@ -116,8 +116,12 @@ internal sealed class P9Export(P9Server server, string name, P9Backend backend, 
     /// <summary>At the snapshot point: why it cannot be saved now (not attached, a request in flight), or null.</summary>
     public string? Busy() => Removed || !Connected || Conn is null ? "not attached" : Conn.Busy();
 
-    /// <summary>Its session as a snapshot would keep it (9p.ts saveExport(), without the vsock connection's counters).</summary>
-    public P9ExportSnapshot Save() => new(Name, Conn?.MSize ?? P9.MSize, Conn?.Session?.Save() ?? []);
+    /// <summary>At the snapshot point (<see cref="Busy"/> was null): its session and connection (9p.ts saveExport()).</summary>
+    public P9ExportSnapshot Save()
+    {
+        P9Connection c = Conn ?? throw new InvalidOperationException($"9p: {Name} is not attached");
+        return new(Name, c.SaveConnection(), c.MSize, c.Session?.Save() ?? []);
+    }
 }
 
 /// <summary>The 9p server of one kernel: listens on vsock port 564 (9p.ts serve9p()).</summary>
@@ -163,6 +167,37 @@ internal sealed class P9Server
                 lock (_conns) _conns.Remove(c);
             }, TaskScheduler.Default);
         }
+    }
+
+    /// <summary>
+    /// A restore, before the kernel runs: serve <paramref name="fs"/> under the saved name on
+    /// <paramref name="conn"/> (the connection <see cref="VsockHost.Adopt"/> took over), with the
+    /// saved session (9p.ts restoreExport()).
+    /// </summary>
+    public async Task<P9Export> RestoreExportAsync(IFileSystem fs, bool readOnly, TimeSpan timeout, P9ExportSnapshot saved, VsockConnection conn)
+    {
+        P9Export e;
+        lock (_exports)
+        {
+            if (_closed) throw new MountException("ECONNABORTED", "the 9p server is closed");
+            if (_exports.ContainsKey(saved.Name)) throw new MountException("EEXIST", $"export {saved.Name} exists");
+            e = new P9Export(this, saved.Name, new P9Backend(fs, m => _log("[9p] " + m)), readOnly, timeout);
+            _exports.Add(e.Name, e);
+            if (saved.Name.StartsWith("fs", StringComparison.Ordinal)
+                && int.TryParse(saved.Name.AsSpan(2), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int n))
+                Next = Math.Max(Next, n + 1);
+        }
+        var session = new P9Session(e, Math.Max(4096, Math.Min(saved.MSize, P9.MSize)));
+        await session.RestoreAsync(saved.Fids).ConfigureAwait(false);
+        var c = new P9Connection(this, conn, session);
+        lock (_conns) _conns.Add(c);
+        e.Opened(c, true);
+        c.StartSweeper();
+        _ = c.RunAsync().ContinueWith(_ =>
+        {
+            lock (_conns) _conns.Remove(c);
+        }, TaskScheduler.Default);
+        return e;
     }
 
     /// <summary>Serves <paramref name="fs"/> (EROFS for every change with <paramref name="readOnly"/>; requests time out after <paramref name="timeout"/>, zero for never).</summary>
@@ -230,10 +265,13 @@ internal sealed class P9Connection
     Timer? _sweeper;
     bool _done;
 
-    public P9Connection(P9Server server, VsockConnection conn)
+    /// <summary>A connection the guest made; with <paramref name="session"/>, a restored one (attached already).</summary>
+    public P9Connection(P9Server server, VsockConnection conn, P9Session? session = null)
     {
         _server = server;
         _conn = conn;
+        Session = session;
+        if (session is not null) MSize = session.MSize;
     }
 
     public int MSize { get; private set; } = P9.MSize;
@@ -248,8 +286,22 @@ internal sealed class P9Connection
         lock (_gate)
         {
             if (_done) return "its connection ended";
-            return _current is not null || _queue.Count > 0 || _asm.Buffered > 0 ? "a request in flight" : null;
+            if (_current is not null || _queue.Count > 0 || _asm.Buffered > 0) return "a request in flight";
         }
+        return _conn.SaveState(out _) is { } why ? "its connection: " + why : null;
+    }
+
+    /// <summary>At the snapshot point (<see cref="Busy"/> was null): the vsock connection's ports and counters.</summary>
+    public VsockConnSnapshot SaveConnection() =>
+        _conn.SaveState(out VsockConnSnapshot? saved) is { } why ? throw new InvalidOperationException($"9p: cannot save the connection ({why})") : saved!;
+
+    /// <summary>Answers ETIMEDOUT past the export's timeout (when it has one).</summary>
+    internal void StartSweeper()
+    {
+        P9Export exp = Session!.Export;
+        if (exp.Timeout <= TimeSpan.Zero) return;
+        TimeSpan every = TimeSpan.FromMilliseconds(Math.Clamp(exp.Timeout.TotalMilliseconds / 4, 50, 1000));
+        lock (_gate) _sweeper = new Timer(_ => Sweep(), null, every, every);
     }
 
     public async Task RunAsync()
@@ -381,11 +433,7 @@ internal sealed class P9Connection
             Session = new P9Session(exp, MSize);
             exp.Opened(this, true);
             Interlocked.Increment(ref exp.Stats.Requests);
-            if (exp.Timeout > TimeSpan.Zero)
-            {
-                TimeSpan every = TimeSpan.FromMilliseconds(Math.Clamp(exp.Timeout.TotalMilliseconds / 4, 50, 1000));
-                _sweeper = new Timer(_ => Sweep(), null, every, every);
-            }
+            StartSweeper();
         }
         else if (session is null)
         {

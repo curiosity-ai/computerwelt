@@ -13,10 +13,11 @@
 // host again, so a host change shows within 1 s; each guest write(2)
 // reaches the IFileSystem before it returns.
 //
-// Snapshots: a snapshot of a kernel with mounts carries, per mount, its guest
-// path, whether it is read-only, and its 9p session (export name, msize,
-// fids) — MountTable.Save(); the restore half (serving the session again on
-// the connection the vsock snapshot keeps) belongs with kernel snapshots.
+// Snapshots (MountSnapshots.cs): a mount survives a restore with its open
+// files. The snapshot carries, per mount, its guest path, whether it is
+// read-only, and its 9p session with the vsock connection it runs on; a
+// restore must be given a file system for each saved path, read-only as it
+// was, serves it on that connection again and tells the kernel to keep it.
 using Computerwelt.Emulation.Bash;
 using Computerwelt.Unkernel.NineP;
 
@@ -140,7 +141,7 @@ internal sealed record MountSnapshot(string Path, bool ReadOnly, P9ExportSnapsho
 internal sealed record MountsSnapshot(int Next, IReadOnlyList<MountSnapshot> Mounts);
 
 /// <summary>The mounts of one kernel (mounts.ts MountTable).</summary>
-internal sealed class MountTable
+internal sealed partial class MountTable
 {
     /// <summary>The guest's tools as one program (guest/src/kwbox.c): `kwbox TOOL ARGS`.</summary>
     internal const string Kwbox = "/usr/bin/kwbox";
@@ -255,15 +256,7 @@ internal sealed class MountTable
             h = new Mount(this, exp, p, fs, options.ReadOnly);
             _mounts.Add(p, h);
         }
-        // Unmounted in the guest (umount by hand, or the connection failed): the handle is gone.
-        h.Export.OnConnection = connected =>
-        {
-            if (!connected && h.State == 1)
-            {
-                _kernel.Log($"[host] {h.Path} was unmounted in the guest");
-                h.Gone();
-            }
-        };
+        Watch(h);
         TimeSpan timeout = options.Timeout ?? DefaultTimeout;
         GuestExecResult r;
         try
@@ -316,6 +309,17 @@ internal sealed class MountTable
         if (h.State == 0) h.State = 1;
         return h;
     }
+
+    /// <summary>Unmounted in the guest (umount by hand, or the connection failed): the handle is gone.</summary>
+    void Watch(Mount h) =>
+        h.Export.OnConnection = connected =>
+        {
+            if (!connected && h.State == 1)
+            {
+                _kernel.Log($"[host] {h.Path} was unmounted in the guest");
+                h.Gone();
+            }
+        };
 
     /// <summary>Run a guest program as root with a deadline over the whole run (mounts.ts guestRun).</summary>
     Task<GuestExecResult> GuestRun(string file, string[] args, TimeSpan timeout, CancellationToken ct) =>

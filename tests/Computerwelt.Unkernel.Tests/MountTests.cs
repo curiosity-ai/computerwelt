@@ -357,4 +357,66 @@ public class MountTests(MountedSandbox fixture, ITestOutputHelper output) : ICla
         await m.UnmountAsync();
         await Sh("rm /tmp/zero");
     }
+
+    /// <summary>
+    /// A mount survives a snapshot and its restore with its open files (mounts.ts): the restore is
+    /// given the same file system and serves the saved session on the connection the kernel kept.
+    /// </summary>
+    [Fact]
+    public async Task AMount_SurvivesASnapshotAndItsRestore_WithAnOpenFile()
+    {
+        var fs = new InMemoryFileSystem();
+        await fs.WriteFileAsync("/kept.txt", "from before\n"u8.ToArray());
+        LinuxSandboxBuilder Builder() => LinuxSandbox.CreateBuilder()
+            .WithLimits(new ExecutionLimits { Timeout = TimeSpan.FromSeconds(120), MaxOutputBytes = 1 << 20 })
+            .WithLog(_ => { });
+
+        byte[] encoded;
+        string pid;
+        await using (LinuxSandbox linux = Builder().WithMount("/mnt/snap", fs).Build())
+        {
+            await linux.StartAsync();
+            // A process holding a file on the mount open for appending, which writes to it when asked (SIGUSR1).
+            pid = (await linux.ExecAsync("""
+                setsid sh -c 'exec 3>>/mnt/snap/log; echo before >&3; trap "echo after >&3" USR1; while :; do sleep 0.1; done' </dev/null >/dev/null 2>&1 &
+                echo $!
+                """)).Stdout.ToString().Trim();
+            for (int i = 0; i < 50 && !await fs.ExistsAsync("/log"); i++) await Task.Delay(100);
+            await linux.ExecAsync("ls /mnt/snap > /dev/null");
+            KernelSnapshot snap = await linux.SnapshotAsync(new SnapshotOptions { Stop = true });
+            encoded = snap.Encode();
+        }
+        Assert.Equal("before\n", Text(await fs.ReadFileAsync("/log")));
+        KernelSnapshot decoded = KernelSnapshot.Decode(encoded);
+
+        // A restore must be given the mount, read-only as it was.
+        Assert.Contains("host file system at /mnt/snap, which this machine is not given",
+            (await Assert.ThrowsAsync<SnapshotException>(async () =>
+            {
+                await using LinuxSandbox bare = Builder().FromSnapshot(decoded).Build();
+                await bare.StartAsync();
+            })).Message, StringComparison.Ordinal);
+        Assert.Contains("host file system at /mnt/snap is not read-only in the snapshot",
+            (await Assert.ThrowsAsync<SnapshotException>(async () =>
+            {
+                await using LinuxSandbox ro = Builder().FromSnapshot(decoded).WithMount("/mnt/snap", fs, readOnly: true).Build();
+                await ro.StartAsync();
+            })).Message, StringComparison.Ordinal);
+
+        await fs.WriteFileAsync("/changed.txt", "while it was saved\n"u8.ToArray());
+        await using LinuxSandbox restored = Builder().FromSnapshot(decoded).WithMount("/mnt/snap", fs).WithMount("/mnt/extra", new InMemoryFileSystem()).Build();
+        await restored.StartAsync();
+        Assert.True(restored.Kernel!.Restored);
+        Assert.True(restored.Mounts["/mnt/snap"].IsMounted);
+        Assert.Equal("from before\nwhile it was saved\n", (await restored.ExecAsync("cat /mnt/snap/kept.txt /mnt/snap/changed.txt")).Stdout.ToString());
+        Assert.Equal(0, (await restored.ExecAsync("echo restored > /mnt/snap/new.txt")).ExitCode);
+        Assert.Equal("restored\n", Text(await fs.ReadFileAsync("/new.txt")));
+        // The open file, opened again by path, takes the process's next write.
+        await restored.ExecAsync($"kill -USR1 {pid}");
+        for (int i = 0; i < 50 && Text(await fs.ReadFileAsync("/log")) != "before\nafter\n"; i++) await Task.Delay(100);
+        Assert.Equal("before\nafter\n", Text(await fs.ReadFileAsync("/log")));
+        // A mount the snapshot did not have is mounted as at boot.
+        Assert.Contains("/mnt/extra", (await restored.ExecAsync("grep kw9p /proc/mounts")).Stdout.ToString(), StringComparison.Ordinal);
+        output.WriteLine($"restored mounts: {string.Join(", ", restored.Mounts.Keys)}");
+    }
 }

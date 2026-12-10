@@ -5,11 +5,16 @@ using Computerwelt.Emulation.Bash;
 
 namespace Computerwelt.Unkernel.NineP;
 
-/// <summary>A fid as a snapshot keeps it (9p.ts P9FidSnapshot).</summary>
-internal sealed record P9FidSnapshot(uint Fid, string Path, FileType Type, bool Open, bool Read, bool Write, bool Append, bool Orphan, bool Gone);
+/// <summary>
+/// A fid as a snapshot keeps it (9p.ts P9FidSnapshot): an open regular file
+/// with how it was opened, an orphaned one (unlinked or replaced while open,
+/// or already stale), a path the guest removed, a directory listing being read.
+/// </summary>
+internal sealed record P9FidSnapshot(uint Fid, string Path, FileType Type, bool Open, bool Read, bool Write, bool Append, bool Orphan, bool Gone,
+    IReadOnlyList<DirectoryEntry>? Dir = null);
 
-/// <summary>An export's session as a snapshot keeps it (9p.ts P9ExportSnapshot, without the vsock connection, which the vsock device's snapshot carries).</summary>
-internal sealed record P9ExportSnapshot(string Name, int MSize, IReadOnlyList<P9FidSnapshot> Fids);
+/// <summary>An export's session as a snapshot keeps it (9p.ts P9ExportSnapshot): the vsock connection it runs on, msize, the fids.</summary>
+internal sealed record P9ExportSnapshot(string Name, VsockConnSnapshot? Conn, int MSize, IReadOnlyList<P9FidSnapshot> Fids);
 
 internal sealed class P9Session(P9Export exp, int msize)
 {
@@ -47,9 +52,68 @@ internal sealed class P9Session(P9Export exp, int msize)
         foreach ((uint n, Fid f) in _fids)
         {
             P9File? o = f.File;
-            list.Add(new P9FidSnapshot(n, f.Path, f.Type, o is { Orphan: false }, o?.Read ?? false, o?.Write ?? false, o?.Append ?? false, o?.Orphan ?? false, f.PathGone));
+            list.Add(new P9FidSnapshot(n, f.Path, f.Type, o is { Orphan: false }, o?.Read ?? false, o?.Write ?? false, o?.Append ?? false, o?.Orphan ?? false, f.PathGone,
+                f.Dir is null ? null : [.. f.Dir]));
         }
         return list;
+    }
+
+    /// <summary>
+    /// A restore, before the kernel runs: the saved fids, with open files opened again by path
+    /// (9p.ts Session.restore()). A fid whose path the guest had removed stays so, and so does one
+    /// with a directory on its path that is none now; an open file that is gone, is no regular
+    /// file now, or was orphaned leaves its fid stale (its file operations answer ESTALE).
+    /// </summary>
+    /// <remarks>
+    /// 9p.ts also checks that a reopened file is the same one by its inode number. An
+    /// IFileSystem has none (qid.path is the hash of the path, P9.Inode), so a file put at the
+    /// same path since is taken as the same file: the guest sees no difference either way.
+    /// </remarks>
+    public async Task RestoreAsync(IReadOnlyList<P9FidSnapshot> saved)
+    {
+        var dirs = new Dictionary<string, bool>(StringComparer.Ordinal);
+        async ValueTask<bool> IsDir(string path)
+        {
+            if (dirs.TryGetValue(path, out bool d)) return d;
+            P9Attr? a = null;
+            try
+            {
+                a = await _fs.TryGetAttr(path).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is FileSystemException or IOException or P9Exception)
+            {
+            }
+            return dirs[path] = a is { IsDir: true };
+        }
+        foreach (P9FidSnapshot s in saved)
+        {
+            var f = new Fid(s.Path, s.Type) { PathGone = s.Gone, Dir = s.Dir is null ? null : [.. s.Dir] };
+            _fids[s.Fid] = f;
+            if (!f.PathGone)
+            {
+                // The directories on its path, from the root down to its own (a directory) or its parent.
+                int end = s.Type == FileType.Directory ? s.Path.Length : s.Path.LastIndexOf('/');
+                bool ok = await IsDir("/").ConfigureAwait(false);
+                for (int at = s.Path.IndexOf('/', 1); ok && at > 0 && at < end; at = s.Path.IndexOf('/', at + 1))
+                    ok = await IsDir(s.Path[..at]).ConfigureAwait(false);
+                if (ok && end > 0 && s.Path != "/") ok = await IsDir(s.Path[..end]).ConfigureAwait(false);
+                f.PathGone = !ok;
+            }
+            if (!s.Open && !s.Orphan) continue;
+            bool same = false;
+            if (s.Open && !f.PathGone)
+            {
+                try
+                {
+                    same = await _fs.TryGetAttr(s.Path).ConfigureAwait(false) is { Type: FileType.File };
+                }
+                catch (Exception e) when (e is FileSystemException or IOException or P9Exception)
+                {
+                }
+            }
+            // Not opened again: an orphaned file, which answers ESTALE as a stale fid does.
+            f.File = new P9File(s.Path, s.Read, s.Write, s.Append) { Orphan = !same };
+        }
     }
 
     public void Destroy()

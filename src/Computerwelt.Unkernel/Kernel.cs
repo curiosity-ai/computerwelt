@@ -96,6 +96,7 @@ public sealed partial class Kernel : IDisposable
         if (options.ConsoleColumns > 0 && options.ConsoleRows > 0) Console.Resize(options.ConsoleColumns, options.ConsoleRows);
         Block = new BlockHost(this, options.Disks);
         VsockDev = new VsockDevice(this, options.Vsock);
+        InitMounts();
         JitHost = new JitHost(this, options.Jit);
     }
 
