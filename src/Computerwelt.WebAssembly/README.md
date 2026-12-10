@@ -1,0 +1,43 @@
+# Computerwelt.WebAssembly
+
+A WebAssembly engine in managed C#, with no native code: the engine
+`Computerwelt.Unkernel` runs its Linux kernel on.
+
+It is two things, both vendored from V8Sharp (the C# port of V8):
+
+- **`Wacs.Core`**, the WACS interpreter (Apache-2.0, see `LICENSE` and
+  `NOTICE`): the binary format, validation, the store and an interpreter
+  covering the 3.0 feature set (memory64, multi-memory, exceptions, tail
+  calls, SIMD, GC types). Namespaces are kept as upstream has them, so the
+  tree diffs against V8Sharp.Wasm by eye.
+- **`Computerwelt.WebAssembly.Compiler`**, V8Sharp's port of V8's Liftoff
+  baseline compiler (and its inlining heuristics) to IL: each wasm function
+  is compiled on its first call to a `DynamicMethod`, which RyuJIT then
+  compiles to machine code. A function the compiler cannot take falls back
+  to the interpreter, one function at a time.
+
+## What changed from V8Sharp
+
+- **No JavaScript.** The JS-to-wasm wrappers and asm.js are gone; the flags
+  V8's isolate carried live in `WasmCompilerFlags`, with V8's defaults.
+- **Many threads per runtime.** V8Sharp runs a runtime on one thread. A
+  kernel here runs each of its tasks on a thread of its own (one at a time),
+  so the execution context and the compiled frames are per thread, read
+  through `WasmInstanceData.Context` rather than cached in the instance.
+- **Code shared between instances.** `WasmSharedCode` holds what one
+  instance of a module compiled; another instance of the same module takes
+  it instead of compiling again. A method reads everything
+  instance-specific through the `WasmCode` it is called with; call sites
+  (their inline caches) are per instance, and a function installed from the
+  shared code installs the functions it calls directly first.
+
+## Using it
+
+```csharp
+var engine = WasmEngine.Get(runtime);          // a Wacs.Core.Runtime.WasmRuntime
+engine.Attach(instance, wireBytes, sharedCode); // compile its functions lazily
+```
+
+Set `COMPUTERWELT_WASM_INTERPRETER=1` to interpret everything,
+`COMPUTERWELT_WASM_COMPILE_LOG=path` to log each compiled function (IL
+size, time, bail-outs).

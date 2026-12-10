@@ -1,0 +1,9 @@
+[
+  { "name": "exec true (latency)", "file": "true", "args": [], "repeat": 20 },
+  { "name": "shell loop 20k", "file": "/bin/sh", "args": ["-c", "i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done"] },
+  { "name": "fork+exec 50x", "file": "/bin/sh", "args": ["-c", "for i in $(seq 50); do /bin/true; done"] },
+  { "name": "seq|sort|md5sum 100k", "file": "/bin/sh", "args": ["-c", "seq 1 100000 | sort -r | md5sum"], "expect": "16e9bddca1cd9b49e68a3dbfc627d734  -\n" },
+  { "name": "gzip 4 MB", "file": "/bin/sh", "args": ["-c", "head -c 4000000 /dev/zero | gzip -1 | wc -c"] },
+  { "name": "stdout 16 MB", "file": "/bin/sh", "args": ["-c", "head -c 16000000 /dev/zero"], "outputBytes": 16000000 },
+  { "name": "stdin 16 MB", "file": "wc", "args": ["-c"], "inputBytes": 16000000, "expect": "16000000\n" }
+]

@@ -99,6 +99,28 @@ and every driver call is **translated**, so no .NET exception reaches a program.
 `src/Computerwelt.Playwright/README.md` is the full mapping and the list of what is
 deliberately absent.
 
+### Linux — `src/Computerwelt.Unkernel/` (optional package, .NET 11)
+
+Upstream is [unkernel](https://github.com/curiosity-ai/unkernel) (vendored at
+`.reference/unkernel/`): Linux compiled to one WebAssembly module, aarch64 user space run by
+kwemu inside it. Its `js/core/` is the specification for the host, as the Rust trees are
+for the other halves; `src/Computerwelt.WebAssembly/` is the engine (WACS and V8Sharp's
+Liftoff IL compiler, vendored from the V8Sharp port).
+
+| Upstream (`js/core/`) | Port | Purpose |
+|---|---|---|
+| `kernel.ts` | `Kernel.cs` | instantiate, imports, task switching (a thread per kernel stack where JS uses JSPI), exit |
+| `wasi.ts` | `WasiHost.cs` | the WASI subset the kernel imports: clock, poll, console, the initramfs |
+| `block.ts` | `Block.cs` | kwblk disks |
+| `vsock.ts` | `Vsock.cs` | kwvsock: connections, credit flow control |
+| `tty.ts` (pipes) | `Tty.cs` | kwtty: run a program, collect its output |
+| — | `LinuxSandbox.cs` | the facade, in `Bash`'s shape: `ExecResult`, `ExecutionLimits`, `IFileSystem` import/export, `WithLinux` |
+
+The sandbox rules hold here by construction: the guest reaches only what the kernel
+imports — its memory, the disks it was given, the console and vsock to this host — and the
+kernel is a module in this process, not a process. `build/build-kernel.sh` builds the
+kernel from `.reference/unkernel`; the pipeline embeds it.
+
 ### Python — `src/Computerwelt.Emulation.Python/`
 
 Monty is a compiler plus a bytecode VM, not a tree walker, and the port keeps that shape:
@@ -167,6 +189,8 @@ src/
   Computerwelt/                         the two joined: `python` as a shell command over one VFS
   Computerwelt.Cli/                     a REPL / script runner over the whole product
   Computerwelt.Emulation.Python.Cli/    a Python-only runner, for isolating that half
+  Computerwelt.WebAssembly/             a managed WebAssembly engine (interpreter + IL compiler)
+  Computerwelt.Unkernel/                optional: a Linux kernel (unkernel) on that engine
 tests/
   Computerwelt.Emulation.Bash.Tests/        shell unit tests
   Computerwelt.Emulation.Bash.SpecTests/    shell conformance over `tests/spec/**/*.test.sh`
@@ -175,15 +199,19 @@ tests/
   Computerwelt.Tests/                       integration: both interpreters over one filesystem
   Computerwelt.AgentTests/                  the operations a caller performs, end to end
   Computerwelt.Playwright.Tests/            the navigation policy, and browser scenarios written as Python
+  Computerwelt.Unkernel.Tests/              wire formats, and scenarios on a booted kernel
   spec/                                     shell acceptance corpus (from bashkit)
   monty-spec/                               python acceptance corpus (from monty)
   monty-extensions/                         fixtures for what this port adds beyond monty
 bench/
   Computerwelt.Benchmarks/                  upstream's benchmark corpus, and micro-benchmarks
+  Computerwelt.Unkernel.Benchmarks/         the Linux sandbox against unkernel's own Node SDK
 samples/
   Computerwelt.Sample.Extensibility/        a runnable tour of every extension point
 .reference/bashkit/          vendored bashkit source (read-only)
 .reference/monty/            vendored monty source (read-only)
+.reference/unkernel/         vendored unkernel source: the kernel build and the JS host (read-only)
+build/build-kernel.sh        builds unkernel.wasm from it (needs clang 22, Zig 0.16, Node)
 ```
 
 ## The spec suites are the acceptance criteria
@@ -292,7 +320,11 @@ Both work with no arguments from the repository root, and keeping it that way is
 `Computerwelt.slnx` is the only solution, every project in it builds from a clean clone, and
 the suites are xunit on the standard test SDK, so nothing needs a runner selection or a
 `global.json`. The whole suite is a couple of minutes, most of it in the two conformance
-corpora.
+corpora. The solution needs the .NET 11 SDK, because `Computerwelt.WebAssembly` and
+`Computerwelt.Unkernel` target net11.0 (every other project stays on net10.0). Building
+`Computerwelt.Unkernel` embeds the kernel: `artifacts/kernel/unkernel.wasm` when
+`build/build-kernel.sh` made one, otherwise the pinned npm release, downloaded once and
+checked by SHA-256 (`/p:UnkernelDownload=false` turns that off).
 
 `.devops/build-nuget.yml` is an Azure DevOps pipeline on a push to `main`, and it is the
 only thing that publishes — there is no other build definition, so nothing releases by

@@ -48,6 +48,8 @@ await bash.ExecAsync("""
 | `Computerwelt.Emulation.Bash` | the shell on its own |
 | `Computerwelt.Emulation.Python` | the Python interpreter on its own |
 | `Computerwelt.Playwright` | optional: Playwright's Python `sync_api` over the .NET driver |
+| `Computerwelt.Unkernel` | optional: a real Linux kernel (unkernel, aarch64 user space) in managed code, .NET 11 |
+| `Computerwelt.WebAssembly` | the managed WebAssembly engine `Computerwelt.Unkernel` runs on (interpreter + IL compiler) |
 
 Each project's root namespace is its package name, so a type's namespace says which package
 it ships in.
@@ -227,6 +229,11 @@ behaves identically on Linux, macOS and Windows.
 | `src/Computerwelt/` | the two joined: `python` as a shell command over one filesystem |
 | `src/Computerwelt.Emulation.Python.Cli/` | a Python-only runner |
 | `src/Computerwelt.Playwright/` | optional: Playwright's Python `sync_api` over the .NET driver |
+| `src/Computerwelt.Unkernel/` | optional: `LinuxSandbox`, a Linux kernel hosted in-process (see its README) |
+| `src/Computerwelt.WebAssembly/` | the wasm engine: WACS interpreter and V8Sharp's Liftoff IL compiler |
+| `tests/Computerwelt.Unkernel.Tests/` | the vsock and kwtty wire formats, and booted-kernel scenarios |
+| `bench/Computerwelt.Unkernel.Benchmarks/` | the same workloads on this host and on unkernel's own Node SDK |
+| `build/build-kernel.sh` | builds `unkernel.wasm` from `.reference/unkernel` (the pipeline embeds it) |
 | `tests/Computerwelt.Emulation.Python.Tests/` | Python unit tests |
 | `tests/Computerwelt.Emulation.Python.SpecTests/` | Python conformance runner |
 | `tests/Computerwelt.Tests/` | integration: both interpreters over one filesystem |
@@ -238,7 +245,7 @@ behaves identically on Linux, macOS and Windows.
 | `tests/monty-spec/` | 568 Python fixtures carried over from monty |
 | `tests/monty-extensions/` | fixtures for behaviour monty does **not** have, kept apart on purpose |
 | `samples/Computerwelt.Sample.Extensibility/` | a runnable tour of the four extension points |
-| `.reference/` | the vendored Rust sources, read-only, used as the specification |
+| `.reference/` | the vendored upstream sources (bashkit, monty, unkernel), read-only, used as the specification |
 
 ## Building and testing
 
@@ -246,6 +253,9 @@ behaves identically on Linux, macOS and Windows.
 dotnet build
 dotnet test
 ```
+
+This needs the .NET 11 SDK: the Linux sandbox and its engine target net11.0, every other
+project net10.0.
 
 Both conformance suites are **ratchet-based**: `tests/spec/baseline.json` records how many
 cases each shell file currently passes and `tests/monty-spec/baseline.json` records which
