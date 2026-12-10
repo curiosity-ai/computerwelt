@@ -97,7 +97,9 @@ namespace Wacs.Core.Types
         {
             int callStackHeight = context.StackHeight;
             var frame = context.ReserveFrame(context.Frame.Module, 0);
-            if (context.OpStack.Count != 0)
+            // Computerwelt: empty above the floor of an instantiation made
+            // from a host function, below which the caller's operands are.
+            if (context.OpStack.Count != context.FlushOpStackFloor)
                 throw new InvalidDataException("OpStack should be empty");
             frame.ReturnLabel = new (LabelTarget.Label);
             context.PushFrame(frame);

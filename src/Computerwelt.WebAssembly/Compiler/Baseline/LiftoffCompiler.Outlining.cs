@@ -31,6 +31,7 @@
 // not outlined.
 using System;
 using System.Collections.Generic;
+using System.Reflection;
 using System.Reflection.Emit;
 using Wacs.Core.Runtime;
 
@@ -455,7 +456,7 @@ internal sealed partial class LiftoffCompiler
         _module = caller._module;
         _bytes = caller._bytes;
         _offsets = caller._offsets;
-        _instructions = caller._instructions;
+        _instructionObjects = caller._instructionObjects;
         _rootMethod = caller._rootMethod;
         _region = region;
         _regions = caller._regions;
@@ -472,8 +473,18 @@ internal sealed partial class LiftoffCompiler
         if (region.Kind == RegionKind.If) types.Add(typeof(int));
         string name = "wasm-function[" + _code.FunctionIndex.ToString(System.Globalization.CultureInfo.InvariantCulture) +
                       "]-region[" + region.Start.ToString(System.Globalization.CultureInfo.InvariantCulture) + "]";
-        _method = new DynamicMethod(name, typeof(int), [.. types], typeof(LiftoffCompiler).Module, skipVisibility: true);
-        _il = _method.GetILGenerator(Math.Max(256, region.Size * 12));
+        int ilSize = Math.Max(256, region.Size * 12);
+        // A region's method is of its function's kind: the two call each other.
+        if (caller._method is MethodBuilder)
+        {
+            (_method, _il) = WasmCodeSpace.DefineMethod(name, typeof(int), [.. types], ilSize);
+        }
+        else
+        {
+            var method = new DynamicMethod(name, typeof(int), [.. types], typeof(LiftoffCompiler).Module, skipVisibility: true);
+            _method = method;
+            _il = method.GetILGenerator(ilSize);
+        }
         _asm = new LiftoffAssembler(_il) { LoadNaN = EmitLoadOpaqueConstant };
     }
 
@@ -659,6 +670,7 @@ internal sealed partial class LiftoffCompiler
     {
         var compiler = new LiftoffCompiler(this, r);
         compiler.CompileRegion();
+        if (compiler._method is MethodBuilder builder) WasmCodeSpace.Finish(builder, (WasmILGenerator)compiler._il);
         _genericCount += compiler._genericCount;
         _instanceSpecific |= compiler._instanceSpecific;
         _directCallees.UnionWith(compiler._directCallees);

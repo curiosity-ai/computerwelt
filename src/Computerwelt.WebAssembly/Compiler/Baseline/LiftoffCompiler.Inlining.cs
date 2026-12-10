@@ -62,7 +62,6 @@ internal sealed partial class LiftoffCompiler
         _module = _function.Module;
         _bytes = _data.WireBytes;
         _offsets = _function.Definition.InstructionOffsets;
-        _instructions = [.. _function.Body.Instructions.Flatten()];
         _method = caller._method;
         _rootMethod = caller._rootMethod;
         _il = caller._il;

@@ -82,11 +82,18 @@ internal sealed partial class LiftoffCompiler
     readonly byte[] _bytes;
     int _pos;
     readonly uint[] _offsets;
-    readonly InstructionBase[] _instructions;
+    InstructionBase[]? _instructionObjects;
 
-    readonly DynamicMethod _method;
+    // The interpreter's instruction objects of the function, for the few
+    // instructions compiled code leaves to them. Computerwelt: read only
+    // then, since a module with lazily decoded bodies decodes the body
+    // for that (FunctionInstance.Body).
+    InstructionBase[] _instructions => _instructionObjects ??= [.. _function.Body.Instructions.Flatten()];
+
+    // A DynamicMethod, or a MethodBuilder of WasmCodeSpace (WasmSharedCode.TieredJit).
+    readonly MethodInfo _method;
     /// <summary>The function's own method (a region's method is not: LiftoffCompiler.Outlining.cs).</summary>
-    readonly DynamicMethod _rootMethod;
+    readonly MethodInfo _rootMethod;
     readonly ILGenerator _il;
     readonly LiftoffAssembler _asm;
     readonly List<object> _constants;
@@ -161,11 +168,19 @@ internal sealed partial class LiftoffCompiler
         _module = _function.Module;
         _bytes = _data.WireBytes;
         _offsets = _function.Definition.InstructionOffsets;
-        _instructions = [.. _function.Body.Instructions.Flatten()];
         WasmSignature sig = code.Signature;
         string name = "wasm-function[" + code.FunctionIndex.ToString(System.Globalization.CultureInfo.InvariantCulture) + "]";
-        _method = new DynamicMethod(name, sig.ReturnType, sig.MethodParameterTypes, typeof(LiftoffCompiler).Module, skipVisibility: true);
-        _il = _method.GetILGenerator(Math.Max(256, _offsets.Length * 24));
+        int ilSize = Math.Max(256, _offsets.Length * 24);
+        if (!tierUp && _data.SharedCode.EmitTiered(code.FunctionIndex))
+        {
+            (_method, _il) = WasmCodeSpace.DefineMethod(name, sig.ReturnType, sig.MethodParameterTypes, ilSize);
+        }
+        else
+        {
+            var method = new DynamicMethod(name, sig.ReturnType, sig.MethodParameterTypes, typeof(LiftoffCompiler).Module, skipVisibility: true);
+            _method = method;
+            _il = method.GetILGenerator(ilSize);
+        }
         _asm = new LiftoffAssembler(_il) { LoadNaN = EmitLoadOpaqueConstant };
         _rootMethod = _method;
     }
@@ -208,6 +223,7 @@ internal sealed partial class LiftoffCompiler
             if (!inlining || compiler._plan is null || compiler._plan.InlinedCount == 0)
             {
                 bailout = e.Message;
+                code.Instance!.SharedCode.NotTiered(code.FunctionIndex);
                 return null;
             }
             // An inlined callee bailed out: compile without inlining (its
@@ -221,13 +237,24 @@ internal sealed partial class LiftoffCompiler
             catch (LiftoffBailout e2)
             {
                 bailout = e2.Message;
+                code.Instance!.SharedCode.NotTiered(code.FunctionIndex);
                 return null;
             }
         }
         bailout = null;
         generic = compiler._genericCount;
         code.Constants = [.. compiler._constants];
-        code.Method = compiler._method;
+        if (compiler._method is MethodBuilder builder)
+        {
+            code.Method = WasmCodeSpace.Finish(builder, (WasmILGenerator)compiler._il);
+            // Code of one instance is not kept for good: the next instances
+            // compile it as a DynamicMethod.
+            if (compiler._instanceSpecific) code.Instance!.SharedCode.NotTiered(code.FunctionIndex);
+        }
+        else
+        {
+            code.Method = compiler._method;
+        }
         code.InlinedCalls = compiler._inlinedCalls;
         code.DirectCallees = [.. compiler._directCallees];
         code.FeedbackSites = compiler._collectFeedback ? [.. compiler._feedbackSites] : null;
@@ -247,7 +274,7 @@ internal sealed partial class LiftoffCompiler
         // takes it gets feedback of its own (WasmCode.InstallShared).
         code.Shareable = !compiler._instanceSpecific && !tierUp;
         code.ILSize = compiler._il.ILOffset;
-        return compiler._method.CreateDelegate(code.Signature.DelegateType, code);
+        return code.Method.CreateDelegate(code.Signature.DelegateType, code);
     }
 
     /// <summary>Whether to print V8's --trace-wasm-inlining (for the tier-up compile, V8's TurboFan compile).</summary>
@@ -494,10 +521,11 @@ internal sealed partial class LiftoffCompiler
     {
         bool accessesMemory = false;
         _totalLocals = _localKinds.Length;
-        foreach (InstructionBase inst in _instructions)
+        for (int i = 0; i < _offsets.Length; i++)
         {
-            byte op = (byte)inst.Op.x00;
-            if (op is >= 0x28 and <= 0x40 || inst is InstAsmJs asm && InstAsmJs.AccessSize(asm.Code) != 0)
+            byte op = _bytes[_offsets[i]];
+            if (op is >= 0x28 and <= 0x40 ||
+                op == WasmOpcodes.kAsmJsPrefix && _instructions[i] is InstAsmJs asm && InstAsmJs.AccessSize(asm.Code) != 0)
             {
                 accessesMemory = true;
             }

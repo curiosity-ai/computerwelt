@@ -37,6 +37,14 @@ namespace Wacs.Core
         {
         }
 
+        /// <summary>Computerwelt: the module's bytes when its function bodies are decoded lazily.</summary>
+        internal byte[]? LazyWireBytes { get; set; }
+
+        internal bool LazyAsmJs { get; set; }
+
+        /// <summary>Computerwelt: the function bodies are decoded when used, per instance, and linked when first interpreted.</summary>
+        public bool HasLazyFunctionBodies => LazyWireBytes is not null;
+
         public void ValidateAndThrow() => new ModuleValidator().ValidateAndThrow(this);
         public void ValidateAndThrow(Runtime.RuntimeAttributes attributes) =>
             new ModuleValidator(attributes).ValidateAndThrow(this);
@@ -105,9 +113,29 @@ namespace Wacs.Core
         /// @Spec 5.5.16. Modules
         /// Parses a WebAssembly module from a binary stream.
         /// </summary>
-        public static Module ParseWasm(Stream stream)
+        public static Module ParseWasm(Stream stream) => ParseWasm(stream, new Module());
+
+        /// <summary>
+        /// Computerwelt: parses a module whose function bodies are decoded
+        /// only when they are used, and then for each instance on its own
+        /// (FunctionInstance.Body): such a module is not changed by
+        /// instantiation, so one serves any number of instances, and an
+        /// instance links (for the interpreter) only the functions the
+        /// interpreter runs. The bytes must not change afterwards.
+        /// </summary>
+        public static Module ParseWasm(byte[] bytes, bool lazyFunctionBodies)
         {
             var module = new Module();
+            if (lazyFunctionBodies)
+            {
+                module.LazyWireBytes = bytes;
+                module.LazyAsmJs = AsmJsOpcodesAllowed;
+            }
+            return ParseWasm(new MemoryStream(bytes, writable: false), module);
+        }
+
+        private static Module ParseWasm(Stream stream, Module module)
+        {
             var reader = new BinaryReader(stream);
 
             // Read and validate the magic number and version
@@ -249,7 +277,7 @@ namespace Wacs.Core
                     module.DataCount = ParseDataCountSection(reader);
                     break;
                 case SectionId.Code:
-                    module.Codes = ParseCodeSection(reader);
+                    module.Codes = ParseCodeSection(reader, module);
                     break;
                 case SectionId.Data:
                     module.Datas = ParseDataSection(reader);

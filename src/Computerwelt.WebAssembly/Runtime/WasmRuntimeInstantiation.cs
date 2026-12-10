@@ -484,15 +484,15 @@ namespace Wacs.Core.Runtime
                         switch (elem.Mode)
                         {
                             case Module.ElementMode.ActiveMode activeMode:
-                                activeMode.Offset.ExecuteInitializer(Context);
-                                _i32ConstInst.Immediate(0).Execute(Context);
-                                _i32ConstInst.Immediate(elem.Initializers.Length).Execute(Context);
-                                _tableInitInst.Immediate(activeMode.TableIndex, (ElemIdx)i).Execute(Context);
-                                _dropInst.Immediate((ElemIdx)i).Execute(Context);
+                                activeMode.Offset.ExecuteInitializer(GetExecContext());
+                                _i32ConstInst.Immediate(0).Execute(GetExecContext());
+                                _i32ConstInst.Immediate(elem.Initializers.Length).Execute(GetExecContext());
+                                _tableInitInst.Immediate(activeMode.TableIndex, (ElemIdx)i).Execute(GetExecContext());
+                                _dropInst.Immediate((ElemIdx)i).Execute(GetExecContext());
                                 break;
                             case Module.ElementMode.DeclarativeMode declarativeMode:
                                 _ = declarativeMode;
-                                _dropInst.Immediate((ElemIdx)i).Execute(Context);
+                                _dropInst.Immediate((ElemIdx)i).Execute(GetExecContext());
                                 break;
                         }
                     }
@@ -504,11 +504,11 @@ namespace Wacs.Core.Runtime
                         switch (data.Mode)
                         {
                             case Module.DataMode.ActiveMode activeMode:
-                                activeMode.Offset.ExecuteInitializer(Context);
-                                _i32ConstInst.Immediate(0).Execute(Context);
-                                _i32ConstInst.Immediate(data.Init.Length).Execute(Context);
-                                _memoryInitInst.Immediate((DataIdx)i, activeMode.MemoryIndex).Execute(Context);
-                                _dataDropInst.Immediate((DataIdx)i).Execute(Context);
+                                activeMode.Offset.ExecuteInitializer(GetExecContext());
+                                _i32ConstInst.Immediate(0).Execute(GetExecContext());
+                                _i32ConstInst.Immediate(data.Init.Length).Execute(GetExecContext());
+                                _memoryInitInst.Immediate((DataIdx)i, activeMode.MemoryIndex).Execute(GetExecContext());
+                                _dataDropInst.Immediate((DataIdx)i).Execute(GetExecContext());
                                 break;
                             case Module.DataMode.PassiveMode: //Do nothing
                                 break;
@@ -526,12 +526,22 @@ namespace Wacs.Core.Runtime
                 }
                 finally
                 {
-                    if (SuperInstruction)
-                        ApplySuperInstructions(moduleInstance);
+                    // Computerwelt: a module with lazily decoded bodies is linked
+                    // function by function, on a function's first interpreted call
+                    // (not rewritten to super-instructions; the switch runtime
+                    // compiles every function at instantiation, so it links them all).
+                    if (!module.HasLazyFunctionBodies || UseSwitchRuntime)
+                    {
+                        if (SuperInstruction && !module.HasLazyFunctionBodies)
+                            ApplySuperInstructions(moduleInstance);
 
-                    LinkModule(moduleInstance);
+                        lock (GetExecContext().Shared)
+                        {
+                            LinkModule(moduleInstance);
 
-                    GetExecContext().CacheInstructions();
+                            GetExecContext().CacheInstructions();
+                        }
+                    }
                 }
                 
                 //17. 
@@ -738,7 +748,10 @@ namespace Wacs.Core.Runtime
             Frame initFrame = GetExecContext().ReserveFrame(module, 1);
             GetExecContext().PushFrame(initFrame);
 
-            ini.ExecuteInitializer(Context);
+            // Computerwelt: the calling thread's context, whose operand stack
+            // the value is popped from (a module instantiated by a host
+            // function on another thread than the runtime's first).
+            ini.ExecuteInitializer(GetExecContext());
             var value = GetExecContext().OpStack.PopAny();
             if (GetExecContext().OpStack.Count > GetExecContext().FlushOpStackFloor)
                 throw new WasmRuntimeException("Values left on stack");

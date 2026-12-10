@@ -45,6 +45,9 @@ namespace Wacs.Core.Runtime
         /// </summary>
         public InstructionBase[]? CurrentSequence;
 
+        /// <summary>How many of <see cref="CurrentSequence"/>'s entries are linked instructions.</summary>
+        public int CachedCount;
+
         public SharedRuntimeState(Store store, RuntimeAttributes attributes)
         {
             Store = store;
