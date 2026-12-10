@@ -21,6 +21,9 @@ internal sealed class WasmILGenerator : ILGenerator
     internal sealed class TokenCache(ModuleBuilder module)
     {
         public readonly ModuleBuilder Module = module;
+
+        /// <summary>The stack change of calling each method WasmCodeSpace defined (a function calls the regions outlined from it, and they call it).</summary>
+        public readonly ConcurrentDictionary<MethodBuilder, int> Builders = new(ReferenceEqualityComparer.Instance);
         readonly ConcurrentDictionary<object, (int Token, int StackChange)> _tokens = new(ReferenceEqualityComparer.Instance);
 
         public (int Token, int StackChange) Get(object member) =>
@@ -185,10 +188,13 @@ internal sealed class WasmILGenerator : ILGenerator
             _inner.Emit(opcode, meth);
             return;
         }
-        if (meth is MethodBuilder)
+        if (meth is MethodBuilder builder)
         {
+            if (!_tokens.Builders.TryGetValue(builder, out int builderChange)) throw new NotSupportedException("a call to another method being built");
+            // The runtime's generator makes the token of a method of its module.
+            Track(opcode, opcode.StackBehaviourPop == StackBehaviour.Varpop ? builderChange : StackChange(opcode));
             _inner.Emit(opcode, meth);
-            throw new NotSupportedException("a call to another method being built");
+            return;
         }
         (int token, int change) = _tokens.Get(meth);
         EmitToken(opcode, token, opcode.StackBehaviourPop == StackBehaviour.Varpop ? change : StackChange(opcode));

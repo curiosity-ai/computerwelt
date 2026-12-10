@@ -63,6 +63,7 @@ internal sealed partial class LiftoffCompiler
         _bytes = _data.WireBytes;
         _offsets = _function.Definition.InstructionOffsets;
         _method = caller._method;
+        _rootMethod = caller._rootMethod;
         _il = caller._il;
         _asm = new LiftoffAssembler(_il) { LoadNaN = caller._asm.LoadNaN };
         _dataLocal = caller._dataLocal;
