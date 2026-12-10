@@ -187,6 +187,103 @@ Measured (32 MiB through the gateway to a loopback server, `nc` in the guest, un
 bench lock, 2026-12-10): download 31.6 MB/s here, 38.4 MB/s on Node; upload from a pipe
 21.7 MB/s here, 32.1 MB/s on Node (an upload from a file reached 160 MB/s here).
 
+## Inject credentials into HTTP
+
+```csharp
+await using var linux = LinuxSandbox.CreateBuilder()
+    .WithNetwork(new NetworkOptions
+    {
+        AllowedHosts = ["api.github.com", "pypi.org"],
+        HttpInterception = new HttpInterceptionOptions
+        {
+            Rules =
+            [
+                new HttpRule
+                {
+                    Scheme = "https",
+                    Host = "api.github.com",
+                    SetHeaders = [new HttpHeaderValue("Authorization", HttpSecret.FromProvider(ct => vault.GetTokenAsync(ct)), "Bearer ")],
+                },
+                new HttpRule { Action = HttpRuleAction.Deny, Host = "api.github.com", Methods = ["DELETE"] },
+            ],
+        },
+    })
+    .Build();
+await linux.ExecAsync("curl -s https://api.github.com/user");   // carries the token; the guest never had it
+```
+
+`Network/Http/`, adapted from gvx's HTTP proxy (`src/Gvx.Netbackend/HttpProxy/`, the same
+organisation's sandbox). With `NetworkOptions.HttpInterception` set, every connection the
+policy allows on the sniffed ports (443 and 80) is terminated in this process instead of
+being relayed as bytes: TLS is answered with a leaf for the name the guest sent (SNI),
+signed by a per-sandbox CA, and each HTTP/1.1 request is parsed, matched against `Rules`
+and forwarded on a new upstream connection. Without it (the default) nothing changes.
+
+- **Rules** are tried in order; the first that matches decides, and a request no rule
+  matches is forwarded unchanged. A rule matches on scheme, host (exact or `*.domain`),
+  port, methods, path (prefix, exact or glob) and headers; an allow rule edits the request
+  (`SetHeaders`, `AddHeaders`, `RemoveHeaders`), a deny rule answers it here (403 by
+  default, `X-Sandbox-Policy: deny`). Interception decides *what a request carries*, not
+  *where it may go*: the request must first be allowed by `AllowedHosts` / `Policy`.
+- **Secrets** (`HttpSecret.FromValue`, or a provider asked per request, bounded by
+  `UpstreamTimeout`) are host values: they are written into the upstream request and
+  nowhere else, never into the guest, a log line, an audit record or the stats. A rule that
+  injects one must say `Scheme = "https"` and name one host exactly, so a secret never
+  travels in clear text or to a name the guest chose. A provider that fails, or a value
+  that is not a valid header value, is a `502` and nothing is sent.
+- **One host per connection.** Every request's `Host` must be the name the connection was
+  allowed for (the SNI for TLS, the first request's `Host` for HTTP), with the port the
+  guest dialled, or it is answered `421 Misdirected Request`: a guest cannot open a
+  connection to an allowed name and then ask it for the host that gets the token (domain
+  fronting). TLS without SNI, and bytes that are not the expected protocol, are reset.
+- **Upstream** is a new connection through the same backends (so `Hosts`, `HttpRoutes`,
+  `RouteTo` and the loopback rule of `DirectBackend` still apply) and, for HTTPS, a fully
+  validated TLS client to the SNI name: this host's roots (`UseSystemRoots`) plus
+  `UpstreamRoots`. A failed validation is a `502`, never a fallback to plain bytes.
+- **Parsing** is strict HTTP/1.1, as gvx's: conflicting or duplicate framing
+  (`Content-Length` with `Transfer-Encoding`, two lengths), bare LF, obs-fold, control
+  bytes, dot segments and encoded slashes in the path, and an absolute target naming
+  another host are refused (`400`, `501`, `505`) and the connection is closed, so a
+  request the proxy did not see can never be smuggled behind one it did. `Limits` bounds
+  the request line (`414`), the header block and field count (`431`) and the time to a head
+  (`408`). Responses are relayed with their framing checked. ALPN offers `http/1.1` only
+  (no HTTP/2 to the guest); a WebSocket upgrade is decided like any request, then relayed
+  raw. Errors carry `X-Sandbox-Policy: error`, are logged (method, host, path and reason,
+  never a header value), counted (`Kernel.Network.Stats`: `HttpConnections`,
+  `HttpRequests`, `HttpDenied`, `HttpErrors`) and reported to `Audit`.
+- **Trust.** At boot (and after a restore) the CA certificate, never its key, is installed
+  in the guest as root: appended to each system bundle that exists
+  (`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, ...), created
+  at `/etc/ssl/certs/ca-certificates.crt` when there is none, kept alone at
+  `/etc/computerwelt/http-proxy-ca.pem`, and copied to `/usr/local/share/ca-certificates`
+  and `/etc/pki/ca-trust/source/anchors` when they exist, so an `update-ca-certificates`
+  keeps it. Programs the sandbox starts get `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`,
+  `NODE_EXTRA_CA_CERTS`, and `SSL_CERT_FILE` where the bundle is the one created (the host's
+  own environment wins). Not covered: certifi's bundled roots without `REQUESTS_CA_BUNDLE`,
+  Java key stores, NSS databases, roots compiled into a binary, and clients that pin. The
+  bundled base image has no validating HTTPS client at all: its busybox `wget` refuses
+  `https://` without `--no-check-certificate` ("TLS certificate validation not
+  implemented"), and has no curl or openssl; with a distro image (`WithDisk`) the bundle
+  is what curl, Python and Node read. `InstallCertificate = false` leaves the guest alone.
+- **The CA** is made when the options are first used (ECDSA P-256, a year) and shared by
+  every sandbox and fork built from that options instance; its key stays in this
+  process. To restore a snapshot elsewhere, give the same `CertificateAuthority` (an
+  `X509Certificate2` with its key; `HttpInterceptionOptions.CreateCertificateAuthority`
+  makes one to keep). A snapshot records the CA's SHA-256, and a restore whose
+  interception uses another CA is refused ("the snapshot's guest trusts another HTTP
+  interception CA ..."); a restore without interception is allowed.
+
+The caveat that no proxy can remove: an upstream that reflects request headers (an echo
+service, a debug endpoint, an error page quoting the request) hands the secret to the
+guest. Scope secret rules to the paths that need them, and to hosts that do not echo.
+Interception adds two host threads per open connection (bounded by `MaxConnections`, 128).
+
+Measured (bench lock, 2026-12-10, a loopback upstream, busybox `wget` in the guest, each
+in the warm second position): a 32 MiB HTTPS download takes 7.2 s intercepted and 7.15 s
+direct, both limited by TLS in the guest; a small HTTPS request 75 ms against 65 ms. Plain
+HTTP, where the guest does no crypto, shows the proxy's own cost: 32 MiB in 0.18 s against
+0.08 s, a small request 9 ms against 2 ms.
+
 ## Host commands
 
 ```csharp
@@ -325,103 +422,6 @@ and a machine resumed from it without a root of its own (`FromSnapshot`, `Fork`)
 fresh copy, so forks never share one. A decoded snapshot has no copy: give the root
 (`WithRootFileSystem`) or the restore is refused. A snapshot of a machine whose root was
 in guest memory cannot be resumed onto a host root (the builder refuses it with a builtin).
-
-## Inject credentials into HTTP
-
-```csharp
-await using var linux = LinuxSandbox.CreateBuilder()
-    .WithNetwork(new NetworkOptions
-    {
-        AllowedHosts = ["api.github.com", "pypi.org"],
-        HttpInterception = new HttpInterceptionOptions
-        {
-            Rules =
-            [
-                new HttpRule
-                {
-                    Scheme = "https",
-                    Host = "api.github.com",
-                    SetHeaders = [new HttpHeaderValue("Authorization", HttpSecret.FromProvider(ct => vault.GetTokenAsync(ct)), "Bearer ")],
-                },
-                new HttpRule { Action = HttpRuleAction.Deny, Host = "api.github.com", Methods = ["DELETE"] },
-            ],
-        },
-    })
-    .Build();
-await linux.ExecAsync("curl -s https://api.github.com/user");   // carries the token; the guest never had it
-```
-
-`Network/Http/`, adapted from gvx's HTTP proxy (`src/Gvx.Netbackend/HttpProxy/`, the same
-organisation's sandbox). With `NetworkOptions.HttpInterception` set, every connection the
-policy allows on the sniffed ports (443 and 80) is terminated in this process instead of
-being relayed as bytes: TLS is answered with a leaf for the name the guest sent (SNI),
-signed by a per-sandbox CA, and each HTTP/1.1 request is parsed, matched against `Rules`
-and forwarded on a new upstream connection. Without it (the default) nothing changes.
-
-- **Rules** are tried in order; the first that matches decides, and a request no rule
-  matches is forwarded unchanged. A rule matches on scheme, host (exact or `*.domain`),
-  port, methods, path (prefix, exact or glob) and headers; an allow rule edits the request
-  (`SetHeaders`, `AddHeaders`, `RemoveHeaders`), a deny rule answers it here (403 by
-  default, `X-Sandbox-Policy: deny`). Interception decides *what a request carries*, not
-  *where it may go*: the request must first be allowed by `AllowedHosts` / `Policy`.
-- **Secrets** (`HttpSecret.FromValue`, or a provider asked per request, bounded by
-  `UpstreamTimeout`) are host values: they are written into the upstream request and
-  nowhere else, never into the guest, a log line, an audit record or the stats. A rule that
-  injects one must say `Scheme = "https"` and name one host exactly, so a secret never
-  travels in clear text or to a name the guest chose. A provider that fails, or a value
-  that is not a valid header value, is a `502` and nothing is sent.
-- **One host per connection.** Every request's `Host` must be the name the connection was
-  allowed for (the SNI for TLS, the first request's `Host` for HTTP), with the port the
-  guest dialled, or it is answered `421 Misdirected Request`: a guest cannot open a
-  connection to an allowed name and then ask it for the host that gets the token (domain
-  fronting). TLS without SNI, and bytes that are not the expected protocol, are reset.
-- **Upstream** is a new connection through the same backends (so `Hosts`, `HttpRoutes`,
-  `RouteTo` and the loopback rule of `DirectBackend` still apply) and, for HTTPS, a fully
-  validated TLS client to the SNI name: this host's roots (`UseSystemRoots`) plus
-  `UpstreamRoots`. A failed validation is a `502`, never a fallback to plain bytes.
-- **Parsing** is strict HTTP/1.1, as gvx's: conflicting or duplicate framing
-  (`Content-Length` with `Transfer-Encoding`, two lengths), bare LF, obs-fold, control
-  bytes, dot segments and encoded slashes in the path, and an absolute target naming
-  another host are refused (`400`, `501`, `505`) and the connection is closed, so a
-  request the proxy did not see can never be smuggled behind one it did. `Limits` bounds
-  the request line (`414`), the header block and field count (`431`) and the time to a head
-  (`408`). Responses are relayed with their framing checked. ALPN offers `http/1.1` only
-  (no HTTP/2 to the guest); a WebSocket upgrade is decided like any request, then relayed
-  raw. Errors carry `X-Sandbox-Policy: error`, are logged (method, host, path and reason,
-  never a header value), counted (`Kernel.Network.Stats`: `HttpConnections`,
-  `HttpRequests`, `HttpDenied`, `HttpErrors`) and reported to `Audit`.
-- **Trust.** At boot (and after a restore) the CA certificate, never its key, is installed
-  in the guest as root: appended to each system bundle that exists
-  (`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, ...), created
-  at `/etc/ssl/certs/ca-certificates.crt` when there is none, kept alone at
-  `/etc/computerwelt/http-proxy-ca.pem`, and copied to `/usr/local/share/ca-certificates`
-  and `/etc/pki/ca-trust/source/anchors` when they exist, so an `update-ca-certificates`
-  keeps it. Programs the sandbox starts get `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`,
-  `NODE_EXTRA_CA_CERTS`, and `SSL_CERT_FILE` where the bundle is the one created (the host's
-  own environment wins). Not covered: certifi's bundled roots without `REQUESTS_CA_BUNDLE`,
-  Java key stores, NSS databases, roots compiled into a binary, and clients that pin. The
-  bundled base image has no validating HTTPS client at all: its busybox `wget` refuses
-  `https://` without `--no-check-certificate` ("TLS certificate validation not
-  implemented"), and has no curl or openssl; with a distro image (`WithDisk`) the bundle
-  is what curl, Python and Node read. `InstallCertificate = false` leaves the guest alone.
-- **The CA** is made when the options are first used (ECDSA P-256, a year) and shared by
-  every sandbox and fork built from that options instance; its key stays in this
-  process. To restore a snapshot elsewhere, give the same `CertificateAuthority` (an
-  `X509Certificate2` with its key; `HttpInterceptionOptions.CreateCertificateAuthority`
-  makes one to keep). A snapshot records the CA's SHA-256, and a restore whose
-  interception uses another CA is refused ("the snapshot's guest trusts another HTTP
-  interception CA ..."); a restore without interception is allowed.
-
-The caveat that no proxy can remove: an upstream that reflects request headers (an echo
-service, a debug endpoint, an error page quoting the request) hands the secret to the
-guest. Scope secret rules to the paths that need them, and to hosts that do not echo.
-Interception adds two host threads per open connection (bounded by `MaxConnections`, 128).
-
-Measured (bench lock, 2026-12-10, a loopback upstream, busybox `wget` in the guest, each
-in the warm second position): a 32 MiB HTTPS download takes 7.2 s intercepted and 7.15 s
-direct, both limited by TLS in the guest; a small HTTPS request 75 ms against 65 ms. Plain
-HTTP, where the guest does no crypto, shows the proxy's own cost: 32 MiB in 0.18 s against
-0.08 s, a small request 9 ms against 2 ms.
 
 ## Mount host files
 
