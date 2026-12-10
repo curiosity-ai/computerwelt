@@ -80,6 +80,7 @@ public sealed partial class Kernel : IDisposable
         if (options.ConsoleColumns > 0 && options.ConsoleRows > 0) Console.Resize(options.ConsoleColumns, options.ConsoleRows);
         Block = new BlockHost(this, options.Disks);
         VsockDev = new VsockDevice(this, options.Vsock);
+        JitHost = new JitHost(this, options.Jit);
     }
 
     /// <summary>The console (hvc0).</summary>
@@ -115,6 +116,14 @@ public sealed partial class Kernel : IDisposable
     internal BlockHost Block { get; }
 
     internal VsockDevice VsockDev { get; }
+
+    internal JitHost JitHost { get; }
+
+    /// <summary>kwemu's JIT tier: what it compiled (<see cref="KernelOptions.Jit"/>).</summary>
+    public JitStats Jit => JitHost.Stats;
+
+    /// <summary>Whether the kernel's functions compile to IL (<see cref="KernelOptions.Compile"/>).</summary>
+    internal bool Compiling => _opts.Compile;
 
     /// <summary>The host's end of vsock: connect to the guest's ports, or listen for its connections.</summary>
     public VsockHost Vsock => VsockDev.Host;
@@ -251,6 +260,8 @@ public sealed partial class Kernel : IDisposable
             var engine = Computerwelt.WebAssembly.Compiler.WasmEngine.Get(runtime);
             engine.Attach(instance, kmod.WireBytes, kmod.SharedCode);
         }
+
+        JitHost.Attach(runtime, instance, memAddr);
 
         long Global(string name)
         {
@@ -395,10 +406,8 @@ public sealed partial class Kernel : IDisposable
         _imports.Add(U, "wasm_init_flag", (a, r) => r[0] = new Value(0L));
         _imports.Add(U, "wasm_cpu_count", (a, r) => r[0] = new Value(1));
         _imports.Add(U, "wasm_cpu_start", (a, r) => r[0] = new Value(-38));
-        // kwemu's JIT tier: caps 0 gives the interpreter only.
-        _imports.Add(U, "kw_host_jit_caps", (a, r) => r[0] = new Value(0));
-        _imports.Add(U, "kw_host_jit_free", (a, r) => { });
-        _imports.Add(U, "kw_host_jit_compile", (a, r) => r[0] = new Value(-1));
+        // kwemu's JIT tier (JitHost.cs).
+        JitHost.Register(_imports);
         // kwnet: without a network device the guest has no interface.
         _imports.Add(U, "wasm_driver_net_init", (a, r) => r[0] = new Value(-1L));
         _imports.Add(U, "wasm_driver_net_rx_len", (a, r) => r[0] = new Value(0L));

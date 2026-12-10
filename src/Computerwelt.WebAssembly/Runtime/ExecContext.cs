@@ -289,7 +289,25 @@ namespace Wacs.Core.Runtime
 
         public void CacheInstructions()
         {
-            _currentSequence = linkedInstructions._instructions.ToArray();
+            // Computerwelt: the store's linked instructions only ever grow, by
+            // one module's functions per instantiation. The cached array grows
+            // by doubling and takes only the new instructions, rather than a
+            // copy of the whole store per instantiation (which made a small
+            // module instantiated next to a kernel of millions of instructions
+            // cost a copy of all of them). Readers index only linked ranges.
+            List<InstructionBase> all = linkedInstructions._instructions;
+            InstructionBase[]? cached = Shared.CurrentSequence;
+            int from = Shared.CachedCount;
+            if (cached is null || cached.Length < all.Count)
+            {
+                var grown = new InstructionBase[Math.Max(all.Count, (cached?.Length ?? 0) * 2)];
+                all.CopyTo(0, grown, 0, all.Count);
+                Shared.CachedCount = all.Count;
+                _currentSequence = grown;
+                return;
+            }
+            all.CopyTo(from, cached, from, all.Count - from);
+            Shared.CachedCount = all.Count;
         }
 
         public void PrintInstruction(int i)

@@ -2,14 +2,15 @@
 // measurement, in the same shape node/bench.mjs prints for the original
 // unkernel SDK, so the two can be put side by side (compare.sh).
 //
-//   dotnet run -c Release -- [--kernel path.wasm] [--rounds N] [--interpret]
+//   dotnet run -c Release -- [--kernel path.wasm] [--rounds N] [--interpret] [--no-jit] [--only substring]
 using System.Diagnostics;
 using System.Text.Json;
 using Computerwelt.Unkernel;
 
 string? kernelPath = null;
 int rounds = 3;
-bool interpret = false;
+bool interpret = false, jit = true;
+string? only = null;
 for (int i = 0; i < args.Length; i++)
 {
     switch (args[i])
@@ -17,12 +18,14 @@ for (int i = 0; i < args.Length; i++)
         case "--kernel": kernelPath = args[++i]; break;
         case "--rounds": rounds = int.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
         case "--interpret": interpret = true; break;
+        case "--no-jit": jit = false; break;
+        case "--only": only = args[++i]; break;
         default: Console.Error.WriteLine($"unknown argument {args[i]}"); return 2;
     }
 }
 
 var workloads = JsonSerializer.Deserialize<Workload[]>(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "workloads.json")), new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
-string engine = interpret ? "c#-interpreter" : "c#";
+string engine = (interpret ? "c#-interpreter" : "c#") + (jit ? "" : "-nojit");
 void Emit(string name, int round, double ms, string? note = null) =>
     Console.WriteLine(JsonSerializer.Serialize(new { engine, name, round, ms = Math.Round(ms, 1), note }));
 
@@ -35,15 +38,19 @@ Emit("load module", 0, sw.Elapsed.TotalMilliseconds);
 for (int round = 1; round <= rounds; round++)
 {
     sw.Restart();
-    using var k = new Kernel(new KernelOptions { Module = module, Compile = !interpret, Log = _ => { } });
+    using var k = new Kernel(new KernelOptions { Module = module, Compile = !interpret, Jit = jit, Log = m => { if (m.StartsWith("[jit]", StringComparison.Ordinal)) Console.Error.WriteLine(m); } });
     Task<ExitResult> exited = k.BootAsync();
     await k.ExecAsync("true", options: new GuestExecOptions { ConnectTimeout = TimeSpan.FromMinutes(10) });
     Emit("boot to first exec", round, sw.Elapsed.TotalMilliseconds, $"instantiate {k.InstantiateTime.TotalMilliseconds:0} ms");
 
     foreach (Workload w in workloads)
     {
+        if (only is not null && !w.Name.Contains(only, StringComparison.Ordinal)) continue;
         int repeat = Math.Max(1, w.Repeat);
         byte[] input = new byte[w.InputBytes];
+        int g0 = GC.CollectionCount(0), g1 = GC.CollectionCount(1), g2 = GC.CollectionCount(2);
+        TimeSpan pause = GC.GetTotalPauseDuration();
+        long alloc = GC.GetTotalAllocatedBytes();
         sw.Restart();
         GuestExecResult r = null!;
         for (int i = 0; i < repeat; i++)
@@ -52,7 +59,8 @@ for (int round = 1; round <= rounds; round++)
         string? bad = r.ExitCode != 0 ? $"exit {r.Status}: {r.Stderr}"
             : w.Expect is not null && r.Stdout != w.Expect ? $"unexpected output {r.Stdout}"
             : w.OutputBytes > 0 && r.StdoutBytes.Length != w.OutputBytes ? $"{r.StdoutBytes.Length} bytes of output" : null;
-        Emit(w.Name, round, ms, bad);
+        string gc = $"gc {GC.CollectionCount(0) - g0}/{GC.CollectionCount(1) - g1}/{GC.CollectionCount(2) - g2}, pause {(GC.GetTotalPauseDuration() - pause).TotalMilliseconds:F0} ms, alloc {(GC.GetTotalAllocatedBytes() - alloc) >> 20} MiB";
+        Emit(w.Name, round, ms, bad ?? (jit ? gc + "; jit: " + k.Jit : gc));
     }
     k.Stop();
     await exited;

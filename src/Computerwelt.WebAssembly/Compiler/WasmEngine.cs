@@ -157,6 +157,37 @@ public sealed class WasmEngine
     public void Attach(ModuleInstance instance, byte[] wireBytes, WasmSharedCode? sharedCode = null) =>
         WasmModuleCompiler.Attach(this, instance, wireBytes, sharedCode);
 
+    /// <summary>
+    /// Compiles the function at <paramref name="address"/> now, if it is still
+    /// waiting for its first call. False: it runs in the interpreter (the
+    /// compiler bailed out, or the instance is not attached).
+    /// </summary>
+    public bool CompileNow(FuncAddr address)
+    {
+        WasmCode? code = FindCode(address);
+        if (code is { State: WasmCodeState.Lazy, Instance: not null }) code.Compile();
+        return code is { State: WasmCodeState.Compiled };
+    }
+
+    /// <summary>
+    /// Computerwelt: forgets a module instance nothing will call again (a freed
+    /// JIT block), so its functions and their code can be collected. Its
+    /// addresses are never reused; a call through one traps.
+    /// </summary>
+    public void Release(ModuleInstance instance)
+    {
+        lock (_codeLock)
+        {
+            foreach (FuncAddr address in instance.FuncAddrs)
+            {
+                if (address.Value < 0 || !Store.Contains(address) || Store[address] is not FunctionInstance f || f.Module != instance) continue;
+                if ((uint)address.Value < (uint)_code.Length) _code[address.Value] = null;
+                Store.ReplaceFunction(address, new HostFunction(("released", "function"), f.Type,
+                    static (_, _, _) => throw new TrapException("call to a released function")));
+            }
+        }
+    }
+
     internal void RegisterCode(WasmCode code)
     {
         lock (_codeLock)

@@ -197,3 +197,40 @@ public class KernelLifecycleTests
         Assert.Contains("rdinit=/init", m.BundledCmdline, StringComparison.Ordinal);
     }
 }
+
+public class JitTests
+{
+    const string Script = "seq 1 20000 | sort -r | md5sum; i=0; while [ $i -lt 3000 ]; do i=$((i+1)); done; echo $i";
+    const string Expected = "c7345da82422f5bbfb30e41a05540dc3  -\n3000\n";
+
+    static async Task<(GuestExecResult Result, JitStats Jit)> Run(bool jit)
+    {
+        using var k = new Kernel(new KernelOptions { Jit = jit, Log = _ => { } });
+        Task<ExitResult> exited = k.BootAsync();
+        await k.ExecAsync("true", options: new GuestExecOptions { ConnectTimeout = TimeSpan.FromMinutes(2) });
+        GuestExecResult r = await k.RunAsync(Script, options: new GuestExecOptions { Timeout = TimeSpan.FromMinutes(5) });
+        k.Stop("test");
+        await exited;
+        return (r, k.Jit);
+    }
+
+    [Fact]
+    public async Task CompiledGuestCode_ComputesWhatTheInterpreterDoes()
+    {
+        var (r, jit) = await Run(jit: true);
+        Assert.Equal(0, r.ExitCode);
+        Assert.Equal(Expected, r.Stdout);
+        Assert.True(jit.Requested);
+        Assert.True(jit.Compiled > 0, jit.ToString());
+        Assert.Equal(0, jit.Failed);
+    }
+
+    [Fact]
+    public async Task WithoutTheJit_NothingIsCompiled()
+    {
+        var (r, jit) = await Run(jit: false);
+        Assert.Equal(Expected, r.Stdout);
+        Assert.True(jit.Requested);
+        Assert.Equal(0, jit.Compiled);
+    }
+}

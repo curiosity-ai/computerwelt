@@ -1,0 +1,308 @@
+// Port of js/core/jit.ts: the host side of kwemu's JIT tier
+// (src/emu/jitcore.zig; contract in include/kw_emu.h).
+//
+// A kernel whose kwemu is built with the tier imports three functions from
+// module "unkernel":
+//
+//   kw_host_jit_caps() -> u32        bit 0 available, bit 1 32-bit memory,
+//                                    bit 4 the kernel's table is offered as
+//                                    env.table, bit 5 SIMD, bit 7 tail calls, ...
+//   kw_host_jit_compile(ptr, len, slot, flags) -> i32
+//                                    compile the module at ptr (it imports
+//                                    env.memory and env.table, exports "f")
+//                                    and install "f" in table slot `slot`;
+//                                    0 ok, -1 failed, 1 ok and compiles cost
+//                                    what they should, 2 ok and they are slow
+//   kw_host_jit_free(slot)           put the slot's original function back
+//
+// kwemu owns the slots: stub functions already in the kernel's exported
+// __indirect_function_table. The JS host compiles with new
+// WebAssembly.Module/Instance; this one decodes the module, instantiates it
+// in the kernel's own runtime (so the kernel's call_indirect reaches it
+// through the engine's code table) and compiles its function to IL at once,
+// which is the JS host's warm call (flags bit 0): the compile happens inside
+// the import, never at kwemu's first call.
+//
+// Where the JS host has the engine's garbage collector release a module once
+// its slot is freed (and has to nudge JavaScriptCore and V8 into collecting),
+// a freed module here is dropped from the store and the code table at once:
+// kwemu frees a slot only when nothing can enter it any more.
+using System.Diagnostics;
+using Computerwelt.WebAssembly.Compiler;
+using Wacs.Core;
+using Wacs.Core.Runtime;
+using Wacs.Core.Runtime.Types;
+using Wacs.Core.Types;
+using Wacs.Core.Types.Defs;
+using WasmModule = Wacs.Core.Module;
+
+namespace Computerwelt.Unkernel;
+
+/// <summary>JIT counters of one kernel (js/core/jit.ts JitStats).</summary>
+public sealed class JitStats
+{
+    /// <summary>The host offers the JIT (<see cref="KernelOptions.Jit"/>).</summary>
+    public bool Enabled { get; internal set; }
+    /// <summary>The kernel's kwemu asked for it (kw_host_jit_caps was called).</summary>
+    public bool Requested { get; internal set; }
+    /// <summary>Blocks compiled and installed.</summary>
+    public long Compiled;
+    /// <summary>Compiled blocks currently installed.</summary>
+    public long Live;
+    /// <summary>Most blocks installed at once (kwemu's pool has 1024 slots).</summary>
+    public long MaxLive;
+    /// <summary>Slots kwemu released.</summary>
+    public long Freed;
+    /// <summary>Compiles that failed (kwemu interprets those blocks).</summary>
+    public long Failed;
+    /// <summary>Compiled modules served from the host's cache of identical modules.</summary>
+    public long CacheHits;
+    /// <summary>Total size of the compiled modules, in bytes.</summary>
+    public long Bytes;
+    /// <summary>Time spent decoding, instantiating and compiling, in <see cref="Stopwatch"/> ticks.</summary>
+    public long CompileTicks;
+    /// <summary>Longest single compile, in <see cref="Stopwatch"/> ticks.</summary>
+    public long MaxCompileTicks;
+
+    /// <summary>Of <see cref="CompileTicks"/>: decoding and validating, instantiating, generating code.</summary>
+    public long DecodeTicks, InstantiateTicks, CodegenTicks;
+
+    /// <summary>Total compile time.</summary>
+    public TimeSpan CompileTime => Stopwatch.GetElapsedTime(0, CompileTicks);
+
+    /// <inheritdoc />
+    public override string ToString() =>
+        $"compiled {Compiled} (cache {CacheHits}), live {Live} (max {MaxLive}), freed {Freed}, failed {Failed}, " +
+        $"{Bytes / 1024} KiB, {CompileTime.TotalMilliseconds:F0} ms (decode {Ms(DecodeTicks)}, instantiate {Ms(InstantiateTicks)}, " +
+        $"codegen {Ms(CodegenTicks)}; max {Stopwatch.GetElapsedTime(0, MaxCompileTicks).TotalMilliseconds:F2} ms)";
+
+    static string Ms(long ticks) => Stopwatch.GetElapsedTime(0, ticks).TotalMilliseconds.ToString("F0", System.Globalization.CultureInfo.InvariantCulture);
+}
+
+internal sealed class JitHost(Kernel kernel, bool enabled)
+{
+    const int CapAvailable = 1;
+    const int CapMem32 = 2;
+    const int CapTable = 16;
+    const int CapSimd = 32;
+    const int CapTail = 128;
+    const int CapV2 = 256;
+    const int CapChain = 512;
+    /// <summary>kwemu's emit buffer is 32 KiB; anything much larger is not from kwemu.</summary>
+    const int MaxModule = 1 << 20;
+    const int MaxLogged = 5;
+    /// <summary>Compiles before the cost is judged (the first ones carry the engine's warm-up).</summary>
+    const int CostMinCompiles = 64;
+    /// <summary>
+    /// Compile cost (µs per KiB of module) from which kwemu is told compiles
+    /// are slow (it doubles its compile threshold), and below which it is told
+    /// they are not, once they were (js/core/jit.ts COST_*_US_PER_KIB).
+    /// </summary>
+    const double CostSlowUsPerKiB = 68, CostNormalUsPerKiB = 54;
+
+    public JitStats Stats { get; } = new() { Enabled = enabled };
+
+    WasmRuntime? _runtime;
+    TableInstance? _table;
+    TableAddr _tableAddr;
+    MemAddr _memory;
+    /// <summary>slot -> the function it held before its first compile (kwemu's stub), and the module installed there.</summary>
+    readonly Dictionary<int, (Value Original, ModuleInstance Module)> _saved = [];
+    int _logged;
+    bool _slow;
+
+    public void Register(HostImports imports)
+    {
+        imports.Add("unkernel", "kw_host_jit_caps", (a, r) => r[0] = new Value(Caps()));
+        imports.Add("unkernel", "kw_host_jit_compile", (a, r) =>
+            r[0] = new Value(Compile(Ptr(a[0]), Ptr(a[1]), a[2].Data.Int32, a.Length > 3 ? a[3].Data.Int32 : 0)));
+        imports.Add("unkernel", "kw_host_jit_free", (a, r) => Free(a[0].Data.Int32));
+    }
+
+    static long Ptr(in Value v) => v.Type == ValType.I64 ? v.Data.Int64 : (uint)v.Data.Int32;
+
+    /// <summary>Binds to the kernel instance's function table; after instantiation, before _start.</summary>
+    public void Attach(WasmRuntime runtime, ModuleInstance instance, MemAddr memory)
+    {
+        _runtime = runtime;
+        _memory = memory;
+        foreach (ExportInstance e in instance.Exports)
+        {
+            if (e.Name == "__indirect_function_table" && e.Value is ExternalValue.Table t)
+            {
+                _tableAddr = t.Address;
+                _table = runtime.RuntimeStore[t.Address];
+            }
+        }
+    }
+
+    int Caps()
+    {
+        Stats.Requested = true;
+        // Offered only with the IL tier: in the interpreter a compiled block
+        // runs no faster than kwemu's own interpreter does.
+        if (!Stats.Enabled || !kernel.Compiling) return 0;
+        if (_table is null)
+        {
+            Warn("the kernel exports no __indirect_function_table; JIT off");
+            return 0;
+        }
+        int caps = CapAvailable | CapMem32 | CapTable;
+        if (Environment.GetEnvironmentVariable("KW_JIT_SIMD") == "1") caps |= CapSimd;
+        if (Environment.GetEnvironmentVariable("KW_JIT_V2") == "1") caps |= CapV2;
+        if (Environment.GetEnvironmentVariable("KW_JIT_TAIL") == "1")
+        {
+            caps |= CapTail;
+            if (Environment.GetEnvironmentVariable("KW_JIT_CHAIN") != "0") caps |= CapChain;
+        }
+        return caps;
+    }
+
+    int Compile(long ptr, long len, int slot, int flags)
+    {
+        long t0 = Stopwatch.GetTimestamp();
+        try
+        {
+            if (!Stats.Enabled || _table is null || _runtime is null) throw new InvalidOperationException("JIT not enabled");
+            if (!ValidSlot(slot)) throw new InvalidOperationException($"bad slot {slot}");
+            byte[] mem = kernel.Memory.Data;
+            if (!(len > 0 && len <= MaxModule && ptr >= 0 && ptr + len <= mem.Length))
+                throw new InvalidOperationException($"bad module range {ptr}+{len}");
+            // The guest's bytes are copied before they are decoded: kwemu
+            // reuses its emit buffer for the next block.
+            byte[] bytes = mem.AsSpan((int)ptr, (int)len).ToArray();
+            WasmModule module;
+            using (var stream = new MemoryStream(bytes, writable: false))
+                module = BinaryModuleParser.ParseWasm(stream);
+            long t1 = Stopwatch.GetTimestamp();
+            Stats.DecodeTicks += t1 - t0;
+            var imports = new IAddress?[module.Imports.Length];
+            for (int i = 0; i < imports.Length; i++)
+            {
+                WasmModule.Import import = module.Imports[i];
+                imports[i] = (import.ModuleName, import.Name, import.Desc) switch
+                {
+                    ("env", "memory", WasmModule.ImportDesc.MemDesc) => _memory,
+                    ("env", "table", WasmModule.ImportDesc.TableDesc) => _tableAddr,
+                    _ => throw new InvalidOperationException($"the module imports {import.ModuleName}.{import.Name}"),
+                };
+            }
+            // Validated: the bytes come from guest-writable memory, and an
+            // invalid module must be a refused compile, not a fault in the IL
+            // the compiler would emit for it.
+            ModuleInstance instance = _runtime.InstantiateModule(module, imports, new RuntimeOptions { SkipModuleValidation = false });
+            FuncAddr f = default;
+            bool found = false;
+            foreach (ExportInstance e in instance.Exports)
+            {
+                if (e.Name == "f" && e.Value is ExternalValue.Function fn) { f = fn.Address; found = true; }
+            }
+            if (!found) throw new InvalidOperationException("the module exports no function f");
+            long t2 = Stopwatch.GetTimestamp();
+            Stats.InstantiateTicks += t2 - t1;
+            WasmEngine engine = WasmEngine.Get(_runtime);
+            engine.Attach(instance, bytes);
+            // Compiled now, inside the import, whatever the flags say: the JS
+            // host's warm call (flags bit 0) does that for V8, and a block the
+            // compiler cannot take is better left to kwemu's own interpreter
+            // than run in this engine's.
+            _ = flags;
+            if (!engine.CompileNow(f))
+            {
+                engine.Release(instance);
+                throw new InvalidOperationException("the IL compiler bailed out");
+            }
+            Stats.CodegenTicks += Stopwatch.GetTimestamp() - t2;
+            List<Value> elements = _table.Elements;
+            Value prev = elements[slot];
+            elements[slot] = new Value(ValType.FuncRef, f.Value);
+            if (_saved.TryGetValue(slot, out var installed))
+            {
+                // A compile into an installed slot (after a second kw_cpu_init,
+                // which forgets slots) replaces it and keeps the original stub.
+                Release(installed.Module);
+                Stats.Freed++;
+                _saved[slot] = (installed.Original, instance);
+            }
+            else
+            {
+                _saved[slot] = (prev, instance);
+            }
+            Stats.Compiled++;
+            Stats.Bytes += len;
+            return Cost();
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            Stats.Failed++;
+            Warn($"compile into slot {slot} failed: {e.Message}");
+            return -1;
+        }
+        finally
+        {
+            long ticks = Stopwatch.GetTimestamp() - t0;
+            Stats.CompileTicks += ticks;
+            if (ticks > Stats.MaxCompileTicks) Stats.MaxCompileTicks = ticks;
+            Stats.Live = _saved.Count;
+            if (Stats.Live > Stats.MaxLive) Stats.MaxLive = Stats.Live;
+        }
+    }
+
+    /// <summary>
+    /// kw_host_jit_compile's result for a compile that worked: 0 (no opinion)
+    /// for the first compiles, then 2 while compiles are slow, else 1, with
+    /// hysteresis (js/core/jit.ts #cost).
+    /// </summary>
+    int Cost()
+    {
+        string? pin = Environment.GetEnvironmentVariable("KW_JIT_COST");
+        if (pin is "1" or "2") return pin[0] - '0';
+        if (Stats.Compiled < CostMinCompiles || Stats.Bytes <= 0) return 0;
+        double us = Stopwatch.GetElapsedTime(0, Stats.CompileTicks).TotalMicroseconds / (Stats.Bytes / 1024.0);
+        _slow = us >= (_slow ? CostNormalUsPerKiB : CostSlowUsPerKiB);
+        return _slow ? 2 : 1;
+    }
+
+    void Free(int slot)
+    {
+        try
+        {
+            if (_table is null || !_saved.Remove(slot, out var installed))
+                throw new InvalidOperationException($"free of slot {slot}, which holds no compiled block");
+            _table.Elements[slot] = installed.Original;
+            Release(installed.Module);
+            Stats.Freed++;
+        }
+        catch (InvalidOperationException e)
+        {
+            Stats.Failed++;
+            Warn(e.Message);
+        }
+        finally
+        {
+            Stats.Live = _saved.Count;
+        }
+    }
+
+    /// <summary>Drops a freed module's functions from the engine, so its code can be collected.</summary>
+    void Release(ModuleInstance module)
+    {
+        if (_runtime is null) return;
+        WasmEngine.Get(_runtime).Release(module);
+    }
+
+    /// <summary>An existing, non-null table entry that is not slot 0 (the null function).</summary>
+    bool ValidSlot(int slot)
+    {
+        List<Value> elements = _table!.Elements;
+        if (slot <= 0 || slot >= elements.Count) return false;
+        return _saved.ContainsKey(slot) || !elements[slot].IsNullRef;
+    }
+
+    void Warn(string msg)
+    {
+        if (_logged >= MaxLogged) return;
+        _logged++;
+        kernel.Log($"[jit] {msg}{(_logged == MaxLogged ? " (further JIT messages suppressed)" : "")}");
+    }
+}
