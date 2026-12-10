@@ -454,42 +454,100 @@ public sealed class WasmCode : ICompiledFunctionCode
     /// <summary>Set while the function is being compiled (a call to it from its callees stays a delegate call).</summary>
     internal bool Compiling;
 
+    /// <summary>The inlining decisions of a tier-up queued for the background (made when it was triggered).</summary>
+    internal Baseline.WasmInliningTree? TierUpPlan;
+
+    /// <summary>The DynamicMethods of the last tier-up compile (RyuJIT compiles them before the code is installed).</summary>
+    internal DynamicMethod[]? TierUpMethods;
+
+    /// <summary>A tier-up is queued or compiling in the background.</summary>
+    bool _tierUpQueued;
+
     /// <summary>
     /// The tier-up (V8: TriggerTierUp and the TurboFan compile): compiles the
     /// function again with the feedback its code collected, and installs it.
     /// Activations of the old code finish in it.
     /// </summary>
+    /// <remarks>
+    /// As in V8, the optimizing compile is a background job: the feedback is
+    /// processed here, on the thread that runs the code (the inlining plan),
+    /// and the code keeps running until the job installs the new code, which
+    /// RyuJIT has compiled by then. A tier-up of a large function costs tens
+    /// of milliseconds of IL and as much again of RyuJIT; on the thread that
+    /// runs wasm, every tier-up stalled the program that long.
+    /// </remarks>
     internal void TierUp()
     {
         lock (this)
         {
             TieringBudget = int.MaxValue;
             if (State == WasmCodeState.Lazy) Compile();
-            if (State != WasmCodeState.Compiled || TieredUp || Compiling) return;
+            if (State != WasmCodeState.Compiled || TieredUp || Compiling || _tierUpQueued) return;
             // Computerwelt: with no target of this instance seen at any site
             // there is nothing to inline speculatively, and the tier-up compile
-            // would make the same code on this thread (V8 compiles TurboFan code
-            // in the background, which is better code than Liftoff's).
+            // would make the same code again (V8 compiles TurboFan code, which
+            // is better code than Liftoff's; ours is the same IL).
             if (!HasInlineableFeedback())
             {
                 TieredUp = true;
                 return;
             }
-            Delegate? compiled;
-            Compiling = true;
+            if (Engine.Flags.wasm_sync_tier_up)
+            {
+                InstallTierUp(CompileTierUp());
+                return;
+            }
+            TierUpPlan = Baseline.LiftoffCompiler.PlanTierUp(this);
+            _tierUpQueued = true;
+        }
+        WasmBackgroundCompiler.TierUps.Enqueue(() =>
+        {
+            Delegate? compiled = null;
+            WasmModuleCompiler.t_noCompileAhead = true;
             try
             {
-                compiled = Instance!.Compiler.CompileFunction(this, out _, tierUp: true);
+                if (!Released)
+                {
+                    compiled = CompileTierUp();
+                    if (compiled is not null && TierUpMethods is { } methods)
+                    {
+                        foreach (DynamicMethod m in methods) WasmBackgroundCompiler.Prepare(m);
+                    }
+                }
             }
             finally
             {
-                Compiling = false;
+                WasmModuleCompiler.t_noCompileAhead = false;
+                lock (this)
+                {
+                    TierUpPlan = null;
+                    TierUpMethods = null;
+                    _tierUpQueued = false;
+                    if (!Released) InstallTierUp(compiled);
+                }
             }
-            TieredUp = true;
-            if (compiled is null) return;
-            MayTierUp = false;
-            SetEntry(compiled);
+        });
+    }
+
+    Delegate? CompileTierUp()
+    {
+        Compiling = true;
+        try
+        {
+            return Instance!.Compiler.CompileFunction(this, out _, tierUp: true);
         }
+        finally
+        {
+            Compiling = false;
+        }
+    }
+
+    void InstallTierUp(Delegate? compiled)
+    {
+        TieredUp = true;
+        if (compiled is null) return;
+        MayTierUp = false;
+        SetEntry(compiled);
     }
 
     internal void Compile() => Compile(null);

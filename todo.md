@@ -562,24 +562,30 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
 
 The same workloads through this host (with the code image, below) and through unkernel's
 own Node SDK (V8, Node 24 with `--experimental-wasm-jspi`), with and without kwemu's JIT
-(`--no-jit`), third round, one session under the bench lock, nothing else running:
+(`--no-jit`), third round, one session under the bench lock. The latest session
+(after the exec-latency work below) ran with another agent's builds and tests on the
+same 4 vCPUs (load 3 to 5), so read small differences as noise:
 
 | workload | C# (kwemu JIT) | C# `--no-jit` | node (kwemu JIT) | node `--no-jit` |
 |---|---|---|---|---|
-| boot to first exec, first kernel in the process | 756 | 619 | 182 | 195 |
-| boot to first exec, later kernels | 446 | 316 | 145 | 148 |
-| `exec true` (latency) | 8.2 | 9 | 1.1 | 1.3 |
-| shell loop, 20k iterations | 2,424 | 3,246 | 886 | 2,183 |
-| 50 × fork+exec `/bin/true` | 171 | 74 | 16 | 15 |
-| `seq 1 100000 \| sort -r \| md5sum` | 4,637 | 8,246 | 1,853 | 4,423 |
-| gzip -1, 4 MB | 826 | 2,103 | 225 | 1,163 |
-| 16 MB out of the guest | 961 | 4,412 | 524 | 1,913 |
-| 16 MB into the guest | 590 | 3,442 | 413 | 1,815 |
+| boot to first exec, first kernel in the process | 770 | 874 | 354 | 218 |
+| boot to first exec, later kernels | 308 | 312 | 145 | 143 |
+| `exec true` (latency) | 2.1 | 2.1 | 1.3 | 1.2 |
+| shell loop, 20k iterations | 2,469 | 3,296 | 934 | 2,158 |
+| 50 × fork+exec `/bin/true` | 37 | 31 | 18 | 15 |
+| `seq 1 100000 \| sort -r \| md5sum` | 4,575 | 8,273 | 1,852 | 4,244 |
+| gzip -1, 4 MB | 824 | 2,094 | 227 | 1,144 |
+| 16 MB out of the guest | 762 | 3,925 | 529 | 1,891 |
+| 16 MB into the guest | 597 | 3,470 | 402 | 1,708 |
+
+Before the exec-latency work, from the previous clean session: boot 756 / 619 and
+446 / 316, `exec true` 8.2 / 9, fork+exec 171 / 74 (Node: 182 / 195, 145 / 148, 1.1 / 1.3,
+16 / 15). Node's first boot measured 182 there and 354 in the loaded session.
 
 Without kwemu's JIT the kernel runs 1.5 – 2.3× slower than on V8; with it, 1.4 – 3.7× on
 the throughput rows (kwemu's JIT gives V8 2.5×, this host 1.3×, on the shell loop). The
 first boot is 4× V8's (it was 16 – 25× before the code image: 4,787 / 4,234); exec and
-fork+exec are 5 – 10×. Before the round of compiled-code work below the throughput rows
+fork+exec were 5 – 10× and are now 1.6 – 2× (see "Exec and fork latency"). Before the round of compiled-code work below the throughput rows
 were 4,143 / 11,579 / 3,713 (shell loop, seq, gzip, `--no-jit`) and kwemu's JIT gave
 nothing (shell loop 5,850 with it).
 
@@ -593,8 +599,12 @@ nothing (shell loop 5,850 with it).
 - [ ] First boot, the rest (0.75 s vs 0.18 s): decode 50 ms, instantiate 90 ms, then the
       boot itself, in ReadyToRun code (no cross-assembly inlining until a method is hot
       enough for tier 1) and in the functions the training did not reach.
-- [ ] Exec and fork latency (8 – 12 ms vs 1.4 ms): tiering of the code space; the
-      package's `buildTransitive` props set `CallCountingDelayMs=0` for consumers.
+- [x] Exec and fork latency 8 – 9 ms → 2.1 ms (Node 1.2 – 1.3), fork+exec 74 – 171 →
+      31 – 37 ms (Node 15 – 18): see "Exec and fork latency" below.
+- [ ] Exec and fork latency, the rest: guest CPU in kernel code (kw_run and the exec
+      path), the first exec after a boot (12 – 37 ms: RyuJIT tier-1 promotions and
+      tier-ups still compiling), kwemu block compiles decoded and instantiated on the
+      kernel's thread (`JitHost`, about 1.3 – 2 ms per new process with the JIT on).
 - [ ] kwemu's tail-call and chaining capabilities (`KW_JIT_TAIL=1`) measured no faster.
 
 ### Compiled code: what RyuJIT gets, and what it costs
@@ -630,6 +640,39 @@ nothing (shell loop 5,850 with it).
   fork+exec 115 – 150 ms). The engine's package sets the application's
   `System.Runtime.TieredCompilation.CallCountingDelayMs` to 0 (`buildTransitive/`; the
   benchmark and the tests import it), which also took the first boot from 5.6 to 4.8 s.
+
+### Exec and fork latency
+
+Measured with a harness that boots once and times `exec true` and 50 × fork+exec in a
+loop (`perf` with `DOTNET_PerfMapEnabled=1`, `KernelStats`), under the bench lock:
+
+- **Tier-ups compiled on the kernel's thread.** The second exec after a boot took about
+  100 ms: a function crossing its tiering budget was recompiled with inlining (IL, then
+  RyuJIT's fully optimized compile of the `DynamicMethod` on its first call) in the
+  middle of the guest's work, and more did on later execs. Tier-ups now compile on their
+  own background thread (`WasmBackgroundCompiler.TierUps`; the inlining plan is taken on
+  the caller's thread, the methods are JIT-compiled with `PrepareMethod` before they are
+  installed; `wasm_sync_tier_up` restores the old behaviour). `exec true` 10 → 4 ms.
+- **A thread per kernel stack.** A fork starts a stack, an exec and an exit end some: a
+  thread start cost about 170 us and each new thread's execution context about 300 KB
+  (the frames arrays). Ended stacks' threads now wait for the next stack (up to 8 kept,
+  their execution context reused once its call stack is empty). fork+exec 64 – 70 → 41 –
+  46 ms, `exec true` 3.1 – 3.5 → 2.4 – 2.8 ms (harness, steady state).
+- **The handoff.** About 17 switches per `exec true`. Waking the next stack with a
+  `Monitor.Pulse` under the switch lock, while the woken thread is pinned to the waker's
+  CPU, made the wakee preempt the waker and spin on the lock. Stacks now wake through an
+  eventfd (`ThreadGate`, a `Monitor` elsewhere or with `UNKERNEL_EVENTFD=0`), outside the
+  lock: median 3.0 → 2.5 ms per exec, 38.5 → 34.8 ms per fork+exec. Pinning still wins
+  with it (3.1 vs 3.8 ms, 44 vs 56 ms with pinning off).
+- **kwtty's connect retry.** Upstream's host retries a refused kwtty connect when the
+  guest's server knocks (a request to a port nothing listens on); the host now does too
+  (`Vsock.OnKnock`). The bundled kernel's kwtty does not knock yet, so a boot still waits
+  on the 100 ms retries, like Node's.
+- **Left:** most of the kernel thread is now wasm (kw_run and the kernel's exec path),
+  which runs 2 – 3× slower than on V8; RyuJIT's background thread keeps promoting the
+  ReadyToRun image's methods to tier 1 for thousands of execs after a boot (about 20 %
+  of samples); a guest sleep under 1 ms becomes a re-poll (`ManualResetEventSlim` waits
+  in whole milliseconds, as `setTimeout` does).
 
 ### Where the I/O rows' time goes
 

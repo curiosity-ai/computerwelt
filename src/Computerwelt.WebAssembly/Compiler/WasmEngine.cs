@@ -37,6 +37,8 @@ public sealed class WasmCompilerFlags
     public bool wasm_inlining_ignore_call_counts;
     public bool trace_wasm_inlining;
     public bool wasm_inlining_call_indirect = true;
+    /// <summary>Compile a tier-up on the thread that triggered it, rather than in the background (V8: --wasm-sync-tier-up, for testing).</summary>
+    public bool wasm_sync_tier_up;
 }
 
 /// <summary>Interrupts for running wasm (V8's StackGuard, reduced to one hook).</summary>
@@ -186,7 +188,7 @@ public sealed class WasmEngine
     {
         WasmCode? code = FindCode(address);
         if (code is not { State: WasmCodeState.Lazy, Instance: not null } || !code.SetPlaceholder(placeholder)) return false;
-        WasmBackgroundCompiler.Enqueue(() =>
+        WasmBackgroundCompiler.Blocks.Enqueue(() =>
         {
             bool ok = false;
             try

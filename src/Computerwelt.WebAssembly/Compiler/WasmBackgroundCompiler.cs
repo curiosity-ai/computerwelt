@@ -4,40 +4,54 @@
 // a placeholder entry the caller supplies (one that is safe to call meanwhile)
 // until its IL is generated and RyuJIT has compiled it, and then gets its
 // compiled entry. Used for kwemu's JIT blocks (Computerwelt.Unkernel's
-// JitHost), whose stubs are safe to call before the code is there.
+// JitHost), whose stubs are safe to call before the code is there, and for
+// tier-ups (WasmCode.TierUp), whose old code runs until the new is installed.
 using System;
 using System.Collections.Concurrent;
+using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Threading;
 
 namespace Computerwelt.WebAssembly.Compiler;
 
-internal static class WasmBackgroundCompiler
+internal sealed class WasmBackgroundCompiler(string threadName)
 {
-    static readonly ConcurrentQueue<Action> s_jobs = new();
-    static readonly SemaphoreSlim s_signal = new(0);
-    static int s_started;
+    /// <summary>kwemu's JIT blocks (WasmEngine.CompileInBackground).</summary>
+    public static readonly WasmBackgroundCompiler Blocks = new("wasm background compile");
+
+    /// <summary>
+    /// Tier-ups, on a thread of their own: one of a large function takes
+    /// a hundred milliseconds or more, which JIT blocks queued behind it
+    /// would spend interpreted.
+    /// </summary>
+    public static readonly WasmBackgroundCompiler TierUps = new("wasm tier-up compile");
+
+    readonly ConcurrentQueue<Action> _jobs = new();
+    readonly SemaphoreSlim _signal = new(0);
+    int _started;
+    int _pending;
 
     /// <summary>Jobs queued and not finished.</summary>
-    internal static int Pending => Volatile.Read(ref s_pending);
-    static int s_pending;
+    internal int Pending => Volatile.Read(ref _pending);
 
-    public static void Enqueue(Action job)
+    public void Enqueue(Action job)
     {
-        Interlocked.Increment(ref s_pending);
-        s_jobs.Enqueue(job);
-        s_signal.Release();
-        if (Interlocked.Exchange(ref s_started, 1) == 0)
+        Interlocked.Increment(ref _pending);
+        _jobs.Enqueue(job);
+        _signal.Release();
+        if (Interlocked.Exchange(ref _started, 1) == 0)
         {
-            new Thread(Loop) { IsBackground = true, Name = "wasm background compile" }.Start();
+            new Thread(Loop) { IsBackground = true, Name = threadName }.Start();
         }
     }
 
-    static void Loop()
+    void Loop()
     {
         while (true)
         {
-            s_signal.Wait();
-            if (!s_jobs.TryDequeue(out Action? job)) continue;
+            _signal.Wait();
+            if (!_jobs.TryDequeue(out Action? job)) continue;
             try
             {
                 job();
@@ -49,8 +63,33 @@ internal static class WasmBackgroundCompiler
             }
             finally
             {
-                Interlocked.Decrement(ref s_pending);
+                Interlocked.Decrement(ref _pending);
             }
+        }
+    }
+
+    /// <summary>
+    /// DynamicMethod.GetMethodDescriptor: the runtime handle of a dynamic
+    /// method, which <see cref="RuntimeHelpers.PrepareMethod(RuntimeMethodHandle)"/>
+    /// takes. A DynamicMethod has no public handle (its MethodHandle throws),
+    /// so RyuJIT would compile it at its first call, on the thread that makes
+    /// it; null if this runtime has no such method (the code is then compiled
+    /// there, as before).
+    /// </summary>
+    static readonly MethodInfo? s_getMethodDescriptor =
+        typeof(DynamicMethod).GetMethod("GetMethodDescriptor", BindingFlags.NonPublic | BindingFlags.Instance, Type.EmptyTypes);
+
+    /// <summary>Has RyuJIT compile <paramref name="method"/> now, on this thread (best effort).</summary>
+    public static void Prepare(DynamicMethod method)
+    {
+        if (s_getMethodDescriptor is null) return;
+        try
+        {
+            if (s_getMethodDescriptor.Invoke(method, null) is RuntimeMethodHandle handle) RuntimeHelpers.PrepareMethod(handle);
+        }
+        catch (Exception e) when (e is TargetInvocationException or InvalidOperationException or ArgumentException or NotSupportedException)
+        {
+            // Not prepared: RyuJIT compiles it at its first call instead.
         }
     }
 }

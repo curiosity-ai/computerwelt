@@ -55,9 +55,16 @@ internal sealed class WasmModuleCompiler
     [ThreadStatic] static int t_compileDepth;
     [ThreadStatic] static int t_compiledAhead;
 
+    /// <summary>
+    /// Set on a thread that compiles tier-ups in the background: it compiles
+    /// no callee ahead, so that it takes no function's compile lock while the
+    /// thread running the code may hold another's.
+    /// </summary>
+    [ThreadStatic] internal static bool t_noCompileAhead;
+
     /// <summary>Whether a callee of the function being compiled may be compiled ahead of its first call.</summary>
     internal static bool MayCompileAhead() =>
-        t_compileDepth <= kMaxCompileAheadDepth && t_compiledAhead < kMaxCompileAheadFunctions;
+        !t_noCompileAhead && t_compileDepth <= kMaxCompileAheadDepth && t_compiledAhead < kMaxCompileAheadFunctions;
 
     internal static void CountCompileAhead() => t_compiledAhead++;
 

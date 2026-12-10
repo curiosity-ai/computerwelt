@@ -11,9 +11,10 @@
 // `wasm_switch_to` releases the next task's thread and blocks the current one
 // until some later switch releases it again, which makes the threads
 // coroutines (and KernelAffinity keeps a switch's wake-up on the CPU the
-// switch frees). Idle and yield need no suspension at all: poll_oneoff blocks
+// switch frees). The thread of a task that exited runs the next new one. Idle and yield need no suspension at all: poll_oneoff blocks
 // the running thread until a deadline or wake() (WasiHost).
 using System.Diagnostics;
+using System.Diagnostics.CodeAnalysis;
 using Wacs.Core.Runtime;
 using Wacs.Core.Runtime.Types;
 using Wacs.Core.Types;
@@ -35,8 +36,15 @@ public sealed class KernelStats
     public TimeSpan IdleTime => System.Diagnostics.Stopwatch.GetElapsedTime(0, Interlocked.Read(ref IdleTicks));
     /// <summary>Periodic yields (sched_yield).</summary>
     public long Yields;
-    /// <summary>Kernel stacks started (one OS thread each).</summary>
+    /// <summary>Kernel stacks started (each on an OS thread of its own: a new one, or one kept from a stack that ended).</summary>
     public long StacksStarted;
+    /// <summary>
+    /// Time from starting a kernel stack to its body running (the OS thread's
+    /// creation and first wake-up), in <see cref="System.Diagnostics.Stopwatch"/> ticks.
+    /// </summary>
+    public long StackStartTicks;
+    /// <summary>Time spent starting kernel stacks.</summary>
+    public TimeSpan StackStartTime => System.Diagnostics.Stopwatch.GetElapsedTime(0, Interlocked.Read(ref StackStartTicks));
     /// <summary>
     /// Time from a switch resuming a parked stack to that stack running again
     /// (the OS thread's wake-up), in <see cref="System.Diagnostics.Stopwatch"/> ticks.
@@ -150,6 +158,7 @@ public sealed partial class Kernel : IDisposable
             _result = res;
             foreach (KernelStack s in _parked.Values) s.Drop();
             _parked.Clear();
+            while (_idleThreads.TryPop(out StackThread? idle)) idle.Quit();
         }
         _idle.Set();
         VsockDev.Close();
@@ -325,39 +334,89 @@ public sealed partial class Kernel : IDisposable
     /// kernel tasks never return), throws StackDroppedException (dropped),
     /// or traps.
     /// </summary>
+    /// <remarks>
+    /// The thread of a stack that ended is kept for the next one
+    /// (<see cref="StackThread"/>): every fork starts a stack and every exit
+    /// ends one, and starting a thread (with its wasm execution context, a
+    /// few hundred KiB) cost 150 - 350 us of a switch, where waking a kept
+    /// one costs what a task switch does.
+    /// </remarks>
     void StartStack(KernelStack stack, Action body, string what)
     {
         Interlocked.Increment(ref Stats.StacksStarted);
-        var thread = new Thread(() =>
+        long started = Stopwatch.GetTimestamp();
+        StackThread? kept;
+        lock (_switchLock) _idleThreads.TryPop(out kept);
+        if (kept is not null)
         {
-            stack.Tid = KernelAffinity.CurrentThreadId();
-            t_stack = stack;
-            try
-            {
-                body();
-                Fatal(what + " returned");
-            }
-            catch (StackDroppedException)
-            {
-            }
-            catch (Exception e) when (IsStackDropped(e))
-            {
-            }
-            catch (Exception e)
-            {
-                OnTrap(e);
-            }
-            finally
-            {
-                t_stack = null;
-                _runtime!.ReleaseExecContext();
-            }
-        }, TaskThreadStackSize)
+            // The caller parks or ends right after (a switch): wake the
+            // kept thread on the CPU it frees, as KernelStack.Resume does.
+            KernelAffinity.PinToCurrentCpu(kept.Tid);
+            kept.Assign(stack, body, what, started, pinned: true);
+            return;
+        }
+        var thread = new StackThread();
+        thread.Assign(stack, body, what, started, pinned: false);
+        new Thread(() => RunStackThread(thread), TaskThreadStackSize)
         {
             IsBackground = true,
             Name = "unkernel task",
-        };
-        thread.Start();
+        }.Start();
+    }
+
+    /// <summary>Idle stack threads kept for the next stack (<see cref="MaxIdleThreads"/> at most).</summary>
+    readonly Stack<StackThread> _idleThreads = new();
+
+    /// <summary>The most stack threads kept idle: a burst of exits leaves no more than this many behind.</summary>
+    const int MaxIdleThreads = 8;
+
+    void RunStackThread(StackThread thread)
+    {
+        thread.Tid = KernelAffinity.CurrentThreadId();
+        try
+        {
+            while (thread.Take(out KernelStack? stack, out Action? body, out string? what, out long started, out bool pinned))
+            {
+                Interlocked.Add(ref Stats.StackStartTicks, Stopwatch.GetTimestamp() - started);
+                if (pinned) KernelAffinity.Unpin();
+                stack.Tid = thread.Tid;
+                stack.Gate = thread.Gate;
+                t_stack = stack;
+                try
+                {
+                    body();
+                    Fatal(what + " returned");
+                }
+                catch (StackDroppedException)
+                {
+                }
+                catch (Exception e) when (IsStackDropped(e))
+                {
+                }
+                catch (Exception e)
+                {
+                    OnTrap(e);
+                }
+                finally
+                {
+                    t_stack = null;
+                }
+                // The invocation unwound everything it pushed on this thread's
+                // execution context (WasmRuntime.Invoke), so the next stack
+                // can start on it. Anything else ends the thread.
+                if (_runtime!.CallStackHeight != 0) return;
+                lock (_switchLock)
+                {
+                    if (_result is not null || _idleThreads.Count >= MaxIdleThreads) return;
+                    _idleThreads.Push(thread);
+                }
+            }
+        }
+        finally
+        {
+            _runtime!.ReleaseExecContext();
+            thread.Gate.Dispose();
+        }
     }
 
     static bool IsStackDropped(Exception e)
@@ -385,27 +444,28 @@ public sealed partial class Kernel : IDisposable
     long SwitchTo(long prev, long next, bool isNew, bool prevDead)
     {
         KernelStack cur = t_stack ?? throw new InvalidOperationException("wasm_switch_to outside a kernel stack");
+        KernelStack? resume = null, stale = null;
         lock (_switchLock)
         {
             ThrowIfExited();
             Stats.Switches++;
             if (!prevDead) _parked[prev] = cur;
-            if (isNew)
-            {
-                // A task struct reused: whatever was parked under it is gone.
-                if (_parked.Remove(next, out KernelStack? stale)) stale.Drop();
-                FuncAddr retFromFork = _retFromFork;
-                StartStack(new KernelStack(Stats), () => _runtime!.Invoke(retFromFork, [new Value(prev), new Value(next)]), "ret_from_fork");
-            }
-            else if (_parked.Remove(next, out KernelStack? resume))
-            {
-                KernelAffinity.PinToCurrentCpu(resume.Tid);
-                resume.Resume(prev);
-            }
-            else
-            {
-                Fatal($"switch to unknown task 0x{next:x}");
-            }
+            // A task struct reused: whatever was parked under it is gone.
+            if (isNew) _parked.Remove(next, out stale);
+            else if (!_parked.Remove(next, out resume)) Fatal($"switch to unknown task 0x{next:x}");
+        }
+        // Wake the next stack outside the lock: pinned to this CPU, it
+        // preempts this thread at once, and would find the lock still held.
+        stale?.Drop();
+        if (isNew)
+        {
+            FuncAddr retFromFork = _retFromFork;
+            StartStack(new KernelStack(Stats), () => _runtime!.Invoke(retFromFork, [new Value(prev), new Value(next)]), "ret_from_fork");
+        }
+        else if (resume is not null)
+        {
+            KernelAffinity.PinToCurrentCpu(resume.Tid);
+            resume.Resume(prev);
         }
         if (prevDead) throw new StackDroppedException();
         return cur.Park();
@@ -459,28 +519,21 @@ public sealed partial class Kernel : IDisposable
 internal sealed class KernelStack(KernelStats stats)
 {
     readonly KernelStats _stats = stats;
-    readonly object _lock = new();
     long _resumeWith;
     long _resumedAt;
     int _signaled;
-    bool _sleeping;
     volatile bool _dropped;
 
     /// <summary>The OS thread id (Linux), for <see cref="KernelAffinity"/>.</summary>
     public int Tid;
 
+    /// <summary>The wake-up of the thread the stack runs on (set before it runs).</summary>
+    public ThreadGate Gate = null!;
+
     /// <summary>Blocks until resumed; the task that switched to this one.</summary>
     public long Park()
     {
-        lock (_lock)
-        {
-            while (Volatile.Read(ref _signaled) == 0)
-            {
-                _sleeping = true;
-                Monitor.Wait(_lock);
-            }
-            _sleeping = false;
-        }
+        while (Volatile.Read(ref _signaled) == 0) Gate.Wait();
         _signaled = 0;
         Interlocked.Add(ref _stats.HandoffTicks, Stopwatch.GetTimestamp() - _resumedAt);
         KernelAffinity.Unpin();
@@ -491,10 +544,7 @@ internal sealed class KernelStack(KernelStats stats)
     void Signal()
     {
         Volatile.Write(ref _signaled, 1);
-        lock (_lock)
-        {
-            if (_sleeping) Monitor.Pulse(_lock);
-        }
+        Gate.Set();
     }
 
     public void Resume(long prev)
@@ -509,5 +559,70 @@ internal sealed class KernelStack(KernelStats stats)
     {
         _dropped = true;
         Signal();
+    }
+}
+
+/// <summary>
+/// The OS thread of a kernel stack, kept once its stack ended to run the
+/// next one (<see cref="Kernel"/>'s StartStack). Idle, it sleeps without
+/// spinning, as a parked <see cref="KernelStack"/> does.
+/// </summary>
+internal sealed class StackThread
+{
+    readonly object _lock = new();
+    KernelStack? _stack;
+    Action? _body;
+    string? _what;
+    long _started;
+    bool _pinned, _quit;
+
+    /// <summary>The OS thread id (Linux), for <see cref="KernelAffinity"/>.</summary>
+    public int Tid;
+
+    /// <summary>The thread's wake-up, for its idle waits and for the stacks it runs.</summary>
+    public readonly ThreadGate Gate = new();
+
+    public void Assign(KernelStack stack, Action body, string what, long started, bool pinned)
+    {
+        lock (_lock)
+        {
+            _stack = stack;
+            _body = body;
+            _what = what;
+            _started = started;
+            _pinned = pinned;
+        }
+        Gate.Set();
+    }
+
+    /// <summary>Ends the thread once it is idle (the kernel exited).</summary>
+    public void Quit()
+    {
+        lock (_lock) _quit = true;
+        Gate.Set();
+    }
+
+    /// <summary>Waits for the next stack; false when the thread is to end.</summary>
+    public bool Take([NotNullWhen(true)] out KernelStack? stack, [NotNullWhen(true)] out Action? body, [NotNullWhen(true)] out string? what, out long started, out bool pinned)
+    {
+        for (;;)
+        {
+            lock (_lock)
+            {
+                if (_body is not null || _quit)
+                {
+                    stack = _stack;
+                    body = _body;
+                    what = _what;
+                    started = _started;
+                    pinned = _pinned;
+                    _stack = null;
+                    _body = null;
+                    _what = null;
+                    return body is not null && stack is not null && what is not null;
+                }
+            }
+            Gate.Wait();
+        }
     }
 }

@@ -185,6 +185,7 @@ public sealed class VsockHost
     internal readonly object _gate = new();
     readonly Dictionary<(uint Local, uint Remote), VsockConnection> _conns = [];
     readonly Dictionary<uint, VsockListener> _listeners = [];
+    readonly Dictionary<uint, List<Action>> _knocks = [];
     readonly Action<string> _log;
     VsockDevice? _device;
     readonly TaskCompletionSource _ready = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -257,6 +258,40 @@ public sealed class VsockHost
             var l = new VsockListener(this, port);
             _listeners[port] = l;
             return l;
+        }
+    }
+
+    /// <summary>
+    /// Calls <paramref name="onKnock"/> each time a guest program asks to
+    /// connect to host port <paramref name="port"/> while no host listener has
+    /// it (the request is refused all the same). A guest server knocks on the
+    /// port it has just started to listen on (kwtty serve), so a host waiting
+    /// to connect can try again at once. Dispose the result to unsubscribe.
+    /// The callback runs on the kernel's thread: it must only signal.
+    /// </summary>
+    public IDisposable OnKnock(uint port, Action onKnock)
+    {
+        Check(port);
+        ArgumentNullException.ThrowIfNull(onKnock);
+        lock (_gate)
+        {
+            if (!_knocks.TryGetValue(port, out List<Action>? list)) _knocks[port] = list = [];
+            list.Add(onKnock);
+        }
+        return new KnockSubscription(this, port, onKnock);
+    }
+
+    sealed class KnockSubscription(VsockHost host, uint port, Action onKnock) : IDisposable
+    {
+        int _disposed;
+
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            lock (host._gate)
+            {
+                if (host._knocks.TryGetValue(port, out List<Action>? list) && list.Remove(onKnock) && list.Count == 0) host._knocks.Remove(port);
+            }
         }
     }
 
@@ -341,6 +376,20 @@ public sealed class VsockHost
             {
                 Stats.Refused++;
                 Refuse(h);
+                if (l is null && _knocks.TryGetValue(h.DstPort, out List<Action>? knocks))
+                {
+                    foreach (Action knock in knocks.ToArray())
+                    {
+                        try
+                        {
+                            knock();
+                        }
+                        catch (Exception e) when (e is not OutOfMemoryException)
+                        {
+                            _log($"[vsock] knock handler on port {h.DstPort} threw: {e.Message}");
+                        }
+                    }
+                }
                 return;
             }
             var c = new VsockConnection(this, h.DstPort, h.SrcPort, VsockConnection.State.Established);
