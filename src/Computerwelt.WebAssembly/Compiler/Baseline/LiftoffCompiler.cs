@@ -225,6 +225,7 @@ internal sealed partial class LiftoffCompiler
         code.Method = compiler._method;
         code.InlinedCalls = compiler._inlinedCalls;
         code.DirectCallees = [.. compiler._directCallees];
+        code.FeedbackSites = compiler._collectFeedback ? [.. compiler._feedbackSites] : null;
         if (compiler._collectFeedback)
         {
             code.MayTierUp = true;
@@ -235,9 +236,11 @@ internal sealed partial class LiftoffCompiler
             // V8 prints the node count of the TurboFan graph; the IL size stands in.
             Console.Out.Write($"[function {code.FunctionIndex}: emitted {compiler._il.ILOffset} nodes]\n");
         }
-        // Code that collects feedback or was compiled from it (speculative
-        // targets are this instance's functions) stays with its instance.
-        code.Shareable = !compiler._instanceSpecific && !compiler._collectFeedback && !tierUp;
+        // Code compiled from feedback (speculative targets are this instance's
+        // functions) stays with its instance. Code that collects feedback is
+        // shared: it reads the feedback through its code, and an instance that
+        // takes it gets feedback of its own (WasmCode.InstallShared).
+        code.Shareable = !compiler._instanceSpecific && !tierUp;
         code.ILSize = compiler._il.ILOffset;
         return compiler._method.CreateDelegate(code.Signature.DelegateType, code);
     }
@@ -260,6 +263,9 @@ internal sealed partial class LiftoffCompiler
     // Functions called directly (their methods, not through their slots): an instance
     // that takes this method from WasmSharedCode must have taken theirs first.
     readonly HashSet<int> _directCallees = [];
+    // The function's own call sites (instruction index, constant index): an instance that
+    // takes this method from WasmSharedCode rebuilds its feedback from its own copies.
+    readonly List<(int Instruction, int Constant)> _feedbackSites = [];
 
     int AddConstant(object value)
     {
@@ -663,11 +669,16 @@ internal sealed partial class LiftoffCompiler
                     }
                 }
                 var site = new WasmCallSite(slot, typeIndex);
-                if (f == _function && _collectFeedback) _code.Feedback!.Sites[i] = site;
                 LocalBuilder local = _il.DeclareLocal(typeof(WasmCallSite));
                 _il.Emit(OpCodes.Ldarg_0);
                 _il.Emit(OpCodes.Ldfld, s_codeConstants);
-                _il.Emit(OpCodes.Ldc_I4, AddConstant(site));
+                int siteConstant = AddConstant(site);
+                if (f == _function && _collectFeedback)
+                {
+                    _code.Feedback!.Sites[i] = site;
+                    _feedbackSites.Add((i, siteConstant));
+                }
+                _il.Emit(OpCodes.Ldc_I4, siteConstant);
                 _il.Emit(OpCodes.Ldelem_Ref);
                 _il.Emit(OpCodes.Castclass, typeof(WasmCallSite));
                 _il.Emit(OpCodes.Stloc, local);

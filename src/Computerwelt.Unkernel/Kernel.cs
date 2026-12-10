@@ -28,6 +28,10 @@ public sealed class KernelStats
     public long Switches;
     /// <summary>Idle waits (poll_oneoff that had to wait).</summary>
     public long Idles;
+    /// <summary>Time spent in those waits, in <see cref="System.Diagnostics.Stopwatch"/> ticks.</summary>
+    public long IdleTicks;
+    /// <summary>Time spent waiting idle.</summary>
+    public TimeSpan IdleTime => System.Diagnostics.Stopwatch.GetElapsedTime(0, Interlocked.Read(ref IdleTicks));
     /// <summary>Periodic yields (sched_yield).</summary>
     public long Yields;
     /// <summary>Kernel stacks started (one OS thread each).</summary>

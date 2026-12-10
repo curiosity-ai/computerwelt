@@ -395,7 +395,9 @@ internal sealed class WasiHost
         {
             if (s.Tag == EventtypeClock) wait = Math.Min(wait, s.Deadline - ClockNs(s.Clock));
         }
+        long idleStart = Stopwatch.GetTimestamp();
         _k.IdleWait(wait == long.MaxValue ? Timeout.InfiniteTimeSpan : TimeSpan.FromTicks(Math.Max(0, wait / 100)));
+        Interlocked.Add(ref _k.Stats.IdleTicks, Stopwatch.GetTimestamp() - idleStart);
         _k.ThrowIfExited();
         M.SetU32(nevents, (uint)WriteReady(subs, @out, write: true));
         return Success;

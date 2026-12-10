@@ -347,6 +347,9 @@ public sealed class WasmCode : ICompiledFunctionCode
     /// <summary>The objects the compiled code reads (V8: the code's relocation targets).</summary>
     public object[] Constants = [];
 
+    /// <summary>For code that collects feedback: its call sites, (instruction index, constant index).</summary>
+    public (int Instruction, int Constant)[]? FeedbackSites;
+
     /// <summary>The functions <see cref="Method"/> calls directly (by their methods).</summary>
     public int[] DirectCallees = [];
 
@@ -510,7 +513,7 @@ public sealed class WasmCode : ICompiledFunctionCode
             State = WasmCodeState.Compiled;
             SetEntry(compiled);
             function.Compiled = this;
-            if (Shareable) Instance.SharedCode.Add(FunctionIndex, new WasmSharedCode.Entry(Method!, Constants, DirectCallees));
+            if (Shareable) Instance.SharedCode.Add(FunctionIndex, new WasmSharedCode.Entry(Method!, Constants, DirectCallees, FeedbackSites));
         }
     }
 
@@ -524,6 +527,15 @@ public sealed class WasmCode : ICompiledFunctionCode
             Constants = InstanceConstants(shared.Constants);
             DirectCallees = shared.DirectCallees;
             Shareable = true;
+            if (shared.FeedbackSites is { } sites)
+            {
+                // Feedback of this instance's own, over its own call sites.
+                FeedbackSites = sites;
+                Feedback = new Baseline.WasmFunctionFeedback();
+                foreach ((int instruction, int constant) in sites) Feedback.Sites[instruction] = (Baseline.WasmCallSite)Constants[constant];
+                MayTierUp = true;
+                TieringBudget = Instance!.Engine.Flags.wasm_tiering_budget;
+            }
             State = WasmCodeState.Compiled;
             SetEntry(shared.Method.CreateDelegate(Signature.DelegateType, this));
             ((FunctionInstance)Function).Compiled = this;
@@ -770,7 +782,7 @@ public sealed class WasmInstanceData : ICompiledModule
 public sealed class WasmSharedCode
 {
     /// <summary>A compiled function: the method and the constants it reads.</summary>
-    public sealed record Entry(DynamicMethod Method, object[] Constants, int[] DirectCallees);
+    public sealed record Entry(DynamicMethod Method, object[] Constants, int[] DirectCallees, (int Instruction, int Constant)[]? FeedbackSites);
 
     readonly ConcurrentDictionary<int, Entry> _functions = new();
 
