@@ -16,6 +16,10 @@
 // request like any other (NetTransport.Dns): a name the policy does not allow
 // is NXDOMAIN and never reaches the host's resolver, which would otherwise
 // carry whatever the guest encodes in a name out of the sandbox.
+//
+// With NetworkOptions.HttpInterception, an allowed connection on a sniffed
+// port goes to the HttpInterceptor (Http/) instead of the inner backend: the
+// proxy terminates it and opens its own upstream through the inner backend.
 using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -46,6 +50,7 @@ internal sealed partial class NetPolicyBackend : INetBackend
     readonly Dictionary<string, string> _names = new(StringComparer.Ordinal);
     readonly LinkedList<string> _nameOrder = new();
     readonly HashSet<Action> _waiting = [];   // each undecided connection's abort
+    readonly HttpInterceptor? _intercept;     // HTTP interception of the sniffed ports, when configured
 
     public NetPolicyBackend(INetBackend inner, NetworkOptions o, NetLoop loop, Action<string> log, NetStats stats)
     {
@@ -59,7 +64,11 @@ internal sealed partial class NetPolicyBackend : INetBackend
         _maxBytes = o.SniffMaxBytes;
         _timeout = o.SniffTimeout;
         _byName = o.ConnectByName;
+        if (o.HttpInterception is { } http) _intercept = new HttpInterceptor(http, loop, log, stats);
     }
+
+    /// <summary>The HTTP interception stage, when the network has one.</summary>
+    internal HttpInterceptor? Interceptor => _intercept;
 
     static string Describe(NetPolicyInfo i) =>
         i.Transport == NetTransport.Dns ? "dns " + i.Host
@@ -388,6 +397,19 @@ internal sealed partial class NetPolicyBackend : INetBackend
                 {
                     Kill();
                     _ev.OnClose(RefusedError());
+                    return;
+                }
+                if (_o._intercept is { } http && _proto is { } proto)
+                {
+                    // Intercepted: the guest's end is served here, the upstream is opened by the session.
+                    INetConnection? c = http.Open(_info, proto, t.Value, _o._inner, this);
+                    if (c is null)
+                    {
+                        Kill();
+                        _ev.OnClose(RefusedError());
+                        return;
+                    }
+                    _conn = c;
                     return;
                 }
                 _conn = _o._inner.Connect(t.Value, this);

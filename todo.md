@@ -941,6 +941,28 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
 - Measured (32 MiB through the gateway, `nc`, bench lock): download 31.6 MB/s against
   Node's 38.4; upload from a pipe 21.7 against 32.1 (from a file 160 MB/s). Segments to the
   guest are MSS-sized (1460) as upstream: about 23k frames, each two imports and a copy.
+- [x] HTTP interception (`Network/Http/`, adapted from gvx's HttpProxy): with
+      `NetworkOptions.HttpInterception`, allowed connections on 443/80 are terminated
+      here (a per-sandbox ECDSA CA, leaves per SNI in an LRU of 1024), each HTTP/1.1
+      request is parsed strictly (gvx's smuggling rules), matched against `HttpRule`s
+      (set/add/remove headers, deny) and sent on a validated upstream connection to the
+      SNI name. Secrets (`HttpSecret`, values or per-request providers) only in `https`
+      rules naming one host; never in the guest, logs, audit or stats. `Host` must equal the
+      connection's name (`421`). The CA is installed in the guest's bundles at boot with the
+      trust variables; a snapshot records its SHA-256 and a restore with another CA is
+      refused. 101 tests: the parser corpus, rule validation and matching, the CA and
+      leaves, whole sessions through the policy backend (HTTP and HTTPS loopback upstreams,
+      secrets, providers failing, 421, deny, smuggling, upstream validation, caps); 8 in a
+      booted guest (header over HTTP and HTTPS, other hosts untouched, 421, deny, the CA
+      and variables installed, no secret or key in the guest, snapshot/restore and another
+      CA refused). Measured: 32 MiB over HTTPS 7.2 s against 7.15 s direct (TLS in the
+      guest dominates); plain HTTP 0.18 s against 0.08 s.
+- [ ] HTTP interception, not done: an explicit proxy (`HTTP_PROXY`, `CONNECT`) for clients
+      that ignore the system bundle but honour a proxy; HTTP/2 to the guest; interception on
+      ports other than 443/80 (the sniffer's ports); a validating HTTPS client in the base
+      image (busybox `wget` has none, so in-guest HTTPS tests use `--no-check-certificate`
+      and the leaf is validated host-side); response header rules; two threads per
+      connection rather than the event loop.
 - [ ] Not ported: the Tailscale tunnel, Wisp, the remote tunnel; the backend's `ping`
       hook (no built-in backend upstream has one: other pings are "administratively
       prohibited"); prefetching of pipelined route requests. Inbound connections, IPv6 and

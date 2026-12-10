@@ -26,19 +26,29 @@ internal sealed class NetDevice(Kernel k, NetworkOptions? options)
         lock (_rx) return _rx.Count > 0 ? "network frames" : "";
     }
 
-    /// <summary>The state a snapshot keeps ({ mac }), or null if the kernel had not started the driver.</summary>
+    /// <summary>
+    /// The state a snapshot keeps ({ mac }), or null if the kernel had not started the driver.
+    /// With HTTP interception, also the SHA-256 of the CA the guest was made to trust
+    /// ({ httpCa }): its key is never saved, so a restore must be given the same authority.
+    /// </summary>
     public System.Text.Json.Nodes.JsonObject? SaveState()
     {
         if (_stack is null) return null;
         var mac = new System.Text.Json.Nodes.JsonArray();
         foreach (byte b in _stack.Mac) mac.Add(b);
-        return new System.Text.Json.Nodes.JsonObject { ["mac"] = mac };
+        var o = new System.Text.Json.Nodes.JsonObject { ["mac"] = mac };
+        if (options?.HttpInterception is { InstallCertificate: true } http) o["httpCa"] = HttpInterceptionState.Of(http).Authority.Sha256;
+        return o;
     }
 
     /// <summary>Why this machine's network cannot resume <paramref name="saved"/> (another MAC), or null.</summary>
     public string? Mismatch(System.Text.Json.Nodes.JsonObject saved)
     {
         if (options is null || saved["network"] is not System.Text.Json.Nodes.JsonObject n || n["mac"] is not System.Text.Json.Nodes.JsonArray m) return null;
+        // The guest trusts the CA it was saved with; leaves of another one would fail in it.
+        // (Without interception here, the trusted CA signs nothing: the restore may go on.)
+        if (options.HttpInterception is { } http && n["httpCa"]?.GetValue<string>() is { } ca && ca != HttpInterceptionState.Of(http).Authority.Sha256)
+            return "the snapshot's guest trusts another HTTP interception CA than this machine's (HttpInterceptionOptions.CertificateAuthority)";
         byte[] mine = NetStack.ParseMac(options.Mac);
         if (m.Count != mine.Length) return "the network device has another MAC than in the snapshot";
         for (int i = 0; i < mine.Length; i++)
