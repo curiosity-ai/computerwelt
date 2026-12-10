@@ -466,6 +466,15 @@ public sealed class WasmCode : ICompiledFunctionCode
             TieringBudget = int.MaxValue;
             if (State == WasmCodeState.Lazy) Compile();
             if (State != WasmCodeState.Compiled || TieredUp || Compiling) return;
+            // Computerwelt: with no target of this instance seen at any site
+            // there is nothing to inline speculatively, and the tier-up compile
+            // would make the same code on this thread (V8 compiles TurboFan code
+            // in the background, which is better code than Liftoff's).
+            if (!HasInlineableFeedback())
+            {
+                TieredUp = true;
+                return;
+            }
             Delegate? compiled;
             Compiling = true;
             try
@@ -484,6 +493,16 @@ public sealed class WasmCode : ICompiledFunctionCode
     }
 
     internal void Compile() => Compile(null);
+
+    bool HasInlineableFeedback()
+    {
+        if (Feedback is null) return false;
+        foreach (Baseline.WasmCallSite site in Feedback.Sites.Values)
+        {
+            if (site.Cases > 0) return true;
+        }
+        return false;
+    }
 
     /// <summary>
     /// Set by <see cref="WasmEngine.Release"/>: nothing calls the function any

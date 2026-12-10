@@ -485,8 +485,13 @@ internal sealed partial class LiftoffCompiler
         // A function whose call_indirect/call_ref targets can be inlined
         // once there is feedback collects it and tiers up (V8: Liftoff code
         // with feedback, then TurboFan).
+        // Computerwelt: only a target of the caller's own instance can be
+        // inlined, so a module that defines one function (kwemu's compiled
+        // blocks: their call_indirect reaches the kernel's functions) has no
+        // target to inline but itself; V8 collects feedback there all the same,
+        // which here costs the counting and a recompile on the calling thread.
         _collectFeedback = !_tierUp && inlining && _data.Engine.Flags.wasm_inlining_call_indirect &&
-                           HasIndirectCalls(_function);
+                           _data.Functions.Length - _data.ImportedFunctionCount > 1 && HasIndirectCalls(_function);
         if (_collectFeedback) _code.Feedback ??= new WasmFunctionFeedback();
         if (inlining)
         {
