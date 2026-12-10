@@ -1,7 +1,7 @@
 namespace Computerwelt.Unkernel;
 
 /// <summary>How a <see cref="Kernel"/> is built (js/core/kernel.ts KernelConfig).</summary>
-public sealed class KernelOptions
+public sealed record KernelOptions
 {
     /// <summary>The kernel; default: the bundled one (<see cref="KernelModules.Bundled"/>).</summary>
     public KernelModule? Module { get; init; }
@@ -51,6 +51,15 @@ public sealed class KernelOptions
     /// everything.
     /// </summary>
     public bool Jit { get; init; } = true;
+
+    /// <summary>
+    /// Resume this snapshot (<see cref="Kernel.SnapshotAsync"/>) instead of
+    /// booting: same kernel build, and <see cref="Disks"/> must be the
+    /// snapshot's, unchanged (<see cref="KernelSnapshot.ForkDisks"/> gives
+    /// fresh ones). The memory size is the snapshot's; the command line and
+    /// the initrd are ignored.
+    /// </summary>
+    public KernelSnapshot? Restore { get; init; }
 
     /// <summary>Skip validating the module when it is instantiated (a trusted, bundled kernel).</summary>
     public bool SkipValidation { get; init; } = true;

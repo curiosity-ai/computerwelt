@@ -1,0 +1,379 @@
+// Port of the snapshot half of js/core/kernel.ts (Kernel.snapshot(),
+// snapshotPoint(), holdForCommit(), loadSnapshot(), saveDevices(),
+// restoreDevices(), and boot()'s restore checks).
+//
+// The handshake: the host raises WASM_IRQ_SNAPSHOT (and WASM_IRQ_DROP_CACHES);
+// kwparkd parks every task (arch/wasm/kernel/park.c) and, at the consistent
+// point, calls wasm_snapshot_point(0, blocker, free_map, free_bits), during
+// which the host copies the memory; a failed cycle calls it with the errno and
+// the task that did not park. The host answers 0 and every task resumes on a
+// fresh stack, or the kernel stops there. A restored snapshot enters at the
+// export kw_resume instead of _start.
+//
+// JavaScript suspends that import on a promise for snapshot({ commit }); here
+// the import runs on a kernel stack's own thread, which simply blocks while
+// the commit (and a hold) runs, every other task parked.
+using System.Diagnostics;
+using System.Text.Json.Nodes;
+using Wacs.Core.Runtime;
+
+namespace Computerwelt.Unkernel;
+
+public sealed partial class Kernel
+{
+    /// <summary>Park every task and call wasm_snapshot_point (SnapshotAsync).</summary>
+    internal const int IrqSnapshot = 8;
+    /// <summary>With IrqSnapshot: sync and drop the file caches before that snapshot.</summary>
+    internal const int IrqDropCaches = 11;
+    const int Ebusy = 16;
+
+    /// <summary>A SnapshotAsync waiting for the kernel's consistent point.</summary>
+    sealed class SnapshotWaiter(SnapshotOptions options)
+    {
+        public readonly SnapshotOptions Options = options;
+        public readonly TaskCompletionSource<KernelSnapshot> Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool Stop => Options.Stop || Options.Commit is not null;
+    }
+
+    readonly object _snapshotLock = new();
+    SnapshotWaiter? _snapshotWaiter;
+    volatile bool _snapshotHeld;
+    /// <summary>Cancelled at the exit: a held commit's (or hold's) token.</summary>
+    readonly CancellationTokenSource _exitCts = new();
+    bool _canResume;
+
+    /// <summary>Resumed from a snapshot (<see cref="KernelOptions.Restore"/>).</summary>
+    public bool Restored { get; private set; }
+
+    /// <summary>
+    /// Called with each snapshot at its consistent point, before a commit or
+    /// the result: where a host component adds its own state (the detachable
+    /// terminal sessions, <see cref="KernelSnapshot.Ttys"/>; a device's entry
+    /// in <see cref="KernelSnapshot.Devices"/>). Runs on the kernel's thread,
+    /// every task parked.
+    /// </summary>
+    internal Action<KernelSnapshot>? OnSnapshot;
+
+    /// <summary>
+    /// Called on a restore once the snapshot's memory is in and before the
+    /// kernel runs: where a host component takes back what it saved (host
+    /// file systems: their sessions, and the vsock connections the kernel is
+    /// to keep, VsockDevice.Keep).
+    /// </summary>
+    internal Action<KernelSnapshot>? OnRestore;
+
+    /// <summary>
+    /// Saves the machine: the kernel parks every task and, at the point where
+    /// all of its state is in memory, the host copies the memory (leaving out
+    /// the free pages) and seals the disks (their content at that point is
+    /// what the snapshot records; disks are not copied). Without
+    /// <see cref="SnapshotOptions.Stop"/> the guest keeps running, and its
+    /// next write to a disk makes the snapshot unrestorable with that disk
+    /// (a fork of it is not affected: <see cref="KernelSnapshot.ForkDisks"/>).
+    /// Fails if a task does not park within 2 s (the error names it), if I/O
+    /// is in flight, or if a disk cannot be part of a snapshot. vsock
+    /// connections do not survive a restore (the guest's get reset).
+    /// </summary>
+    /// <param name="options">Stop, commit, hold, drop caches.</param>
+    /// <param name="cancellationToken">Gives the request up while the kernel has not reached its consistent point.</param>
+    public Task<KernelSnapshot> SnapshotAsync(SnapshotOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        options ??= new SnapshotOptions();
+        if (_irqAddr < 0 || _result is not null) return Task.FromException<KernelSnapshot>(new SnapshotException("snapshot: the kernel is not running"));
+        if (options.Hold is not null && options.Commit is null) return Task.FromException<KernelSnapshot>(new ArgumentException("snapshot: hold needs commit", nameof(options)));
+        if (!_canResume) return Task.FromException<KernelSnapshot>(new SnapshotException("snapshot: this kernel cannot resume one (no kw_resume)"));
+        for (int i = 0; i < Block.Disks.Count; i++)
+        {
+            string why = "";
+            if (Block.Disks[i] is not ISnapshotDisk d) why = "it does not support snapshots";
+            else
+            {
+                try
+                {
+                    d.SnapshotState();
+                }
+                catch (InvalidOperationException e)
+                {
+                    why = e.Message;
+                }
+            }
+            if (why.Length > 0) return Task.FromException<KernelSnapshot>(new SnapshotException($"snapshot: disk {SnapshotChecks.DiskName(i)}: {why}"));
+        }
+        var w = new SnapshotWaiter(options);
+        lock (_snapshotLock)
+        {
+            if (_snapshotWaiter is not null || _snapshotHeld) return Task.FromException<KernelSnapshot>(new SnapshotException("snapshot: one is in progress"));
+            _snapshotWaiter = w;
+        }
+        if (cancellationToken.CanBeCanceled)
+        {
+            // Given up before the consistent point: the kernel's call then finds
+            // no waiter and answers EBUSY, and every task resumes.
+            cancellationToken.Register(() =>
+            {
+                lock (_snapshotLock)
+                {
+                    if (_snapshotWaiter != w) return;
+                    _snapshotWaiter = null;
+                }
+                w.Done.TrySetCanceled(cancellationToken);
+            });
+        }
+        bool drop = options.DropCaches ?? w.Stop;
+        // Both bits at once: the kernel takes them together (one it does not know is ignored).
+        if (_result is null) Memory.OrU32(_irqAddr, 1 << IrqSnapshot | (drop ? 1 << IrqDropCaches : 0));
+        Wake();
+        return w.Done.Task;
+    }
+
+    /// <summary>The exit: a snapshot asked for that never reached its consistent point fails, a held commit is told.</summary>
+    void SnapshotOnExit(ExitResult res)
+    {
+        SnapshotWaiter? w;
+        lock (_snapshotLock)
+        {
+            w = _snapshotWaiter;
+            _snapshotWaiter = null;
+        }
+        w?.Done.TrySetException(new SnapshotException($"snapshot: the kernel ended before its consistent point ({res.Reason})"));
+        try
+        {
+            _exitCts.Cancel();
+        }
+        catch (AggregateException)
+        {
+        }
+    }
+
+    static long Ptr(in Value v) => v.Type == Wacs.Core.Types.Defs.ValType.I64 ? v.Data.Int64 : (uint)v.Data.Int32;
+
+    void RegisterSnapshotImport() =>
+        _imports.Add("unkernel", "wasm_snapshot_point", (a, r) =>
+            r[0] = new Value(SnapshotPoint(a[0].Data.Int32, Ptr(a[1]), Ptr(a[2]), Ptr(a[3]))));
+
+    /// <summary>
+    /// wasm_snapshot_point: the end of a snapshot cycle. On the kernel's
+    /// thread, every other task parked; a commit holds the kernel here.
+    /// </summary>
+    int SnapshotPoint(int result, long blocker, long freeMap, long freeBits)
+    {
+        SnapshotWaiter? w;
+        lock (_snapshotLock)
+        {
+            w = _snapshotWaiter;
+            _snapshotWaiter = null;
+        }
+        if (w is null) return -Ebusy;
+        string who = blocker != 0 ? Memory.CString(blocker, 64) : "";
+        if (result != 0)
+        {
+            w.Done.TrySetException(new SnapshotException($"snapshot: errno {-result}{(who.Length > 0 && who != "-" ? $", {who} did not park" : "")}"));
+            return 0;
+        }
+        string busy = VsockDev.Blocker();
+        if (busy.Length > 0)
+        {
+            w.Done.TrySetException(new SnapshotException($"snapshot: {busy} in flight") { InFlight = true });
+            return -Ebusy;
+        }
+        // The memory first: a copy that cannot be allocated refuses the snapshot before any disk is sealed.
+        SnapshotMemory memory;
+        long freeBytes;
+        try
+        {
+            ReadOnlySpan<byte> free = freeBits > 0 ? Memory.Span(freeMap, (int)((freeBits + 7) / 8)) : default;
+            memory = SnapshotMemory.Capture(Memory.Data, free, freeBits, out freeBytes);
+        }
+        catch (OutOfMemoryException e)
+        {
+            w.Done.TrySetException(new SnapshotException($"snapshot: the memory could not be copied ({e.Message})", e));
+            return -Ebusy;
+        }
+        // The disks' content at this point (no request in flight) becomes
+        // durable; their next writes start a new generation.
+        var disks = new DiskSnapshotState[Block.Disks.Count];
+        var contents = new IBlockDevice?[disks.Length];
+        var readOnly = new bool[disks.Length];
+        for (int i = 0; i < disks.Length; i++)
+        {
+            try
+            {
+                DiskSnapshotSeal seal = ((ISnapshotDisk)Block.Disks[i]).SnapshotSeal();
+                disks[i] = seal.State;
+                contents[i] = seal.Content;
+                readOnly[i] = Block.Disks[i].ReadOnly;
+            }
+            catch (Exception e) when (e is InvalidOperationException or IOException or InvalidCastException)
+            {
+                w.Done.TrySetException(new SnapshotException($"snapshot: disk {SnapshotChecks.DiskName(i)}: {e.Message}", e));
+                return -Ebusy;
+            }
+        }
+        var snap = new KernelSnapshot(Fingerprint, 1, false, memory, freeBytes, Wasi.MonotonicMs, Console.Size,
+            Console.PendingInput(), disks, SaveDevices(), contents, readOnly);
+        try
+        {
+            OnSnapshot?.Invoke(snap);
+        }
+        catch (Exception e)
+        {
+            Log("[host] snapshot: a host component failed to add its state: " + e.Message);
+        }
+        if (w.Options.Commit is not null) return HoldForCommit(w, snap);
+        w.Done.TrySetResult(snap);
+        if (!w.Stop) return 0;
+        // Upstream answers 0 and the kernel ends at its next suspension point;
+        // here the stack unwinds at once, so not even kwparkd's resume runs
+        // after the copy.
+        Stop("stopped after a snapshot");
+        throw new StackDroppedException();
+    }
+
+    /// <summary>
+    /// A snapshot with a commit, at the consistent point: run the commit (and
+    /// a hold), blocking this kernel stack. Committed: stop here for good.
+    /// Not committed: answer 0, and the kernel resumes every task as after a
+    /// snapshot without stop. Host events meanwhile only queue or set IRQ bits.
+    /// </summary>
+    int HoldForCommit(SnapshotWaiter w, KernelSnapshot snap)
+    {
+        _snapshotHeld = true;
+        long heldWall = DateTime.UtcNow.Ticks, heldMono = Stopwatch.GetTimestamp();
+        TimeSpan limit = w.Options.CommitTimeout;
+        bool timedOut = false;
+        using (var given = CancellationTokenSource.CreateLinkedTokenSource(_exitCts.Token))
+        {
+            try
+            {
+                Task commit = Task.Run(() => w.Options.Commit!(snap, given.Token), CancellationToken.None);
+                if (!commit.Wait(limit < TimeSpan.Zero ? TimeSpan.Zero : limit, CancellationToken.None) && !commit.IsCompleted)
+                {
+                    timedOut = true;
+                    given.Cancel();
+                    throw new TimeoutException($"the commit did not finish within {(long)limit.TotalMilliseconds} ms");
+                }
+                commit.GetAwaiter().GetResult();
+            }
+            catch (Exception e)
+            {
+                if (!given.IsCancellationRequested) given.Cancel();
+                LeaveHold(heldWall, heldMono);
+                Exception cause = e is AggregateException { InnerException: { } inner } ? inner : e;
+                ExitResult? ended = _result;
+                w.Done.TrySetException(new SnapshotCommitException(
+                    $"snapshot: not committed ({cause.Message}); {(ended is not null ? $"the kernel has ended ({ended.Reason})" : "the kernel runs on")}", timedOut, cause));
+                if (ended is not null) throw new StackDroppedException();
+                return 0;
+            }
+        }
+        if (w.Options.Hold is { } hold && _result is null)
+        {
+            SnapshotHoldDecision how;
+            using var held = CancellationTokenSource.CreateLinkedTokenSource(_exitCts.Token);
+            try
+            {
+                Task<SnapshotHoldDecision> t = Task.Run(() => hold(snap, held.Token), CancellationToken.None);
+                // The kernel's end decides too ("ended").
+                Task.WaitAny([t, Exited], CancellationToken.None);
+                how = t.IsCompletedSuccessfully ? t.Result : SnapshotHoldDecision.Stop;
+                if (t.IsFaulted) Log($"[host] snapshot: the hold failed ({t.Exception?.InnerException?.Message}); stopping at the snapshot");
+            }
+            catch (Exception e) when (e is AggregateException or InvalidOperationException)
+            {
+                Log($"[host] snapshot: the hold failed ({e.Message}); stopping at the snapshot");
+                how = SnapshotHoldDecision.Stop;
+            }
+            if (how == SnapshotHoldDecision.Continue && _result is null)
+            {
+                LeaveHold(heldWall, heldMono);
+                w.Done.TrySetResult(snap);
+                return 0;
+            }
+        }
+        _snapshotHeld = false;
+        Stop("stopped after a snapshot");
+        w.Done.TrySetResult(snap);
+        throw new StackDroppedException();
+    }
+
+    /// <summary>
+    /// The kernel goes on from a snapshot point where it waited: its clocks
+    /// have advanced by the wait, and by however much more the host's wall
+    /// clock moved than its monotonic one, so the guest's wall clock stays right.
+    /// </summary>
+    void LeaveHold(long heldWall, long heldMono)
+    {
+        _snapshotHeld = false;
+        double lag = TimeSpan.FromTicks(DateTime.UtcNow.Ticks - heldWall).TotalMilliseconds - Stopwatch.GetElapsedTime(heldMono).TotalMilliseconds;
+        if (lag > SnapshotLimits.HoldClockLagMs && _result is null)
+        {
+            Wasi.MonoOffsetMs += lag;
+            Log($"[host] snapshot: the host's monotonic clock fell {lag / 1000:F1} s behind its wall clock while the kernel waited; the guest's moves on by that");
+        }
+    }
+
+    /// <summary>Whether this machine has a device of a kind a snapshot records (devicesPresent()).</summary>
+    bool DevicePresent(string kind) => kind == "vsock" && VsockDev.Enabled;
+
+    /// <summary>The host side of each configured device, at the snapshot point (null: its driver had not started).</summary>
+    JsonObject SaveDevices()
+    {
+        var d = new JsonObject();
+        if (VsockDev.Enabled) d["vsock"] = VsockDev.SaveState();
+        return d;
+    }
+
+    /// <summary>Gives each device's host side the state the kernel told the old one; the restored kernel does not tell it again.</summary>
+    void RestoreDevices(JsonObject d)
+    {
+        if (d["vsock"] is JsonObject v) VsockDev.RestoreState(v);
+    }
+
+    /// <summary>boot()'s checks of KernelOptions.Restore, before anything is allocated.</summary>
+    void CheckRestore(KernelSnapshot s)
+    {
+        if (s.Memory64) throw new SnapshotException("snapshot: it is of the wasm64 kernel; this host runs the 32-bit one");
+        if (s.MemoryBytes > Array.MaxLength) throw new SnapshotException($"snapshot: its memory ({s.MemoryBytes >> 20} MiB) is larger than a managed array");
+        string? why = SnapshotChecks.CpuMismatch(s, 1)
+            ?? SnapshotChecks.DiskMismatch(s.Disks, Block.Disks)
+            ?? SnapshotChecks.DeviceMismatch(s.Devices, DevicePresent);
+        if (why is not null) throw new SnapshotException("snapshot: " + why);
+    }
+
+    /// <summary>Puts a snapshot into the fresh instance's memory (loadSnapshot), before kw_resume runs.</summary>
+    void LoadSnapshot(KernelSnapshot s, long kernelEnd)
+    {
+        if (!_canResume) throw new SnapshotException("snapshot: this kernel cannot resume one (no kw_resume)");
+        if (s.Fingerprint != Fingerprint)
+            throw new SnapshotException($"snapshot: saved by another kernel build (\"{s.Fingerprint}\", this one is \"{Fingerprint}\")");
+        // Overwrites the data segments that instantiation applied; the
+        // kernel then enters at kw_resume, never at _start.
+        s.Memory.RestoreInto(Memory.Data, kernelEnd);
+        // Requests raised before the snapshot are gone; a console of another
+        // size makes hvc_wasm read the new one.
+        bool resized = Console.Size != 0 && Console.Size != s.ConsoleSize;
+        Memory.SetU32(_irqAddr, resized ? 1u << IrqConsole : 0);
+        if (Console.Size == 0) Console.Size = s.ConsoleSize;
+        Wasi.MonoOffsetMs = s.MonotonicMs - (Wasi.MonotonicMs - Wasi.MonoOffsetMs);
+        RestoreDevices(s.Devices);
+        OnRestore?.Invoke(s);
+        Restored = true;
+    }
+
+    /// <summary>
+    /// <paramref name="count"/> kernels resumed from <paramref name="snapshot"/>
+    /// (not booted yet), each with disks of its own
+    /// (<see cref="KernelSnapshot.ForkDisks"/>) and its own copy of the memory,
+    /// otherwise built from <paramref name="options"/>. They share nothing
+    /// mutable, and go their own ways from the snapshot point.
+    /// </summary>
+    public static Kernel[] Fork(KernelSnapshot snapshot, int count, KernelOptions? options = null)
+    {
+        ArgumentNullException.ThrowIfNull(snapshot);
+        ArgumentOutOfRangeException.ThrowIfNegative(count);
+        var kernels = new Kernel[count];
+        KernelOptions o = options ?? new KernelOptions();
+        for (int i = 0; i < count; i++) kernels[i] = new Kernel(o with { Restore = snapshot, Disks = snapshot.ForkDisks() });
+        return kernels;
+    }
+}

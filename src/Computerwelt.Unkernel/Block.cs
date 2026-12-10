@@ -30,6 +30,33 @@ public interface IBlockDevice
     void Flush();
 }
 
+/// <summary>
+/// A disk that can be part of a machine snapshot (js/core/block.ts
+/// snapshotState/snapshotSeal). Snapshots do not copy disks: a disk says
+/// which disk it is and keeps a write generation, which changes before the
+/// first write after it was made and after each seal; a restore refuses a
+/// disk whose identity or generation differs.
+/// </summary>
+public interface ISnapshotDisk : IBlockDevice
+{
+    /// <summary>Which disk this is and its write generation now.</summary>
+    /// <exception cref="InvalidOperationException">The disk cannot be part of a snapshot (the message says why).</exception>
+    DiskSnapshotState SnapshotState();
+
+    /// <summary>
+    /// At a snapshot's consistent point (the kernel parked, no request in
+    /// flight): make the content durable and return its state, with a
+    /// read-only view of the content at this point if the disk can give one
+    /// (what a fork layers its writes over). The next write starts a new generation.
+    /// </summary>
+    DiskSnapshotSeal SnapshotSeal();
+}
+
+/// <summary>What <see cref="ISnapshotDisk.SnapshotSeal"/> returns.</summary>
+/// <param name="State">The disk's state, which the snapshot records.</param>
+/// <param name="Content">The content at the snapshot point, read-only and never changing, or null.</param>
+public readonly record struct DiskSnapshotSeal(DiskSnapshotState State, IBlockDevice? Content);
+
 /// <summary>Block I/O counters of one kernel.</summary>
 public sealed class BlockStats
 {
@@ -136,7 +163,7 @@ internal sealed class BlockHost(Kernel k, IReadOnlyList<IBlockDevice> disks)
 }
 
 /// <summary>A disk image file (node/disk.ts FileDisk): positional reads and writes.</summary>
-public sealed class FileDisk : IBlockDevice, IDisposable
+public sealed class FileDisk : ISnapshotDisk, IDisposable
 {
     readonly Microsoft.Win32.SafeHandles.SafeFileHandle _handle;
 
@@ -183,6 +210,27 @@ public sealed class FileDisk : IBlockDevice, IDisposable
 
     /// <inheritdoc/>
     public void Dispose() => _handle.Dispose();
+
+    /// <summary>
+    /// A read-only image is <c>file-ro size=N</c>, generation 0, stamped with
+    /// its size and modification time, which catch writes by other programs.
+    /// </summary>
+    /// <remarks>
+    /// Upstream also takes a writable image, whose generation it keeps in a
+    /// sidecar file (<c>image.kwsnap</c>); this host refuses one. Upstream's
+    /// stamp has the mtime in nanoseconds; .NET reads it in 100 ns units, so
+    /// the last two digits are zero here, and a stamp made by the Node host
+    /// for the same file does not match.
+    /// </remarks>
+    public DiskSnapshotState SnapshotState()
+    {
+        if (!ReadOnly) throw new InvalidOperationException($"{Path}: a writable image file cannot be part of a snapshot on this host");
+        long mtimeNs = (File.GetLastWriteTimeUtc(_handle).Ticks - DateTime.UnixEpoch.Ticks) * 100;
+        return new DiskSnapshotState(Path, $"file-ro size={Size}", 0, $"size={RandomAccess.GetLength(_handle)} mtime={mtimeNs}");
+    }
+
+    /// <inheritdoc/>
+    public DiskSnapshotSeal SnapshotSeal() => new(SnapshotState(), this);
 }
 
 /// <summary>
@@ -190,10 +238,70 @@ public sealed class FileDisk : IBlockDevice, IDisposable
 /// base (js/core/block.ts CowDisk without a store): the guest may write; the
 /// base never changes, and the writes are gone with the overlay.
 /// </summary>
-public sealed class CowDisk(IBlockDevice baseDisk) : IBlockDevice
+/// <remarks>
+/// Snapshots: upstream refuses an overlay kept only in memory that was
+/// written, since its process may be gone by the restore. Here a seal
+/// freezes the overlay instead (the blocks written after it are copied
+/// first), so the snapshot's view of the disk lives as long as the snapshot,
+/// in this process, and a fork layers a new overlay over it.
+/// </remarks>
+public sealed class CowDisk(IBlockDevice baseDisk) : ISnapshotDisk
 {
     const int Block = 4096;
     readonly Dictionary<long, byte[]> _blocks = [];
+    /// <summary>The blocks of the last seal: a block still shared with it is copied before a write.</summary>
+    Dictionary<long, byte[]>? _frozen;
+    string _identity = NewIdentity();
+    string _name = "an in-memory overlay";
+    long _gen;
+    bool _sealed = true;
+    // A fork's disk shares its identity with its siblings until it is written.
+    bool _forked;
+
+    static string NewIdentity() => "memory cow " + Guid.NewGuid().ToString("N");
+
+    /// <summary>A disk of a machine forked from a snapshot: an overlay over the disk's content there, with its state.</summary>
+    internal static CowDisk Fork(IBlockDevice content, DiskSnapshotState state) =>
+        new(content) { _identity = state.Identity, _gen = state.Gen, _name = state.Name, _forked = true };
+
+    /// <inheritdoc/>
+    public DiskSnapshotState SnapshotState() => new(_name, _identity, _gen);
+
+    /// <inheritdoc/>
+    public DiskSnapshotSeal SnapshotSeal()
+    {
+        _sealed = true;
+        _frozen = new Dictionary<long, byte[]>(_blocks);
+        return new(SnapshotState(), new FrozenOverlay(baseDisk, _frozen));
+    }
+
+    /// <summary>A sealed overlay: the blocks at the seal over the base. Never written.</summary>
+    sealed class FrozenOverlay(IBlockDevice baseDisk, Dictionary<long, byte[]> blocks) : IBlockDevice
+    {
+        public long Size => baseDisk.Size;
+
+        public bool ReadOnly => true;
+
+        public void Read(long offset, Span<byte> destination)
+        {
+            while (!destination.IsEmpty)
+            {
+                long block = offset / Block;
+                int within = (int)(offset % Block);
+                int take = Math.Min(Block - within, destination.Length);
+                if (blocks.TryGetValue(block, out byte[]? data)) data.AsSpan(within, take).CopyTo(destination);
+                else baseDisk.Read(offset, destination[..take]);
+                destination = destination[take..];
+                offset += take;
+            }
+        }
+
+        public void Write(long offset, ReadOnlySpan<byte> source) => throw new InvalidOperationException("a snapshot's disk content is read-only");
+
+        public void Flush()
+        {
+        }
+    }
 
     /// <summary>Bytes the overlay holds.</summary>
     public long OverlayBytes => (long)_blocks.Count * Block;
@@ -222,6 +330,16 @@ public sealed class CowDisk(IBlockDevice baseDisk) : IBlockDevice
     /// <inheritdoc/>
     public void Write(long offset, ReadOnlySpan<byte> source)
     {
+        if (_sealed)
+        {
+            _sealed = false;
+            _gen++;
+            if (_forked)
+            {
+                _forked = false;
+                _identity = NewIdentity();
+            }
+        }
         while (!source.IsEmpty)
         {
             long block = offset / Block;
@@ -231,6 +349,11 @@ public sealed class CowDisk(IBlockDevice baseDisk) : IBlockDevice
             {
                 data = new byte[Block];
                 if (take < Block) baseDisk.Read(block * Block, data);
+                _blocks[block] = data;
+            }
+            else if (_frozen is not null && _frozen.TryGetValue(block, out byte[]? held) && ReferenceEquals(held, data))
+            {
+                data = (byte[])data.Clone();
                 _blocks[block] = data;
             }
             source[..take].CopyTo(data.AsSpan(within));
@@ -246,9 +369,36 @@ public sealed class CowDisk(IBlockDevice baseDisk) : IBlockDevice
 }
 
 /// <summary>A disk held in memory: an empty one of a size, or a copy of an image.</summary>
-public sealed class MemoryDisk : IBlockDevice
+/// <remarks>
+/// Snapshots: as for <see cref="CowDisk"/>, a seal freezes the content (the
+/// first write after it copies the disk), which the snapshot keeps.
+/// </remarks>
+public sealed class MemoryDisk : ISnapshotDisk
 {
-    readonly byte[] _data;
+    byte[] _data;
+    byte[]? _frozen;
+    readonly string _identity = "memory " + Guid.NewGuid().ToString("N");
+    long _gen;
+    bool _sealed = true;
+
+    /// <inheritdoc/>
+    public DiskSnapshotState SnapshotState() => new("a memory disk", _identity, _gen);
+
+    /// <inheritdoc/>
+    public DiskSnapshotSeal SnapshotSeal()
+    {
+        _sealed = true;
+        _frozen = _data;
+        return new(SnapshotState(), new MemoryDisk(_data));
+    }
+
+    /// <summary>A sealed disk's content: read-only, sharing the array the disk copies before its next write.</summary>
+    MemoryDisk(byte[] frozen)
+    {
+        _data = frozen;
+        _frozen = frozen;
+        ReadOnly = true;
+    }
 
     /// <summary>An all-zero disk of <paramref name="size"/> bytes (rounded up to 512).</summary>
     public MemoryDisk(long size) => _data = new byte[(size + 511) / 512 * 512];
@@ -271,7 +421,20 @@ public sealed class MemoryDisk : IBlockDevice
     public void Read(long offset, Span<byte> destination) => _data.AsSpan((int)offset, destination.Length).CopyTo(destination);
 
     /// <inheritdoc/>
-    public void Write(long offset, ReadOnlySpan<byte> source) => source.CopyTo(_data.AsSpan((int)offset));
+    public void Write(long offset, ReadOnlySpan<byte> source)
+    {
+        if (_sealed)
+        {
+            _sealed = false;
+            _gen++;
+        }
+        if (ReferenceEquals(_data, _frozen))
+        {
+            _data = (byte[])_data.Clone();
+            _frozen = null;
+        }
+        source.CopyTo(_data.AsSpan((int)offset));
+    }
 
     /// <inheritdoc/>
     public void Flush()
