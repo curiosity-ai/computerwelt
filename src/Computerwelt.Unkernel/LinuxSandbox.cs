@@ -26,7 +26,7 @@ namespace Computerwelt.Unkernel;
 /// state of either).
 /// </para>
 /// </remarks>
-public sealed class LinuxSandbox : IAsyncDisposable, IDisposable
+public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
 {
     readonly KernelOptions _kernelOptions;
     readonly ExecutionLimits _limits;
@@ -314,6 +314,21 @@ public sealed class LinuxSandboxBuilder
     bool _compile = true;
     NetworkOptions? _network;
     readonly List<(IFileSystem, VPath, string)> _imports = [];
+    KernelSnapshot? _restore;
+
+    /// <summary>
+    /// Resume <paramref name="snapshot"/> instead of booting
+    /// (<see cref="KernelOptions.Restore"/>): the memory size is the
+    /// snapshot's. Without <see cref="WithDisk"/>, each sandbox built gets
+    /// disks of its own over the snapshot's (<see cref="KernelSnapshot.ForkDisks"/>),
+    /// so one builder makes any number of forks; with it, the disks given must
+    /// be the snapshot's, unchanged. The kernel must be the one it was saved by.
+    /// </summary>
+    public LinuxSandboxBuilder FromSnapshot(KernelSnapshot snapshot)
+    {
+        _restore = snapshot ?? throw new ArgumentNullException(nameof(snapshot));
+        return this;
+    }
 
     /// <summary>The kernel to run; default the bundled one.</summary>
     public LinuxSandboxBuilder WithKernel(KernelModule module)
@@ -429,7 +444,8 @@ public sealed class LinuxSandboxBuilder
             Module = _module,
             MemoryMiB = _memoryMiB,
             AppendCmdline = _appendCmdline,
-            Disks = [.. _disks],
+            Disks = _restore is not null && _disks.Count == 0 ? _restore.ForkDisks() : [.. _disks],
+            Restore = _restore,
             Log = _log,
             Compile = _compile,
             ConsoleOutput = console,

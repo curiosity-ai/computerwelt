@@ -55,6 +55,25 @@ public sealed class KernelConsole
         _k.RaiseIrq(Kernel.IrqConsole);
     }
 
+    /// <summary>Console input the guest has not read yet (a snapshot keeps it).</summary>
+    internal byte[] PendingInput()
+    {
+        lock (_input)
+        {
+            var all = new byte[_queued];
+            int n = 0;
+            bool first = true;
+            foreach (byte[] chunk in _input)
+            {
+                ReadOnlySpan<byte> c = first ? chunk.AsSpan(_inputOffset) : chunk;
+                c.CopyTo(all.AsSpan(n));
+                n += c.Length;
+                first = false;
+            }
+            return all;
+        }
+    }
+
     internal int ReadInput(Span<byte> dst)
     {
         int n = 0;

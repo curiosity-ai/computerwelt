@@ -127,7 +127,9 @@ internal sealed class VsockDevice(Kernel k, bool enabled)
                 r[0] = new Value(-VsockProtocol.Enodev);
                 return;
             }
-            Host.DeviceReady((uint)a[0].Data.Int32, (uint)a[1].Data.Int32);
+            _guestCid = (uint)a[0].Data.Int32;
+            _rxMax = (uint)a[1].Data.Int32;
+            Host.DeviceReady(_guestCid, _rxMax);
             r[0] = new Value(0);
         });
         imports.Add("unkernel", "wasm_driver_vsock_send", (a, r) =>
@@ -140,8 +142,9 @@ internal sealed class VsockDevice(Kernel k, bool enabled)
             Host.Receive(pkt);
             r[0] = new Value(0);
         });
-        // No snapshots here, so no connection survives one: the kernel keeps none.
-        imports.Add("unkernel", "wasm_driver_vsock_keep", (_, r) => r[0] = new Value(0));
+        // After a restore the kernel resets every connected socket but those Keep names.
+        imports.Add("unkernel", "wasm_driver_vsock_keep", (a, r) =>
+            r[0] = new Value(Keep is { } keep && keep.Contains(((uint)a[0].Data.Int32, (uint)a[1].Data.Int32)) ? 1 : 0));
         imports.Add("unkernel", "wasm_driver_vsock_rx_len", (_, r) =>
         {
             lock (_queue) r[0] = new Value(_queue.TryPeek(out byte[]? p) ? p.Length : 0);
@@ -162,6 +165,59 @@ internal sealed class VsockDevice(Kernel k, bool enabled)
             if (buf != 0) pkt.AsSpan(0, Math.Min(pkt.Length, max)).CopyTo(k.Memory.Span(buf, Math.Min(pkt.Length, max)));
             r[0] = new Value(pkt.Length);
         });
+    }
+
+    uint _guestCid, _rxMax;
+
+    /// <summary>
+    /// Connections (guest port, host port) the kernel keeps after a restore;
+    /// it resets every other connected socket (wasm_driver_vsock_keep, asked
+    /// by kwvsock's park restore notifier). Set before the kernel runs, by a
+    /// host component that restores its connections (host file systems,
+    /// Kernel.OnRestore); null resets them all.
+    /// </summary>
+    public HashSet<(uint GuestPort, uint HostPort)>? Keep { get; set; }
+
+    /// <summary>
+    /// Saved with the device at the snapshot point (upstream's onSave: the
+    /// host file systems' sessions), as the snapshot's <c>vsock.mounts</c>.
+    /// </summary>
+    public Func<System.Text.Json.Nodes.JsonNode?>? OnSave { get; set; }
+
+    /// <summary>Why the host's end cannot be saved at the snapshot point (a request in flight), or "".</summary>
+    public Func<string>? HostBusy { get; set; }
+
+    /// <summary>At the snapshot point: what keeps it from being saved now ("vsock packets", a host's request), or "".</summary>
+    public string Blocker()
+    {
+        lock (_queue)
+        {
+            if (_queue.Count > 0) return "vsock packets";
+        }
+        return HostBusy?.Invoke() ?? "";
+    }
+
+    /// <summary>The state a snapshot keeps (VsockSnapshot), or null if the kernel had not started the driver.</summary>
+    public System.Text.Json.Nodes.JsonObject? SaveState()
+    {
+        if (!Probed) return null;
+        var o = new System.Text.Json.Nodes.JsonObject { ["guestCid"] = _guestCid, ["rxMax"] = _rxMax };
+        if (OnSave?.Invoke() is { } mounts) o["mounts"] = mounts;
+        return o;
+    }
+
+    /// <summary>
+    /// A restored snapshot: the kernel does not call init again, so take the
+    /// saved values, as init would. The kernel resets every connected socket
+    /// that <see cref="Keep"/> does not name, and a packet for an old
+    /// connection gets an RST from the host.
+    /// </summary>
+    public void RestoreState(System.Text.Json.Nodes.JsonObject s)
+    {
+        Probed = true;
+        _guestCid = s["guestCid"] is System.Text.Json.Nodes.JsonValue c && c.TryGetValue(out uint cid) ? cid : VsockProtocol.GuestCid;
+        _rxMax = s["rxMax"] is System.Text.Json.Nodes.JsonValue m && m.TryGetValue(out uint max) ? max : 0;
+        Host.DeviceReady(_guestCid, _rxMax);
     }
 
     /// <summary>The kernel exited: drop what is queued, end every connection.</summary>

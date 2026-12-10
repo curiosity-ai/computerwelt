@@ -170,6 +170,7 @@ public sealed partial class Kernel : IDisposable
         _idle.Set();
         VsockDev.Close();
         NetDev.Close();
+        SnapshotOnExit(res);
         _exited.TrySetResult(res);
     }
 
@@ -200,6 +201,18 @@ public sealed partial class Kernel : IDisposable
     /// <summary>Runs <paramref name="script"/> with <c>/bin/sh -c</c> in the guest.</summary>
     public Task<GuestExecResult> RunAsync(string script, GuestExecOptions? options = null, CancellationToken cancellationToken = default) =>
         Kwtty.ExecAsync(Vsock, "/bin/sh", ["-c", script], options, cancellationToken);
+
+    /// <summary>Runs <paramref name="file"/> on a new pty in the guest (no file: a login shell). See <see cref="Kwtty.SpawnPtyAsync"/>.</summary>
+    public Task<GuestPty> SpawnPtyAsync(string? file = null, IReadOnlyList<string>? args = null, GuestPtyOptions? options = null, CancellationToken cancellationToken = default) =>
+        Kwtty.SpawnPtyAsync(Vsock, file, args, options, cancellationToken);
+
+    /// <summary>Takes over a detachable pty session by its id. See <see cref="Kwtty.AttachPtyAsync(VsockHost, string, GuestAttachOptions?, CancellationToken)"/>.</summary>
+    public Task<GuestPty> AttachPtyAsync(string sessionId, GuestAttachOptions? options = null, CancellationToken cancellationToken = default) =>
+        Kwtty.AttachPtyAsync(Vsock, sessionId, options, cancellationToken);
+
+    /// <summary>Runs <paramref name="file"/> on pipes, streaming. See <see cref="Kwtty.SpawnSubprocessAsync"/>.</summary>
+    public Task<GuestSubprocess> SpawnAsync(string? file, IReadOnlyList<string>? args = null, GuestSpawnOptions? options = null, CancellationToken cancellationToken = default) =>
+        Kwtty.SpawnSubprocessAsync(Vsock, file, args, options, cancellationToken);
 
     /// <summary>Sets a host IRQ bit in wasm_host_irqs and wakes the kernel.</summary>
     internal void RaiseIrq(int bit)
@@ -261,6 +274,7 @@ public sealed partial class Kernel : IDisposable
 
         _irqAddr = Global("wasm_host_irqs");
         Fingerprint = Memory.CString(Global("linux_banner"), 512).Trim();
+        foreach (ExportInstance e in instance.Exports) _canResume |= e.Name == "kw_resume" && e.Value is ExternalValue.Function;
         if (initrd is { Length: > 0 } r2)
         {
             long memSize = Memory.Length;
@@ -269,13 +283,17 @@ public sealed partial class Kernel : IDisposable
             if (start < kernelEnd + 32 * 1024 * 1024)
                 throw new InvalidOperationException($"not enough memory for the {r2.Length / 1048576.0:F1} MiB initrd (have {memSize / 1048576} MiB)");
         }
+        KernelSnapshot? restore = _opts.Restore;
+        if (restore is not null) LoadSnapshot(restore, Global("_end"));
         // Console input that arrived before the IRQ word was known.
-        if (Console.InputQueued > 0 || Console.Size != 0) Memory.OrU32(_irqAddr, 1 << IrqConsole);
+        if (Console.InputQueued > 0 || (Console.Size != 0 && restore is null)) Memory.OrU32(_irqAddr, 1 << IrqConsole);
 
         _retFromFork = Func("ret_from_fork");
-        FuncAddr entry = Func("_start");
+        string entryName = restore is null ? "_start" : "kw_resume";
+        FuncAddr entry = Func(entryName);
         InstantiateTime = started.Elapsed;
-        StartStack(new KernelStack(Stats), () => runtime.Invoke(entry, []), "_start");
+        StartStack(new KernelStack(Stats), () => runtime.Invoke(entry, []), entryName);
+        if (restore is { Input.Length: > 0 }) Console.Write(restore.Input.Span);
         return _exited.Task;
     }
 
@@ -292,7 +310,9 @@ public sealed partial class Kernel : IDisposable
         if (kmod.IsSharedMemory)
             throw new NotSupportedException("this host runs the UP kernel; an SMP kernel (shared memory) is not supported");
 
-        ReadOnlyMemory<byte>? initrd = _opts.Initrd ?? kmod.BundledInitrd;
+        // A restore takes neither an initrd nor the configured memory size: the snapshot's memory is the machine.
+        if (_opts.Restore is { } restore) CheckRestore(restore);
+        ReadOnlyMemory<byte>? initrd = _opts.Restore is null ? _opts.Initrd ?? kmod.BundledInitrd : null;
         string cmdline = _opts.Cmdline ?? kmod.BundledCmdline ?? "";
         if (_opts.AppendCmdline is { Length: > 0 } extra) cmdline = cmdline.Length == 0 ? extra : cmdline + " " + extra;
 
@@ -306,7 +326,7 @@ public sealed partial class Kernel : IDisposable
         });
 
         int mib = _opts.MemoryMiB;
-        long pages = (long)mib * 1024 * 1024 / 65536;
+        long pages = _opts.Restore is { } snap ? snap.MemoryBytes / 65536 : (long)mib * 1024 * 1024 / 65536;
         if (pages * 65536 > Array.MaxLength)
             throw new ArgumentOutOfRangeException(nameof(KernelOptions.MemoryMiB), mib, "guest memory is a managed array: at most 2047 MiB");
         MemAddr memAddr = runtime.AllocateMemory(new MemoryType(new Limits(AddrType.I32, pages, pages)));
@@ -485,7 +505,7 @@ public sealed partial class Kernel : IDisposable
         var k = this;
         _imports.Add(U, "wasm_switch_to", (a, r) =>
             r[0] = new Value(k.SwitchTo(a[0].Data.Int64, a[1].Data.Int64, a[2].Data.Int32 != 0, a[3].Data.Int32 != 0)));
-        _imports.Add(U, "wasm_snapshot_point", (a, r) => r[0] = new Value(-16)); // EBUSY: snapshots are not supported yet
+        RegisterSnapshotImport();
         _imports.Add(U, "wasm_dump_stacktrace", (a, r) =>
         {
             long buf = a[0].Data.Int64, max = a[1].Data.Int64;
