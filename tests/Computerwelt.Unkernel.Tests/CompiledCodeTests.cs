@@ -137,3 +137,117 @@ public class StackCheckTests
         Assert.Contains("stack", error!.Message, StringComparison.OrdinalIgnoreCase);
     }
 }
+
+/// <summary>
+/// A function over the outlining budget is split into region methods; compiled in the
+/// background, its regions are compiled there too (their warmer calls each with no frames,
+/// which a region returns from at once), and the code computes what it would otherwise.
+/// </summary>
+public class RegionWarmerTests
+{
+    const int Blocks = 300, Steps = 8;
+
+    // f(x: i64) -> i64: Blocks blocks of Steps steps, step k: x = (x + k) * 3 ^ k.
+    static byte[] Wasm()
+    {
+        var body = new List<byte> { 0x00 };
+        for (int b = 0; b < Blocks; b++)
+        {
+            body.AddRange([0x02, 0x40]);
+            for (int j = 0; j < Steps; j++)
+            {
+                int k = b * Steps + j;
+                body.AddRange([0x20, 0x00]);
+                body.Add(0x42); body.AddRange(Sleb(k));
+                body.Add(0x7c);
+                body.AddRange([0x42, 0x03, 0x7e]);
+                body.Add(0x42); body.AddRange(Sleb(k));
+                body.AddRange([0x85, 0x21, 0x00]);
+            }
+            body.Add(0x0b);
+        }
+        body.AddRange([0x20, 0x00, 0x0b]);
+        var code = new List<byte>();
+        code.AddRange(Uleb(1));
+        code.AddRange(Uleb(body.Count));
+        code.AddRange(body);
+        var wasm = new List<byte> { 0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00 };
+        wasm.AddRange([0x01, 0x06, 0x01, 0x60, 0x01, 0x7e, 0x01, 0x7e]);
+        wasm.AddRange([0x03, 0x02, 0x01, 0x00]);
+        wasm.AddRange([0x07, 0x05, 0x01, 0x01, 0x66, 0x00, 0x00]);
+        wasm.Add(0x0a); wasm.AddRange(Uleb(code.Count)); wasm.AddRange(code);
+        return [.. wasm];
+    }
+
+    static long Expected(long x)
+    {
+        for (int k = 0; k < Blocks * Steps; k++) x = ((x + k) * 3) ^ k;
+        return x;
+    }
+
+    static IEnumerable<byte> Uleb(int v)
+    {
+        do
+        {
+            byte b = (byte)(v & 0x7f);
+            v >>= 7;
+            yield return v != 0 ? (byte)(b | 0x80) : b;
+        } while (v != 0);
+    }
+
+    static IEnumerable<byte> Sleb(long v)
+    {
+        while (true)
+        {
+            byte b = (byte)(v & 0x7f);
+            v >>= 7;
+            bool done = (v == 0 && (b & 0x40) == 0) || (v == -1 && (b & 0x40) != 0);
+            yield return done ? b : (byte)(b | 0x80);
+            if (done) yield break;
+        }
+    }
+
+    static (WasmRuntime Runtime, WasmEngine Engine, FuncAddr F) Instantiate()
+    {
+        byte[] wasm = Wasm();
+        var runtime = new WasmRuntime();
+        WasmModule module = BinaryModuleParser.ParseWasm(wasm, lazyFunctionBodies: true);
+        ModuleInstance instance = runtime.InstantiateModule(module, [], new RuntimeOptions());
+        WasmEngine engine = WasmEngine.Get(runtime);
+        engine.Attach(instance, wasm);
+        FuncAddr f = default;
+        foreach (ExportInstance e in instance.Exports)
+        {
+            if (e.Value is ExternalValue.Function fn) f = fn.Address;
+        }
+        return (runtime, engine, f);
+    }
+
+    static long Placeholder(long x) => -1;
+
+    [Fact]
+    public void AFunctionOverTheBudget_HasARegionWarmer()
+    {
+        var (runtime, engine, f) = Instantiate();
+        Assert.True(engine.CompileNow(f));
+        Action? warmer = engine.FindCode(f)!.RegionWarmer;
+        Assert.NotNull(warmer);
+        // Each region returns at once when called with no frames.
+        warmer();
+        Assert.Equal(Expected(5), runtime.Invoke(f, [new Value(5L)])[0].Data.Int64);
+    }
+
+    [Fact]
+    public async Task ABackgroundCompile_WarmsTheRegionsAndComputesTheSame()
+    {
+        var (runtime, engine, f) = Instantiate();
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Func<long, long> placeholder = Placeholder;
+        int warmed = 0;
+        Assert.True(engine.CompileInBackground(f, placeholder, d => Interlocked.Increment(ref warmed), ok => done.SetResult(ok)));
+        Assert.True(await done.Task.WaitAsync(TimeSpan.FromMinutes(2)));
+        Assert.Equal(1, warmed);
+        Assert.Null(engine.FindCode(f)!.RegionWarmer);
+        Assert.Equal(Expected(7), runtime.Invoke(f, [new Value(7L)])[0].Data.Int64);
+    }
+}

@@ -683,6 +683,7 @@ internal sealed partial class LiftoffCompiler
         _offsets = caller._offsets;
         _instructionObjects = caller._instructionObjects;
         _rootMethod = caller._rootMethod;
+        _regionMethods = caller._regionMethods;
         _budget = caller._budget;
         _enforceLimits = caller._enforceLimits;
         _maxILForInlining = caller._maxILForInlining;
@@ -742,6 +743,13 @@ internal sealed partial class LiftoffCompiler
         _framesLocal = il.DeclareLocal(typeof(CompiledFrames));
         _spLocal = il.DeclareLocal(typeof(int));
         _pcsLocal = il.DeclareLocal(typeof(int[]));
+        // Called with no frames by its function's region warmer: returns at once.
+        Label body = il.DefineLabel();
+        il.Emit(OpCodes.Ldarg_1);
+        il.Emit(OpCodes.Brtrue, body);
+        il.Emit(OpCodes.Ldc_I4_0);
+        il.Emit(OpCodes.Ret);
+        il.MarkLabel(body);
         il.Emit(OpCodes.Ldarg_0);
         il.Emit(OpCodes.Ldfld, s_codeInstance);
         il.Emit(OpCodes.Stloc, _dataLocal);
@@ -924,6 +932,7 @@ internal sealed partial class LiftoffCompiler
         MethodInfo regionMethod = compiler._method is MethodBuilder builder
             ? _data.SharedCode.Space.Finish(builder, compiler._il)
             : compiler._method;
+        if (regionMethod is DynamicMethod dynamicRegion) _regionMethods.Add(dynamicRegion);
         _genericCount += compiler._genericCount;
         _instanceSpecific |= compiler._instanceSpecific;
         _directCallees.UnionWith(compiler._directCallees);
@@ -999,5 +1008,42 @@ internal sealed partial class LiftoffCompiler
         }
         il.MarkLabel(fallThrough);
         _reachable = true;
+    }
+
+    /// <summary>
+    /// A method that calls each of a function's region methods with no
+    /// frames, which they return from at once: called on a background thread
+    /// (<see cref="WasmCode.Compile(Action{Delegate}?)"/> with a warm action),
+    /// it has RyuJIT compile them there. A DynamicMethod is compiled at its
+    /// first call, and a region's is otherwise first called by the function's
+    /// code on the thread that runs it (10 - 20 ms for a region of a kwemu block).
+    /// </summary>
+    static Action? BuildRegionWarmer(List<DynamicMethod> regions, int functionIndex)
+    {
+        if (regions.Count == 0) return null;
+        var warmer = new DynamicMethod("wasm-function[" + functionIndex.ToString(System.Globalization.CultureInfo.InvariantCulture) + "]-warm-regions",
+            typeof(void), Type.EmptyTypes, typeof(LiftoffCompiler).Module, skipVisibility: true);
+        ILGenerator il = warmer.GetILGenerator();
+        var dummies = new Dictionary<Type, LocalBuilder>();
+        foreach (DynamicMethod region in regions)
+        {
+            ParameterInfo[] parameters = region.GetParameters();
+            for (int i = 0; i < parameters.Length; i++)
+            {
+                Type type = parameters[i].ParameterType;
+                if (!type.IsValueType && !type.IsByRef)
+                {
+                    il.Emit(OpCodes.Ldnull);
+                    continue;
+                }
+                Type element = type.IsByRef ? type.GetElementType()! : type;
+                if (!dummies.TryGetValue(element, out LocalBuilder? dummy)) dummies[element] = dummy = il.DeclareLocal(element);
+                il.Emit(type.IsByRef ? OpCodes.Ldloca : OpCodes.Ldloc, dummy);
+            }
+            il.Emit(OpCodes.Call, region);
+            il.Emit(OpCodes.Pop);
+        }
+        il.Emit(OpCodes.Ret);
+        return warmer.CreateDelegate<Action>();
     }
 }

@@ -365,6 +365,9 @@ public sealed class WasmCode : ICompiledFunctionCode
     /// </summary>
     public Baseline.WasmFunctionFeedback? Feedback;
 
+    /// <summary>Has RyuJIT compile the function's region methods (DynamicMethods) now; null once done, or if it has none.</summary>
+    internal Action? RegionWarmer;
+
     /// <summary>
     /// The tiering budget (V8: the tiering budget of the instance's
     /// function, decremented by Liftoff code at returns and loop back edges):
@@ -542,6 +545,9 @@ public sealed class WasmCode : ICompiledFunctionCode
                 try
                 {
                     warm(compiled);
+                    Action? regions = RegionWarmer;
+                    RegionWarmer = null;
+                    regions?.Invoke();
                 }
                 catch (Exception e) when (e is not OutOfMemoryException)
                 {
