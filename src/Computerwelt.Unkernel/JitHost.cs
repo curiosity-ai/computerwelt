@@ -174,7 +174,11 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
         // 2.6x as long. KW_JIT_SIMD=0 turns it off.
         if (Environment.GetEnvironmentVariable("KW_JIT_SIMD") != "0") caps |= CapSimd;
         if (Environment.GetEnvironmentVariable("KW_JIT_V2") == "1") caps |= CapV2;
-        if (Environment.GetEnvironmentVariable("KW_JIT_TAIL") == "1")
+        // Tail calls, and chaining between compiled blocks (a block enters the
+        // next one itself instead of returning to kw_run), as jit.ts offers
+        // them where the engine validates tail calls: shell loop 2.2 to 2.0 s,
+        // seq | sort | md5sum 4.7 to 3.5 s. KW_JIT_TAIL=0 or KW_JIT_CHAIN=0 turns them off.
+        if (Environment.GetEnvironmentVariable("KW_JIT_TAIL") != "0")
         {
             caps |= CapTail;
             if (Environment.GetEnvironmentVariable("KW_JIT_CHAIN") != "0") caps |= CapChain;
