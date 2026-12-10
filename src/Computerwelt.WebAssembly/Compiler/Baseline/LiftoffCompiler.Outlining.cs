@@ -109,6 +109,10 @@ internal sealed partial class LiftoffCompiler
         public int[] InLocals = [];
         /// <summary>Locals the region writes (passed by reference).</summary>
         public int[] RefLocals = [];
+        /// <summary>Locals the region writes that are dead on entry to it and after it (locals of the region's method).</summary>
+        public int[] PrivateLocals = [];
+        /// <summary>Of <see cref="RefLocals"/>, those dead on entry: their value is not copied in.</summary>
+        public int[] RefNotIn = [];
         /// <summary>The calls in the region, and in the function before it (feedback slots).</summary>
         public int Calls, CallsBefore;
         /// <summary>The region may grow a memory (a call, memory.grow or a loop's interrupt check).</summary>
@@ -188,6 +192,130 @@ internal sealed partial class LiftoffCompiler
             // A tail starts with its block's stack empty (else it is decoded here).
             if (r.Kind == RegionKind.Tail && _reachable && _asm.Height != ControlAt(0).Base) continue;
             return r;
+        }
+        return null;
+    }
+
+    static void Or(Span<ulong> into, ReadOnlySpan<ulong> set)
+    {
+        for (int w = 0; w < into.Length; w++) into[w] |= set[w];
+    }
+
+    /// <summary>
+    /// The locals live before each instruction (and before instruction n,
+    /// none): words of (localCount + 63) / 64 per instruction. A backward
+    /// pass over the block structure, repeated until the loops' labels
+    /// settle. Null for a function this does not take (exception handling,
+    /// branches on references), whose regions copy every local they use.
+    /// </summary>
+    ulong[]? LocalLiveness(int n, int localCount, List<BlockInfo> blocks, int[][] targets, int[] local, byte[] flags,
+        byte kRead, byte kWrite, byte kDisallowed)
+    {
+        const int kMaxPasses = 32;
+        int words = (localCount + 63) >> 6;
+        if ((long)(n + 1) * words > 1 << 24) return null;
+        for (int i = 0; i < n; i++)
+        {
+            byte op = _bytes[(int)_offsets[i]];
+            if ((flags[i] & kDisallowed) != 0 && op is not (0x12 or 0x13 or 0x15)) return null;
+        }
+        var blockAt = new BlockInfo?[n];
+        foreach (BlockInfo b in blocks)
+        {
+            blockAt[b.Start] = b;
+            if (b.End >= 0 && b.End < n) blockAt[b.End] = b;
+        }
+        var live = new ulong[(n + 1) * words];
+        // Per block: its label's live set (a loop: at its start; else after its end), and for an if what is live after it and at its else arm.
+        var label = new ulong[blocks.Count + 1][];
+        var after = new ulong[blocks.Count + 1][];
+        var elseArm = new ulong[blocks.Count + 1][];
+        var id = new Dictionary<BlockInfo, int>(blocks.Count);
+        for (int k = 0; k < blocks.Count; k++)
+        {
+            id[blocks[k]] = k + 1;
+            label[k + 1] = new ulong[words];
+            after[k + 1] = new ulong[words];
+            elseArm[k + 1] = new ulong[words];
+        }
+        label[0] = new ulong[words];
+        var cur = new ulong[words];
+        var stack = new List<int>();
+        for (int pass = 0; pass < kMaxPasses; pass++)
+        {
+            bool changed = false;
+            Array.Clear(cur);
+            stack.Clear();
+            stack.Add(0);
+            // The function's own end (instruction n - 1) ends the root: nothing is live after it.
+            live.AsSpan((n - 1) * words, words).Clear();
+            for (int i = n - 2; i >= 0; i--)
+            {
+                byte op = _bytes[(int)_offsets[i]];
+                switch (op)
+                {
+                    case 0x0b:
+                    {
+                        int b = id[blockAt[i]!];
+                        if (blockAt[i]!.Opcode != 0x03) cur.CopyTo(label[b], 0);
+                        cur.CopyTo(after[b], 0);
+                        stack.Add(b);
+                        break;
+                    }
+                    case 0x05:
+                    {
+                        int b = stack[^1];
+                        cur.CopyTo(elseArm[b], 0);
+                        after[b].CopyTo(cur, 0);
+                        break;
+                    }
+                    case 0x02:
+                        stack.RemoveAt(stack.Count - 1);
+                        break;
+                    case 0x03:
+                    {
+                        int b = stack[^1];
+                        stack.RemoveAt(stack.Count - 1);
+                        ulong[] l = label[b];
+                        for (int w = 0; w < words; w++)
+                        {
+                            ulong merged = l[w] | cur[w];
+                            if (merged != l[w])
+                            {
+                                l[w] = merged;
+                                changed = true;
+                            }
+                        }
+                        break;
+                    }
+                    case 0x04:
+                    {
+                        int b = stack[^1];
+                        stack.RemoveAt(stack.Count - 1);
+                        Or(cur, blockAt[i]!.Else >= 0 ? elseArm[b] : after[b]);
+                        break;
+                    }
+                    case 0x0c:
+                        label[stack[targets[i][0]]].CopyTo(cur, 0);
+                        break;
+                    case 0x0d:
+                        Or(cur, label[stack[targets[i][0]]]);
+                        break;
+                    case 0x0e:
+                        Array.Clear(cur);
+                        foreach (int t in targets[i]) Or(cur, label[stack[t]]);
+                        break;
+                    case 0x00 or 0x08 or 0x0f or 0x12 or 0x13 or 0x15:
+                        Array.Clear(cur);
+                        break;
+                    default:
+                        if ((flags[i] & kWrite) != 0) cur[local[i] >> 6] &= ~(1UL << local[i]);
+                        if ((flags[i] & kRead) != 0) cur[local[i] >> 6] |= 1UL << local[i];
+                        break;
+                }
+                cur.CopyTo(live, i * words);
+            }
+            if (!changed) return live;
         }
         return null;
     }
@@ -424,6 +552,12 @@ internal sealed partial class LiftoffCompiler
         Split(0, n - 1, null);
         if (chosen.Count == 0) return null;
 
+        // Which locals are live where: what a region needs copied in, and
+        // what it has to copy out (null: every local the region uses).
+        ulong[]? live = LocalLiveness(n, localCount, blocks, targets, local, flags, kRead, kWrite, kDisallowed);
+        int words = (localCount + 63) >> 6;
+        bool Live(ReadOnlySpan<ulong> set, int l) => (set[l >> 6] & (1UL << l)) != 0;
+
         var regions = new Dictionary<int, List<OutlinedRegion>>();
         foreach (RegionCandidate c in chosen)
         {
@@ -438,12 +572,48 @@ internal sealed partial class LiftoffCompiler
                 grow |= (f & kGrow) != 0;
                 memory |= (f & kMemory) != 0;
             }
+            // Live at the region's entry, and where its exits continue.
+            ReadOnlySpan<ulong> liveIn = default;
+            var liveOut = new ulong[words];
+            if (live is not null)
+            {
+                liveIn = live.AsSpan(c.Start * words, words);
+                Or(liveOut, live.AsSpan((c.End + 1) * words, words));
+                foreach (int t in exitsOf[c])
+                {
+                    if (t == 0) continue;
+                    BlockInfo b = FindBlock(t, c.Start);
+                    // A branch to a loop continues at its start; to a block, after its end.
+                    Or(liveOut, live.AsSpan((b.Opcode == 0x03 ? b.Start + 1 : b.End + 1) * words, words));
+                }
+            }
             var inLocals = new List<int>();
             var refLocals = new List<int>();
+            var privateLocals = new List<int>();
+            var notIn = new List<int>();
             for (int l = 0; l < localCount; l++)
             {
-                if (written[l]) refLocals.Add(l);
-                else if (read[l]) inLocals.Add(l);
+                if (!written[l])
+                {
+                    if (read[l]) inLocals.Add(l);
+                    continue;
+                }
+                bool needIn = live is null || Live(liveIn, l);
+                bool needOut = live is null || Live(liveOut, l);
+                if (needOut)
+                {
+                    refLocals.Add(l);
+                    if (!needIn) notIn.Add(l);
+                }
+                else if (needIn)
+                {
+                    // Written, but no value it writes is read after it: in by value.
+                    inLocals.Add(l);
+                }
+                else
+                {
+                    privateLocals.Add(l);
+                }
             }
             var r = new OutlinedRegion
             {
@@ -454,6 +624,8 @@ internal sealed partial class LiftoffCompiler
                 Exits = [.. exitsOf[c]],
                 InLocals = [.. inLocals],
                 RefLocals = [.. refLocals],
+                PrivateLocals = [.. privateLocals],
+                RefNotIn = [.. notIn],
                 Calls = callsBefore[c.End + 1] - callsBefore[c.Start],
                 CallsBefore = callsBefore[c.Start],
                 MayGrowMemory = grow,
@@ -464,7 +636,7 @@ internal sealed partial class LiftoffCompiler
             list.Sort((a, b) => b.End.CompareTo(a.End));
             if (s_traceRegions)
             {
-                Console.Error.WriteLine($"[wasm-outline] function #{_code.FunctionIndex} {r.Kind} {r.Start}..{r.End} depth {r.Depth} exits [{string.Join(",", r.Exits)}] in {r.InLocals.Length} ref {r.RefLocals.Length} calls {r.Calls}");
+                Console.Error.WriteLine($"[wasm-outline] function #{_code.FunctionIndex} {r.Kind} {r.Start}..{r.End} depth {r.Depth} exits [{string.Join(",", r.Exits)}] in {r.InLocals.Length} ref {r.RefLocals.Length} (not in {r.RefNotIn.Length}) own {r.PrivateLocals.Length} calls {r.Calls}");
             }
         }
         return regions;
@@ -580,10 +752,16 @@ internal sealed partial class LiftoffCompiler
         {
             Type type = WasmKinds.ClrType(_localKinds[l]);
             LocalBuilder local = _asm.Locals[l] = il.DeclareLocal(type);
+            if (Array.IndexOf(r.RefNotIn, l) >= 0)
+            {
+                arg++;
+                continue;
+            }
             il.Emit(OpCodes.Ldarg, (short)arg++);
             il.Emit(OpCodes.Ldobj, type);
             il.Emit(OpCodes.Stloc, local);
         }
+        foreach (int l in r.PrivateLocals) _asm.Locals[l] = il.DeclareLocal(WasmKinds.ClrType(_localKinds[l]));
 
         // The call sites of the region's own instructions.
         int functionIndex = (int)_function.Index.Value;
@@ -727,6 +905,7 @@ internal sealed partial class LiftoffCompiler
         foreach (int l in r.RefLocals)
         {
             LocalBuilder x = _xfer[l] ??= il.DeclareLocal(WasmKinds.ClrType(_localKinds[l]));
+            if (Array.IndexOf(r.RefNotIn, l) >= 0) continue;
             _asm.LoadLocal(l);
             il.Emit(OpCodes.Stloc, x);
         }
