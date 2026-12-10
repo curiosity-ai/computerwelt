@@ -639,21 +639,25 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
 
 The same workloads through this host (with the code image, below) and through unkernel's
 own Node SDK (V8, Node 24 with `--experimental-wasm-jspi`), with and without kwemu's JIT
-(`--no-jit`), third round, one session under the bench lock. The latest session
-(after the JIT-capabilities round below, on the merged exec-latency work) ran while
-another agent built and tested on the same 4 vCPUs, so read small differences as noise:
+(`--no-jit`), third round, one session under the bench lock, nothing else running
+(2026-12-10, after the JIT-capabilities and exec-latency rounds, with terminals, snapshots,
+the network and mounts merged):
 
 | workload | C# (kwemu JIT) | C# `--no-jit` | node (kwemu JIT) | node `--no-jit` |
 |---|---|---|---|---|
-| boot to first exec, first kernel in the process | 479 | 484 | 188 | 186 |
-| boot to first exec, later kernels | 290 | 149 | 140 | 143 |
-| `exec true` (latency) | 2.1 | 1.7 | 1.3 | 1.1 |
-| shell loop, 20k iterations | 2,070 | 3,284 | 960 | 2,208 |
-| 50 × fork+exec `/bin/true` | 43 | 28 | 15 | 14 |
-| `seq 1 100000 \| sort -r \| md5sum` | 3,532 | 8,837 | 1,716 | 4,392 |
-| gzip -1, 4 MB | 334 | 2,236 | 217 | 1,169 |
-| 16 MB out of the guest | 756 | 4,062 | 513 | 1,932 |
-| 16 MB into the guest | 513 | 3,527 | 394 | 1,801 |
+| boot to first exec, first kernel in the process | 470 | 481 | 188 | 188 |
+| boot to first exec, later kernels | 146 | 152 | 142 | 142 |
+| `exec true` (latency) | 2.0 | 1.8 | 1.1 | 1.1 |
+| shell loop, 20k iterations | 2,054 | 3,454 | 871 | 2,195 |
+| 50 × fork+exec `/bin/true` | 41 | 42 | 16 | 15 |
+| `seq 1 100000 \| sort -r \| md5sum` | 3,504 | 8,680 | 1,742 | 4,318 |
+| gzip -1, 4 MB | 329 | 2,239 | 218 | 1,161 |
+| 16 MB out of the guest | 681 | 4,237 | 509 | 1,927 |
+| 16 MB into the guest | 510 | 3,409 | 394 | 1,749 |
+
+The previous session (the JIT agent's, under load): first boot 479 / 484, later boots
+290 / 149, `exec true` 2.1 / 1.7, shell loop 2,070 / 3,284, fork+exec 43 / 28, seq
+3,532 / 8,837, gzip 334 / 2,236, out 756 / 4,062, in 513 / 3,527.
 
 The session before the JIT-capabilities round (SIMD, tail calls and chaining off): shell
 loop 2,469, seq 4,575, gzip 824, out 762, in 597 with the JIT (Node 934 / 1,852 / 227 /
@@ -896,6 +900,9 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       IP fragments are absent upstream too.
 - [ ] A host-supplied `Backend` is not closed when a kernel exits (forks share it); its
       connections are.
+- [ ] `MountTests.AHostChange_ShowsInTheGuestWithinTheMetadataTimeout` failed once in the
+      full suite after the four-branch merge (no message kept) and passed in 14 runs since;
+      the change shows after about 1.0 s each time.
 - [ ] The pipeline's kernel build has not run end to end here: this environment cannot
       reach apt.llvm.org for clang 22. The embedding was tested with the npm release.
 
