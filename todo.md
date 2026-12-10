@@ -43,7 +43,7 @@ the script that opened it stops caring. See "The browser add-on" below.
 that runs unkernel (Linux 7.3 compiled to wasm, aarch64 user space) on a managed wasm
 engine, `Computerwelt.WebAssembly`. It boots the bundled base shell, runs programs through
 kwtty over vsock, and takes `Bash`'s shapes (`ExecResult`, `ExecutionLimits`, `IFileSystem`,
-`WithLinux`). 21 tests. See "The Linux sandbox" below.
+`WithLinux`), with pty sessions and streaming subprocesses. See "The Linux sandbox" below.
 
 The one remaining fixture is a documented divergence, not a gap — see below.
 
@@ -551,12 +551,34 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
 - [x] kwblk (`MemoryDisk`, `FileDisk`, `CowDisk`), kwvsock (connect, listen, credit flow
       control, orderly close and reset), kwtty on pipes (exec: stdin, stdout, stderr, exit
       status, signals, cwd, env, user, output cap, timeout).
+- [x] kwtty sessions (`TtySessions.cs`, tty.ts spawnPty / attachPty / spawnSubprocess):
+      `GuestPty` (size, TERM, write, read as a Stream or chunks, resize, signals, hangup,
+      `TtyEnd`), `GuestSubprocess` (stdin written as it goes and closable, stdout and stderr
+      streamed apart), the feature bits, start failures with stage and errno
+      (ttyStartFailure), detachable sessions (DETACH, ATTACH, REPLAY: takeover by id).
+      Under the sandbox's limits (timeout, output per stream: SIGKILL, then ETIMEDOUT /
+      ENOBUFS); the token kills the program. `LinuxSandbox.OpenTerminalAsync`,
+      `AttachTerminalAsync`, `SpawnAsync`. Keystroke echo 0.13 ms, a line through `cat`
+      0.2 – 0.4 ms.
 - [x] `LinuxSandbox` / `LinuxSandboxBuilder`: `ExecAsync` → `ExecResult` under
       `ExecutionLimits` (124 on timeout, 127 not found, truncation flagged),
       `ImportAsync`/`ExportAsync` over `IFileSystem`, `BashBuilder.WithLinux`.
 - [x] The kernel in the package: `build/build-kernel.sh` (upstream's `kernel/build.sh`:
       toolchain, kernel, datadisk, base; UP only), the pipeline stage with caches, and
       the MSBuild embedding (built kernel, else the pinned npm release, SHA-256 checked).
+
+### kwtty: left
+
+- [ ] Detachable sessions through a snapshot: `TtySessionSnapshot` and
+      `Kwtty.DetachableSessions(VsockHost)` (internal; tty.ts ttySessions()) are the hook a
+      snapshot needs to record them (KernelSnapshot.ttys); a restore then resets their
+      connections and `AttachPtyAsync(snapshot)` takes them over. Until then the guest never
+      detaches a session (only kwvsock's restore notifier resets a connection that way; a
+      host close or RST hangs it up), so attach is only a takeover of a live session.
+- [ ] CONNECT (connectGuest: a raw stream to a TCP port on the guest's loopback) and the
+      default-user probe of distro images (watchDefaultUser): the base shell is root's.
+- [ ] `ExecAsync` keeps its own tuned path rather than being built on `GuestSubprocess`.
+- [ ] An interactive terminal in `Computerwelt.Cli` (it does not host the Linux sandbox yet).
 
 ### Measured  (`bench/Computerwelt.Unkernel.Benchmarks/compare.sh`, 4 vCPU, ms)
 
