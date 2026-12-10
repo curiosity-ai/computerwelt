@@ -62,6 +62,19 @@ public sealed class WasmCallSite
         TypeIndex = typeIndex;
     }
 
+    /// <summary>call_indirect's expected type (the defined type of its module), once a call was checked against it.</summary>
+    public Wacs.Core.Types.DefType? ExpectedType;
+
+    /// <summary><see cref="Record"/> of a target that cannot be inlined (another instance's function, not an import of the caller's).</summary>
+    internal void RecordOther(long ptr, WasmCode target)
+    {
+        Flush();
+        CachedPtr = ptr;
+        CachedTarget = target;
+        CachedCase = -1;
+        HasNonInlineableTargets = true;
+    }
+
     /// <summary>Records a call to <paramref name="target"/> and caches it (the cache missed).</summary>
     internal void Record(long ptr, WasmCode target, WasmInstanceData caller)
     {

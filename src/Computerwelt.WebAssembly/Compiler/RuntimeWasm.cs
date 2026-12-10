@@ -188,6 +188,25 @@ public static partial class RuntimeWasm
     [MethodImpl(MethodImplOptions.NoInlining)]
     static Delegate CallIndirectMiss(long index, List<Value> elements, Baseline.WasmCallSite site, WasmCode code, int pc)
     {
+        // A megamorphic site whose targets are another instance's functions
+        // (kwemu's dispatch into its compiled blocks): a function seen with
+        // the site's type already needs no type check, and such a target
+        // counts for no inlining feedback.
+        if ((ulong)index < (ulong)elements.Count && site.ExpectedType is { } seenType)
+        {
+            long ptr = CollectionsMarshal.AsSpan(elements)[(int)index].Data.Ptr;
+            if ((ulong)ptr <= int.MaxValue && code.Engine.FindCode(new FuncAddr((int)ptr)) is { } known &&
+                ReferenceEquals(known.LastMatchedType, seenType) && known.Instance != code.Instance)
+            {
+                site.RecordOther(ptr, known);
+                return known.Entry;
+            }
+        }
+        return CallIndirectSlow(index, elements, site, code, pc);
+    }
+
+    static Delegate CallIndirectSlow(long index, List<Value> elements, Baseline.WasmCallSite site, WasmCode code, int pc)
+    {
         WasmInstanceData data = code.Instance!;
         if ((ulong)index >= (ulong)elements.Count)
         {
@@ -208,6 +227,7 @@ public static partial class RuntimeWasm
             if (!matches) Trap(MessageTemplate.WasmTrapFuncSigMismatch, code, pc);
             target.LastMatchedType = expected;
         }
+        site.ExpectedType ??= expected;
         site.Record(r.Data.Ptr, target, data);
         return target.Entry;
     }
