@@ -38,6 +38,7 @@ code 124, a missing program 127).
 | `SpawnAsync(file, args, GuestSpawnOptions)` | a program on pipes, streaming: `GuestSubprocess` |
 | `SnapshotAsync(SnapshotOptions)` | save the running machine: `KernelSnapshot` |
 | `LinuxSandboxBuilder.FromSnapshot(snapshot)`, `Fork(snapshot, n)`, `ForkAsync(n)` | resume a saved machine, or several |
+| `LinuxSandboxBuilder.WithNetwork(NetworkOptions)` | eth0 for the guest, reaching only the hosts it allows |
 | `Kernel` | the low level: console, vsock (`Kernel.Vsock`: connect, listen), exit status, stats |
 
 ## Terminals and streaming programs
@@ -136,12 +137,61 @@ Decoding the 17 MiB and restoring to the first exec takes 125 – 170 ms, agains
 three runs under the bench lock, 2026-12-10); a snapshot of a running machine and 3
 forks of it to their first exec take 340 – 400 ms.
 
+## Add a network
+
+```csharp
+await using var linux = LinuxSandbox.CreateBuilder()
+    .WithNetwork(new NetworkOptions
+    {
+        AllowedHosts = ["example.org", "*.npmjs.org:443", "db.test", "api.test"],
+        Hosts = new Dictionary<string, string> { ["db.test"] = "127.0.0.1" },     // a name mapped by the host
+        HttpRoutes = new Dictionary<string, HttpMessageHandler> { ["api.test"] = myHandler },   // plain HTTP, answered here
+    })
+    .Build();
+await linux.ExecAsync("wget -q -O - https://example.org/");
+```
+
+`js/core/net.ts`, `net-policy.ts`, `net-fetch.ts` and `js/node/net.ts` (`Network/`).
+The guest's kwnet device hands Ethernet frames to a user-mode stack in this process
+(`NetStack`): ARP, DHCP, a DNS server, ICMP echo for the gateway, TCP terminated here with
+flow control and half-close, and UDP as flows, at upstream's addresses (10.0.2.15 for the
+guest, 10.0.2.2 the gateway, 10.0.2.3 DNS). Each connection is carried by a backend
+(`INetBackend`: `Connect`, `Udp`, `LookupAsync`); the default, `DirectBackend`, uses this
+host's sockets and resolver, and is the only code here that reaches the network.
+
+Without `WithNetwork` the guest has no network interface at all. With it, nothing is
+reachable until the host says so: every TCP connection, UDP flow and name lookup goes
+through the policy before the backend sees it. `AllowedHosts` (empty by default) takes
+`host`, `host:port`, `*.domain` and `*`, as `PlaywrightOptions.AllowedHosts` does;
+what it does not allow goes to `Policy` (allow, refuse, or `RouteTo` elsewhere), and
+without one is refused. A refused TCP connection is reset, a UDP flow gets ICMP port
+unreachable, a name is NXDOMAIN without the host's resolver being asked.
+
+On ports 443 and 80 the stack reads the name from the guest's TLS ClientHello (SNI) or
+HTTP `Host` before deciding, and connects to that name (`ConnectByName`), not to the
+address the guest dialled: allowing `example.org` lets the guest reach `example.org`
+and nothing that merely shares its address. Elsewhere the address is checked, or the name
+the guest looked up through this stack that resolved to it. A sniffed port is accepted
+before the policy decides, so a refusal there is a reset after the connect, as upstream.
+`HostLoopback` sends the gateway to this host's 127.0.0.1 (the policy sees `127.0.0.1`);
+`DirectBackend` never connects a *name* to loopback, so allowing a name cannot reach this
+host's own services.
+
+A snapshot keeps the network device (its MAC), as upstream: a restore needs a network with
+the same MAC, or none if the snapshot had none, and the restored guest keeps its address;
+its connections are gone (their segments get a reset) and new ones go through the new
+machine's policy.
+
+Measured (32 MiB through the gateway to a loopback server, `nc` in the guest, under the
+bench lock, 2026-12-10): download 31.6 MB/s here, 38.4 MB/s on Node; upload from a pipe
+21.7 MB/s here, 32.1 MB/s on Node (an upload from a file reached 160 MB/s here).
+
 ## What the guest can reach
 
 Only what the kernel imports: its own memory (a managed array), the disks it
 was given, the console, and vsock to this host, where the only server is the
-host's own kwtty client. There is no network device, no host file system and
-no host process. Two sandboxes share nothing mutable; compiled code is shared
+host's own kwtty client, and the network only when the host adds one (above), and then
+only the hosts it allows. No host file system and no host process. Two sandboxes share nothing mutable; compiled code is shared
 between kernels of one module, and holds no state of either.
 
 ## How it runs
@@ -154,6 +204,8 @@ between kernels of one module, and holds no state of either.
 | `js/core/vsock.ts` | `VsockDevice`, `VsockHost`, `VsockConnection` |
 | `js/core/tty.ts` | `Kwtty` (exec), `GuestPty`, `GuestSubprocess` |
 | `js/core/block.ts` | `BlockHost`, `IBlockDevice` |
+| `js/core/net.ts`, `net-policy.ts`, `net-fetch.ts`, `js/node/net.ts` | `NetStack`, `NetPolicyBackend`, `NetRoutes`, `DirectBackend` (`Network/`) |
+| the event loop under net.ts | `NetLoop`: a serial executor drained by whichever thread posts first |
 | V8 (Liftoff, TurboFan) | the WACS interpreter and the Liftoff IL compiler |
 
 kwemu's JIT tier is the host's (`JitHost`, js/core/jit.ts): kwemu hands over a
@@ -162,7 +214,7 @@ thread; kwemu interprets the block until its code is installed) and installs in
 the kernel's function table. `KernelOptions.Jit` turns it off; `Kernel.Jit`
 counts what it did.
 
-Not ported (yet): SMP, 9p mounts, the network, CONNECT (`connectGuest`),
+Not ported (yet): SMP, 9p mounts, the network's Tailscale tunnel and Wisp backend, CONNECT (`connectGuest`),
 display, sound and the other devices.
 
 ## Speed

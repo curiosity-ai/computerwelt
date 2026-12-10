@@ -114,13 +114,15 @@ Liftoff IL compiler, vendored from the V8Sharp port).
 | `block.ts` | `Block.cs` | kwblk disks |
 | `vsock.ts` | `Vsock.cs` | kwvsock: connections, credit flow control |
 | `tty.ts` | `Tty.cs`, `TtySessions.cs` | kwtty: run a program and collect its output; pty sessions, attach, streaming subprocesses |
+| `net.ts`, `net-policy.ts`, `net-fetch.ts`, `js/node/net.ts` | `Network/` | kwnet and the user-mode TCP/IP stack; the direct backend over host sockets, always behind the allowlist / policy (`NetworkOptions`) |
 | `jit.ts` | `JitHost.cs` | kwemu's JIT tier: a wasm module per hot aarch64 block, compiled and installed in the kernel's table |
 | — | `LinuxSandbox.cs`, `LinuxSandbox.Sessions.cs` | the facade, in `Bash`'s shape: `ExecResult`, `ExecutionLimits`, `IFileSystem` import/export, `WithLinux` |
 | `snapshot.ts` | `Snapshot.cs`, `KernelSnapshots.cs`, `LinuxSandbox.Snapshots.cs` | save, restore and fork a machine: the park handshake, upstream's KWSNAP1 encoding, the restore's checks |
 | — | `KernelImage.cs` | the kernel's code compiled ahead of time: an assembly the package carries, ReadyToRun |
 
 The sandbox rules hold here by construction: the guest reaches only what the kernel
-imports — its memory, the disks it was given, the console and vsock to this host — and the
+imports — its memory, the disks it was given, the console and vsock to this host, and a
+network only when the host adds one, reaching only the hosts it allows — and the
 kernel is a module in this process, not a process. `build/build-kernel.sh` builds the
 kernel from `.reference/unkernel`; the pipeline embeds it. `build/build-image.sh` then
 compiles the functions a training run of it calls into `Computerwelt.Unkernel.Image.dll`

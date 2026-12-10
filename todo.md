@@ -43,8 +43,9 @@ the script that opened it stops caring. See "The browser add-on" below.
 that runs unkernel (Linux 7.3 compiled to wasm, aarch64 user space) on a managed wasm
 engine, `Computerwelt.WebAssembly`. It boots the bundled base shell, runs programs through
 kwtty over vsock, and takes `Bash`'s shapes (`ExecResult`, `ExecutionLimits`, `IFileSystem`,
-`WithLinux`), with pty sessions, streaming subprocesses, and snapshots (save, restore,
-fork). See "The Linux sandbox" below.
+`WithLinux`), with pty sessions, streaming subprocesses, snapshots (save, restore,
+fork), and a network that is off unless the host adds one and reaches only the hosts it
+allows. See "The Linux sandbox" below.
 
 The one remaining fixture is a documented divergence, not a gap — see below.
 
@@ -598,9 +599,9 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
       `VsockDevice.OnSave` (its value becomes `devices.vsock.mounts`), `VsockDevice.HostBusy`
       (refuses the snapshot point while a request is in flight), `VsockDevice.Keep` (the
       connections the restored kernel keeps), and `Kernel.OnRestore` / `Kernel.OnSnapshot`.
-- [ ] Other devices (network MAC, display, sound, ...): `KernelSnapshot.Devices` keeps
-      what a snapshot of another host had, and the device check refuses a mismatch; only
-      vsock saves and restores state here.
+- [ ] Other devices (display, sound, ...): `KernelSnapshot.Devices` keeps what a
+      snapshot of another host had, and the device check refuses a mismatch; vsock and
+      the network (its MAC, as upstream) save and restore state here.
 - [ ] SMP and wasm64 snapshots: refused (this host runs the UP, 32-bit kernel).
 - [ ] A writable `FileDisk` in a snapshot (upstream keeps its generation in a
       `<image>.kwsnap` sidecar file); refused here. A read-only one's stamp has the mtime
@@ -842,8 +843,35 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       WIDE_MUL either.
 - [ ] The persisted compiled assembly (above).
 - [x] Lazy decode (above).
-- [ ] SMP, snapshots, 9p mounts (an `IFileSystem` as a guest mount, rather than copying),
-      the network, pty sessions, the distro images.
+- [ ] SMP, 9p mounts (an `IFileSystem` as a guest mount, rather than copying), the distro
+      images.
+
+### Network  (`Network/`: net.ts, net-policy.ts, net-fetch.ts, js/node/net.ts)
+
+- [x] kwnet (`NetDevice`) and `NetStack`: ARP, DHCP, DNS, ICMP echo to the gateway and
+      DNS address, TCP (flow control, half-close, retransmission, window probes), UDP
+      flows; upstream's addresses and constants. Snapshots keep the MAC; a restore needs
+      the same network (or none), and the guest's connections are reset.
+- [x] Backends: `INetBackend`; `DirectBackend` over host sockets (the only code that
+      reaches the network; a name never connects to loopback); `NetRoutes` (`Hosts`
+      mapping, and net-fetch.ts's routes with an `HttpMessageHandler`).
+- [x] Policy, always in front: `AllowedHosts` (empty: nothing), then `Policy`; SNI and
+      Host sniffing on 443/80 with connect-by-name; name lookups are policed too
+      (upstream passes them through: a refused name never reaches the host's resolver).
+- [x] `KernelOptions.Network`, `LinuxSandboxBuilder.WithNetwork`, `Kernel.Network` (stats).
+      12 tests: interface and route, ping, DNS allowed and refused, multi-MB both ways with
+      half-close, refusals that never reach the server, sniffed Host routed by the policy,
+      reset on port 80, HTTP routes, UDP round trip, snapshot and fork, no interface without
+      a network; unit tests for the allow list and the sniffers (a real .NET ClientHello).
+- Measured (32 MiB through the gateway, `nc`, bench lock): download 31.6 MB/s against
+  Node's 38.4; upload from a pipe 21.7 against 32.1 (from a file 160 MB/s). Segments to the
+  guest are MSS-sized (1460) as upstream: about 23k frames, each two imports and a copy.
+- [ ] Not ported: the Tailscale tunnel, Wisp, the remote tunnel; the backend's `ping`
+      hook (no built-in backend upstream has one: other pings are "administratively
+      prohibited"); prefetching of pipelined route requests. Inbound connections, IPv6 and
+      IP fragments are absent upstream too.
+- [ ] A host-supplied `Backend` is not closed when a kernel exits (forks share it); its
+      connections are.
 - [ ] The pipeline's kernel build has not run end to end here: this environment cannot
       reach apt.llvm.org for clang 22. The embedding was tested with the npm release.
 
