@@ -580,6 +580,31 @@ Steady state, the kernel runs 2.3 – 3.6× slower than on V8 without kwemu's JI
 rows are guest CPU too: kwtty and the pipes, not the host's vsock). The interpreter alone
 is about 40× slower than the IL tier.
 
+### Where the I/O rows' time goes
+
+Measured with `UNKERNEL_BENCH_STATS=1` (switches, idle waits, wake-up time, process CPU per
+workload) and `perf` with `DOTNET_PerfMapEnabled=1`, `--no-jit`:
+
+- **The kernel never waits for the host.** In every I/O row the kernel's thread is busy
+  the whole time (idle waits: 0 to 0.6 ms per run); process CPU is at or above wall time.
+  The gap to Node is guest CPU. In `stdout 16 MB` about half of the kernel thread's
+  samples are one function, kwemu's interpreter loop, which RyuJIT compiles with MinOpts
+  (it is over its size limits), and 5 % more are calls to `StackGuard.HasPendingInterrupts`
+  that MinOpts does not inline.
+- **Task switches** (25k for 16 MB out, 7.5k in, 17 per `exec true`) cost 20 to 50 us of
+  wake-up each when the woken thread lands on an idle CPU. A switch now pins the thread it
+  resumes to the CPU it frees (`KernelAffinity`): wake-up time 450 → 200 ms for 16 MB out,
+  180 → 60 ms in. Spinning instead of sleeping was tried and lost (it takes the CPU the
+  running stack needs).
+- **Host imports** (`Value[]` per call through `CallWithValues`) and vsock packets are
+  under 2 % of the kernel thread. Output now collects in chunks rather than a doubling
+  `MemoryStream`, and payloads are not copied again on receipt: 131 → 83 MiB allocated
+  for 16 MB out.
+- **Tiered code and exec latency:** with the Tier0-first code space, `exec true` and
+  fork+exec measure 8 – 10 and 120 – 150 ms (6 – 7 and 80 – 100 before it);
+  `DOTNET_TC_CallCountingDelayMs=0` brings them back to 6 and 83 – 95. The call-counting
+  delay restarts whenever a new method is jitted, so hot kernel code stays at Tier0.
+
 ### Caching compiled code
 
 What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
