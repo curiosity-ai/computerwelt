@@ -169,7 +169,7 @@ public sealed partial class Kernel
             w.Done.TrySetException(new SnapshotException($"snapshot: errno {-result}{(who.Length > 0 && who != "-" ? $", {who} did not park" : "")}"));
             return 0;
         }
-        string busy = VsockDev.Blocker();
+        string busy = NetDev.Blocker() is { Length: > 0 } frames ? frames : VsockDev.Blocker();
         if (busy.Length > 0)
         {
             w.Done.TrySetException(new SnapshotException($"snapshot: {busy} in flight") { InFlight = true });
@@ -315,13 +315,19 @@ public sealed partial class Kernel
     }
 
     /// <summary>Whether this machine has a device of a kind a snapshot records (devicesPresent()).</summary>
-    bool DevicePresent(string kind) => kind == "vsock" && VsockDev.Enabled;
+    bool DevicePresent(string kind) => kind switch
+    {
+        "vsock" => VsockDev.Enabled,
+        "network" => NetDev.Enabled,
+        _ => false,
+    };
 
     /// <summary>The host side of each configured device, at the snapshot point (null: its driver had not started).</summary>
     JsonObject SaveDevices()
     {
         var d = new JsonObject();
         if (VsockDev.Enabled) d["vsock"] = VsockDev.SaveState();
+        if (NetDev.Enabled) d["network"] = NetDev.SaveState();
         return d;
     }
 
@@ -329,6 +335,7 @@ public sealed partial class Kernel
     void RestoreDevices(JsonObject d)
     {
         if (d["vsock"] is JsonObject v) VsockDev.RestoreState(v);
+        if (d["network"] is JsonObject n) NetDev.RestoreState(n);
     }
 
     /// <summary>Takes over a detachable pty session as a snapshot recorded it (<see cref="KernelSnapshot.Ttys"/>).</summary>
@@ -342,7 +349,8 @@ public sealed partial class Kernel
         if (s.MemoryBytes > Array.MaxLength) throw new SnapshotException($"snapshot: its memory ({s.MemoryBytes >> 20} MiB) is larger than a managed array");
         string? why = SnapshotChecks.CpuMismatch(s, 1)
             ?? SnapshotChecks.DiskMismatch(s.Disks, Block.Disks)
-            ?? SnapshotChecks.DeviceMismatch(s.Devices, DevicePresent);
+            ?? SnapshotChecks.DeviceMismatch(s.Devices, DevicePresent)
+            ?? NetDev.Mismatch(s.Devices);
         if (why is not null) throw new SnapshotException("snapshot: " + why);
     }
 

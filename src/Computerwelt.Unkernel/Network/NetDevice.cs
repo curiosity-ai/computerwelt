@@ -17,6 +17,50 @@ internal sealed class NetDevice(Kernel k, NetworkOptions? options)
     /// <summary>The stack, once the guest's driver started (null without a network).</summary>
     public NetStack? Stack => _stack;
 
+    /// <summary>Whether this machine is given a network (a snapshot's "network" device).</summary>
+    public bool Enabled => options is not null;
+
+    /// <summary>At the snapshot point: frames queued for the guest keep it from being saved, as upstream.</summary>
+    public string Blocker()
+    {
+        lock (_rx) return _rx.Count > 0 ? "network frames" : "";
+    }
+
+    /// <summary>The state a snapshot keeps ({ mac }), or null if the kernel had not started the driver.</summary>
+    public System.Text.Json.Nodes.JsonObject? SaveState()
+    {
+        if (_stack is null) return null;
+        var mac = new System.Text.Json.Nodes.JsonArray();
+        foreach (byte b in _stack.Mac) mac.Add(b);
+        return new System.Text.Json.Nodes.JsonObject { ["mac"] = mac };
+    }
+
+    /// <summary>Why this machine's network cannot resume <paramref name="saved"/> (another MAC), or null.</summary>
+    public string? Mismatch(System.Text.Json.Nodes.JsonObject saved)
+    {
+        if (options is null || saved["network"] is not System.Text.Json.Nodes.JsonObject n || n["mac"] is not System.Text.Json.Nodes.JsonArray m) return null;
+        byte[] mine = NetStack.ParseMac(options.Mac);
+        if (m.Count != mine.Length) return "the network device has another MAC than in the snapshot";
+        for (int i = 0; i < mine.Length; i++)
+        {
+            // A JsonValue made here holds a byte, one decoded holds a number: compare the JSON.
+            if (m[i]?.ToJsonString() != mine[i].ToString(System.Globalization.CultureInfo.InvariantCulture))
+                return "the network device has another MAC than in the snapshot";
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// A restored snapshot: the kernel does not call init again, so the stack starts here.
+    /// It is a new one: it knows none of the guest's connections, so their segments get
+    /// RST, and the guest keeps its address (DHCP's lease is the same one).
+    /// </summary>
+    public void RestoreState(System.Text.Json.Nodes.JsonObject s)
+    {
+        _ = s;
+        if (options is not null) _stack ??= new NetStack(options, Deliver, k.Log);
+    }
+
     static long Ptr(in Value v) => v.Type == Wacs.Core.Types.Defs.ValType.I64 ? v.Data.Int64 : (uint)v.Data.Int32;
 
     /// <summary>Queues a frame for the guest and raises the IRQ (Kernel.receiveFrame).</summary>

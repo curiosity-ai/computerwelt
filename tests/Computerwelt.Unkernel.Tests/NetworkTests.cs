@@ -276,6 +276,37 @@ public class NetworkTests(NetworkedSandbox fixture) : IClassFixture<NetworkedSan
     }
 
     [Fact]
+    public async Task ASnapshot_KeepsTheNetwork_AndAForkConnectsAfresh()
+    {
+        KernelSnapshot snap = await Linux.SnapshotAsync();
+        Assert.Equal("{\"mac\":[82,84,0,18,52,86]}", snap.Devices["network"]!.ToJsonString());
+        LinuxSandbox[] forks = Linux.Fork(snap, 1);
+        await using LinuxSandbox fork = forks[0];
+        ExecResult r = await fork.ExecAsync($"ip -4 -o addr show eth0; nc db.test {fixture.DownloadPort} | sha256sum");
+        Assert.Equal(0, r.ExitCode);
+        Assert.Contains("inet 10.0.2.15/24", r.Stdout.ToString(), StringComparison.Ordinal);
+        Assert.Contains(Convert.ToHexStringLower(SHA256.HashData(fixture.Download)), r.Stdout.ToString(), StringComparison.Ordinal);
+
+        Assert.Equal("snapshot: the snapshot has a network device, which this machine is not given", Refusal(snap, new KernelOptions()));
+        Assert.Equal("snapshot: the network device has another MAC than in the snapshot",
+            Refusal(snap, new KernelOptions { Network = new NetworkOptions { Mac = "52:54:00:12:34:57" } }));
+    }
+
+    static string Refusal(KernelSnapshot snap, KernelOptions options)
+    {
+        using var k = new Kernel(options with { Restore = snap, Log = _ => { } });
+        try
+        {
+            _ = k.BootAsync();
+        }
+        catch (SnapshotException e)
+        {
+            return e.Message;
+        }
+        throw new Xunit.Sdk.XunitException("the restore was not refused");
+    }
+
+    [Fact]
     public async Task Udp_RoundTrips_ToAnAllowedPort()
     {
         ExecResult r = await Linux.ExecAsync($"echo hi | nc -u -w 3 10.0.2.2 {fixture.UdpPort}");

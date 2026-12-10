@@ -197,3 +197,21 @@ public sealed class NetLoop
         }
     }
 }
+
+/// <summary>
+/// A backend the host supplied (<see cref="NetworkOptions.Backend"/>): the stack destroys
+/// the connections and flows it opened, but does not close the backend itself, which the
+/// host owns and which machines forked from one snapshot share.
+/// </summary>
+internal sealed class HostOwnedBackend(INetBackend inner) : INetBackend
+{
+    public INetConnection Connect(NetEndpoint remote, INetConnectionEvents events) => inner.Connect(remote, events);
+
+    public INetDatagramSocket? Udp(NetEndpoint remote, INetDatagramEvents events) => inner.Udp(remote, events);
+
+    public Task<IReadOnlyList<string>> LookupAsync(string name, CancellationToken cancellationToken) => inner.LookupAsync(name, cancellationToken);
+
+    public void Close()
+    {
+    }
+}
