@@ -21,6 +21,29 @@ public class ProtocolTests
     }
 
     [Fact]
+    public void VsockKnock_IsARefusedRequestToAPortNothingListensOn()
+    {
+        var host = new VsockHost(_ => { });
+        int knocks = 0;
+        byte[] Request(uint port) => VsockProtocol.Encode(
+            new VsockProtocol.Header(VsockProtocol.GuestCid, VsockProtocol.HostCid, 50000, port, 0, VsockProtocol.TypeStream, VsockProtocol.OpRequest, 0, 4096, 0), default);
+        using (host.OnKnock(1022, () => knocks++))
+        {
+            host.Receive(Request(1022));
+            host.Receive(Request(1023));
+            Assert.Equal(1, knocks);
+            using (host.Listen(1022))
+            {
+                host.Receive(Request(1022));
+                Assert.Equal(1, knocks);
+            }
+        }
+        host.Receive(Request(1022));
+        Assert.Equal(1, knocks);
+        Assert.Equal(3, host.Stats.Refused);
+    }
+
+    [Fact]
     public void KwttyFrames_ParseHoweverChunked()
     {
         byte[] stream = [.. Kwtty.Frame(Kwtty.Data, "hello"u8), .. Kwtty.Frame(Kwtty.Stderr, "e"u8), .. Kwtty.Frame(Kwtty.Exit, [0, 3, 0], Kwtty.FlagCritical)];

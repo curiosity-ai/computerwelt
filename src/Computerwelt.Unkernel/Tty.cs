@@ -250,11 +250,17 @@ public static class Kwtty
     /// <summary>Connects to the guest server, retrying while it is not listening yet (still booting).</summary>
     static async Task<VsockConnection> ConnectRetry(VsockHost vsock, uint port, DateTime deadline, CancellationToken ct)
     {
+        // kwtty serve knocks on the host's `port` once it listens: try again
+        // then rather than at the next retry. A knock during an attempt counts.
+        TaskCompletionSource knocked = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using IDisposable knocks = vsock.OnKnock(port, () => Volatile.Read(ref knocked).TrySetResult());
         for (;;)
         {
             ct.ThrowIfCancellationRequested();
             TimeSpan left = deadline - DateTime.UtcNow;
             if (left <= TimeSpan.Zero) throw TimedOut(port);
+            Volatile.Write(ref knocked, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
+            Task knock = knocked.Task;
             try
             {
                 return await vsock.ConnectAsync(port, left, ct).ConfigureAwait(false);
@@ -263,7 +269,8 @@ public static class Kwtty
             {
                 // The guest server is not listening yet (still booting, or respawning).
                 TimeSpan wait = TimeSpan.FromMilliseconds(Math.Min(RetryMs, (deadline - DateTime.UtcNow).TotalMilliseconds));
-                if (wait > TimeSpan.Zero) await Task.Delay(wait, ct).ConfigureAwait(false);
+                if (wait > TimeSpan.Zero && !knock.IsCompleted)
+                    await Task.WhenAny(knock, Task.Delay(wait, ct)).ConfigureAwait(false);
             }
             catch (VsockException e) when (e.Code == "ETIMEDOUT")
             {
