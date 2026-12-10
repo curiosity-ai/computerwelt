@@ -278,8 +278,11 @@ internal sealed class WasmInliningTree
     /// <summary>The wire byte size of a declared function's body (V8: WasmFunction::code.length()).</summary>
     public static int WireByteSize(FunctionInstance function)
     {
-        uint[] offsets = function.Definition.InstructionOffsets;
-        return offsets.Length == 0 ? 0 : (int)(offsets[^1] + 1 - function.Definition.BodyOffset);
+        // The end of the body is its final end + 1 (known without decoding it).
+        Wacs.Core.Module.Function definition = function.Definition;
+        if (definition.BodyEnd > definition.BodyOffset) return (int)(definition.BodyEnd - definition.BodyOffset);
+        uint[] offsets = definition.InstructionOffsets;
+        return offsets.Length == 0 ? 0 : (int)(offsets[^1] + 1 - definition.BodyOffset);
     }
 
     /// <summary>InliningTree::BudgetScaleFactor (num_small_functions: bodies under 50 bytes).</summary>

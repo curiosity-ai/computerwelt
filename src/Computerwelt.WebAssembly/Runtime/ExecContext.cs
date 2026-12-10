@@ -474,7 +474,7 @@ namespace Wacs.Core.Runtime
                         {
                             FuncAddr addr = physical.Module.FuncAddrs[(Wacs.Core.Types.FuncIdx)(uint)inlined.Funcs[k]];
                             int inlinedPc = inlined.Pcs[k];
-                            if (Store[addr] is FunctionInstance f) inlinedPc += f.LinkedOffset;
+                            if (Store[addr] is FunctionInstance f) inlinedPc += LinkedOffsetOf(f);
                             // A function inlined for a tail call stands for the frame it replaced.
                             bool own = inlined.ReplacesFrame && k == count - 1;
                             frames[idx] = new WasmStackFrame((uint)addr.Value, null, -1, inlinedPc, inlined: !own);
@@ -486,7 +486,7 @@ namespace Wacs.Core.Runtime
                         }
                         pc = inlined.FramePc;
                     }
-                    if (pc >= 0 && physical != null) pc += physical.LinkedOffset;
+                    if (pc >= 0 && physical != null) pc += LinkedOffsetOf(physical);
                     frames[idx] = new WasmStackFrame((uint)func, null, -1, pc);
                     continue;
                 }
@@ -842,6 +842,53 @@ namespace Wacs.Core.Runtime
             
             instance.Length = linkedInstructions.Count - instance.LinkedOffset;
             instance.MaxStack = MaxLinkOpStackHeight;
+            instance.MarkLinked();
+        }
+
+        /// <summary>
+        /// Computerwelt: links a function of a module with lazily decoded
+        /// bodies on its first interpreted call, and appends its
+        /// instructions to the cached sequence (existing offsets keep their
+        /// instructions, so running code is not disturbed).
+        /// </summary>
+        internal void LinkLazily(FunctionInstance instance)
+        {
+            lock (Shared)
+            {
+                if (instance.IsLinked) return;
+                var saved = Frame;
+                // Linking reads the instance's memories, tables and types through the frame.
+                Frame = new Frame { Module = instance.Module };
+                int from = linkedInstructions.Count;
+                try
+                {
+                    LinkFunction(instance);
+                }
+                finally
+                {
+                    Frame = saved;
+                }
+                var cached = Shared.CurrentSequence;
+                int count = linkedInstructions.Count;
+                if (cached is null || cached.Length < count)
+                {
+                    var grown = new InstructionBase[Math.Max(count, (cached?.Length ?? 0) * 2)];
+                    linkedInstructions._instructions.CopyTo(0, grown, 0, count);
+                    Shared.CurrentSequence = grown;
+                }
+                else
+                {
+                    linkedInstructions._instructions.CopyTo(from, cached, from, count - from);
+                }
+                instance.MarkLinked();
+            }
+        }
+
+        /// <summary>Computerwelt: the function's offset in the linked instructions, linking it if it is not yet.</summary>
+        internal int LinkedOffsetOf(FunctionInstance instance)
+        {
+            if (!instance.IsLinked) LinkLazily(instance);
+            return instance.LinkedOffset;
         }
     }
 }

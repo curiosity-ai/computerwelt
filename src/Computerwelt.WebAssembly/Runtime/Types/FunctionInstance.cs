@@ -13,6 +13,7 @@
 // limitations under the License.
 
 using System;
+using System.Threading;
 using System.Collections.Generic;
 using Wacs.Core.OpCodes;
 using Wacs.Core.Types;
@@ -45,7 +46,31 @@ namespace Wacs.Core.Runtime.Types
 
         //Copied from the static Definition
         //Can be processed with optimization passes
-        public Expression Body;
+        Expression? _body;
+
+        /// <summary>
+        /// The body. Computerwelt: a module with lazily decoded bodies
+        /// (Module.HasLazyFunctionBodies) decodes it for this instance on
+        /// first use, since linking writes into the instructions.
+        /// </summary>
+        public Expression Body
+        {
+            get
+            {
+                if (_body is { } body) return body;
+                body = Definition.Body;
+                body.LabelTarget.Label.Arity = Type.ResultType.Arity;
+                return Interlocked.CompareExchange(ref _body, body, null) ?? body;
+            }
+            set => _body = value;
+        }
+
+        int _linked;
+
+        /// <summary>Computerwelt: whether the body is in the runtime's linked instructions (LinkedOffset is valid).</summary>
+        public bool IsLinked => Volatile.Read(ref _linked) != 0;
+
+        internal void MarkLinked() => Volatile.Write(ref _linked, 1);
         public int Length;
         public int MaxStack;
 
@@ -71,8 +96,11 @@ namespace Wacs.Core.Runtime.Types
             Module = module;
             DefType = type;
             Definition = definition;
-            Body = definition.Body;
-            Body.LabelTarget.Label.Arity = Type.ResultType.Arity;
+            if (!definition.HasLazyBody)
+            {
+                Body = definition.Body;
+                Body.LabelTarget.Label.Arity = Type.ResultType.Arity;
+            }
             Locals = definition.Locals;
             LocalCount = Locals.Length;
             ParameterCount = funcType.ParameterTypes.Arity;
@@ -148,6 +176,7 @@ namespace Wacs.Core.Runtime.Types
                 return;
             }
 
+            if (!IsLinked) context.LinkLazily(this);
             //3.
             var funcType = Type;
             //4.
@@ -214,6 +243,7 @@ namespace Wacs.Core.Runtime.Types
                 context.TailCallCompiled(compiled);
                 return;
             }
+            if (!IsLinked) context.LinkLazily(this);
             var frame = context.ReuseFrame();
             //3.
             var funcType = Type;

@@ -48,16 +48,76 @@ namespace Wacs.Core
 
             //Locals and Body get parsed in the Code Section
             public ValType[] Locals { get; internal set; } = null!;
-            public Expression Body { get; internal set; } = null!;
+            Expression? _body;
+            uint[]? _offsets;
+            byte[]? _lazyBytes;
+            bool _lazyAsmJs;
+
+            /// <summary>
+            /// The body. Computerwelt: a body decoded lazily is decoded anew
+            /// at each read (its instructions are linked per instance), so
+            /// read it once (FunctionInstance.Body).
+            /// </summary>
+            public Expression Body
+            {
+                get => _body ?? (_lazyBytes is not null ? DecodeBody(out _) : null!);
+                internal set => _body = value;
+            }
+
+            /// <summary>Computerwelt: the body is decoded when used (<see cref="BinaryModuleParser.ParseWasm(byte[], bool)"/>).</summary>
+            public bool HasLazyBody => _body is null && _lazyBytes is not null;
+
+            internal void SetLazyBody(byte[] bytes, uint bodyOffset, uint bodyEnd, bool asmJs)
+            {
+                _lazyBytes = bytes;
+                _lazyAsmJs = asmJs;
+                BodyOffset = bodyOffset;
+                BodyEnd = bodyEnd;
+            }
+
+            Expression DecodeBody(out uint[] offsets)
+            {
+                var stream = new MemoryStream(_lazyBytes!, writable: false) { Position = BodyOffset };
+                using var reader = new BinaryReader(stream);
+                bool saved = BinaryModuleParser.AsmJsOpcodesAllowed;
+                BinaryModuleParser.AsmJsOpcodesAllowed = _lazyAsmJs;
+                try
+                {
+                    var body = Module.FuncLocalsBody.Parse(reader);
+                    if (stream.Position != BodyEnd)
+                        throw new System.FormatException($"Function[{Index.Value}] body ends at {stream.Position:x}, expected {BodyEnd:x}");
+                    offsets = body.InstructionOffsets;
+                    return body.Body;
+                }
+                finally
+                {
+                    BinaryModuleParser.AsmJsOpcodesAllowed = saved;
+                }
+            }
 
             /// <summary>
             /// V8Sharp: the module offset of each instruction of the body, in
             /// linked order (for wasm frames in stack traces).
             /// </summary>
-            public uint[] InstructionOffsets { get; internal set; } = System.Array.Empty<uint>();
+            public uint[] InstructionOffsets
+            {
+                get
+                {
+                    if (_offsets is null && _lazyBytes is not null && _body is null)
+                    {
+                        DecodeBody(out uint[] offsets);
+                        _offsets = offsets;
+                    }
+                    return _offsets ?? System.Array.Empty<uint>();
+                }
+                internal set => _offsets = value;
+            }
 
             /// <summary>V8Sharp: the module offset of the body (its locals declarations).</summary>
             public uint BodyOffset { get; internal set; }
+
+            /// <summary>Computerwelt: the module offset just past the body (its final end).</summary>
+            public uint BodyEnd { get; internal set; }
 
             public int Size => (Locals.Length > 0?1:0) + Body.Size;
 

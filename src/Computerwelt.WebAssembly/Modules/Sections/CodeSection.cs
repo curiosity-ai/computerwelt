@@ -82,8 +82,38 @@ namespace Wacs.Core
         public class CodeDesc
         {
             private CodeDesc(uint size, FuncLocalsBody code) => (Size, Code) = (size, code);
+            private CodeDesc(ValType[] locals, uint bodyOffset, uint bodyEnd) =>
+                (Code, LazyLocals, BodyOffset, BodyEnd) = (null!, locals, bodyOffset, bodyEnd);
             private uint Size { get; }
             public FuncLocalsBody Code { get; }
+
+            /// <summary>Computerwelt: the locals of a body left undecoded (<see cref="BinaryModuleParser.ParseWasm(byte[], bool)"/>).</summary>
+            internal ValType[]? LazyLocals { get; }
+            internal uint BodyOffset { get; }
+            internal uint BodyEnd { get; }
+
+            /// <summary>Computerwelt: reads the locals and skips the instructions, which are decoded when used.</summary>
+            internal static CodeDesc ParseLazy(BinaryReader reader)
+            {
+                uint size = reader.ReadLeb128_u32();
+                long start = reader.BaseStream.Position;
+                var compressed = reader.ParseVector(r => (r.ReadLeb128_u32(), ValTypeParser.Parse(r)));
+                long total = 0;
+                foreach (var (n, _) in compressed) total += n;
+                if (total > BinaryModuleParser.MaximumFunctionLocals)
+                    throw new FormatException($"Function locals count {total} exceeds maximum allowed {BinaryModuleParser.MaximumFunctionLocals}");
+                var locals = new ValType[total];
+                int i = 0;
+                foreach (var (n, type) in compressed)
+                {
+                    for (uint k = 0; k < n; k++) locals[i++] = type;
+                }
+                long end = start + size;
+                if (end > reader.BaseStream.Length || reader.BaseStream.Position > end)
+                    throw new FormatException($"Malformed code size {size:x} at {start:x}");
+                reader.BaseStream.Position = end;
+                return new CodeDesc(locals, (uint)start, (uint)end);
+            }
 
             public static CodeDesc Parse(BinaryReader reader)
             {
@@ -103,8 +133,10 @@ namespace Wacs.Core
         /// <summary>
         /// @Spec 5.5.13. Code Section
         /// </summary>
-        private static Module.CodeDesc[] ParseCodeSection(BinaryReader reader) =>
-            reader.ParseVector(Module.CodeDesc.Parse);
+        private static Module.CodeDesc[] ParseCodeSection(BinaryReader reader, Module module) =>
+            module.LazyWireBytes is null
+                ? reader.ParseVector(Module.CodeDesc.Parse)
+                : reader.ParseVector(Module.CodeDesc.ParseLazy);
 
         /// <summary>
         /// @Spec 5.5.13. Code Section
@@ -116,6 +148,12 @@ namespace Wacs.Core
             
             for (int i = 0, l = module.Codes.Length; i < l; ++i)
             {
+                if (module.Codes[i].LazyLocals is { } lazyLocals)
+                {
+                    module.Funcs[i].Locals = lazyLocals;
+                    module.Funcs[i].SetLazyBody(module.LazyWireBytes!, module.Codes[i].BodyOffset, module.Codes[i].BodyEnd, module.LazyAsmJs);
+                    continue;
+                }
                 var localsbody = module.Codes[i].Code;
                 if (localsbody.NumberOfLocals > MaximumFunctionLocals)
                     throw new FormatException($"Function[{i}] locals count {localsbody.NumberOfLocals} exceeds maximum allowed {MaximumFunctionLocals}");
@@ -124,6 +162,7 @@ namespace Wacs.Core
                 module.Funcs[i].Body = localsbody.Body;
                 module.Funcs[i].InstructionOffsets = localsbody.InstructionOffsets;
                 module.Funcs[i].BodyOffset = localsbody.BodyOffset;
+                module.Funcs[i].BodyEnd = (uint)(localsbody.InstructionOffsets.Length == 0 ? localsbody.BodyOffset : localsbody.InstructionOffsets[^1] + 1);
             }
 
             module.Codes = Array.Empty<Module.CodeDesc>();

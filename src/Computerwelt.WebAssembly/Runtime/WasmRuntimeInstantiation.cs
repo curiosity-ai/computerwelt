@@ -526,12 +526,22 @@ namespace Wacs.Core.Runtime
                 }
                 finally
                 {
-                    if (SuperInstruction)
-                        ApplySuperInstructions(moduleInstance);
+                    // Computerwelt: a module with lazily decoded bodies is linked
+                    // function by function, on a function's first interpreted call
+                    // (not rewritten to super-instructions; the switch runtime
+                    // compiles every function at instantiation, so it links them all).
+                    if (!module.HasLazyFunctionBodies || UseSwitchRuntime)
+                    {
+                        if (SuperInstruction && !module.HasLazyFunctionBodies)
+                            ApplySuperInstructions(moduleInstance);
 
-                    LinkModule(moduleInstance);
+                        lock (GetExecContext().Shared)
+                        {
+                            LinkModule(moduleInstance);
 
-                    GetExecContext().CacheInstructions();
+                            GetExecContext().CacheInstructions();
+                        }
+                    }
                 }
                 
                 //17. 
