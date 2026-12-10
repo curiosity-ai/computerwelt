@@ -563,27 +563,32 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
 The same workloads through this host (with the code image, below) and through unkernel's
 own Node SDK (V8, Node 24 with `--experimental-wasm-jspi`), with and without kwemu's JIT
 (`--no-jit`), third round, one session under the bench lock. The latest session
-(after the exec-latency work below) ran with another agent's builds and tests on the
-same 4 vCPUs (load 3 to 5), so read small differences as noise:
+(after the JIT-capabilities round below, on the merged exec-latency work) ran while
+another agent built and tested on the same 4 vCPUs, so read small differences as noise:
 
 | workload | C# (kwemu JIT) | C# `--no-jit` | node (kwemu JIT) | node `--no-jit` |
 |---|---|---|---|---|
-| boot to first exec, first kernel in the process | 770 | 874 | 354 | 218 |
-| boot to first exec, later kernels | 308 | 312 | 145 | 143 |
-| `exec true` (latency) | 2.1 | 2.1 | 1.3 | 1.2 |
-| shell loop, 20k iterations | 2,469 | 3,296 | 934 | 2,158 |
-| 50 × fork+exec `/bin/true` | 37 | 31 | 18 | 15 |
-| `seq 1 100000 \| sort -r \| md5sum` | 4,575 | 8,273 | 1,852 | 4,244 |
-| gzip -1, 4 MB | 824 | 2,094 | 227 | 1,144 |
-| 16 MB out of the guest | 762 | 3,925 | 529 | 1,891 |
-| 16 MB into the guest | 597 | 3,470 | 402 | 1,708 |
+| boot to first exec, first kernel in the process | 479 | 484 | 188 | 186 |
+| boot to first exec, later kernels | 290 | 149 | 140 | 143 |
+| `exec true` (latency) | 2.1 | 1.7 | 1.3 | 1.1 |
+| shell loop, 20k iterations | 2,070 | 3,284 | 960 | 2,208 |
+| 50 × fork+exec `/bin/true` | 43 | 28 | 15 | 14 |
+| `seq 1 100000 \| sort -r \| md5sum` | 3,532 | 8,837 | 1,716 | 4,392 |
+| gzip -1, 4 MB | 334 | 2,236 | 217 | 1,169 |
+| 16 MB out of the guest | 756 | 4,062 | 513 | 1,932 |
+| 16 MB into the guest | 513 | 3,527 | 394 | 1,801 |
+
+The session before the JIT-capabilities round (SIMD, tail calls and chaining off): shell
+loop 2,469, seq 4,575, gzip 824, out 762, in 597 with the JIT (Node 934 / 1,852 / 227 /
+529 / 402).
 
 Before the exec-latency work, from the previous clean session: boot 756 / 619 and
 446 / 316, `exec true` 8.2 / 9, fork+exec 171 / 74 (Node: 182 / 195, 145 / 148, 1.1 / 1.3,
 16 / 15). Node's first boot measured 182 there and 354 in the loaded session.
 
-Without kwemu's JIT the kernel runs 1.5 – 2.3× slower than on V8; with it, 1.4 – 3.7× on
-the throughput rows (kwemu's JIT gives V8 2.5×, this host 1.3×, on the shell loop). The
+Without kwemu's JIT the kernel runs 1.5 – 2.1× slower than on V8; with it, 1.3 – 2.2× on
+the throughput rows (kwemu's JIT gives V8 2.3×, this host 1.6×, on the shell loop; on
+gzip V8 5.4×, this host 6.7×). The
 first boot is 4× V8's (it was 16 – 25× before the code image: 4,787 / 4,234); exec and
 fork+exec were 5 – 10× and are now 1.6 – 2× (see "Exec and fork latency"). Before the round of compiled-code work below the throughput rows
 were 4,143 / 11,579 / 3,713 (shell loop, seq, gzip, `--no-jit`) and kwemu's JIT gave
@@ -591,10 +596,18 @@ nothing (shell loop 5,850 with it).
 
 ### Not at parity yet: where the remaining gap is
 
-- [ ] Per JIT block entry: `CallIndirectMiss` (~10% of block time), the delegate call
-      into a DynamicMethod (~5%), a thread-static lookup for the frames in every
-      prologue, and region calls in blocks still over budget (guest registers live
-      everywhere, ~20 copied each way).
+- [ ] Per JIT block entry (shell loop, steady state, chaining on): about 39 % of the
+      samples in block roots are their entry, before the first instruction of the guest
+      block: the thread-static read of the frames (`__tls_get_addr`), the frame push and
+      native-stack check, the memory's base and length, ~20 guest registers loaded from
+      the register file, and the `br_table` dispatch. Then `CallIndirect*` 7 %
+      (megamorphic, into another instance), `kw_run` 5 %, the delegate thunk 1 %.
+      kwemu's blocks are about 10,000 wasm instructions, so most are split into regions,
+      which copy the live guest registers each way (10 % of the time).
+- [ ] Without the JIT, `kw_run` (kwemu's interpreter dispatch) is the hottest function
+      and runs 1.5 – 2.1× V8's time; its image code calls property getters of the
+      engine out of line and reads field offsets through indirection cells (ReadyToRun,
+      no cross-assembly inlining) until it tiers up.
 - [x] First boot 4.8 s → 0.75 s: the code image (`KernelImage`, below).
 - [ ] First boot, the rest (0.75 s vs 0.18 s): decode 50 ms, instantiate 90 ms, then the
       boot itself, in ReadyToRun code (no cross-assembly inlining until a method is hot
@@ -605,7 +618,7 @@ nothing (shell loop 5,850 with it).
       path), the first exec after a boot (12 – 37 ms: RyuJIT tier-1 promotions and
       tier-ups still compiling), kwemu block compiles decoded and instantiated on the
       kernel's thread (`JitHost`, about 1.3 – 2 ms per new process with the JIT on).
-- [ ] kwemu's tail-call and chaining capabilities (`KW_JIT_TAIL=1`) measured no faster.
+- [x] kwemu's SIMD, tail-call and chaining capabilities: on by default (below).
 
 ### Compiled code: what RyuJIT gets, and what it costs
 
@@ -628,13 +641,24 @@ nothing (shell loop 5,850 with it).
   (checks implied by an earlier one on every path are elided), frames are not zeroed, the
   native stack check is a compare with a per-thread limit, and the megamorphic
   call_indirect into them skips the type lookup once a target was checked.
-- **Left, per block entry** (long loop profile, steady state): `CallIndirectMiss` is
-  ~10 % of the time in block code, the delegate call into a `DynamicMethod`
-  (`MethodCallThunk`) ~5 %, the thread-static lookup of the frames in every prologue, and
-  in modules over the budget the region calls (guest registers are live everywhere, so a
-  region copies ~20 of them each way). Ideas: pass the frames to direct callees instead of
-  a thread-static read; keep hot dispatch inline by profile (count region entries in the
-  first tier, plan the tier-up around them).
+- **A block's regions compile on the background thread too.** RyuJIT compiles a
+  DynamicMethod at its first call, so the regions of a background-compiled block were
+  compiled on the kernel's thread when it first ran. The compiler emits a warmer
+  (`WasmCode.RegionWarmer`) that calls each region once with no frames (a region given
+  none returns at once); the background compile runs it before installing the code.
+- **No feedback or tier-up in a module with one function.** A kwemu block module has
+  nothing to inline but itself; its tier-up recompiled the same code synchronously on
+  the kernel's thread (with chaining on, first run of the shell loop 3,870 → 2,790 ms).
+  A tier-up with no site that saw a same-instance target is skipped.
+- **call_indirect across instances compares types by hash.** WACS's canonical type
+  identity is `DefType`'s hash, so the cross-instance fast path and the slow path accept
+  a target whose type hashes the same instead of remembering the last matched
+  `DefType` object, which thrashed between kwemu's identical block types (8 M slow-path
+  calls per shell-loop run with chaining on).
+- **Left, per block entry**: see "Not at parity yet". Ideas: pass the frames to direct
+  callees instead of a thread-static read; make the megamorphic cross-instance call
+  cheaper (no feedback stores once a site is megamorphic); keep hot dispatch inline by
+  profile (count region entries in the first tier, plan the tier-up around them).
 - **Tiered code** waited for the call-counting delay, which restarts whenever a method is
   first called, so hot kernel code stayed at Tier0 through a boot (`exec true` 8 – 10 ms,
   fork+exec 115 – 150 ms). The engine's package sets the application's
@@ -756,9 +780,15 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
 ### Not yet
 
 - [x] kwemu's JIT (`kw_host_jit_*`): the kernel emits wasm for hot aarch64 code, compiled
-      here in the background (`JitHost`). 1.5 – 5× over `--no-jit`; V8 gets 2.5 – 5×.
-- [ ] kwemu's JIT capabilities beyond avail/mem32/table (SIMD, tail calls, chaining):
-      offered by Node, measured here no faster (`KW_JIT_TAIL=1`, `KW_JIT_V2=1`).
+      here in the background (`JitHost`). 1.6 – 6.9× over `--no-jit`; V8 gets 2.3 – 5.4×.
+- [x] kwemu's JIT capabilities SIMD, tail calls and chaining: offered by default
+      (`KW_JIT_SIMD=0`, `KW_JIT_TAIL=0`, `KW_JIT_CHAIN=0` turn them off). SIMD took gzip
+      from 824 to 334 ms (kwemu otherwise interprets every NEON instruction); chaining,
+      once block tier-ups and the type-check thrash were fixed, the shell loop 2,201 →
+      2,038 and seq 4,680 → 3,496 in one session.
+- [ ] V2 (`KW_JIT_V2=1`) is opt-in, not measured faster. FMA (relaxed SIMD) and WIDE_MUL
+      (`i64.mul_wide`) need engine support WACS does not have; Node 24 offers no
+      WIDE_MUL either.
 - [ ] The persisted compiled assembly (above).
 - [x] Lazy decode (above).
 - [ ] SMP, snapshots, 9p mounts (an `IFileSystem` as a guest mount, rather than copying),
