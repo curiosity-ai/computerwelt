@@ -560,25 +560,59 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
 
 ### Measured  (`bench/Computerwelt.Unkernel.Benchmarks/compare.sh`, 4 vCPU, ms)
 
-The same workloads through this host and through unkernel's own Node SDK (V8, Node 26),
-with and without kwemu's JIT. This host has no kwemu JIT yet, so `node-nojit` is the
-like-for-like column.
+The same workloads through this host and through unkernel's own Node SDK (V8, Node 24),
+with and without kwemu's JIT (`--no-jit`), second round, one session:
 
-| workload | C# (IL tier) | node-nojit | node (kwemu JIT) |
-|---|---|---|---|
-| boot to first exec, first kernel in the process | 4,161 – 4,862 (was 8,969) | 186 | 202 |
-| boot to first exec, later kernels | 337 – 615 (was 1,584 – 2,074) | 136 | 137 |
-| `exec true` (latency) | 6 – 8 | 1.1 | 1.2 |
-| shell loop, 20k iterations | 5,204 | 2,218 | 904 |
-| 50 × fork+exec `/bin/true` | 103 | 14 | 17 |
-| `seq 1 100000 \| sort -r \| md5sum` | 14,997 | 4,523 | 1,955 |
-| gzip -1, 4 MB | 4,379 | 1,207 | 226 |
-| 16 MB out of the guest | 7,857 | 2,086 | 508 |
-| 16 MB into the guest | 5,729 | 1,832 | 414 |
+| workload | C# (kwemu JIT) | C# `--no-jit` | node (kwemu JIT) | node `--no-jit` |
+|---|---|---|---|---|
+| boot to first exec, first kernel in the process | 4,513 | 3,772 | 194 | 183 |
+| boot to first exec, later kernels | 450 | 357 | 141 | 138 |
+| `exec true` (latency) | 8.5 | 9 | 1.1 | 1.1 |
+| shell loop, 20k iterations | 2,472 | 3,721 | 856 | 2,178 |
+| 50 × fork+exec `/bin/true` | 93 | 68 | 15 | 15 |
+| `seq 1 100000 \| sort -r \| md5sum` | 4,657 | 9,239 | 1,718 | 4,266 |
+| gzip -1, 4 MB | 816 | 2,229 | 220 | 1,166 |
+| 16 MB out of the guest | 802 | 4,282 | 500 | 1,920 |
+| 16 MB into the guest | 642 | 3,669 | 393 | 1,732 |
 
-Steady state, the kernel runs 2.3 – 3.6× slower than on V8 without kwemu's JIT (the I/O
-rows are guest CPU too: kwtty and the pipes, not the host's vsock). The interpreter alone
-is about 40× slower than the IL tier.
+Without kwemu's JIT the kernel runs 1.7 – 2.2× slower than on V8; with it, 1.6 – 3.7×
+(kwemu's JIT gives V8 2.5×, this host 1.5×, on the shell loop). Before the round of
+compiled-code work below these were 4,143 / 11,579 / 3,713 (shell loop, seq, gzip,
+`--no-jit`) and kwemu's JIT gave nothing (shell loop 5,850 with it).
+
+### Compiled code: what RyuJIT gets, and what it costs
+
+- **MinOpts.** RyuJIT compiles a method over its limits (60000 bytes of IL, 20000
+  instructions, 2000 basic blocks or locals, 8000 local references; release builds ignore
+  `DOTNET_JITMinOpts*`) without optimizing it. Large functions are split into region
+  methods (`LiftoffCompiler.Outlining.cs`); `ILStats` measures every emitted method the
+  way RyuJIT counts, and a function with a method over a limit is compiled again with a
+  smaller budget and inlining limit. Check with `DOTNET_JitDisasmSummary=1`. Still over:
+  the roots of wasm functions 15790 and 15803 (cold) and some kwemu blocks' roots, where a
+  smaller budget makes the root bigger (each region call copies its locals).
+- **Region calls copy only live locals.** A liveness pass over the block structure
+  decides per local whether a region needs it in, out, both or neither (LLVM reuses wasm
+  locals for unrelated values). kw_run's hottest region copied 45 locals each way, now 1.
+  The planner no longer moves most of a method into one region (a kwemu module's loop
+  body, called per iteration).
+- **kwemu's blocks** compile on a background thread (`JitHost`, the stub stands in until
+  the code is installed: a RyuJIT compile of one is 10 – 20 ms, which on the kernel's
+  thread cost more than the blocks saved). Their register loads share one bounds check
+  (checks implied by an earlier one on every path are elided), frames are not zeroed, the
+  native stack check is a compare with a per-thread limit, and the megamorphic
+  call_indirect into them skips the type lookup once a target was checked.
+- **Left, per block entry** (long loop profile, steady state): `CallIndirectMiss` is
+  ~10 % of the time in block code, the delegate call into a `DynamicMethod`
+  (`MethodCallThunk`) ~5 %, the thread-static lookup of the frames in every prologue, and
+  in modules over the budget the region calls (guest registers are live everywhere, so a
+  region copies ~20 of them each way). Ideas: pass the frames to direct callees instead of
+  a thread-static read; keep hot dispatch inline by profile (count region entries in the
+  first tier, plan the tier-up around them).
+- **Tiered code** waited for the call-counting delay, which restarts whenever a method is
+  first called, so hot kernel code stayed at Tier0 through a boot (`exec true` 8 – 10 ms,
+  fork+exec 115 – 150 ms). The engine's package sets the application's
+  `System.Runtime.TieredCompilation.CallCountingDelayMs` to 0 (`buildTransitive/`; the
+  benchmark and the tests import it), which also took the first boot from 5.6 to 4.8 s.
 
 ### Where the I/O rows' time goes
 
@@ -590,7 +624,7 @@ workload) and `perf` with `DOTNET_PerfMapEnabled=1`, `--no-jit`:
   The gap to Node is guest CPU. In `stdout 16 MB` about half of the kernel thread's
   samples are one function, kwemu's interpreter loop, which RyuJIT compiles with MinOpts
   (it is over its size limits), and 5 % more are calls to `StackGuard.HasPendingInterrupts`
-  that MinOpts does not inline.
+  that MinOpts does not inline. (Both fixed since: see "Compiled code" above.)
 - **Task switches** (25k for 16 MB out, 7.5k in, 17 per `exec true`) cost 20 to 50 us of
   wake-up each when the woken thread lands on an idle CPU. A switch now pins the thread it
   resumes to the CPU it frees (`KernelAffinity`): wake-up time 450 → 200 ms for 16 MB out,
@@ -601,9 +635,9 @@ workload) and `perf` with `DOTNET_PerfMapEnabled=1`, `--no-jit`:
   `MemoryStream`, and payloads are not copied again on receipt: 131 → 83 MiB allocated
   for 16 MB out.
 - **Tiered code and exec latency:** with the Tier0-first code space, `exec true` and
-  fork+exec measure 8 – 10 and 120 – 150 ms (6 – 7 and 80 – 100 before it);
-  `DOTNET_TC_CallCountingDelayMs=0` brings them back to 6 and 83 – 95. The call-counting
-  delay restarts whenever a new method is jitted, so hot kernel code stays at Tier0.
+  fork+exec measured 8 – 10 and 120 – 150 ms (6 – 7 and 80 – 100 before it): the
+  call-counting delay kept hot kernel code at Tier0. Fixed by the package's
+  `CallCountingDelayMs=0` (above).
 
 ### Caching compiled code
 
@@ -645,8 +679,10 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
 
 ### Not yet
 
-- [ ] kwemu's JIT (`kw_host_jit_*`): the kernel emits wasm for hot aarch64 code; compiling
-      those modules with this engine is the largest speed-up left (2.4 – 5× on Node).
+- [x] kwemu's JIT (`kw_host_jit_*`): the kernel emits wasm for hot aarch64 code, compiled
+      here in the background (`JitHost`). 1.5 – 5× over `--no-jit`; V8 gets 2.5 – 5×.
+- [ ] kwemu's JIT capabilities beyond avail/mem32/table (SIMD, tail calls, chaining):
+      offered by Node, measured here no faster (`KW_JIT_TAIL=1`, `KW_JIT_V2=1`).
 - [ ] The persisted compiled assembly (above).
 - [x] Lazy decode (above).
 - [ ] SMP, snapshots, 9p mounts (an `IFileSystem` as a guest mount, rather than copying),
