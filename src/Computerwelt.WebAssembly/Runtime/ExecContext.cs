@@ -295,6 +295,11 @@ namespace Wacs.Core.Runtime
             // copy of the whole store per instantiation (which made a small
             // module instantiated next to a kernel of millions of instructions
             // cost a copy of all of them). Readers index only linked ranges.
+            lock (Shared) AppendCached();
+        }
+
+        void AppendCached()
+        {
             List<InstructionBase> all = linkedInstructions._instructions;
             InstructionBase[]? cached = Shared.CurrentSequence;
             int from = Shared.CachedCount;
@@ -877,7 +882,6 @@ namespace Wacs.Core.Runtime
                 var saved = Frame;
                 // Linking reads the instance's memories, tables and types through the frame.
                 Frame = new Frame { Module = instance.Module };
-                int from = linkedInstructions.Count;
                 try
                 {
                     LinkFunction(instance);
@@ -886,18 +890,7 @@ namespace Wacs.Core.Runtime
                 {
                     Frame = saved;
                 }
-                var cached = Shared.CurrentSequence;
-                int count = linkedInstructions.Count;
-                if (cached is null || cached.Length < count)
-                {
-                    var grown = new InstructionBase[Math.Max(count, (cached?.Length ?? 0) * 2)];
-                    linkedInstructions._instructions.CopyTo(0, grown, 0, count);
-                    Shared.CurrentSequence = grown;
-                }
-                else
-                {
-                    linkedInstructions._instructions.CopyTo(from, cached, from, count - from);
-                }
+                AppendCached();
                 instance.MarkLinked();
             }
         }

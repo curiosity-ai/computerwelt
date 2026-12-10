@@ -171,9 +171,10 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
             // The guest's bytes are copied before they are decoded: kwemu
             // reuses its emit buffer for the next block.
             byte[] bytes = mem.AsSpan((int)ptr, (int)len).ToArray();
-            WasmModule module;
-            using (var stream = new MemoryStream(bytes, writable: false))
-                module = BinaryModuleParser.ParseWasm(stream);
+            // Lazy bodies: the IL compiler reads the wire bytes, so the
+            // interpreter's form of the function is never built unless a
+            // validation or a fallback needs it.
+            WasmModule module = BinaryModuleParser.ParseWasm(bytes, lazyFunctionBodies: true);
             long t1 = Stopwatch.GetTimestamp();
             Stats.DecodeTicks += t1 - t0;
             var imports = new IAddress?[module.Imports.Length];
