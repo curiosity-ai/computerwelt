@@ -10,7 +10,8 @@
 // operands are that task's stack. Exactly one of them runs at a time:
 // `wasm_switch_to` releases the next task's thread and blocks the current one
 // until some later switch releases it again, which makes the threads
-// coroutines. Idle and yield need no suspension at all: poll_oneoff blocks
+// coroutines (and KernelAffinity keeps a switch's wake-up on the CPU the
+// switch frees). Idle and yield need no suspension at all: poll_oneoff blocks
 // the running thread until a deadline or wake() (WasiHost).
 using System.Diagnostics;
 using Wacs.Core.Runtime;
@@ -36,6 +37,13 @@ public sealed class KernelStats
     public long Yields;
     /// <summary>Kernel stacks started (one OS thread each).</summary>
     public long StacksStarted;
+    /// <summary>
+    /// Time from a switch resuming a parked stack to that stack running again
+    /// (the OS thread's wake-up), in <see cref="System.Diagnostics.Stopwatch"/> ticks.
+    /// </summary>
+    public long HandoffTicks;
+    /// <summary>Time spent waking parked stacks.</summary>
+    public TimeSpan HandoffTime => System.Diagnostics.Stopwatch.GetElapsedTime(0, Interlocked.Read(ref HandoffTicks));
 }
 
 /// <summary>
@@ -285,7 +293,7 @@ public sealed partial class Kernel : IDisposable
         _retFromFork = Func("ret_from_fork");
         FuncAddr entry = Func("_start");
         InstantiateTime = started.Elapsed;
-        StartStack(new KernelStack(), () => runtime.Invoke(entry, []), "_start");
+        StartStack(new KernelStack(Stats), () => runtime.Invoke(entry, []), "_start");
         return _exited.Task;
     }
 
@@ -300,6 +308,7 @@ public sealed partial class Kernel : IDisposable
         Interlocked.Increment(ref Stats.StacksStarted);
         var thread = new Thread(() =>
         {
+            stack.Tid = KernelAffinity.CurrentThreadId();
             t_stack = stack;
             try
             {
@@ -364,10 +373,11 @@ public sealed partial class Kernel : IDisposable
                 // A task struct reused: whatever was parked under it is gone.
                 if (_parked.Remove(next, out KernelStack? stale)) stale.Drop();
                 FuncAddr retFromFork = _retFromFork;
-                StartStack(new KernelStack(), () => _runtime!.Invoke(retFromFork, [new Value(prev), new Value(next)]), "ret_from_fork");
+                StartStack(new KernelStack(Stats), () => _runtime!.Invoke(retFromFork, [new Value(prev), new Value(next)]), "ret_from_fork");
             }
             else if (_parked.Remove(next, out KernelStack? resume))
             {
+                KernelAffinity.PinToCurrentCpu(resume.Tid);
                 resume.Resume(prev);
             }
             else
@@ -421,32 +431,63 @@ public sealed partial class Kernel : IDisposable
 /// <summary>
 /// One kernel task's wasm stack: an OS thread that runs only while the task
 /// does, and otherwise waits in <see cref="Park"/> (the JSPI suspension of the
-/// JavaScript host).
+/// JavaScript host). It sleeps without spinning: a parked task is usually
+/// resumed long after it parked, and a spinning stack takes a CPU from the
+/// one that runs. What makes the wake-up cheap is where it happens
+/// (<see cref="KernelAffinity"/>).
 /// </summary>
-internal sealed class KernelStack
+internal sealed class KernelStack(KernelStats stats)
 {
-    readonly SemaphoreSlim _go = new(0, 1);
+    readonly KernelStats _stats = stats;
+    readonly object _lock = new();
     long _resumeWith;
+    long _resumedAt;
+    int _signaled;
+    bool _sleeping;
     volatile bool _dropped;
+
+    /// <summary>The OS thread id (Linux), for <see cref="KernelAffinity"/>.</summary>
+    public int Tid;
 
     /// <summary>Blocks until resumed; the task that switched to this one.</summary>
     public long Park()
     {
-        _go.Wait();
+        lock (_lock)
+        {
+            while (Volatile.Read(ref _signaled) == 0)
+            {
+                _sleeping = true;
+                Monitor.Wait(_lock);
+            }
+            _sleeping = false;
+        }
+        _signaled = 0;
+        Interlocked.Add(ref _stats.HandoffTicks, Stopwatch.GetTimestamp() - _resumedAt);
+        KernelAffinity.Unpin();
         if (_dropped) throw new StackDroppedException();
         return _resumeWith;
+    }
+
+    void Signal()
+    {
+        Volatile.Write(ref _signaled, 1);
+        lock (_lock)
+        {
+            if (_sleeping) Monitor.Pulse(_lock);
+        }
     }
 
     public void Resume(long prev)
     {
         _resumeWith = prev;
-        _go.Release();
+        _resumedAt = Stopwatch.GetTimestamp();
+        Signal();
     }
 
     /// <summary>Unwinds the stack: its Park throws and it runs no kernel code.</summary>
     public void Drop()
     {
         _dropped = true;
-        _go.Release();
+        Signal();
     }
 }

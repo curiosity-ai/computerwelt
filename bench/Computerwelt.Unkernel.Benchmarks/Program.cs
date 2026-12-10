@@ -10,6 +10,7 @@ using Computerwelt.Unkernel;
 string? kernelPath = null;
 int rounds = 3;
 bool interpret = false;
+bool stats = Environment.GetEnvironmentVariable("UNKERNEL_BENCH_STATS") == "1";
 for (int i = 0; i < args.Length; i++)
 {
     switch (args[i])
@@ -44,6 +45,10 @@ for (int round = 1; round <= rounds; round++)
     {
         int repeat = Math.Max(1, w.Repeat);
         byte[] input = new byte[w.InputBytes];
+        var proc = Process.GetCurrentProcess();
+        TimeSpan cpu0 = proc.TotalProcessorTime;
+        long h0 = k.Stats.HandoffTicks;
+        long sw0 = k.Stats.Switches, id0 = k.Stats.Idles, it0 = k.Stats.IdleTicks, y0 = k.Stats.Yields;
         sw.Restart();
         GuestExecResult r = null!;
         for (int i = 0; i < repeat; i++)
@@ -52,6 +57,8 @@ for (int round = 1; round <= rounds; round++)
         string? bad = r.ExitCode != 0 ? $"exit {r.Status}: {r.Stderr}"
             : w.Expect is not null && r.Stdout != w.Expect ? $"unexpected output {r.Stdout}"
             : w.OutputBytes > 0 && r.StdoutBytes.Length != w.OutputBytes ? $"{r.StdoutBytes.Length} bytes of output" : null;
+        if (bad is null && stats)
+            bad = $"switches {(k.Stats.Switches - sw0) / (double)repeat:0.#}, idles {(k.Stats.Idles - id0) / (double)repeat:0.#} ({Stopwatch.GetElapsedTime(0, k.Stats.IdleTicks - it0).TotalMilliseconds / repeat:0.#} ms), yields {(k.Stats.Yields - y0) / (double)repeat:0.#}, handoff {Stopwatch.GetElapsedTime(0, k.Stats.HandoffTicks - h0).TotalMilliseconds / repeat:0.#} ms, cpu {(Process.GetCurrentProcess().TotalProcessorTime - cpu0).TotalMilliseconds / repeat:0} ms";
         Emit(w.Name, round, ms, bad);
     }
     k.Stop();
