@@ -163,7 +163,7 @@ internal sealed partial class LiftoffCompiler
         WasmSignature sig = WasmSignature.Get((FunctionType)expected.Expansion);
         // The site: its inline cache and, in code that tiers up, its feedback.
         LocalBuilder site = CallSite().Local;
-        LocalBuilder elements = _tableElements[table];
+        LocalBuilder elements = TableElements(table);
         int n = sig.Params.Length;
         bool table64 = TableAddressKind(table) == WasmKind.I64;
         _asm.Settle(n + 1);

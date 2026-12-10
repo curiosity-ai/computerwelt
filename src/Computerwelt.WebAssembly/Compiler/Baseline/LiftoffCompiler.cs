@@ -767,7 +767,28 @@ internal sealed partial class LiftoffCompiler
     }
 
     /// <summary>The call site of the current instruction and the IL local holding it.</summary>
-    (LocalBuilder Local, WasmCallSite Site) CallSite() => _callSites[((int)_function.Index.Value, _instIndex)];
+    (LocalBuilder Local, WasmCallSite Site) CallSite()
+    {
+        if (_callSites.TryGetValue(((int)_function.Index.Value, _instIndex), out var site)) return site;
+        // A site in a region that was decoded here after all (a tail whose
+        // block's stack was not empty): loaded where it is used.
+        int k = _siteConstants[_instIndex];
+        return (EmitLoadCallSite(k), (WasmCallSite)_constants[k]);
+    }
+
+    /// <summary>The IL local holding table <paramref name="table"/>'s elements (loaded here if the prologue did not).</summary>
+    LocalBuilder TableElements(int table)
+    {
+        if (_tableElements.TryGetValue(table, out LocalBuilder? elements)) return elements;
+        elements = _il.DeclareLocal(typeof(List<Value>));
+        _il.Emit(OpCodes.Ldloc, _dataLocal);
+        _il.Emit(OpCodes.Ldfld, s_dataTables);
+        _il.Emit(OpCodes.Ldc_I4, table);
+        _il.Emit(OpCodes.Ldelem_Ref);
+        _il.Emit(OpCodes.Ldfld, s_tableElements);
+        _il.Emit(OpCodes.Stloc, elements);
+        return elements;
+    }
 
     /// <summary>Re-reads the cached memories (after anything that can grow them).</summary>
     void ReloadMemories(bool entry = false)

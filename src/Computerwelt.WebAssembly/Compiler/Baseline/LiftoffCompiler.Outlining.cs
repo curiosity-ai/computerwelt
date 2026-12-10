@@ -670,7 +670,9 @@ internal sealed partial class LiftoffCompiler
     {
         var compiler = new LiftoffCompiler(this, r);
         compiler.CompileRegion();
-        if (compiler._method is MethodBuilder builder) WasmCodeSpace.Finish(builder, (WasmILGenerator)compiler._il);
+        MethodInfo regionMethod = compiler._method is MethodBuilder builder
+            ? WasmCodeSpace.Finish(builder, (WasmILGenerator)compiler._il)
+            : compiler._method;
         _genericCount += compiler._genericCount;
         _instanceSpecific |= compiler._instanceSpecific;
         _directCallees.UnionWith(compiler._directCallees);
@@ -703,7 +705,7 @@ internal sealed partial class LiftoffCompiler
             _asm.LoadSettled(_asm.Height - 1);
             _asm.Drop();
         }
-        il.Emit(OpCodes.Call, compiler._method);
+        il.Emit(OpCodes.Call, regionMethod);
         _regionExit ??= il.DeclareLocal(typeof(int));
         il.Emit(OpCodes.Stloc, _regionExit);
         foreach (int l in r.RefLocals)

@@ -56,6 +56,7 @@ namespace Computerwelt.WebAssembly.Compiler
             TypeBuilder type = tokens.Module.DefineType("F" + n.ToString(System.Globalization.CultureInfo.InvariantCulture),
                 TypeAttributes.Public | TypeAttributes.Sealed | TypeAttributes.Abstract);
             MethodBuilder method = type.DefineMethod(name, MethodAttributes.Public | MethodAttributes.Static, returnType, parameterTypes);
+            tokens.Builders[method] = (returnType == typeof(void) ? 0 : 1) - parameterTypes.Length;
             return (method, new WasmILGenerator(tokens, method, returnType, parameterTypes, ilSize));
         }
 
@@ -63,6 +64,7 @@ namespace Computerwelt.WebAssembly.Compiler
         public static MethodInfo Finish(MethodBuilder method, WasmILGenerator il)
         {
             il.Complete();
+            Tokens.Builders.TryRemove(method, out _);
             Type type = ((TypeBuilder)method.DeclaringType!).CreateType();
             MethodInfo created = type.GetMethod(method.Name, BindingFlags.Public | BindingFlags.Static)!;
             Prepare(created);
