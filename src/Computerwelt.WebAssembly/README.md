@@ -41,6 +41,16 @@ It is two things, both vendored from V8Sharp (the C# port of V8):
   (`buildTransitive/`; `ComputerweltWasmCallCountingDelay=false` keeps the
   runtime's 100 ms): the runtime counts calls only after a pause in first
   calls, and a boot has none, so hot functions stayed at Tier0 past it.
+- **Tier-ups in the background.** As in V8 (and unlike V8Sharp, which
+  compiles them where they are triggered), a tier-up is a background job
+  (`WasmBackgroundCompiler.TierUps`): the feedback is turned into an inlining
+  plan on the thread that triggered it, the IL is emitted on the tier-up
+  thread and RyuJIT compiles every method of it there
+  (`RuntimeHelpers.PrepareMethod` through the DynamicMethod's runtime handle),
+  and only then is the new code installed; the old code runs meanwhile. A
+  tier-up of a large function took 15 to 100 ms of IL and about as much of
+  RyuJIT on the thread running wasm. `WasmCompilerFlags.wasm_sync_tier_up`
+  (V8: `--wasm-sync-tier-up`) compiles them in place, for tests.
 - **Methods RyuJIT optimizes.** RyuJIT compiles a method over its limits
   (60000 bytes of IL, 20000 instructions, 2000 blocks or locals, 8000 local
   references) with MinOpts. Large functions are split into region methods

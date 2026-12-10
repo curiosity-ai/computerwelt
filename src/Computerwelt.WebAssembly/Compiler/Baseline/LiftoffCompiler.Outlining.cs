@@ -675,6 +675,7 @@ internal sealed partial class LiftoffCompiler
         _code = caller._code;
         _rootCode = caller._rootCode;
         _tierUp = caller._tierUp;
+        _dynamicMethods = caller._dynamicMethods;
         _constants = caller._constants;
         _data = caller._data;
         _function = caller._function;
@@ -716,6 +717,7 @@ internal sealed partial class LiftoffCompiler
             {
                 InitLocals = false,
             };
+            _dynamicMethods.Add(method);
             _method = method;
             _il = new CountingILGenerator(method.GetILGenerator(ilSize));
         }

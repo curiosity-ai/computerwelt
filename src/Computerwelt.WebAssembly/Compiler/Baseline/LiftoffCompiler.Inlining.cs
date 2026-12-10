@@ -56,6 +56,7 @@ internal sealed partial class LiftoffCompiler
         _code = callee;
         _rootCode = caller._rootCode;
         _tierUp = caller._tierUp;
+        _dynamicMethods = caller._dynamicMethods;
         _constants = caller._constants;
         _data = caller._data;
         _function = (FunctionInstance)callee.Function;

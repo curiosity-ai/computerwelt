@@ -117,6 +117,8 @@ internal sealed partial class LiftoffCompiler
     WasmInliningTree? _plan;
     /// <summary>The tier-up compile: speculative inlining from feedback.</summary>
     readonly bool _tierUp;
+    /// <summary>The DynamicMethods of this compile (the root's and its regions'), shared by every compiler of the method.</summary>
+    readonly List<DynamicMethod> _dynamicMethods;
     /// <summary>The code collects feedback at its call_indirect/call_ref sites and counts down its tiering budget.</summary>
     bool _collectFeedback;
     /// <summary>The number of calls decoded so far (V8: the feedback slot of the next call).</summary>
@@ -172,6 +174,7 @@ internal sealed partial class LiftoffCompiler
         _code = code;
         _rootCode = code;
         _tierUp = tierUp;
+        _dynamicMethods = [];
         // A tier-up keeps the constants of the code it replaces at their
         // indices: activations of that code still read them.
         _constants = tierUp ? [.. code.Constants] : [];
@@ -193,6 +196,7 @@ internal sealed partial class LiftoffCompiler
             {
                 InitLocals = false,
             };
+            _dynamicMethods.Add(method);
             _method = method;
             _il = new CountingILGenerator(method.GetILGenerator(ilSize));
         }
@@ -271,6 +275,7 @@ internal sealed partial class LiftoffCompiler
             code.Method = compiler._method;
         }
         code.InlinedCalls = compiler._inlinedCalls;
+        code.TierUpMethods = tierUp ? [.. compiler._dynamicMethods] : null;
         code.DirectCallees = [.. compiler._directCallees];
         code.FeedbackSites = compiler._collectFeedback ? [.. compiler._feedbackSites] : null;
         if (compiler._collectFeedback)
@@ -360,6 +365,18 @@ internal sealed partial class LiftoffCompiler
 
     /// <summary>Whether functions are inlined (--wasm-inlining; V8 also turns it off for --trace-wasm and code coverage).</summary>
     static bool InliningEnabled(WasmInstanceData data) => data.Engine.Flags.wasm_inlining;
+
+    /// <summary>
+    /// The inlining decisions of a tier-up of <paramref name="code"/>, made
+    /// from its feedback now (V8: TransitiveTypeFeedbackProcessor, on the
+    /// thread that triggered the tier-up, before the job is queued), or null
+    /// without inlining.
+    /// </summary>
+    internal static WasmInliningTree? PlanTierUp(WasmCode code)
+    {
+        WasmInstanceData data = code.Instance!;
+        return InliningEnabled(data) ? WasmInliningTree.CreateRoot(data, code.FunctionIndex, data.Engine.Flags.trace_wasm_inlining) : null;
+    }
 
     static void Unsupported(string reason) => throw new LiftoffBailout(reason);
 
@@ -487,7 +504,9 @@ internal sealed partial class LiftoffCompiler
         if (inlining)
         {
             // The trace is V8's of the optimizing compile: the tier-up.
-            _plan = WasmInliningTree.CreateRoot(_data, _code.FunctionIndex, Trace);
+            // A tier-up compiled off the thread that runs the code decided
+            // its inlining from the feedback there (WasmCode.TierUp).
+            _plan = _tierUp && _code.TierUpPlan is { } plan ? plan : WasmInliningTree.CreateRoot(_data, _code.FunctionIndex, Trace);
         }
         _pos = (int)_function.Definition.BodyOffset;
         // The locals declarations (decoded by WACS: Definition.Locals).
