@@ -194,6 +194,18 @@ public sealed partial class Kernel : IDisposable
     public Task<GuestExecResult> RunAsync(string script, GuestExecOptions? options = null, CancellationToken cancellationToken = default) =>
         Kwtty.ExecAsync(Vsock, "/bin/sh", ["-c", script], options, cancellationToken);
 
+    /// <summary>Runs <paramref name="file"/> on a new pty in the guest (no file: a login shell). See <see cref="Kwtty.SpawnPtyAsync"/>.</summary>
+    public Task<GuestPty> SpawnPtyAsync(string? file = null, IReadOnlyList<string>? args = null, GuestPtyOptions? options = null, CancellationToken cancellationToken = default) =>
+        Kwtty.SpawnPtyAsync(Vsock, file, args, options, cancellationToken);
+
+    /// <summary>Takes over a detachable pty session by its id. See <see cref="Kwtty.AttachPtyAsync(VsockHost, string, GuestAttachOptions?, CancellationToken)"/>.</summary>
+    public Task<GuestPty> AttachPtyAsync(string sessionId, GuestAttachOptions? options = null, CancellationToken cancellationToken = default) =>
+        Kwtty.AttachPtyAsync(Vsock, sessionId, options, cancellationToken);
+
+    /// <summary>Runs <paramref name="file"/> on pipes, streaming. See <see cref="Kwtty.SpawnSubprocessAsync"/>.</summary>
+    public Task<GuestSubprocess> SpawnAsync(string? file, IReadOnlyList<string>? args = null, GuestSpawnOptions? options = null, CancellationToken cancellationToken = default) =>
+        Kwtty.SpawnSubprocessAsync(Vsock, file, args, options, cancellationToken);
+
     /// <summary>Sets a host IRQ bit in wasm_host_irqs and wakes the kernel.</summary>
     internal void RaiseIrq(int bit)
     {

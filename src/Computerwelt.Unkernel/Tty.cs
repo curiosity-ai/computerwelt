@@ -4,8 +4,9 @@
 //   u8 type, u8 flags (bit 0 CRITICAL), u16 len (LE), payload.
 // What is ported: OPEN with TERM/ENV/ARG/CWD/PIPES/USER, DATA, STDERR, EOF,
 // SIGNAL, EXIT and ERROR, and exec() (run to completion, collect output). The
-// pty sessions (RESIZE, DETACH/ATTACH), CONNECT and the default-user probe
-// of distro images are not: the base shell's programs run as root.
+// pty sessions (RESIZE, DETACH/ATTACH) and streaming subprocesses are in
+// TtySessions.cs. CONNECT and the default-user probe of distro images are
+// not ported: the base shell's programs run as root.
 using System.Buffers.Binary;
 using System.Text;
 
@@ -16,6 +17,12 @@ public sealed class GuestProcessException(string code, string message, Exception
 {
     /// <summary>The errno name.</summary>
     public string Code { get; } = code;
+
+    /// <summary>With EREMOTE for a program that could not start: what failed ("exec", "chdir" or "user").</summary>
+    public string? Stage { get; init; }
+
+    /// <summary>With <see cref="Stage"/>: the guest's errno name ("ENOENT", "EACCES", ...), where it gave one.</summary>
+    public string? GuestCode { get; init; }
 }
 
 /// <summary>What <see cref="Kernel.ExecAsync(string, IReadOnlyList{string}?, GuestExecOptions?, CancellationToken)"/> takes.</summary>
@@ -82,7 +89,7 @@ public sealed record GuestExecResult(byte[] StdoutBytes, byte[] StderrBytes, int
 }
 
 /// <summary>The kwtty protocol and its exec client.</summary>
-public static class Kwtty
+public static partial class Kwtty
 {
     /// <summary>The guest server's vsock port.</summary>
     public const uint Port = 1022;
@@ -114,46 +121,8 @@ public static class Kwtty
     }
 
     /// <summary>OPEN's payload for a program on pipes (encodeTtyOpen with <c>pipes</c>, cols = rows = 0).</summary>
-    internal static byte[] EncodeOpen(string file, IReadOnlyList<string> args, GuestExecOptions o)
-    {
-        var b = new MemoryStream();
-        Span<byte> head = stackalloc byte[10];
-        head.Clear();
-        BinaryPrimitives.WriteUInt16LittleEndian(head, Version);
-        b.Write(head);
-        void Opt(byte tag, ReadOnlySpan<byte> value)
-        {
-            b.WriteByte(tag);
-            b.WriteByte((byte)(value.Length & 0xff));
-            b.WriteByte((byte)(value.Length >> 8));
-            b.Write(value);
-        }
-        if (o.Environment is not null)
-            foreach ((string k, string v) in o.Environment)
-            {
-                if (k.Length == 0 || k.Contains('=') || k.Contains('\0') || v.Contains('\0'))
-                    throw new ArgumentException($"kwtty: environment variable \"{k}\": a name must be non-empty without \"=\", and neither may contain NUL");
-                byte[] kv = Encoding.UTF8.GetBytes(k + "=" + v);
-                if (kv.Length > MaxPayload) throw new ArgumentException($"kwtty: environment variable {k} is too long");
-                Opt(OptEnv, kv);
-            }
-        if (file.Length == 0) throw new ArgumentException("kwtty: the program name is empty");
-        Opt(OptArg | OptCritical, Encoding.UTF8.GetBytes(Check(file, "argument")));
-        foreach (string a in args) Opt(OptArg | OptCritical, Encoding.UTF8.GetBytes(Check(a, "argument")));
-        if (o.WorkingDirectory is not null)
-        {
-            if (o.WorkingDirectory.Length == 0) throw new ArgumentException("kwtty: cwd is empty");
-            Opt(OptCwd | OptCritical, Encoding.UTF8.GetBytes(Check(o.WorkingDirectory, "cwd")));
-        }
-        Opt(OptPipes | OptCritical, default);
-        string u = o.User ?? "";
-        if (u.Length > 64 || u.Contains(':') || u.Contains('\n') || u.Contains('\0') || (o.User is not null && u.Length == 0))
-            throw new ArgumentException($"kwtty: user \"{o.User}\" is not a uid or a name of 1 to 64 characters without \":\", newline or NUL");
-        // A guest from before USER runs every session as root: it may ignore a request for root or for its default.
-        Opt((byte)(OptUser | (u is "" or "root" or "0" ? 0 : OptCritical)), Encoding.UTF8.GetBytes(u));
-        if (b.Length > MaxPayload) throw new ArgumentException($"kwtty: the OPEN frame would be {b.Length} bytes (at most {MaxPayload}); pass less environment");
-        return b.ToArray();
-    }
+    internal static byte[] EncodeOpen(string file, IReadOnlyList<string> args, GuestExecOptions o) =>
+        EncodeOpen(file ?? throw new ArgumentNullException(nameof(file)), args, new byte[8], null, o.Environment, o.WorkingDirectory, true, o.User, null);
 
     static string Check(string s, string what) =>
         s.Contains('\0') ? throw new ArgumentException($"kwtty: {what} \"{s}\" contains NUL") : s;
@@ -339,7 +308,7 @@ public static class Kwtty
                     if (version is < 1 or > Version) throw new GuestProcessException("EPROTO", $"kwtty: the guest chose version {version} (this client speaks 1 to {Version})");
                     return (int)BinaryPrimitives.ReadUInt32LittleEndian(p.Span[6..]);
                 }
-                if (type == Error) throw new GuestProcessException("EREMOTE", "kwtty: " + Encoding.UTF8.GetString(p.Span));
+                if (type == Error) throw RemoteError(p.Span);
                 if (type is Data or Exit || (flags & FlagCritical) != 0)
                     throw new GuestProcessException("EPROTO", $"kwtty: frame type {type} before OPENED");
             }

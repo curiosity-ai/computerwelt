@@ -33,7 +33,57 @@ code 124, a missing program 127).
 | `WriteFileAsync` / `ReadFileAsync` | one file |
 | `BashBuilder.WithLinux(sandbox)` | a `linux CMD ARGS...` command in a Bash session: `echo hi \| linux tr a-z A-Z` |
 | `LinuxSandboxBuilder.WithDisk(IBlockDevice)` | `/dev/wda`, `/dev/wdb`, ...: `MemoryDisk`, `FileDisk`, `CowDisk` |
+| `OpenTerminalAsync(file, args, GuestPtyOptions)` | a program (default a login shell) on a pty of its own: `GuestPty` |
+| `AttachTerminalAsync(sessionId)` | take over a detachable terminal |
+| `SpawnAsync(file, args, GuestSpawnOptions)` | a program on pipes, streaming: `GuestSubprocess` |
 | `Kernel` | the low level: console, vsock (`Kernel.Vsock`: connect, listen), exit status, stats |
+
+## Terminals and streaming programs
+
+```csharp
+await using GuestPty sh = await linux.OpenTerminalAsync(options: new GuestPtyOptions { Columns = 120, Rows = 40 });
+_ = sh.Output.CopyToAsync(Console.OpenStandardOutput());   // keep reading: the program waits while nobody does
+await sh.WriteAsync("cat /etc/os-release; exit\n");
+TtyEnd end = await sh.WaitForExitAsync();                  // Exited 0
+
+await using GuestSubprocess gz = await linux.SpawnAsync("gzip", ["-c"]);
+gz.DiscardStandardError();                                 // read both outputs, or discard one
+Task copy = gz.StandardOutput.CopyToAsync(zipped);
+await using (Stream stdin = gz.StandardInput) await stdin.WriteAsync(data);  // then EOF
+await copy;
+```
+
+kwtty's sessions (`js/core/tty.ts` spawn() and attach(), in `TtySessions.cs`). A
+`GuestPty` is a program on a pseudo-terminal: `Output` (a duplex `Stream`: reads are
+what it prints, writes are typed in), `ReadAsync`, `ReadAllAsync` (chunks as they
+come), `WriteAsync`, `Resize` (SIGWINCH), `Kill(signal)` (default SIGHUP; Ctrl-C is
+`"\u0003"` typed into it, as on any terminal), `CloseAsync` (a hangup) and
+`WaitForExitAsync` (`TtyEnd`: exited with a code, killed by a signal, closed by the
+host, or lost). A `GuestSubprocess` is a program on pipes: `StandardInput` (disposing
+it, or `CloseStandardInput`, is EOF), `StandardOutput` and `StandardError` streamed
+apart while it runs, `Kill` (default SIGTERM). Output is a pull: vsock credit follows
+what is read, so a program nobody reads blocks, and `WaitForExitAsync` reads (and
+holds) output while it waits.
+
+The sandbox's limits apply as to an exec: `ExecutionLimits.Timeout` over the session's
+life and `MaxOutputBytes` per output (options may lower them, not raise them); past
+either the program gets SIGKILL and the session fails with `GuestProcessException`
+`ETIMEDOUT` or `ENOBUFS`, after the bytes up to the limit. The `CancellationToken`
+given to `OpenTerminalAsync` or `SpawnAsync` kills the program (`ABORTED`) for the
+session's whole life (upstream's `signal` only aborts the opening). A program that
+cannot start is `EREMOTE` with `Stage` (`exec`, `chdir`, `user`) and `GuestCode`
+(`ENOENT`, ...).
+
+With `GuestPtyOptions.Detachable` the guest keeps the session (program and pty) when
+its connection is reset under it, for `DetachTimeout` (default 60 s), and
+`AttachTerminalAsync(pty.SessionId)` takes it over: the same pid and pty, with the
+last 64 KiB of output replayed first; a connection that still had it ends `Lost`. Only
+a snapshot restore resets a connection that way (a host close hangs the session up),
+so until snapshots are ported an attach is a takeover of a live session.
+`TtySessionSnapshot` is what a snapshot records of one (`Kwtty.DetachableSessions`).
+
+Keystroke echo (the pty's line discipline) round-trips in about 0.13 ms, a line
+through `cat` in 0.2 – 0.4 ms (median, steady state).
 
 ## What the guest can reach
 
@@ -51,7 +101,7 @@ between kernels of one module, and holds no state of either.
 | JSPI: a wasm stack per kernel task, suspended on `wasm_switch_to` | a thread per kernel task, exactly one running (`KernelStack`) |
 | `js/core/wasi.ts` | `WasiHost` |
 | `js/core/vsock.ts` | `VsockDevice`, `VsockHost`, `VsockConnection` |
-| `js/core/tty.ts` (pipes) | `Kwtty` |
+| `js/core/tty.ts` | `Kwtty` (exec), `GuestPty`, `GuestSubprocess` |
 | `js/core/block.ts` | `BlockHost`, `IBlockDevice` |
 | V8 (Liftoff, TurboFan) | the WACS interpreter and the Liftoff IL compiler |
 
@@ -61,7 +111,7 @@ thread; kwemu interprets the block until its code is installed) and installs in
 the kernel's function table. `KernelOptions.Jit` turns it off; `Kernel.Jit`
 counts what it did.
 
-Not ported (yet): SMP, snapshots, 9p mounts, the network, pty sessions,
+Not ported (yet): SMP, snapshots, 9p mounts, the network, CONNECT (`connectGuest`),
 display, sound and the other devices.
 
 ## Speed

@@ -24,7 +24,7 @@ namespace Computerwelt.Unkernel;
 /// state of either).
 /// </para>
 /// </remarks>
-public sealed class LinuxSandbox : IAsyncDisposable, IDisposable
+public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
 {
     readonly KernelOptions _kernelOptions;
     readonly ExecutionLimits _limits;
