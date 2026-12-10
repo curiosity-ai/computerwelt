@@ -668,7 +668,7 @@ public class HttpInterceptionTests
         Assert.True(chain.Build(leaf));
         Assert.True(leaf.NotAfter <= root.NotAfter);
 
-        using X509Certificate2 notCa = TestPki.Pair.Value.Server;
+        X509Certificate2 notCa = TestPki.Pair.Value.Server; // shared by other tests: not disposed here
         Assert.ThrowsAny<ArgumentException>(() => HttpInterceptionState.Of(new HttpInterceptionOptions { CertificateAuthority = X509CertificateLoader.LoadCertificate(notCa.RawData) }));
         // Options made once resolve once: forks of a sandbox trust one authority.
         Assert.Same(HttpInterceptionState.Of(opts).Authority, HttpInterceptionState.Of(opts).Authority);

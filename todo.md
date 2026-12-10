@@ -970,7 +970,8 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
 - [ ] A host-supplied `Backend` is not closed when a kernel exits (forks share it); its
       connections are.
 - [ ] `MountTests.AHostChange_ShowsInTheGuestWithinTheMetadataTimeout` failed once in the
-      full suite after the four-branch merge (no message kept) and passed in 14 runs since;
+      full suite twice (after the four-branch merge, and again after the host-commands and
+      HTTP merges; no message kept either time) in about 25 full runs;
       the change shows after about 1.0 s each time.
 - [ ] The pipeline's kernel build has not run end to end here: this environment cannot
       reach apt.llvm.org for clang 22. The embedding was tested with the npm release.
