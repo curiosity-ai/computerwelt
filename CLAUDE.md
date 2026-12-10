@@ -115,6 +115,7 @@ Liftoff IL compiler, vendored from the V8Sharp port).
 | `vsock.ts` | `Vsock.cs` | kwvsock: connections, credit flow control |
 | `tty.ts` | `Tty.cs`, `TtySessions.cs` | kwtty: run a program and collect its output; pty sessions, attach, streaming subprocesses |
 | `net.ts`, `net-policy.ts`, `net-fetch.ts`, `js/node/net.ts` | `Network/` | kwnet and the user-mode TCP/IP stack; the direct backend over host sockets, always behind the allowlist / policy (`NetworkOptions`) |
+| — | `Network/Http/` | HTTP interception (`HttpInterceptionOptions`): a TLS-terminating proxy stage behind the policy, per-host header rules and secrets the guest never sees, a per-sandbox CA installed in the guest (adapted from gvx's HttpProxy) |
 | `jit.ts` | `JitHost.cs` | kwemu's JIT tier: a wasm module per hot aarch64 block, compiled and installed in the kernel's table |
 | `9p.ts`, `mounts.ts` | `NineP/`, `Mounts.cs`, `Kernel.Mounts.cs`, `MountSnapshots.cs` | host file systems in the guest: a 9P2000.L server over any `IFileSystem`, `WithMount`/`MountAsync`, through snapshots |
 | — | `LinuxSandbox.cs`, `LinuxSandbox.Sessions.cs` | the facade, in `Bash`'s shape: `ExecResult`, `ExecutionLimits`, `IFileSystem` import/export, `WithLinux` |

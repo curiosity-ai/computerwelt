@@ -16,6 +16,10 @@
 // request like any other (NetTransport.Dns): a name the policy does not allow
 // is NXDOMAIN and never reaches the host's resolver, which would otherwise
 // carry whatever the guest encodes in a name out of the sandbox.
+//
+// With NetworkOptions.HttpInterception, an allowed connection on a sniffed
+// port goes to the HttpInterceptor (Http/) instead of the inner backend: the
+// proxy terminates it and opens its own upstream through the inner backend.
 using System.Net.Sockets;
 using System.Text;
 using System.Text.RegularExpressions;

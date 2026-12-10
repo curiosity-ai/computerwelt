@@ -8,7 +8,8 @@
 // that already holds it is left alone, which also covers Alpine's
 // /etc/ssl/cert.pem link to the Debian path), creates
 // /etc/ssl/certs/ca-certificates.crt when the image has none (the base
-// image), keeps the CA alone at /etc/computerwelt/http-proxy-ca.pem, and
+// image; a bundle holding only the CA is taken for that one on a
+// restore), keeps the CA alone at /etc/computerwelt/http-proxy-ca.pem, and
 // drops a copy where update-ca-certificates and update-ca-trust look, so a
 // rebuild of the bundle in the guest keeps it. The trust variables then go to
 // every program the sandbox starts.
@@ -42,6 +43,8 @@ internal static class GuestTrust
         if [ -z "$first" ]; then
           mkdir -p /etc/ssl/certs && cp "$ca" /etc/ssl/certs/ca-certificates.crt || exit 1
           first=/etc/ssl/certs/ca-certificates.crt
+          created=1
+        elif cmp -s "$first" "$ca"; then
           created=1
         fi
         for d in /usr/local/share/ca-certificates /etc/pki/ca-trust/source/anchors; do
