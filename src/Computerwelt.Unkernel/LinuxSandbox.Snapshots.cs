@@ -42,9 +42,10 @@ public sealed partial class LinuxSandbox
         ArgumentOutOfRangeException.ThrowIfNegative(count);
         var forks = new LinuxSandbox[count];
         // Host commands are host state, not in the snapshot: a fork gets this sandbox's as they are now.
+        // A host root is not shared: each fork takes a copy of the one the snapshot carries.
         IReadOnlyDictionary<string, HostCommand> commands = _kernel is { Result: null } k ? k.Commands : _kernelOptions.Commands;
         for (int i = 0; i < count; i++)
-            forks[i] = new LinuxSandbox(_kernelOptions with { Restore = snapshot, Disks = snapshot.ForkDisks(), Commands = commands }, _limits, _env, _cwd, _user, []);
+            forks[i] = new LinuxSandbox(_kernelOptions with { Restore = snapshot, Disks = snapshot.ForkDisks(), Commands = commands, RootFileSystem = null }, _limits, _env, _cwd, _user, []);
         return forks;
     }
 

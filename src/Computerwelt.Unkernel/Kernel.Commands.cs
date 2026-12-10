@@ -42,6 +42,6 @@ public sealed partial class Kernel
     /// </summary>
     void StartBootCommands()
     {
-        if (_opts.Commands.Count > 0) CommandTable.AddAll(_opts.Commands);
+        if (_opts.Commands.Count > 0) CommandTable.AddAll(_opts.Commands, _mountTable?.Boot);
     }
 }

@@ -163,12 +163,17 @@ public sealed class HostCommandContext
     public CancellationToken CancellationToken { get; }
 
     /// <summary>
-    /// The host file systems the guest has mounted from this host (<see cref="KernelOptions.Mounts"/>,
-    /// <see cref="Kernel.MountAsync"/>), each at its guest path and read-only where the mount is.
-    /// Every other path is absent: the guest's own files are not the host's to read. Taken as the
-    /// mounts stand when it is first read.
+    /// The guest's file system as far as it is the host's: with a host root
+    /// (<see cref="KernelOptions.RootFileSystem"/>) all of it but /dev, /proc, /sys and /run, the
+    /// root at "/" and each mount at its guest path, so <see cref="WorkingDirectory"/> and any path
+    /// the guest passes name the same files here; without one, the mounts alone, every other path
+    /// absent. Read-only where a mount is. Taken as the mounts stand when it is first read. A
+    /// change made through it shows in the guest at once: the guest's caches are dropped before
+    /// the process exits.
     /// </summary>
     public IFileSystem FileSystem => _fs ??= GuestMountView.Of(_kernel);
+
+    internal IFileSystem? FileSystemIfOpened => _fs;
 
     /// <summary>Reads stdin to its end, failing with an <see cref="IOException"/> past <paramref name="maxBytes"/>.</summary>
     public async Task<byte[]> ReadAllStdinAsync(long maxBytes, CancellationToken cancellationToken = default)
@@ -278,16 +283,23 @@ internal sealed class HostCommandTable
     }
 
     /// <summary><see cref="KernelOptions.Commands"/> (already checked), once the kernel runs.</summary>
-    public void AddAll(IReadOnlyDictionary<string, HostCommand> list)
+    public void AddAll(IReadOnlyDictionary<string, HostCommand> list, Task? after = null)
     {
         if (list.Count == 0) return;
         Listen();
         lock (_gate)
             foreach ((string name, HostCommand fn) in list) _commands[name] = fn;
-        Task boot = SyncAsync(BootTimeout, CancellationToken.None);
+        Task boot = after is null ? SyncAsync(BootTimeout, CancellationToken.None) : SyncAfter(after);
         _boot = boot;
         boot.ContinueWith(t => _kernel.Log("[host] " + t.Exception!.InnerException!.Message), CancellationToken.None,
             TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default); // also given to the execs that waited
+    }
+
+    /// <summary>After the boot mounts (the root's pivot moves /run, where the links are): a failed mount is the boot's failure.</summary>
+    async Task SyncAfter(Task mounts)
+    {
+        await mounts.ConfigureAwait(false);
+        await SyncAsync(BootTimeout, CancellationToken.None).ConfigureAwait(false);
     }
 
     public async Task AddAsync(string name, HostCommand handler, TimeSpan? timeout, CancellationToken ct)
@@ -529,6 +541,22 @@ internal sealed class CommandProcess(HostCommandTable table, VsockConnection con
             {
                 WriteDirect(HostCommandTable.Stderr, Encoding.UTF8.GetBytes($"{_name}: {e.Message}\n"));
                 table.Kernel.Log($"[host] command {_name} failed: {e}");
+            }
+        }
+        // A change the command made through its file system shows in the guest at once, not
+        // within kw9p's 1 s: the guest's caches are dropped before its process can go on.
+        if (ctx.FileSystemIfOpened is GuestMountView { Mutated: true, IsEmpty: false } && !_gone.IsCancellationRequested)
+        {
+            try
+            {
+                await table.Kernel.DropGuestCachesAsync(_gone.Token).ConfigureAwait(false);
+            }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                table.Kernel.Log($"[host] command {_name}: dropping the guest's caches: {e.Message}");
+            }
+            catch (OperationCanceledException)
+            {
             }
         }
         // Frames go out in the order they were written: EXIT is behind everything the handler wrote.

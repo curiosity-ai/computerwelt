@@ -163,6 +163,9 @@ internal sealed partial class MountTable
         _ = kernel.Exited.ContinueWith(_ => Shutdown(), TaskScheduler.Default);
     }
 
+    /// <summary>The boot mounts (and the root) while they run, or null.</summary>
+    internal Task? Boot => _boot;
+
     public IReadOnlyDictionary<string, Mount> Mounts
     {
         get
@@ -200,13 +203,16 @@ internal sealed partial class MountTable
         }
     }
 
-    /// <summary>Mounts <see cref="KernelOptions.Mounts"/> once kwtty answers.</summary>
-    public void MountAll(IReadOnlyList<MountSpec> list)
+    /// <summary>
+    /// Mounts <see cref="KernelOptions.Mounts"/> once kwtty answers; with <paramref name="root"/>,
+    /// first makes it the guest's root (GuestRoot.cs), seeded from <paramref name="initrd"/>.
+    /// </summary>
+    public void MountAll(IReadOnlyList<MountSpec> list, IFileSystem? root = null, ReadOnlyMemory<byte>? initrd = null)
     {
-        if (list.Count == 0) return;
+        if (list.Count == 0 && root is null) return;
         // Checked before anything is mounted: a bad path fails the boot, not a later exec.
         foreach (MountSpec m in list) NormalizeMountPath(m.Path);
-        _boot = MountAllAsync(list);
+        _boot = root is null ? MountAllAsync(list) : RootThenMountsAsync(root, initrd, list);
         _boot.ContinueWith(static t => _ = t.Exception, TaskScheduler.Default); // reported to the execs that waited
     }
 
@@ -334,6 +340,7 @@ internal sealed partial class MountTable
 
     public async Task UnmountAsync(Mount h, TimeSpan? timeout, CancellationToken ct)
     {
+        if (h.Path == "/") throw new MountException("EBUSY", "/: the guest's root cannot be unmounted");
         if (h.State is 3 or 0 || _down)
         {
             h.Gone();

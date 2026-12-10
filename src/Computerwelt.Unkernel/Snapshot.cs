@@ -201,6 +201,16 @@ public sealed class KernelSnapshot
     /// </summary>
     internal IBlockDevice?[]? DiskContents { get; }
 
+    /// <summary>
+    /// A copy of the guest's root file system at the snapshot point, when the machine's root was a
+    /// host file system (<see cref="KernelOptions.RootFileSystem"/>), in this process (not encoded):
+    /// a machine resumed without a root of its own gets a fresh copy of it.
+    /// </summary>
+    internal Computerwelt.Emulation.Bash.InMemoryFileSystem? HostRoot { get; set; }
+
+    /// <summary>Whether this snapshot carries a copy of its machine's host root (taken in this process, not decoded).</summary>
+    public bool HasRootFileSystem => HostRoot is not null;
+
     /// <summary>Which of the disks the machine could not write: a fork shares their content as it is.</summary>
     internal bool[]? DiskReadOnly { get; }
 

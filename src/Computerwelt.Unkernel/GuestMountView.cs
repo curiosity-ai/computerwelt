@@ -1,20 +1,28 @@
 // What a host command sees as its file system (HostCommandContext.FileSystem,
-// and the BuiltinContext of a builtin run for the guest): the host file
-// systems the guest has mounted from this host, each at its guest path. No
-// upstream counterpart: commands.ts gives a handler the guest's cwd as a
-// string and no file system at all.
+// and the BuiltinContext of a builtin run for the guest): the guest's own
+// namespace as far as it is made of host file systems. No upstream
+// counterpart: commands.ts gives a handler the guest's cwd as a string and no
+// file system at all.
 //
-// The view is the guest's namespace restricted to the mounts, so a path means
-// the same on both sides: a guest process in /work/src that runs `tool a.txt`
-// or `tool /work/src/a.txt` gives the builtin /work/src/a.txt either way, which
-// the view answers from the IFileSystem mounted at /work, at /src/a.txt. Paths
-// are normalized lexically first ("/work/../etc" is "/etc"), and a path under
-// no mount is absent (ENOENT), as is everything of the guest's own: a builtin
-// reaches exactly the file systems the host already gave the guest, with the
-// same read-only flag, and each of those answers within itself (a symbolic
-// link inside a mount resolves inside that IFileSystem, never in the guest).
-// The ancestors of mount points ("/" for /work) are read-only, empty but for
-// the mount points below them.
+// With a host root (KernelOptions.RootFileSystem, GuestRoot.cs) that is the
+// guest's whole file system: the root at "/" and each mount (WithMount) at its
+// guest path, read-only where the mount is, so a path, relative to the guest's
+// cwd or absolute, names the same file for the command as for the guest, with
+// no translation. /dev, /proc, /sys and /run are the kernel's and the guest's
+// runtime state, not the host's: the view shows them as the empty directories
+// they are in the root file system.
+//
+// Without one (the root is the initramfs in guest memory) the view is the
+// mounts alone at their guest paths; every other path is absent (ENOENT,
+// "not on a host file system mounted in the guest"), and the directories
+// above a mount point are read-only and list only the mount points.
+//
+// Either way it is exactly the file systems the host gave the guest, with the
+// same read-only flags: paths are normalized lexically first ("/work/../etc"
+// is "/etc"), and each IFileSystem answers within itself (a symbolic link
+// inside one resolves inside that IFileSystem). The view notes whether it was
+// changed through, so a command that wrote can have the guest's caches dropped
+// before its process exits (CommandProcess).
 using Computerwelt.Emulation.Bash;
 
 namespace Computerwelt.Unkernel;
@@ -22,6 +30,13 @@ namespace Computerwelt.Unkernel;
 internal sealed class GuestMountView : IFileSystem
 {
     readonly (VPath Point, IFileSystem Fs)[] _mounts; // longest first
+    volatile bool _mutated;
+
+    /// <summary>Whether anything was changed (or tried to be) through this view.</summary>
+    public bool Mutated => _mutated;
+
+    /// <summary>Whether it shows any file system at all.</summary>
+    public bool IsEmpty => _mounts.Length == 0;
 
     GuestMountView((VPath, IFileSystem)[] mounts)
     {
@@ -79,6 +94,7 @@ internal sealed class GuestMountView : IFileSystem
     /// <summary>A mapped path, or the error for one that is not (a directory above a mount, or outside them all).</summary>
     (IFileSystem Fs, VPath Inner) Map(VPath path, bool write)
     {
+        if (write) _mutated = true;
         switch (Find(path, out VPath norm, out IFileSystem? fs, out VPath inner, out _))
         {
             case Where.Mounted:
@@ -93,6 +109,7 @@ internal sealed class GuestMountView : IFileSystem
     /// <summary>A path that must not be a mount point itself (removing or renaming one).</summary>
     (IFileSystem Fs, VPath Inner) MapBelowPoint(VPath path)
     {
+        _mutated = true;
         Where w = Find(path, out VPath norm, out IFileSystem? fs, out VPath inner, out _);
         if (w == Where.Mounted && !inner.IsRoot) return (fs!, inner);
         if (w == Where.Outside) throw NotShared(norm);
@@ -136,6 +153,7 @@ internal sealed class GuestMountView : IFileSystem
 
     public ValueTask CreateDirectoryAsync(VPath path, bool recursive, CancellationToken cancellationToken = default)
     {
+        _mutated = true;
         Where w = Find(path, out VPath norm, out IFileSystem? fs, out VPath inner, out _);
         if (w == Where.Mounted) return inner.IsRoot ? (recursive ? ValueTask.CompletedTask : throw FsErrors.AlreadyExists(norm)) : fs!.CreateDirectoryAsync(inner, recursive, cancellationToken);
         if (w == Where.Above) return recursive ? ValueTask.CompletedTask : throw FsErrors.AlreadyExists(norm);

@@ -1,5 +1,6 @@
 using Computerwelt.Emulation.Bash;
 using Computerwelt.Emulation.Bash.Builtins;
+using System.Text.Json.Nodes;
 using Computerwelt.Unkernel.Network;
 
 namespace Computerwelt.Unkernel;
@@ -289,11 +290,23 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
     /// at boot): a guest process that runs its name runs it here, under this sandbox's limits.
     /// Completes once the guest has the name on PATH.
     /// </summary>
-    public Task AddBuiltinAsync(IBuiltin builtin, CancellationToken cancellationToken = default)
+    /// <exception cref="InvalidOperationException">The sandbox's root is not a host file system (<see cref="LinuxSandboxBuilder.WithRootFileSystem"/>): the builtin could not see the guest's files.</exception>
+    public async Task AddBuiltinAsync(IBuiltin builtin, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(builtin);
-        return AddCommandAsync(builtin.Name, HostCommands.FromBuiltin(builtin, _limits), cancellationToken);
+        Kernel k = await Ready(cancellationToken).ConfigureAwait(false);
+        if (k.RootFileSystem is null)
+            throw new InvalidOperationException($"{builtin.Name}: this sandbox's root is in guest memory, where a builtin cannot see the guest's files; build it with WithRootFileSystem (or with a builtin)");
+        await AddCommandAsync(builtin.Name, HostCommands.FromBuiltin(builtin, _limits), cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>
+    /// The guest's root file system when it is a host file system (<see cref="LinuxSandboxBuilder.WithRootFileSystem"/>,
+    /// or a builtin registered): every file of the guest but /dev, /proc, /sys and /run, read and
+    /// written in place. Null when the root is in guest memory. A change made here shows in the
+    /// guest within 1 s, or at once after <see cref="Kernel.DropGuestCachesAsync"/>.
+    /// </summary>
+    public IFileSystem? RootFileSystem => _kernel?.RootFileSystem ?? _kernelOptions.RootFileSystem;
 
     /// <summary>Adds a host command at run time (<see cref="Kernel.AddCommandAsync"/>).</summary>
     public async Task AddCommandAsync(string name, HostCommand handler, CancellationToken cancellationToken = default)
@@ -363,6 +376,8 @@ public sealed class LinuxSandboxBuilder
     readonly Dictionary<string, IBuiltin> _builtins = new(StringComparer.Ordinal);
     readonly Dictionary<string, HostCommand> _commands = new(StringComparer.Ordinal);
     readonly HashSet<string> _withheld = new(StringComparer.Ordinal);
+    IFileSystem? _root;
+    bool _hostRoot;
     KernelSnapshot? _restore;
 
     /// <summary>
@@ -456,8 +471,9 @@ public sealed class LinuxSandboxBuilder
     /// the guest gets <c>/run/kw/bin/NAME</c>, first on PATH, and a guest process that runs it
     /// runs <paramref name="builtin"/> here, the same shared instance, with a
     /// <see cref="BuiltinContext"/> of its own (<see cref="HostCommands.FromBuiltin"/>): the
-    /// guest's arguments, environment and working directory, its stdin, the host file systems
-    /// mounted in the guest (<see cref="WithMount"/>) and nothing else, under
+    /// guest's arguments, environment and working directory, its stdin, and the guest's own file
+    /// system: registering a builtin puts the guest's root on a host file system
+    /// (<see cref="WithRootFileSystem"/>), so the builtin sees what the guest process sees, under
     /// <see cref="WithLimits"/>. A later registration of a name replaces an earlier one. The name
     /// must be a file name (letters, digits, <c>. _ + -</c>, not starting with <c>.</c> or <c>-</c>).
     /// </summary>
@@ -522,6 +538,23 @@ public sealed class LinuxSandboxBuilder
         return this;
     }
 
+    /// <summary>
+    /// Puts the guest's root on a host file system (<see cref="KernelOptions.RootFileSystem"/>): once
+    /// the guest takes commands it pivots into <paramref name="fileSystem"/>, seeded with the base
+    /// image unless it holds a root already (an <c>/init</c>), so every file of the guest but /dev,
+    /// /proc, /sys and /run is the host's, and a builtin sees exactly what the guest process
+    /// running it sees (<see cref="LinuxSandbox.RootFileSystem"/>). Null: a fresh
+    /// <see cref="InMemoryFileSystem"/> capped, as the guest's own root was, at half the memory.
+    /// <see cref="WithBuiltin(IBuiltin)"/> and <see cref="WithExtension"/> turn this on. Costs: the
+    /// root seeded and pivoted at boot, and each program loaded over 9p.
+    /// </summary>
+    public LinuxSandboxBuilder WithRootFileSystem(IFileSystem? fileSystem = null)
+    {
+        _hostRoot = true;
+        _root = fileSystem;
+        return this;
+    }
+
     /// <summary>Copies a tree of a Computerwelt file system into the guest once it has booted.</summary>
     public LinuxSandboxBuilder WithFiles(IFileSystem fileSystem, VPath from, string to)
     {
@@ -567,6 +600,13 @@ public sealed class LinuxSandboxBuilder
         return this;
     }
 
+    static bool SnapshotHasHostRoot(KernelSnapshot s)
+    {
+        foreach (JsonNode? m in s.Devices["vsock"]?["mounts"]?["mounts"] as JsonArray ?? [])
+            if ((string?)m?["path"] == "/") return true;
+        return false;
+    }
+
     /// <summary>The sandbox. Nothing boots until its first use (or <see cref="LinuxSandbox.StartAsync"/>).</summary>
     public LinuxSandbox Build()
     {
@@ -574,6 +614,20 @@ public sealed class LinuxSandboxBuilder
         var commands = new Dictionary<string, HostCommand>(_commands, StringComparer.Ordinal);
         foreach ((string name, IBuiltin b) in _builtins) commands[name] = HostCommands.FromBuiltin(b, _limits);
         foreach (string name in _withheld) commands.Remove(name);
+        // A builtin sees the guest's files only when the root is a host file system.
+        bool builtins = false;
+        foreach (string name in _builtins.Keys) builtins |= !_withheld.Contains(name);
+        IFileSystem? root = _root;
+        if (_restore is null)
+        {
+            if (root is null && (_hostRoot || builtins))
+            {
+                long cap = (long)_memoryMiB << 19; // half the memory, as the initramfs root's tmpfs
+                root = new InMemoryFileSystem(new FsLimits { MaxTotalBytes = cap, MaxFileBytes = cap, MaxFiles = 1_000_000 });
+            }
+        }
+        else if ((_hostRoot || builtins) && root is null && !_restore.HasRootFileSystem && !SnapshotHasHostRoot(_restore))
+            throw new InvalidOperationException("the snapshot's machine has its root in guest memory: a builtin would not see the guest's files, and a restore cannot move the root (snapshot a machine built with WithRootFileSystem)");
         var options = new KernelOptions
         {
             Module = _module,
@@ -587,6 +641,7 @@ public sealed class LinuxSandboxBuilder
             Network = _network,
             Mounts = [.. _mounts],
             Commands = commands,
+            RootFileSystem = root,
         };
         return new LinuxSandbox(options, _limits, new Dictionary<string, string>(_env, StringComparer.Ordinal), _cwd, _user, [.. _imports]);
     }

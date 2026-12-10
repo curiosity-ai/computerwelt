@@ -37,10 +37,13 @@ internal sealed partial class MountTable
         return null;
     }
 
+    /// <summary>A given mount's normalized path; "/" is the guest's root (GuestRoot.cs).</summary>
+    static string Key(MountSpec g) => g.Path == "/" ? "/" : NormalizeMountPath(g.Path);
+
     static MountSpec? Find(IReadOnlyList<MountSpec> given, string path)
     {
         foreach (MountSpec g in given)
-            if (NormalizeMountPath(g.Path) == path) return g;
+            if (Key(g) == path) return g;
         return null;
     }
 
@@ -65,7 +68,8 @@ internal sealed partial class MountTable
             VsockConnection c = _kernel.Vsock.Adopt(conn);
             // The kernel's socket: guest port (the connection's remote end), host port.
             keep.Add((conn.RemotePort, conn.LocalPort));
-            P9Export exp = await server.RestoreExportAsync(g.FileSystem, m.ReadOnly, g.Options?.RequestTimeout ?? DefaultRequestTimeout, m.Export, c).ConfigureAwait(false);
+            P9Export exp = await server.RestoreExportAsync(g.FileSystem, m.ReadOnly, g.Options?.RequestTimeout ?? DefaultRequestTimeout, m.Export, c,
+                m.Path == "/" ? 0u : P9.DefaultOwner).ConfigureAwait(false);
             var h = new Mount(this, exp, m.Path, g.FileSystem, m.ReadOnly) { State = 1 };
             lock (_gate) _mounts[m.Path] = h;
             Watch(h);
@@ -73,7 +77,7 @@ internal sealed partial class MountTable
         var rest = new List<MountSpec>();
         foreach (MountSpec g in given)
         {
-            string p = NormalizeMountPath(g.Path);
+            string p = Key(g);
             bool inSnapshot = false;
             foreach (MountSnapshot m in saved.Mounts) inSnapshot |= m.Path == p;
             if (!inSnapshot) rest.Add(g);

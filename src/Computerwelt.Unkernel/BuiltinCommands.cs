@@ -7,8 +7,10 @@
 //   name, arguments   the guest process's
 //   State             a fresh ShellState: the working directory is the guest's
 //                     cwd, the guest's environment as exported variables
-//   FileSystem        the host file systems the guest has mounted, at their
-//                     guest paths (GuestMountView); nothing else
+//   FileSystem        the guest's own file system (GuestMountView): with the
+//                     host root a builtin turns on (GuestRoot.cs) the whole
+//                     tree but /dev, /proc, /sys and /run, the mounts in place,
+//                     so the cwd and every path mean what they mean in the guest
 //   Budget            the sandbox's ExecutionLimits, cancelled when the guest
 //                     process is gone or the timeout passes
 //   Stdin             the guest's stdin read to its end before the builtin runs
@@ -30,7 +32,7 @@ public static class HostCommands
     /// <summary>
     /// <paramref name="builtin"/> as a host command: each guest process that runs it gets a
     /// <see cref="BuiltinContext"/> of its own (the guest's arguments, environment and working
-    /// directory, the host file systems the guest has mounted, its stdin read whole) and runs
+    /// directory, the guest's file system (<see cref="HostCommandContext.FileSystem"/>), its stdin read whole) and runs
     /// under <paramref name="limits"/> (default <see cref="ExecutionLimits.Default"/>): the timeout
     /// (exit 124), and <see cref="ExecutionLimits.MaxOutputBytes"/> for stdin, stdout and stderr
     /// each (past it the command fails, saying so on stderr).

@@ -256,6 +256,7 @@ public sealed partial class Kernel : IDisposable
         if (Interlocked.Exchange(ref _booted, 1) != 0) throw new InvalidOperationException("the kernel was booted already");
         var started = Stopwatch.StartNew();
         (WasmRuntime runtime, ModuleInstance instance, ReadOnlyMemory<byte>? initrd) = Instantiate(started);
+        _initrd = initrd;
 
         long Global(string name)
         {

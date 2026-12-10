@@ -222,8 +222,10 @@ fires. Builder commands are linked at boot and execs wait for them; `Kernel.AddC
 / `RemoveCommandAsync` (and the sandbox's) change the set at run time. Errors are
 `HostCommandException` with upstream's codes (`EINVAL` for a name that is not a file
 name, or `kwbox`/`kwcmd`; `ENODEV` without vsock; `ENOENT` without kwbox in the guest;
-`ETIMEDOUT`). A trivial command costs about 1 ms per call from a guest shell loop
-(100 calls, against 0.7 ms for `/bin/true`).
+`ETIMEDOUT`). A trivial command costs about 1 ms per call from a guest shell loop on
+the initramfs root (100 calls, against 0.7 ms for `/bin/true`), and 3.7 – 3.9 ms on a
+host root (against 2.0 – 2.1 ms for `/bin/true`, which is loaded over 9p there too),
+under the bench lock with the code image while the rest of the suite ran.
 
 `WithBuiltin` and `WithExtension` take the Bash half's own types, so the commands a
 host registers with `BashBuilder` register here unchanged (`HostCommands.FromBuiltin`
@@ -240,18 +242,31 @@ goes back as bytes. `WithoutBuiltin` withholds a name after every registration, 
 Bash. There is no `WithCommandResolver`: the guest needs every name as a link before
 it can run it, so names must be enumerable.
 
-The builtin's file system is the guest's namespace restricted to the host's mounts: each
-`IFileSystem` given to `WithMount` / `MountAsync` appears at its guest path, read-only
-where the mount is, and every other path is absent (`ENOENT`, "not on a host file system
-mounted in the guest"); the directories above a mount point are read-only and list only
-the mount points. So a path means the same to the guest and to the builtin, relative or
-absolute (`cd /mnt/work && jq . data.json` and `jq . /mnt/work/data.json` read the same
-file, which is `/data.json` of the mounted file system), and a builtin reaches exactly
-the file systems the guest was already given, never the guest's own files nor anything
-of the host's. Paths are normalized lexically before they are looked up, so `..` cannot
-climb out of a mount, and a symbolic link inside one resolves inside its `IFileSystem`.
-With no mounts the file system is empty: a builtin that needs storage fails as on a
-missing file. `HostCommandContext.FileSystem` is the same view for the low-level form.
+The builtin sees the file system the guest process sees, with no path translation: its
+`FileSystem` is the guest's whole tree and its working directory is the guest process's
+cwd, unchanged, as a Bash builtin gets the session's one `IFileSystem` and the shell's
+cwd. That works because a builtin turns on a host-held root (below): every file of the
+guest but /dev, /proc, /sys and /run is a file of an `IFileSystem` this process holds,
+and each `WithMount` file system sits at its guest path inside it, read-only where the
+mount is. So `cd /root && jq . data.json`, `jq . /root/data.json` and
+`jq . ../root/data.json` from /tmp read the same bytes the guest's `cat` reads.
+/dev, /proc, /sys and /run are the kernel's views and runtime state, not files: the
+builtin sees them as the empty directories they are in the root file system.
+
+Coherence both ways: a guest `write(2)` reaches the file system before it returns, so a
+builtin reads what a guest process just wrote. The other way, the guest keeps names,
+attributes and pages it looked up for up to 1 s (kw9p's fixed `metatimeout=1000`), so
+when a command changed anything through its file system the host drops the guest's
+caches (`echo 2 > /proc/sys/vm/drop_caches`, as root through kwtty) before it sends the
+process its exit status: `cat f; echo new | hostwrite f; cat f` reads the new content.
+That costs 5 – 9 ms, once per command that wrote (a builtin that writes runs in 16 –
+28 ms, one that only reads in about 3.5 ms); a file a guest process holds open keeps its
+cache. `Kernel.DropGuestCachesAsync` does the same for any other host change.
+
+The low-level form's `HostCommandContext.FileSystem` is the same view. On a sandbox whose
+root is in guest memory (no builtin, no `WithRootFileSystem`) it is the mounts alone,
+every other path absent ("not on a host file system mounted in the guest"), and
+`AddBuiltinAsync` refuses rather than run a builtin that cannot see the guest's files.
 
 The authority stays the host's: the guest runs only names the host registered (a link
 the guest makes itself, `kwbox cmd sync evil`, or `kwbox cmd run evil` reaches the host
@@ -265,8 +280,51 @@ Commands are host state, as upstream: a snapshot keeps the guest's links but not
 handlers. A restore built with `FromSnapshot(...).WithBuiltin(...)` links its own set
 (`kwbox cmd sync` replaces the snapshot's links), so a name the restored machine no
 longer has disappears from `PATH`; `LinuxSandbox.Fork` gives each fork the sandbox's
-commands as they are at the fork. A command running at the snapshot point has its
+commands as they are at the fork. The root's files are host state too; see below for
+how a snapshot carries them. A command running at the snapshot point has its
 connection reset in the restored machine (the guest process exits 126).
+
+## The root on a host file system
+
+```csharp
+var root = new InMemoryFileSystem(new FsLimits { MaxTotalBytes = 256L << 20 });
+await using var linux = LinuxSandbox.CreateBuilder()
+    .WithRootFileSystem(root)                 // or none: a fresh one; a builtin turns this on
+    .Build();
+await linux.ExecAsync("echo hi > /root/note");
+byte[] note = await root.ReadFileAsync("/root/note");     // the guest's file, in place
+```
+
+No upstream counterpart (`GuestRoot.cs`): the base shell runs on its initramfs, in guest
+memory, which the host cannot read. With a host root, once kwtty answers, the host seeds
+the `IFileSystem` with the initramfs it booted (the same cpio the guest unpacked;
+skipped when it already holds a root, an `/init`), serves it over 9p with every file
+owned by root, and runs what the base's `/init` does for a distro: kw9p mounts it, /dev,
+/proc, /sys and /run move into it, `pivot_root` makes it the root of every process
+(busybox init and the kwtty server included), the old root is detached and its /tmp
+dropped. Builder mounts are then mounted inside it, and execs wait for all of it. What
+stays guest-only is what is a kernel view or runtime state on any Linux: /dev (devtmpfs,
+devpts, /dev/shm), /proc, /sys and /run (where the host commands' links live).
+
+The costs, against the initramfs root (the same machine, under the bench lock, the
+quiet run of each pair, with the code image): boot to the first exec 150 ms becomes
+290 – 350 ms; a program start 0.5 ms becomes 1.3 – 1.4 ms (each is loaded over 9p);
+16 MiB written to /tmp 1.6 GB/s becomes 125 – 270 MB/s, read back 4.6 – 4.9 GB/s becomes
+1.1 – 3.0 GB/s; 100 small files created, read and removed 18 ms becomes 200 – 245 ms
+(each create is several 9p round trips). Under load (the same test running beside the
+rest of the suite) every figure is 2 – 4 times worse, and the gap keeps its shape. The guest's memory no longer holds the root's files; this
+process does, capped (by default) at half the guest memory as the guest's own root was.
+Owners are root's (an `IFileSystem` keeps none), hard links, device nodes, FIFOs and
+sockets cannot be made in it (/dev, /run and /dev/shm can), and the coherence window is
+the mounts' (1 s, or `DropGuestCachesAsync`).
+
+Snapshots: the root is a mount like the others and survives a snapshot with its open
+files. Its files are not in the KWSNAP1 encoding, so a snapshot taken in this process
+also carries a copy of them taken at the snapshot point (`KernelSnapshot.HasRootFileSystem`),
+and a machine resumed from it without a root of its own (`FromSnapshot`, `Fork`) gets a
+fresh copy, so forks never share one. A decoded snapshot has no copy: give the root
+(`WithRootFileSystem`) or the restore is refused. A snapshot of a machine whose root was
+in guest memory cannot be resumed onto a host root (the builder refuses it with a builtin).
 
 ## Mount host files
 
@@ -330,8 +388,9 @@ Reading a 16 MB file through the mount runs at 130 – 210 MB/s, writing one at
 Only what the kernel imports: its own memory (a managed array), the disks it
 was given, the console, and vsock to this host, where the only servers are the
 host's own kwtty client, the 9p server of the file systems it was given
-(`WithMount`), each confined to its `IFileSystem`, and the host commands it was given
-(above), which answer only the names the host registered; and the network only when the host
+(`WithMount`, and the root when it is a host file system), each confined to its
+`IFileSystem`, and the host commands it was given (above), which answer only the
+names the host registered; and the network only when the host
 adds one (above), and then only the hosts it allows. No other host file system and no
 host process. Two sandboxes share nothing mutable; compiled code is shared
 between kernels of one module, and holds no state of either.

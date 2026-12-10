@@ -465,7 +465,7 @@ internal sealed class P9Session(P9Export exp, int msize)
                 };
                 long size = a.Size;
                 var w = new P9Writer(P9.Hdr + 153).U64(P9.StatsBasic).Qid(a.Qid(f.Path)).U32(fmt | ((uint)a.Mode & 0xFFF))
-                    .U32(P9.DefaultOwner).U32(P9.DefaultOwner).U64((ulong)(a.IsDir ? Math.Max(2, a.NLink) : a.NLink)).U64(0).U64((ulong)size).U64(4096)
+                    .U32(Export.Owner).U32(Export.Owner).U64((ulong)(a.IsDir ? Math.Max(2, a.NLink) : a.NLink)).U64(0).U64((ulong)size).U64(4096)
                     .U64((ulong)((size + 511) / 512));
                 Time(w, a.ATime);
                 Time(w, a.MTime);

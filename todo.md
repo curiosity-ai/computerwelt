@@ -600,11 +600,21 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
       codes. The Bash bridge: `LinuxSandboxBuilder.WithBuiltin` (an `IBuiltin` or a delegate),
       `WithBuiltins`, `WithExtension`, `WithoutBuiltin`, `WithCommand`; `LinuxSandbox.AddBuiltinAsync`,
       `AddCommandAsync`, `RemoveCommandAsync`; `HostCommands.FromBuiltin`. A builtin runs with a
-      `BuiltinContext` per guest process whose file system is the host's mounts at their guest
-      paths and nothing else (`GuestMountView`), stdin read whole (none on a terminal), under the
-      sandbox's limits (timeout 124; `MaxOutputBytes` on stdin, stdout and stderr fails the command
-      with a message). Commands carry into a fork and are re-linked by a restore's builder. About
-      1 ms per call from a guest shell loop (100 calls 100 ms; 100 `/bin/true` 72 ms).
+      `BuiltinContext` per guest process: the guest's own file system (the host root below, the
+      mounts in place) and its cwd unchanged; stdin read whole (none on a terminal); the
+      sandbox's limits (timeout 124; `MaxOutputBytes` on stdin, stdout and stderr fails the
+      command with a message). A command that wrote drops the guest's caches before its process
+      exits (5 - 9 ms), so the next guest read sees the change. Commands carry into a fork and
+      are re-linked by a restore's builder.
+- [x] The root on a host file system (`GuestRoot.cs`; no upstream counterpart):
+      `KernelOptions.RootFileSystem`, `LinuxSandboxBuilder.WithRootFileSystem` (a builtin turns
+      it on), `LinuxSandbox.RootFileSystem`, `Kernel.DropGuestCachesAsync`. Seeded from the
+      initramfs (cpio newc), served over 9p (files owned by root), pivoted into as the base's
+      /init does for a distro; /dev, /proc, /sys, /run stay guest-only. Through snapshots as a
+      mount, with a copy of its files carried by the in-process snapshot for restores and forks.
+      Costs (code image, bench lock): boot 150 → 290 – 350 ms, a program start 0.5 → 1.3 ms,
+      16 MiB to /tmp 1.6 GB/s → 125 – 270 MB/s, small-file create/read/remove about 10× slower
+      than tmpfs; a trivial host command 1 → 3.7 ms a call.
 - [x] `LinuxSandbox` / `LinuxSandboxBuilder`: `ExecAsync` → `ExecResult` under
       `ExecutionLimits` (124 on timeout, 127 not found, truncation flagged),
       `ImportAsync`/`ExportAsync` over `IFileSystem`, `BashBuilder.WithLinux`.
@@ -650,6 +660,14 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
       handler writes to `Stdout` and returns a status.
 - [ ] `SpawnAsync`/`SpawnPtyAsync` do not wait for the boot commands (nor for the boot mounts);
       `ExecAsync`/`RunAsync` and the sandbox's `StartAsync` do.
+- [ ] Host root: the copy a snapshot carries is in-process only (not in the KWSNAP1 encoding),
+      so a decoded snapshot needs the root given; it is taken at the snapshot point while a host
+      command may still be writing through its view (that command's connection is reset in the
+      restored machine anyway). Hard links, device nodes, FIFOs and sockets cannot be made in it.
+      Every program is loaded over 9p (about 1 ms more per exec); a writable overlay over a
+      read-only image (`OverlayFileSystem`, not ported) would let the image's pages be shared.
+- [ ] Dropping the guest's caches after a writing command is global (`drop_caches`), not per
+      file: kw9p's metatimeout is compiled in, and 9P2000.L has no server-to-client invalidation.
 
 ### Snapshots: left
 

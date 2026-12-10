@@ -52,6 +52,9 @@ internal sealed class P9Export(P9Server server, string name, P9Backend backend, 
     public bool ReadOnly { get; } = readOnly;
     public TimeSpan Timeout { get; } = timeout;
     public P9Stats Stats { get; } = new();
+
+    /// <summary>The uid and gid every file shows (an IFileSystem has no owners): 1000, or 0 for the guest's root.</summary>
+    public uint Owner { get; init; } = P9.DefaultOwner;
     public P9Server Server { get; } = server;
 
     /// <summary>The connection that attached first; it stays bound after it ends, so the export is never attached again.</summary>
@@ -174,14 +177,14 @@ internal sealed class P9Server
     /// <paramref name="conn"/> (the connection <see cref="VsockHost.Adopt"/> took over), with the
     /// saved session (9p.ts restoreExport()).
     /// </summary>
-    public async Task<P9Export> RestoreExportAsync(IFileSystem fs, bool readOnly, TimeSpan timeout, P9ExportSnapshot saved, VsockConnection conn)
+    public async Task<P9Export> RestoreExportAsync(IFileSystem fs, bool readOnly, TimeSpan timeout, P9ExportSnapshot saved, VsockConnection conn, uint owner = P9.DefaultOwner)
     {
         P9Export e;
         lock (_exports)
         {
             if (_closed) throw new MountException("ECONNABORTED", "the 9p server is closed");
             if (_exports.ContainsKey(saved.Name)) throw new MountException("EEXIST", $"export {saved.Name} exists");
-            e = new P9Export(this, saved.Name, new P9Backend(fs, m => _log("[9p] " + m)), readOnly, timeout);
+            e = new P9Export(this, saved.Name, new P9Backend(fs, m => _log("[9p] " + m)), readOnly, timeout) { Owner = owner };
             _exports.Add(e.Name, e);
             if (saved.Name.StartsWith("fs", StringComparison.Ordinal)
                 && int.TryParse(saved.Name.AsSpan(2), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int n))
@@ -201,12 +204,12 @@ internal sealed class P9Server
     }
 
     /// <summary>Serves <paramref name="fs"/> (EROFS for every change with <paramref name="readOnly"/>; requests time out after <paramref name="timeout"/>, zero for never).</summary>
-    public P9Export Add(IFileSystem fs, bool readOnly, TimeSpan timeout)
+    public P9Export Add(IFileSystem fs, bool readOnly, TimeSpan timeout, uint owner = P9.DefaultOwner)
     {
         lock (_exports)
         {
             if (_closed) throw new MountException("ECONNABORTED", "the 9p server is closed");
-            var e = new P9Export(this, $"fs{Next++}", new P9Backend(fs, m => _log("[9p] " + m)), readOnly, timeout);
+            var e = new P9Export(this, $"fs{Next++}", new P9Backend(fs, m => _log("[9p] " + m)), readOnly, timeout) { Owner = owner };
             _exports.Add(e.Name, e);
             return e;
         }

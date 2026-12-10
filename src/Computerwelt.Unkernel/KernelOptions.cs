@@ -40,6 +40,16 @@ public sealed record KernelOptions
     public IReadOnlyList<MountSpec> Mounts { get; init; } = [];
 
     /// <summary>
+    /// The guest's root on a host file system (GuestRoot.cs): once kwtty answers, the host seeds it
+    /// with the initramfs (unless it holds a root already, an <c>/init</c>), serves it over 9p and
+    /// the guest pivots into it, so every file the guest has, but for /dev, /proc, /sys and /run,
+    /// is a file of this <see cref="Computerwelt.Emulation.Bash.IFileSystem"/>. Null (the default): the root is the initramfs in
+    /// guest memory. Needs <see cref="Vsock"/>. With <see cref="Restore"/>: the root the snapshot's
+    /// machine had (null takes a copy of the one the snapshot carries).
+    /// </summary>
+    public Computerwelt.Emulation.Bash.IFileSystem? RootFileSystem { get; init; }
+
+    /// <summary>
     /// Host commands (commands.ts createKernel({ commands })): names to handlers the guest runs
     /// as programs, linked in <c>/run/kw/bin</c> (first on PATH) once kwtty answers. Execs wait
     /// for the links, and fail with the <see cref="HostCommandException"/> if making them failed.
