@@ -39,6 +39,12 @@ driver. 40 tests: the navigation policy on its own, 22 browser scenarios written
 and run through the shell's `python` command, and 5 covering what happens to a context when
 the script that opened it stops caring. See "The browser add-on" below.
 
+**Current state — linux:** `Computerwelt.Unkernel` is a separate, optional package (.NET 11)
+that runs unkernel (Linux 7.3 compiled to wasm, aarch64 user space) on a managed wasm
+engine, `Computerwelt.WebAssembly`. It boots the bundled base shell, runs programs through
+kwtty over vsock, and takes `Bash`'s shapes (`ExecResult`, `ExecutionLimits`, `IFileSystem`,
+`WithLinux`). 21 tests. See "The Linux sandbox" below.
+
 The one remaining fixture is a documented divergence, not a gap — see below.
 
 | suite | passing |
@@ -525,6 +531,93 @@ matching any value; an absent attribute has no value to match and still fails.
   `str | Pattern | Callable[[str], bool]`; the first two are read. A callable would have to
   run on the driver's thread while the interpreter is blocked, which is the same obstacle
   the event API hits.
+
+## The Linux sandbox  (`src/Computerwelt.Unkernel/`, `src/Computerwelt.WebAssembly/`)
+
+Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
+`.reference/unkernel/` (commit `8d0d14a`; `VENDORED.md` says what was kept). Its
+`js/core/` is the specification for the host.
+
+### Done
+
+- [x] `Computerwelt.WebAssembly`: V8Sharp.Wasm (WACS) and V8Sharp's Liftoff IL compiler,
+      without the JS wrappers and asm.js; per-thread execution context and frames (a kernel
+      runs each task on its own thread).
+- [x] Compiled code shared between instances of one module (`WasmSharedCode`): call sites
+      and feedback per instance, direct callees installed before their caller. Found by
+      two kernels booting at once: shared call sites called the other instance's functions,
+      and a shared caller could call a callee still lazy in this instance.
+- [x] `Kernel`: imports, the WASI subset, task switching on threads (JSPI in JS), exit, stop.
+- [x] kwblk (`MemoryDisk`, `FileDisk`, `CowDisk`), kwvsock (connect, listen, credit flow
+      control, orderly close and reset), kwtty on pipes (exec: stdin, stdout, stderr, exit
+      status, signals, cwd, env, user, output cap, timeout).
+- [x] `LinuxSandbox` / `LinuxSandboxBuilder`: `ExecAsync` → `ExecResult` under
+      `ExecutionLimits` (124 on timeout, 127 not found, truncation flagged),
+      `ImportAsync`/`ExportAsync` over `IFileSystem`, `BashBuilder.WithLinux`.
+- [x] The kernel in the package: `build/build-kernel.sh` (upstream's `kernel/build.sh`:
+      toolchain, kernel, datadisk, base; UP only), the pipeline stage with caches, and
+      the MSBuild embedding (built kernel, else the pinned npm release, SHA-256 checked).
+
+### Measured  (`bench/Computerwelt.Unkernel.Benchmarks/compare.sh`, 4 vCPU, ms)
+
+The same workloads through this host and through unkernel's own Node SDK (V8, Node 26),
+with and without kwemu's JIT. This host has no kwemu JIT yet, so `node-nojit` is the
+like-for-like column.
+
+| workload | C# (IL tier) | node-nojit | node (kwemu JIT) |
+|---|---|---|---|
+| boot to first exec, first kernel in the process | 8,969 | 186 | 202 |
+| boot to first exec, later kernels | 1,584 – 2,074 | 136 | 137 |
+| `exec true` (latency) | 6 – 8 | 1.1 | 1.2 |
+| shell loop, 20k iterations | 5,204 | 2,218 | 904 |
+| 50 × fork+exec `/bin/true` | 103 | 14 | 17 |
+| `seq 1 100000 \| sort -r \| md5sum` | 14,997 | 4,523 | 1,955 |
+| gzip -1, 4 MB | 4,379 | 1,207 | 226 |
+| 16 MB out of the guest | 7,857 | 2,086 | 508 |
+| 16 MB into the guest | 5,729 | 1,832 | 414 |
+
+Steady state, the kernel runs 2.3 – 3.6× slower than on V8 without kwemu's JIT (the I/O
+rows are guest CPU too: kwtty and the pipes, not the host's vsock). The interpreter alone
+is about 40× slower than the IL tier.
+
+### Caching compiled code
+
+What a kernel costs before it runs, and what is reused:
+
+| | first kernel | later kernels in the process |
+|---|---|---|
+| decode the module (WACS) | 0.8 s | 1.2 – 1.4 s |
+| instantiate | 1.5 s | 0.25 – 0.7 s |
+| compile to IL | 3,681 functions, 13 MB of IL, 1.7 s | none: taken from `WasmSharedCode` |
+| RyuJIT | every compiled method | none: the methods are shared |
+| guest boot (its own uptime) | 3.7 s (compiling as it goes) | 0.4 – 0.7 s |
+
+- **In the process: done.** Every function compiled for one kernel serves every later
+  kernel of the module, the call_indirect feedback versions included. Tier-ups compiled
+  from feedback stay per instance, because their speculation is that instance's.
+- **Decode and instantiate cannot be shared** as WACS stands: linking caches the
+  instance's memory in each memory instruction. That is about 1.5 – 2 s per kernel, now
+  most of a warm boot. Next: decode lazily (function bodies on first interpretation; the
+  IL compiler reads the wire bytes itself), or link memory through the frame.
+- **Across processes: not done.** The IL is `DynamicMethod`s, which cannot be saved. The
+  compiler emits through an `ILGenerator`, so it could emit the same bodies into a
+  `PersistedAssemblyBuilder` instead: one static method per function, the constants
+  serialized (boxed NaNs, `Value`s, call sites as slot and type index; the instance-specific
+  kinds are not shared anyway), the `skipVisibility` access replaced by
+  `IgnoresAccessChecksTo` or public members. Built in the pipeline and ReadyToRun-compiled
+  into the package, it would take the 1.7 s of IL generation and the RyuJIT time out of a
+  cold start: about 7 s of the 9 s first boot.
+
+### Not yet
+
+- [ ] kwemu's JIT (`kw_host_jit_*`): the kernel emits wasm for hot aarch64 code; compiling
+      those modules with this engine is the largest speed-up left (2.4 – 5× on Node).
+- [ ] The persisted compiled assembly (above).
+- [ ] Lazy decode (above).
+- [ ] SMP, snapshots, 9p mounts (an `IFileSystem` as a guest mount, rather than copying),
+      the network, pty sessions, the distro images.
+- [ ] The pipeline's kernel build has not run end to end here: this environment cannot
+      reach apt.llvm.org for clang 22. The embedding was tested with the npm release.
 
 ## Known divergences
 

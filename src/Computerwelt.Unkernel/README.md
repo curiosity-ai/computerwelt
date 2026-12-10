@@ -59,6 +59,14 @@ Not ported (yet): kwemu's JIT tier (`kw_host_jit_*`: the kernel then
 interprets aarch64), SMP, snapshots, 9p mounts, the network, pty sessions,
 display, sound and the other devices.
 
+## Speed
+
+Against unkernel's own Node SDK on the same machine
+(`bench/Computerwelt.Unkernel.Benchmarks/compare.sh`): guest code runs 2.3 – 3.6× slower
+than on V8 without kwemu's JIT (this host does not have that JIT yet). The first kernel in
+a process boots in about 9 s, because it compiles every function it calls; later kernels
+take that code and boot in about 2 s. `todo.md` has the table and what is left to cache.
+
 ## The kernel in the package
 
 `build/build-kernel.sh` builds `unkernel.wasm` from `.reference/unkernel`
