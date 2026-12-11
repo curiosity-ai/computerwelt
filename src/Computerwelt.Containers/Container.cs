@@ -53,7 +53,7 @@ public sealed class Container : IAsyncDisposable
     internal const string BasePath = "/cw/c";
     internal const string RootPath = BasePath + "/root";
 
-    readonly IReadOnlyList<IFileSystem> _lowers;
+    IReadOnlyList<IFileSystem> _lowers;
     readonly IReadOnlyList<ContainerVolume> _volumes;
     readonly Dictionary<string, string> _env;
     readonly string? _user;
@@ -373,6 +373,9 @@ public sealed class Container : IAsyncDisposable
         if (_disposed) return;
         _disposed = true;
         await Sandbox.DisposeAsync().ConfigureAwait(false);
+        // The image's files are the store's to keep or free; a disposed container a caller
+        // still holds must not pin them.
+        _lowers = [];
         _ownedStore?.Dispose();
     }
 }

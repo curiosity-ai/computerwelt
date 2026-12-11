@@ -661,6 +661,12 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
       not exist here: the server runs in the kernel's process, as inline mode.
 - [ ] `OverlayFileSystem` and `MountableFileSystem` are not ported yet (Phase 3), so
       they cannot be mounted.
+- [ ] A shared writable `mmap` of a file on a mount fails with EINVAL: kw9p mounts with
+      `cache=readahead`, and Linux's 9p allows it only with a write-back cache, which
+      upstream's metatimeout patch refuses to combine with (a refresh could truncate pages
+      still to be written). .NET's apphost step maps its output this way, so `dotnet build`
+      in a mounted repository needs `-p:UseAppHost=false`. Needs an upstream kw9p mode
+      (`cache=mmap`, without metatimeout) for the mounts that ask for it, and a kernel rebuild.
 
 ### Host commands: left
 
@@ -1169,6 +1175,13 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       `OutOfMemoryException`. Shared code now carries fresh call sites (`WasmCodeManager`),
       and the background compiler no longer keeps its last job on its stack
       (`LifetimeTests`).
+- [x] Every image a store ever ran stayed built in memory: `ImageStore` kept each flattened
+      root in a dictionary for the store's life, so a host running containers of four SDK
+      images held ~520 MB of managed memory after their containers were gone (measured from
+      Stage, one store per server). It now keeps the images a running container uses (held
+      by the container, weakly by the store) and the `IdleImagesKept` (default 1) most
+      recently used; the rest are built again from their layers when next needed. A disposed
+      `Container` drops its lowers (`ImageStoreMemoryTests`).
 
 ### Measured  (4 vCPU, cached image)
 

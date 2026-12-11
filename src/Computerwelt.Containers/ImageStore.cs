@@ -31,13 +31,20 @@ public sealed record PullProgress(string Digest, long Received, long Total);
 /// <remarks>
 /// The images' files (<see cref="ContainerImage.GetRootFileSystemAsync"/>) are built in
 /// memory from the cached layers the first time a container of the image runs, and shared
-/// by every container of that image this store starts.
+/// by every container of that image this store starts while any of them runs. Once none
+/// does, only the <see cref="IdleImagesKept"/> most recently used images stay built; the
+/// others are given back to the garbage collector and built again from their layers when a
+/// container next needs them. A host that runs containers of many images over its life
+/// holds the images in use, not every image it ever ran.
 /// </remarks>
 public sealed class ImageStore : IDisposable
 {
     readonly RegistryClient _client;
     readonly bool _ownsClient;
-    readonly ConcurrentDictionary<string, Lazy<Task<IFileSystem>>> _roots = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<string, Lazy<Task<IFileSystem>>> _building = new(StringComparer.Ordinal);
+    readonly Dictionary<string, WeakReference<IFileSystem>> _built = new(StringComparer.Ordinal);
+    readonly LinkedList<(string Key, IFileSystem Root)> _idle = new();
+    readonly object _rootsLock = new();
 
     /// <summary>
     /// A store in <paramref name="directory"/> (created if missing; <see cref="DefaultDirectory"/> when null),
@@ -83,6 +90,13 @@ public sealed class ImageStore : IDisposable
 
     /// <summary>The platform images are pulled for. <see cref="ImagePlatform.LinuxArm64"/>: the guest's.</summary>
     public ImagePlatform Platform { get; init; } = ImagePlatform.LinuxArm64;
+
+    /// <summary>
+    /// How many built images are kept after their last container stops, most recently used
+    /// first (1 by default: the next session usually runs the image the last one did). The
+    /// images a running container uses are kept regardless. 0 keeps none.
+    /// </summary>
+    public int IdleImagesKept { get; init; } = 1;
 
     /// <summary>The limits of the in-memory file system an image's files are built into.</summary>
     public FsLimits RootFileSystemLimits { get; init; } = new()
@@ -169,15 +183,68 @@ public sealed class ImageStore : IDisposable
     }
 
     /// <summary>Forgets the image files built in memory (containers running keep theirs).</summary>
-    public void ClearMemoryCache() => _roots.Clear();
-
-    internal Task<IFileSystem> GetRootFileSystemAsync(ContainerImage image, CancellationToken ct)
+    public void ClearMemoryCache()
     {
-        Lazy<Task<IFileSystem>> lazy = _roots.GetOrAdd(image.ConfigDigest + "|" + string.Join(',', image.Layers.Select(l => l.Digest)),
-            _ => new Lazy<Task<IFileSystem>>(() => BuildRootAsync(image)));
-        Task<IFileSystem> t = lazy.Value;
-        if (t.IsFaulted || t.IsCanceled) _roots.TryRemove(new(image.ConfigDigest + "|" + string.Join(',', image.Layers.Select(l => l.Digest)), lazy));
-        return t.WaitAsync(ct);
+        lock (_rootsLock)
+        {
+            _built.Clear();
+            _idle.Clear();
+        }
+    }
+
+    internal async Task<IFileSystem> GetRootFileSystemAsync(ContainerImage image, CancellationToken ct)
+    {
+        string key = image.ConfigDigest + "|" + string.Join(',', image.Layers.Select(l => l.Digest));
+
+        // Built and still alive: a container runs it, or it is among the idle ones kept.
+        lock (_rootsLock)
+        {
+            if (_built.TryGetValue(key, out WeakReference<IFileSystem>? weak) && weak.TryGetTarget(out IFileSystem? alive))
+            {
+                Touch(key, alive);
+                return alive;
+            }
+        }
+
+        // One build per image at a time; a second container of it waits for the first's.
+        Lazy<Task<IFileSystem>> lazy = _building.GetOrAdd(key, _ => new Lazy<Task<IFileSystem>>(() => BuildRootAsync(image)));
+        try
+        {
+            IFileSystem root = await lazy.Value.WaitAsync(ct).ConfigureAwait(false);
+            lock (_rootsLock)
+            {
+                _built[key] = new WeakReference<IFileSystem>(root);
+                Touch(key, root);
+                PruneDeadEntries();
+            }
+            return root;
+        }
+        finally
+        {
+            // Built (or failed): the next caller finds it in _built, or builds again.
+            if (lazy.IsValueCreated && lazy.Value.IsCompleted) _building.TryRemove(new(key, lazy));
+        }
+    }
+
+    /// <summary>Moves the image to the front of the idle list and drops what falls past <see cref="IdleImagesKept"/>.</summary>
+    void Touch(string key, IFileSystem root)
+    {
+        for (LinkedListNode<(string Key, IFileSystem Root)>? n = _idle.First; n is not null; n = n.Next)
+        {
+            if (n.Value.Key == key)
+            {
+                _idle.Remove(n);
+                break;
+            }
+        }
+        if (IdleImagesKept <= 0) return;
+        _idle.AddFirst((key, root));
+        while (_idle.Count > IdleImagesKept) _idle.RemoveLast();
+    }
+
+    void PruneDeadEntries()
+    {
+        foreach (string dead in _built.Where(e => !e.Value.TryGetTarget(out _)).Select(e => e.Key).ToList()) _built.Remove(dead);
     }
 
     async Task<IFileSystem> BuildRootAsync(ContainerImage image)
