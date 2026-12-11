@@ -285,6 +285,54 @@ public class Memory64Tests
         Assert.ThrowsAny<TrapException>(() => m.Call("load8", new Value(-4L)));
     }
 
+    // Runs of accesses from one i64 local, whose bounds checks the IL compiler folds into the first.
+    static byte[] RunsModule()
+    {
+        var b = new WasmBuilder().Memory(5, 1, 1);
+        // sum(p): load p+0 + load p+8 + load p+16
+        b.Func("sum", [I64], [I64], [0x20, 0, 0x29, 0x03, 0x00, 0x20, 0, 0x29, 0x03, 0x08, 0x7c, 0x20, 0, 0x29, 0x03, 0x10, 0x7c]);
+        // storeThenLoad(p): store 7 at p+0; load p+4096
+        b.Func("storeThenLoad", [I64], [I64], [0x20, 0, 0x42, 0x07, 0x37, 0x03, 0x00, 0x20, 0, 0x29, 0x03, 0x80, 0x20]);
+        // dominated(p): load p+64; store 3 at p+0; + load p+56
+        b.Func("dominated", [I64], [I64], [0x20, 0, 0x29, 0x03, 0x40, 0x20, 0, 0x42, 0x03, 0x37, 0x03, 0x00, 0x20, 0, 0x29, 0x03, 0x38, 0x7c]);
+        b.Func("read", [I64], [I64], [0x20, 0, 0x29, 0x03, 0x00]);
+        return b.Build();
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void RunsOfAccessesFromOneBase_TrapWhereTheyWould(bool compile)
+    {
+        const long size = 65536;
+        var m = new Instance(RunsModule(), compile);
+        Assert.Equal(0, m.Call("sum", new Value(size - 24)).Data.Int64);
+        Assert.ThrowsAny<TrapException>(() => m.Call("sum", new Value(size - 23)));
+        // The run's extent may not wrap around 2^64.
+        Assert.ThrowsAny<TrapException>(() => m.Call("sum", new Value(-16L)));
+        Assert.ThrowsAny<TrapException>(() => m.Call("sum", new Value(long.MaxValue)));
+        Assert.ThrowsAny<TrapException>(() => m.Call("storeThenLoad", new Value(size - 8)));
+        Assert.Equal(7, m.Call("read", new Value(size - 8)).Data.Int64);
+        m = new Instance(RunsModule(), compile);
+        Assert.Equal(0, m.Call("dominated", new Value(size - 72)).Data.Int64);
+        Assert.Equal(3, m.Call("read", new Value(size - 72)).Data.Int64);
+        Assert.ThrowsAny<TrapException>(() => m.Call("dominated", new Value(size - 71)));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void AnEmptyMemory64_TrapsEveryAccess(bool compile)
+    {
+        var b = new WasmBuilder().Memory(5, 0, 0);
+        b.Func("load", [I64], [I64], [0x20, 0, 0x29, 0x03, 0x00]);
+        b.Func("load8", [I64], [I32], [0x20, 0, 0x2d, 0x00, 0x00]);
+        var m = new Instance(b.Build(), compile);
+        Assert.ThrowsAny<TrapException>(() => m.Call("load", new Value(0L)));
+        Assert.ThrowsAny<TrapException>(() => m.Call("load8", new Value(0L)));
+        Assert.ThrowsAny<TrapException>(() => m.Call("load8", new Value(-1L)));
+    }
+
     [Theory]
     [InlineData(true)]
     [InlineData(false)]

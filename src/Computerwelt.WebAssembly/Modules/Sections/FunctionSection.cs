@@ -67,6 +67,25 @@ namespace Wacs.Core
             /// <summary>Computerwelt: the body is decoded when used (<see cref="BinaryModuleParser.ParseWasm(byte[], bool)"/>).</summary>
             public bool HasLazyBody => _body is null && _lazyBytes is not null;
 
+            /// <summary>
+            /// Computerwelt: whether a body left undecoded may hold memory.init or data.drop
+            /// (0xfc, then a LEB128 of 8 or 9), from its bytes alone: false means it holds neither,
+            /// so the decode-time check of a module without a data count section need not decode it.
+            /// A true may be an immediate that looks like one; the caller decodes the body then.
+            /// </summary>
+            internal bool LazyBodyMayHoldDataSegmentOps()
+            {
+                System.ReadOnlySpan<byte> body = new System.ReadOnlySpan<byte>(_lazyBytes, (int)BodyOffset, (int)(BodyEnd - BodyOffset));
+                for (int i = System.MemoryExtensions.IndexOf(body, (byte)0xfc); i >= 0 && i + 1 < body.Length; )
+                {
+                    if ((body[i + 1] & 0x7f) is 8 or 9) return true;
+                    int next = System.MemoryExtensions.IndexOf(body.Slice(i + 1), (byte)0xfc);
+                    if (next < 0) break;
+                    i += 1 + next;
+                }
+                return false;
+            }
+
             internal void SetLazyBody(byte[] bytes, uint bodyOffset, uint bodyEnd, bool asmJs)
             {
                 _lazyBytes = bytes;

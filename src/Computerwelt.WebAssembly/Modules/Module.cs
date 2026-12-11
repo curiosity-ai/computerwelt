@@ -475,7 +475,9 @@ namespace Wacs.Core
             bool lacksMemoryInit = module.DataCount == uint.MaxValue;
             foreach (var func in module.Funcs)
             {
-                if (lacksMemoryInit)
+                // Computerwelt: a lazy body is decoded for this only if its bytes may hold one
+                // (decoding every body of a large module took half a second).
+                if (lacksMemoryInit && (!func.HasLazyBody || func.LazyBodyMayHoldDataSegmentOps()))
                     if (func.Body.ContainsInstructions(MemoryInstructions))
                         throw new FormatException($"memory.init instruction requires Data Count section");
 

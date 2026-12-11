@@ -373,3 +373,31 @@ internal static class WasmBytes
         return [.. bytes];
     }
 }
+
+/// <summary>
+/// memory.init without a data count section is malformed, also when the bodies are decoded
+/// lazily (where only the bodies that may hold one are decoded to check).
+/// </summary>
+public class DataCountTests
+{
+    static byte[] Module(bool dataCount) =>
+    [
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x04, 0x01, 0x60, 0x00, 0x00,
+        0x03, 0x02, 0x01, 0x00,
+        0x05, 0x03, 0x01, 0x00, 0x01,
+        .. (dataCount ? (byte[])[0x0c, 0x01, 0x01] : []),
+        // (func i32.const 0 i32.const 0 i32.const 0 memory.init 0 0)
+        0x0a, 0x0e, 0x01, 0x0c, 0x00, 0x41, 0x00, 0x41, 0x00, 0x41, 0x00, 0xfc, 0x08, 0x00, 0x00, 0x0b,
+        0x0b, 0x04, 0x01, 0x01, 0x01, 0x2a,
+    ];
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void MemoryInit_WithoutADataCountSection_IsMalformed(bool lazy)
+    {
+        Assert.Throws<FormatException>(() => BinaryModuleParser.ParseWasm(Module(false), lazy));
+        Assert.NotNull(BinaryModuleParser.ParseWasm(Module(true), lazy));
+    }
+}

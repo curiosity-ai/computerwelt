@@ -52,7 +52,7 @@ for (int round = 1; round <= rounds; round++)
     using var k = new Kernel(options);
     Task<ExitResult> exited = k.BootAsync();
     await k.ExecAsync("true", options: new GuestExecOptions { ConnectTimeout = TimeSpan.FromMinutes(10) });
-    Emit("boot to first exec", round, sw.Elapsed.TotalMilliseconds, $"decode {k.DecodeTime.TotalMilliseconds:0} ms, instantiate {k.InstantiateOnlyTime.TotalMilliseconds:0} ms, to entry {k.InstantiateTime.TotalMilliseconds:0} ms");
+    Emit("boot to first exec", round, sw.Elapsed.TotalMilliseconds, $"decode {k.DecodeTime.TotalMilliseconds:0} ms, instantiate {k.InstantiateOnlyTime.TotalMilliseconds:0} ms, to entry {k.InstantiateTime.TotalMilliseconds:0} ms, image {(cpus > 1 ? module.Smp : module)?.CodeImage}");
 
     foreach (Workload w in workloads)
     {
