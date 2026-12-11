@@ -46,6 +46,7 @@ internal sealed partial class NetPolicyBackend : INetBackend
     readonly int _maxBytes;
     readonly TimeSpan _timeout;
     readonly bool _byName;
+    readonly bool _hostLoopback;
     // address -> the name last looked up for it, in insertion order (oldest first)
     readonly Dictionary<string, string> _names = new(StringComparer.Ordinal);
     readonly LinkedList<string> _nameOrder = new();
@@ -64,6 +65,7 @@ internal sealed partial class NetPolicyBackend : INetBackend
         _maxBytes = o.SniffMaxBytes;
         _timeout = o.SniffTimeout;
         _byName = o.ConnectByName;
+        _hostLoopback = o.HostLoopback;
         if (o.HttpInterception is { } http) _intercept = new HttpInterceptor(http, loop, log, stats);
     }
 
@@ -72,7 +74,45 @@ internal sealed partial class NetPolicyBackend : INetBackend
 
     static string Describe(NetPolicyInfo i) =>
         i.Transport == NetTransport.Dns ? "dns " + i.Host
-        : $"{(i.Transport == NetTransport.Tcp ? "tcp" : "udp")} {i.Host}:{i.Port}{(i.Name is { } n ? " (" + n + ")" : i.DnsName is { } d ? " (" + d + ")" : "")}";
+        : $"{(i.Transport == NetTransport.Tcp ? "tcp" : "udp")} {i.Host}:{i.Port}{(i.Name is { } n && n != i.Host ? " (" + n + ")" : i.DnsName is { } d ? " (" + d + ")" : "")}{(i.ViaProxy ? " via the proxy" : "")}";
+
+    /// <summary>A guest connection to the explicit HTTP proxy (on the loop): its end, or null when the interceptor refuses it.</summary>
+    internal INetConnection? AcceptProxy(INetConnectionEvents ev) => _intercept is { ExplicitProxy: true } http ? http.OpenProxy(this, _inner, ev) : null;
+
+    /// <summary>
+    /// Where a proxy request for <paramref name="host"/> (lower case, as the request named it)
+    /// and <paramref name="port"/> goes, as the policy decides it for a connection there:
+    /// null with a reason when refused. Blocks (a session thread asks).
+    /// </summary>
+    internal NetEndpoint? ProxyTarget(string host, int port, SniffProtocol? protocol, out string reason)
+    {
+        NetPolicyInfo info;
+        if (GuestAddress(host, out string? why) is { } literal)
+        {
+            if (literal.Length == 0)
+            {
+                Interlocked.Increment(ref _stats.Refused);
+                _log($"[net] refused tcp {host}:{port} via the proxy: {why}");
+                reason = why!;
+                return null;
+            }
+            info = new NetPolicyInfo { Transport = NetTransport.Tcp, Host = literal, Port = port, DnsName = DnsNameOf(literal), Protocol = protocol, ViaProxy = true };
+        }
+        else if (NormHost(host) is { } n)
+        {
+            info = new NetPolicyInfo { Transport = NetTransport.Tcp, Host = n, Port = port, Name = n, Protocol = protocol, ViaProxy = true };
+        }
+        else
+        {
+            Interlocked.Increment(ref _stats.Refused);
+            reason = "not a host name";
+            return null;
+        }
+        NetPolicyVerdict v = AskAsync(info).GetAwaiter().GetResult();
+        NetEndpoint? t = Target(info, v);
+        reason = t is null ? $"{host}:{port} is not allowed by the network policy" : "";
+        return t;
+    }
 
     /// <summary>The verdict: the allow list, then the policy; a throw refuses.</summary>
     async Task<NetPolicyVerdict> AskAsync(NetPolicyInfo info)
@@ -114,7 +154,39 @@ internal sealed partial class NetPolicyBackend : INetBackend
             return null;
         }
         string host = _byName && info.Name is { } n ? n : info.Host;
+        if (v.Host is null && host == info.Name && GuestAddress(host, out string? why) is { } literal)
+        {
+            // A name the guest wrote that is an address ("127.0.0.1", "127.1", "2130706433"):
+            // the backend would connect it as a literal, so it gets the stack's address rules,
+            // as if the guest had dialled it (loopback, the guest's subnet and the like are refused).
+            if (literal.Length == 0)
+            {
+                Interlocked.Increment(ref _stats.Refused);
+                _log($"[net] refused {Describe(info)}: {why}");
+                return null;
+            }
+            host = literal;
+        }
         return new NetEndpoint(v.Host ?? host, v.Port ?? info.Port);
+    }
+
+    /// <summary>
+    /// Null when <paramref name="name"/> is not an IP address in any form .NET parses; else where
+    /// the stack sends that address ("" with <paramref name="why"/> when nowhere).
+    /// </summary>
+    internal string? GuestAddress(string name, out string? why)
+    {
+        why = null;
+        if (!System.Net.IPAddress.TryParse(name, out System.Net.IPAddress? a)) return null;
+        if (a.AddressFamily != AddressFamily.InterNetwork)
+        {
+            why = "IPv6 is not routed";
+            return "";
+        }
+        uint ip = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(a.GetAddressBytes());
+        string? h = NetStack.BackendHostOf(ip, _hostLoopback);
+        if (h is null) why = $"{NetStack.Ip4Str(ip)} is not routed from the guest";
+        return h ?? "";
     }
 
     internal static Exception RefusedError() => new SocketException((int)SocketError.ConnectionRefused);

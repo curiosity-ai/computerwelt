@@ -44,6 +44,15 @@ public sealed record NetPolicyInfo
     public SniffProtocol? Protocol { get; init; }
 
     /// <summary>
+    /// The guest asked the explicit HTTP proxy (<see cref="HttpInterceptionOptions.ExplicitProxy"/>)
+    /// for this endpoint, with an absolute-form request or a <c>CONNECT</c>: <see cref="Host"/>
+    /// and <see cref="Name"/> are the name it gave (or <see cref="Host"/> the address), and
+    /// <see cref="Protocol"/> is <see cref="SniffProtocol.Http"/> for a request, null for a
+    /// <c>CONNECT</c> (its bytes are not seen yet; TLS or HTTP must follow).
+    /// </summary>
+    public bool ViaProxy { get; init; }
+
+    /// <summary>
     /// The sniffed name: the ClientHello's SNI or the request's Host without its port, lower
     /// case, no trailing dot. It is what the guest wrote, so it binds only when the connection
     /// goes to it (<see cref="NetworkOptions.ConnectByName"/>). For DNS, the name looked up.

@@ -41,7 +41,7 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
     Task? _started;
     // Set inside BootAsync: the imports it runs must not wait for the boot they are part of.
     readonly AsyncLocal<bool> _booting = new();
-    // What programs get: the trust variables of HTTP interception (set at boot), then the host's.
+    // What programs get: the trust and proxy variables of HTTP interception (set at boot), then the host's.
     IReadOnlyDictionary<string, string> _execEnv;
 
     internal LinuxSandbox(KernelOptions kernelOptions, ExecutionLimits limits, IReadOnlyDictionary<string, string> env, string? cwd, string? user,
@@ -105,7 +105,20 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
         if (first == exited)
             throw new InvalidOperationException($"the kernel exited while booting: {exited.Result.Reason} (code {exited.Result.Code})", exited.Result.Error);
         await ready.ConfigureAwait(false);
-        if (_kernelOptions.Network?.HttpInterception is { InstallCertificate: true } http) await InstallInterceptionTrustAsync(k, http).ConfigureAwait(false);
+        if (_kernelOptions.Network?.HttpInterception is { } http)
+        {
+            var env = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (http.InstallCertificate)
+            {
+                foreach ((string key, string value) in await InstallInterceptionTrustAsync(k, http).ConfigureAwait(false)) env[key] = value;
+            }
+            if (http.ExplicitProxy && !HostSetsAProxy(_env))
+            {
+                foreach ((string key, string value) in ProxyEnvironment(http.ExplicitProxyPort)) env[key] = value;
+            }
+            foreach ((string key, string value) in _env) env[key] = value;
+            _execEnv = env;
+        }
         foreach ((IFileSystem fs, VPath from, string to) in _imports) await ImportAsync(fs, from, to).ConfigureAwait(false);
     }
 
@@ -114,7 +127,7 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
     /// as root, and gives its programs the trust variables the host did not set itself. Run at
     /// every boot, a restore included: it changes nothing where the CA is installed already.
     /// </summary>
-    async Task InstallInterceptionTrustAsync(Kernel k, HttpInterceptionOptions http)
+    async Task<Dictionary<string, string>> InstallInterceptionTrustAsync(Kernel k, HttpInterceptionOptions http)
     {
         TimeSpan timeout = TimeSpan.FromMinutes(1);
         Dictionary<string, string> trust = await GuestTrust.InstallAsync(async (script, args, input) =>
@@ -123,8 +136,41 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
                 new GuestExecOptions { User = "root", WorkingDirectory = "/", Input = input, Timeout = timeout, ConnectTimeout = timeout }).ConfigureAwait(false);
             return (r.Status, System.Text.Encoding.UTF8.GetString(r.StdoutBytes), r.Stderr);
         }, HttpInterceptionState.Of(http).Authority).ConfigureAwait(false);
-        foreach ((string key, string value) in _env) trust[key] = value;
-        _execEnv = trust;
+        return trust;
+    }
+
+    static readonly string[] s_proxyVariables = ["http_proxy", "https_proxy", "no_proxy", "all_proxy"];
+
+    /// <summary>Whether the host's own environment names a proxy (any case): then none is added.</summary>
+    internal static bool HostSetsAProxy(IReadOnlyDictionary<string, string> env)
+    {
+        foreach (string key in env.Keys)
+        {
+            foreach (string v in s_proxyVariables)
+            {
+                if (string.Equals(key, v, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// The variables that point programs at the explicit proxy (<see cref="HttpInterceptionOptions.ExplicitProxy"/>),
+    /// in both cases, as clients read one or the other; the stack's own addresses and loopback go direct.
+    /// </summary>
+    internal static Dictionary<string, string> ProxyEnvironment(int port)
+    {
+        string url = "http://10.0.2.3:" + port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        const string noProxy = "localhost,127.0.0.1,::1,10.0.2.2,10.0.2.3";
+        return new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["http_proxy"] = url,
+            ["https_proxy"] = url,
+            ["HTTP_PROXY"] = url,
+            ["HTTPS_PROXY"] = url,
+            ["no_proxy"] = noProxy,
+            ["NO_PROXY"] = noProxy,
+        };
     }
 
     GuestExecOptions Options(ReadOnlyMemory<byte> input, string? cwd = null) => new()

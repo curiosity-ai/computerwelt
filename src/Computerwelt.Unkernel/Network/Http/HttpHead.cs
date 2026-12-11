@@ -331,12 +331,21 @@ internal static class HeadParser
             h.Body = BodyKind.Length;
         }
         h.KeepAlive = !close && (h.VersionMinor == 1 || keepAlive);
+        h.HostIndex = hostIndex;
         if (hostIndex < 0)
         {
-            return new HeadError(400, "missing Host");
+            // A CONNECT names its authority in the target, which some clients (Python's
+            // http.client before 3.12) do not repeat in a Host field.
+            if (!h.IsMethod(buf, "CONNECT"u8))
+            {
+                return new HeadError(400, "missing Host");
+            }
+            if (!HttpSyntax.TryParseAuthority(buf.AsSpan(h.TargetStart, h.TargetLength), h.Host, out h.HostLength, out h.Port))
+            {
+                return new HeadError(400, "invalid CONNECT target");
+            }
         }
-        h.HostIndex = hostIndex;
-        if (!HttpSyntax.TryParseAuthority(view.Value(hostIndex), h.Host, out h.HostLength, out h.Port))
+        else if (!HttpSyntax.TryParseAuthority(view.Value(hostIndex), h.Host, out h.HostLength, out h.Port))
         {
             return new HeadError(400, "invalid Host");
         }

@@ -78,6 +78,41 @@ public sealed record HttpInterceptionOptions
     /// <summary>The upstream connect and TLS handshake timeout, and the bound on resolving a secret. Default 30 s.</summary>
     public TimeSpan UpstreamTimeout { get; init; } = TimeSpan.FromSeconds(30);
 
+    /// <summary>
+    /// Serve an explicit HTTP proxy at <c>10.0.2.3:</c><see cref="ExplicitProxyPort"/> (the stack's
+    /// DNS address, where nothing else listens on TCP), for clients that honour <c>HTTP_PROXY</c>
+    /// but not the system bundle, or that never reach port 443 or 80 themselves. Programs the
+    /// sandbox starts get <c>HTTP_PROXY</c>, <c>HTTPS_PROXY</c>, their lower-case forms and
+    /// <c>NO_PROXY</c> (unless the host set any of them). Absolute-form requests
+    /// (<c>GET http://host/path</c>, and <c>https://</c>, as busybox wget sends them: the proxy
+    /// then opens validated TLS upstream) are decided per request and sent on a new upstream per
+    /// authority; a connection may instead start with one <c>CONNECT host:port</c>, refused at
+    /// once (<c>403</c>) when the network's policy would not allow a connection there, and then
+    /// carrying TLS (intercepted, its server name equal to the CONNECT host) or plain HTTP for
+    /// that host. Every request passes <see cref="NetworkOptions.AllowedHosts"/> or
+    /// <see cref="NetworkOptions.Policy"/> (which see <see cref="NetPolicyInfo.ViaProxy"/>) and
+    /// <see cref="Rules"/>, as on the transparent path, which keeps working beside it. Default false.
+    /// </summary>
+    public bool ExplicitProxy { get; init; }
+
+    /// <summary>The explicit proxy's TCP port on 10.0.2.3, 1 to 65535 except 53. Default 3128.</summary>
+    public int ExplicitProxyPort { get; init; } = 3128;
+
+    /// <summary>
+    /// Offer HTTP/2 (<c>h2</c>) to the guest in ALPN on intercepted TLS, beside <c>http/1.1</c>.
+    /// Each stream is decided like an HTTP/1.1 request (its <c>:authority</c> must be the TLS
+    /// server name, else <c>421</c> on that stream), and sent upstream over HTTP/2 when the origin
+    /// offers it, HTTP/1.1 otherwise. Default false: HTTP/1.1 only, the smaller attack surface.
+    /// </summary>
+    public bool Http2 { get; init; }
+
+    /// <summary>
+    /// HTTP/2 streams a guest connection may have open at once (SETTINGS_MAX_CONCURRENT_STREAMS),
+    /// 1 to 1000: a stream the guest reset still counts until its upstream request has ended.
+    /// Default 100.
+    /// </summary>
+    public int Http2MaxConcurrentStreams { get; init; } = 100;
+
     /// <summary>Receives one record per decision (allowed, denied, failed). Never a header value. Called on the proxy's threads; it must not block for long.</summary>
     public Action<HttpAuditRecord>? Audit { get; init; }
 
