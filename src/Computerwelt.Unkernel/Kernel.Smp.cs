@@ -280,6 +280,21 @@ public sealed partial class Kernel
     /// <summary>CPU <paramref name="index"/>'s instance of the module, on the kernel's memory (runCpu's instantiation).</summary>
     KernelCpu InstantiateCpu(int index)
     {
+        // Ahead of its turn this runs on a pool thread: it holds a use of the mapped memory, as a kernel thread does.
+        MappedMemory? mapping = Memory.Instance.Mapping;
+        if (mapping is not null && !mapping.AddUser()) throw new StackDroppedException();
+        try
+        {
+            return InstantiateCpuCore(index);
+        }
+        finally
+        {
+            mapping?.RemoveUser();
+        }
+    }
+
+    KernelCpu InstantiateCpuCore(int index)
+    {
         KernelModule kmod = _module!;
         if (_initFlag == 0 || Memory.LoadU32(_initFlag) != 2)
             throw new InvalidOperationException($"the data-segment flag at {_initFlag} is not 2: a new instance would initialise the memory again");

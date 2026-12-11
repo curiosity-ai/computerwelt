@@ -55,11 +55,41 @@ internal sealed class GuestMemory(MemoryInstance memory)
     /// <summary>Atomically reads the aligned 32-bit word at <paramref name="a"/> (Atomics.load).</summary>
     public int LoadU32(long a) => Volatile.Read(ref Word(a));
 
-    /// <summary>Atomically ORs bits into the aligned 32-bit word at <paramref name="a"/>; the old value.</summary>
-    public int OrU32(long a, int bits) => Interlocked.Or(ref Word(a), bits);
+    /// <summary>
+    /// Atomically ORs bits into the aligned 32-bit word at <paramref name="a"/>; the old value.
+    /// Host threads raise IRQs with it at any time, the exit included: it holds a use of the
+    /// mapped memory, and does nothing once the memory is gone.
+    /// </summary>
+    public int OrU32(long a, int bits)
+    {
+        MappedMemory? m = Instance.Mapping;
+        if (m is null) return Interlocked.Or(ref Word(a), bits);
+        if (!m.AddUser()) return 0;
+        try
+        {
+            return Interlocked.Or(ref Word(a), bits);
+        }
+        finally
+        {
+            m.RemoveUser();
+        }
+    }
 
-    /// <summary>Atomically clears bits in the aligned 32-bit word at <paramref name="a"/>.</summary>
-    public int AndU32(long a, int bits) => Interlocked.And(ref Word(a), bits);
+    /// <summary>Atomically clears bits in the aligned 32-bit word at <paramref name="a"/> (as <see cref="OrU32"/>, from any thread).</summary>
+    public int AndU32(long a, int bits)
+    {
+        MappedMemory? m = Instance.Mapping;
+        if (m is null) return Interlocked.And(ref Word(a), bits);
+        if (!m.AddUser()) return 0;
+        try
+        {
+            return Interlocked.And(ref Word(a), bits);
+        }
+        finally
+        {
+            m.RemoveUser();
+        }
+    }
 
     /// <summary>Atomically swaps the aligned 32-bit word at <paramref name="a"/>; the old value.</summary>
     public int ExchangeU32(long a, int value) => Interlocked.Exchange(ref Word(a), value);
