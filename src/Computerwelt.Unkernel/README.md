@@ -775,7 +775,7 @@ three forks of a snapshot run to their first exec in 108 ms against 143, the pro
 867 MiB against 1444 (the forks share the snapshot's pages until they write them).
 
 The wasm64 kernel (`vmlinux`, memory64 and table64) runs as the 32-bit one does, with a
-64-bit memory; the pinned npm release carries only the 32-bit kernel, so a wasm64 kernel
+64-bit memory; the committed bundle carries only the 32-bit kernel, so a wasm64 kernel
 comes from `build/build-kernel.sh`. Its `vmlinux64.wasm` and `vmlinux64-smp.wasm` boot
 here with more than 4 GiB, the SMP one on several CPUs (`KernelOptions.Module`, with the
 build's own initramfs as `Initrd`: the npm bundle's does not boot them). It has no code
@@ -823,11 +823,11 @@ an image is in use.
 ## The kernel in the package
 
 `build/build-kernel.sh` builds `unkernel.wasm` from `.reference/unkernel`
-with upstream's own `kernel/build.sh`, and a local build embeds what it built.
-The release embeds the pinned prebuilt release from npm, checked against its
-SHA-256. A separate, manual pipeline (`.devops/build-kernel.yml`) builds the
-kernel from source and publishes it as the package `Computerwelt.Unkernel.Kernel`,
-whose props points `UnkernelWasm` at it; the release does not use it yet. `KernelModules.Bundled`
+with upstream's own `kernel/build.sh` (about 45 minutes on 4 cores, most of it
+building LLVM's linker), and a local build embeds what it built. What the release
+embeds is that build committed to the repository, `kernel/unkernel.wasm`, checked
+against the SHA-256 the csproj pins; `kernel/README.md` records its sources and how
+to replace it. `KernelModules.Bundled`
 is the embedded kernel; `KernelOptions.Module` (or
 `LinuxSandboxBuilder.WithKernel`) takes another.
 

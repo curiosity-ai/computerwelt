@@ -634,9 +634,8 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
       `ImportAsync`/`ExportAsync` over `IFileSystem`, `BashBuilder.WithLinux`.
 - [x] The kernel in the package: `build/build-kernel.sh` (upstream's `kernel/build.sh`:
       toolchain, kernel, datadisk, base; UP only), and the MSBuild embedding (built kernel,
-      else the pinned npm release, SHA-256 checked). The release pipeline embeds the npm
-      release; the from-source build is its own manual pipeline, `.devops/build-kernel.yml`,
-      publishing `Computerwelt.Unkernel.Kernel` (build/Computerwelt.Unkernel.Kernel).
+      else the committed kernel/unkernel.wasm, SHA-256 checked). The from-source build runs on
+      a developer machine and its bundle is committed; no pipeline builds the kernel.
 
 ### kwtty: left
 
@@ -1113,10 +1112,11 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       work copy (BUSYBOX_STATIC_APK/SHA256 override it); and the base layer is built with
       KW_VK=0 KW_VA=0, the browser SDK's Vulkan and VA-API guest drivers, which this host does
       not offer (gl/bridge/vtest-bridge.c is vendored, since kwbox links it).
-- [ ] `.devops/build-kernel.yml` itself has not run in Azure DevOps: run it, then switch the
-      release to the package (build with its kernel, rebuild the code image, run the suite).
-      Note a local checkout with artifacts/kernel/unkernel.wasm embeds that, not the npm
-      kernel the release ships.
+- [x] That build is committed as kernel/unkernel.wasm and is what the release embeds, in
+      place of the npm release (the Azure kernel pipeline and the Computerwelt.Unkernel.Kernel
+      package are gone). A checkout with artifacts/kernel/unkernel.wasm embeds that instead.
+- [ ] compare.sh still runs Node on the npm release 0.3.0-261208-e33fa0c, a slightly different
+      kernel (Vulkan/VA drivers, busybox r31) from the one this host embeds.
 
 ## Known divergences
 

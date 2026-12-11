@@ -20,12 +20,12 @@ public class SmpModuleTests
         Assert.False(smp.IsMemory64);
         Assert.Same(smp, up.Smp);
         Assert.Same(smp, smp.Smp);
-        // What js/core/kpatch.ts smpKernelFromBundle makes of the pinned bundle (0.3.0-261208-e33fa0c).
-        // A checkout that embeds a kernel built from source (artifacts/kernel/unkernel.wasm) has
-        // another bundle, so the pin applies only to the release's.
-        const string PinnedBundle = "d22b3b9da315ac1ac3f4553eb3df3b9f3387d5ca4d62182189722f44e3f1085e";
+        // What js/core/kpatch.ts smpKernelFromBundle makes of the committed bundle (kernel/unkernel.wasm).
+        // A checkout that embeds a fresh local build (artifacts/kernel/unkernel.wasm) has another
+        // bundle, so the pin applies only to the committed one.
+        const string PinnedBundle = "c53880a7fc3eadf475055788b9dd200cf07875b2e2a78d564f73a0ec79e20fc5";
         if (Convert.ToHexStringLower(SHA256.HashData(up.WireBytes)) == PinnedBundle)
-            Assert.Equal("eb96c54d2a0bc77cf40681dd35ba35fab7f95b76a37b3678c8702f0ef27b05ea",
+            Assert.Equal("ea8fac9ddd08699fc13027c150712c54de0896b42c22440178407e164491f3d4",
                 Convert.ToHexStringLower(SHA256.HashData(smp.WireBytes)));
         Assert.Equal(up.BundledCmdline, smp.BundledCmdline);
     }
