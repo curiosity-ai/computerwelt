@@ -1105,8 +1105,8 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       the pinned kernel once released, or by building the fork with them through the pipeline;
       then rebuild the code image and rerun compare.sh. #297, #303 and #304 cut the block-entry
       cost that dominates this host's JIT profile.
-- [x] `build/build-kernel.sh` ran end to end here (clang 22, Zig 0.16, Node 24; about 2 h
-      on 4 cores, most of it LLVM): unkernel.wasm 12.5 MiB with the SMP patch, plus
+- [x] `build/build-kernel.sh` ran end to end here (clang 22, Zig 0.16, Node 24; about 41 min
+      on 4 cores at nice 19, from a clean tree: 32 min of it LLVM's lld): unkernel.wasm 12.5 MiB with the SMP patch, plus
       vmlinux64.wasm and vmlinux64-smp.wasm. Embedded in place of the npm kernel (code image
       rebuilt) it passes the Unkernel suite, 247/247. Two fixes it needed: upstream's pinned
       busybox-static (Alpine 3.24 r31) is gone from Alpine's CDN, so the script pins r32 in the
