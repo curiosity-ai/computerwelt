@@ -15,6 +15,7 @@
 // the running thread until a deadline or wake() (WasiHost).
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using Computerwelt.Unkernel.Devices;
 using Computerwelt.Unkernel.Network;
 using Wacs.Core.Runtime;
 using Wacs.Core.Runtime.Types;
@@ -66,6 +67,7 @@ public sealed partial class Kernel : IDisposable
     internal const int IrqNet = 2;
     internal const int IrqBlock = 3;
     internal const int IrqSync = 4;
+    internal const int IrqInput = 5;
     internal const int IrqVsock = 6;
     const int Enodev = 19;
 
@@ -101,7 +103,16 @@ public sealed partial class Kernel : IDisposable
         HostCommandTable.Check(options.Commands, options.Vsock);
         JitHost = new JitHost(this, options.Jit);
         NetDev = new NetDevice(this, options.Network);
+        if (options.Display is { } display) Display = new Display(this, display);
+        // A display brings the keyboard, mouse and tablet with it, as upstream's.
+        if (options.Input is not null || options.Display is not null) Input = new InputDevices(this, options.Input ?? new InputOptions());
     }
+
+    /// <summary>The guest's framebuffer, /dev/fb0 (<see cref="KernelOptions.Display"/>); null without one.</summary>
+    public Display? Display { get; }
+
+    /// <summary>The guest's keyboard, mouse and tablet (<see cref="KernelOptions.Input"/>, or a display); null without.</summary>
+    public InputDevices? Input { get; }
 
     /// <summary>The console (hvc0).</summary>
     public KernelConsole Console { get; }
@@ -526,6 +537,9 @@ public sealed partial class Kernel : IDisposable
         NetDev.Register(_imports);
         Block.Register(_imports);
         VsockDev.Register(_imports);
+        // kwfb and kwinput: without them, their probes answer -ENODEV (HostImports) and the guest has no such device.
+        Display?.Register(_imports);
+        Input?.Register(_imports);
         Wasi.Register(_imports);
         _ = Enodev;
     }

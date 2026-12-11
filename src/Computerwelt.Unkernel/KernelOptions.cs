@@ -1,3 +1,4 @@
+using Computerwelt.Unkernel.Devices;
 using Computerwelt.Unkernel.Network;
 
 namespace Computerwelt.Unkernel;
@@ -56,6 +57,18 @@ public sealed record KernelOptions
     /// Needs <see cref="Vsock"/>. With <see cref="Restore"/>, the snapshot's links are replaced by these.
     /// </summary>
     public IReadOnlyDictionary<string, HostCommand> Commands { get; init; } = new Dictionary<string, HostCommand>();
+
+    /// <summary>
+    /// A display (kwfb: /dev/fb0) of the size wanted; null (the default) gives the guest no
+    /// framebuffer. With one the guest also gets a keyboard, a mouse and a tablet (kwinput), as upstream.
+    /// </summary>
+    public DisplayOptions? Display { get; init; }
+
+    /// <summary>
+    /// A keyboard, a relative mouse and a tablet (kwinput: /dev/input/event0..2), with or without a
+    /// display; null (the default) gives none unless <see cref="Display"/> is set.
+    /// </summary>
+    public InputOptions? Input { get; init; }
 
     /// <summary>The console's columns (0: unknown).</summary>
     public int ConsoleColumns { get; init; }

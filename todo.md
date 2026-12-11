@@ -698,9 +698,9 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
 
 ### Snapshots: left
 
-- [ ] Other devices (display, sound, ...): `KernelSnapshot.Devices` keeps what a
-      snapshot of another host had, and the device check refuses a mismatch; vsock and
-      the network (its MAC, as upstream) save and restore state here.
+- [ ] Other devices (sound, camera, ...): `KernelSnapshot.Devices` keeps what a
+      snapshot of another host had, and the device check refuses a mismatch; vsock, the
+      network (its MAC, as upstream), the display and input save and restore state here.
 - [ ] SMP and wasm64 snapshots: refused (this host runs the UP, 32-bit kernel).
 - [ ] A writable `FileDisk` in a snapshot (upstream keeps its generation in a
       `<image>.kwsnap` sidecar file); refused here. A read-only one's stamp has the mtime
@@ -947,6 +947,30 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
 - [ ] The persisted compiled assembly (above).
 - [x] Lazy decode (above).
 - [ ] SMP, the distro images (9p mounts, the network, pty sessions, snapshots: done).
+
+### Display and input  (`Devices/`: display.ts, input.ts)
+
+- [x] kwfb (`Display`): `KernelOptions.Display` / `LinuxSandboxBuilder.WithDisplay` (off by
+      default: no /dev/fb0), the size offered (or a provider, `SetSize`), the physical size
+      from a DPI, mode changes (`OnChange`, `ModeChanged`), `ReadFrame` (a copy, or into a
+      span), `ReadRgba`, `FramesAsync` (a pull on a timer), `DisplayFrame.ToRgba`/`ToPpm`,
+      stats. The host reads the pixels from any thread while the kernel runs (upstream reads
+      while it is suspended): a frame may be torn either way.
+- [x] kwinput (`InputDevices`): keyboard, relative mouse, tablet, with upstream's open-state
+      rules (presses only while open, held keys released at a close, no repeats), the queue
+      bound, `LinuxKeys` (upstream's DOM code table plus aliases). A display implies it, as
+      upstream; `KernelOptions.Input` / `WithInput` also give it alone (then a restore checks
+      its presence, which upstream's device check does not cover).
+- [x] Snapshots: `devices.display` and `devices.input` in upstream's shape; restore replays
+      the attachment and the open state. 11 tests (`DisplayInputTests`): the devices present
+      and absent, a pattern drawn in the guest read on the host (and EBUSY on a second
+      open, the detach at close), keys, a key held at close, mouse, tablet, conversions and
+      key names, snapshot and restore with a picture up, refusals.
+- [ ] Not ported: sound (kwsnd: playback, capture, the PCM rings) and the camera (kwcam:
+      raw formats, the test pattern, H.264 chunks): the bundled kernel has both drivers
+      (its imports include wasm_driver_sound_* and wasm_driver_camera_*), and their probes
+      answer -ENODEV here. The virtio-gpu scanout (`setScanout`), GL, Vulkan and VA are
+      browser renderers, not ported. A display in `Computerwelt.Cli`: none.
 
 ### Network  (`Network/`: net.ts, net-policy.ts, net-fetch.ts, js/node/net.ts)
 
