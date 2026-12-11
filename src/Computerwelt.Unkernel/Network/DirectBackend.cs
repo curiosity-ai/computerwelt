@@ -23,6 +23,33 @@ public sealed class DirectBackend : INetBackend
 {
     internal static readonly TimeSpan ConnectTimeout = TimeSpan.FromSeconds(20);
 
+    readonly Uri? _proxy;
+
+    /// <summary>A backend over this host's sockets.</summary>
+    public DirectBackend() { }
+
+    /// <summary>
+    /// A backend that carries TCP connections through the HTTP proxy <paramref name="httpProxy"/>
+    /// (<c>CONNECT host:port</c>; null: directly). A name is sent to the proxy as it is, still refused
+    /// here when it resolves only to loopback; a literal loopback address is connected directly.
+    /// </summary>
+    public DirectBackend(Uri? httpProxy)
+    {
+        if (httpProxy is not null && httpProxy.Scheme != Uri.UriSchemeHttp)
+            throw new ArgumentException($"{httpProxy}: only an http:// proxy (CONNECT) is supported", nameof(httpProxy));
+        _proxy = httpProxy;
+    }
+
+    /// <summary>The proxy this host's own HTTPS traffic uses (<c>HTTPS_PROXY</c>, else <c>https_proxy</c>), or null.</summary>
+    public static Uri? SystemProxy
+    {
+        get
+        {
+            string? v = Environment.GetEnvironmentVariable("HTTPS_PROXY") ?? Environment.GetEnvironmentVariable("https_proxy");
+            return !string.IsNullOrWhiteSpace(v) && Uri.TryCreate(v, UriKind.Absolute, out Uri? u) && u.Scheme == Uri.UriSchemeHttp ? u : null;
+        }
+    }
+
     readonly object _lock = new();
     readonly HashSet<IDisposable> _open = [];
     bool _closed;
@@ -102,8 +129,47 @@ public sealed class DirectBackend : INetBackend
         long _buffered;
         bool _connected, _sending, _ending, _writeDone, _readDone, _closed, _paused;
         TaskCompletionSource? _resume;
+        byte[]? _early;
 
         public long Buffered => Interlocked.Read(ref _buffered);
+
+        /// <summary>Opens a tunnel to <paramref name="remote"/> through the proxy; returns bytes that came after its answer.</summary>
+        async Task<byte[]?> ConnectThroughProxyAsync(Uri proxy, NetEndpoint remote, CancellationToken ct)
+        {
+            await _socket.ConnectAsync(proxy.Host, proxy.Port, ct).ConfigureAwait(false);
+            string target = remote.Host.Contains(':', StringComparison.Ordinal) ? $"[{remote.Host}]:{remote.Port}" : $"{remote.Host}:{remote.Port}";
+            string auth = "";
+            if (!string.IsNullOrEmpty(proxy.UserInfo))
+                auth = "Proxy-Authorization: Basic " + Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(Uri.UnescapeDataString(proxy.UserInfo))) + "\r\n";
+            byte[] request = System.Text.Encoding.ASCII.GetBytes($"CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n{auth}\r\n");
+            await _socket.SendAsync(request, SocketFlags.None, ct).ConfigureAwait(false);
+            var head = new List<byte>(256);
+            var buf = new byte[4096];
+            for (;;)
+            {
+                int n = await _socket.ReceiveAsync(buf, SocketFlags.None, ct).ConfigureAwait(false);
+                if (n == 0) throw new SocketException((int)SocketError.ConnectionReset);
+                head.AddRange(buf.AsSpan(0, n));
+                int end = IndexOfHeadEnd(head);
+                if (end < 0)
+                {
+                    if (head.Count > 16 * 1024) throw new SocketException((int)SocketError.ProtocolNotSupported);
+                    continue;
+                }
+                string status = System.Text.Encoding.ASCII.GetString([.. head.GetRange(0, Math.Min(head.Count, 64))]);
+                string[] parts = status.Split(' ', 3);
+                if (parts.Length < 2 || !parts[0].StartsWith("HTTP/1.", StringComparison.Ordinal) || parts[1] != "200")
+                    throw new SocketException((int)SocketError.ConnectionRefused);
+                return head.Count > end ? [.. head.GetRange(end, head.Count - end)] : null;
+            }
+        }
+
+        static int IndexOfHeadEnd(List<byte> b)
+        {
+            for (int i = 3; i < b.Count; i++)
+                if (b[i - 3] == '\r' && b[i - 2] == '\n' && b[i - 1] == '\r' && b[i] == '\n') return i + 1;
+            return -1;
+        }
 
         public async Task StartAsync(NetEndpoint remote)
         {
@@ -114,7 +180,12 @@ public sealed class DirectBackend : INetBackend
                 try
                 {
                     addr = await ResolveAsync(remote.Host, cts.Token).ConfigureAwait(false);
-                    await _socket.ConnectAsync(new IPEndPoint(addr, remote.Port), cts.Token).ConfigureAwait(false);
+                    if (owner._proxy is { } proxy && !IPAddress.IsLoopback(addr))
+                    {
+                        byte[]? early = await ConnectThroughProxyAsync(proxy, remote, cts.Token).ConfigureAwait(false);
+                        if (early is not null) _early = early;
+                    }
+                    else await _socket.ConnectAsync(new IPEndPoint(addr, remote.Port), cts.Token).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (cts.IsCancellationRequested)
                 {
@@ -129,6 +200,7 @@ public sealed class DirectBackend : INetBackend
                     if (pump) _sending = true;
                 }
                 ev.OnConnect();
+                if (_early is { Length: > 0 } first) ev.OnData(first);
                 if (pump) _ = PumpAsync();
                 await ReadAsync().ConfigureAwait(false);
             }

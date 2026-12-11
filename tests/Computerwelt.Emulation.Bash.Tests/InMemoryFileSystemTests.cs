@@ -92,6 +92,39 @@ public sealed class InMemoryFileSystemTests
     }
 
     [Fact]
+    public async Task Resolves_a_relative_link_against_its_own_directory_part_way_through_a_path()
+    {
+        // A merged-/usr root: /lib -> usr/lib. A path through /lib must land in /usr/lib,
+        // not in /lib/usr/lib (the parent of the whole path).
+        var fs = new InMemoryFileSystem();
+        await fs.CreateDirectoryAsync("/usr/lib/aarch64", recursive: true);
+        await fs.WriteFileAsync("/usr/lib/aarch64/libc.so.6", Hello);
+        await fs.CreateSymlinkAsync("usr/lib", "/lib");
+        await fs.CreateSymlinkAsync("../lib/aarch64/libc.so.6", "/usr/lib/libc.so");
+
+        Assert.Equal(Hello, await fs.ReadFileAsync("/lib/aarch64/libc.so.6"));
+        Assert.Equal(Hello, await fs.ReadFileAsync("/lib/libc.so"));
+        Assert.False(await fs.ExistsAsync("/lib/ld-musl-aarch64.so.1"));
+        await fs.WriteFileAsync("/lib/new", Hello);
+        Assert.Equal(Hello, await fs.ReadFileAsync("/usr/lib/new"));
+        await fs.CreateDirectoryAsync("/lib/sub/dir", recursive: true);
+        Assert.True((await fs.StatAsync("/usr/lib/sub/dir")).IsDirectory);
+    }
+
+    [Fact]
+    public async Task A_link_loop_part_way_through_a_path_is_too_many_links()
+    {
+        var fs = new InMemoryFileSystem();
+        await fs.CreateSymlinkAsync("b", "/a");
+        await fs.CreateSymlinkAsync("a", "/b");
+        await fs.CreateSymlinkAsync("c/x", "/c");
+
+        Assert.False(await fs.ExistsAsync("/a/file"));
+        Assert.False(await fs.ExistsAsync("/c/file"));
+        await Assert.ThrowsAsync<FileSystemException>(async () => await fs.ReadFileAsync("/c/file"));
+    }
+
+    [Fact]
     public async Task Enforces_the_total_size_quota()
     {
         var fs = new InMemoryFileSystem(new FsLimits { MaxTotalBytes = 16, MaxFileBytes = 16 });

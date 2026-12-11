@@ -142,6 +142,26 @@ compiles the functions a training run of it calls into `Computerwelt.Unkernel.Im
 seconds compiling. An image is refused by any other build of `Computerwelt.WebAssembly`, so
 it is made from the binaries that are packed.
 
+### Containers and agents — `src/Computerwelt.Containers/`, `src/Computerwelt.Agents/` (optional packages, .NET 11)
+
+Two layers on the Linux sandbox, with no upstream: the OCI image and distribution specs are
+the specification for the first, and each CLI's own installer script for the second.
+
+| Part | Purpose |
+|---|---|
+| `Containers/ImageReference`, `RegistryClient` | an image name, and the distribution API: auth from the challenge, `linux/arm64` picked from an index, every blob checked against its digest |
+| `Containers/ImageStore`, `LayerArchive`, `TarHeaderStream` | the content-addressed cache; the layers flattened (whiteouts, opaque directories) into one read-only `IFileSystem` |
+| `Containers/Container`, `ContainerBuilder` | `docker run`: the image as a 9p lower under an overlayfs, a tmpfs upper, pid/mount/uts/ipc namespaces, `nsenter` + `chroot` per exec; volumes are `IFileSystem`s |
+| `Agents/AgentPackageCache`, `PackageArchive` | the publishers' files fetched once, verified while written, and the layers built from them |
+| `Agents/AgentCli`, `Clis/` | one class per CLI: where its installer gets it, its fluent configuration (variables and files), its prompt command |
+| `Agents/AgentEnvironment` | the fluent setup: an image, the CLIs as layers over it, a workspace, a network reaching only their API hosts |
+
+Neither adds authority. A container is a guest program; pulling and downloading happen in
+host code before it exists, and every byte that reaches a layer was checked against a hash
+its publisher gave. The one install that needs the guest (Mistral Vibe, whose wheels must
+match the image's Python) runs pip's resolver in a throwaway container that reaches only PyPI;
+the host downloads and unpacks what it chose.
+
 ### Python — `src/Computerwelt.Emulation.Python/`
 
 Monty is a compiler plus a bytecode VM, not a tree walker, and the port keeps that shape:
@@ -213,6 +233,8 @@ src/
   Computerwelt.Emulation.Python.Cli/    a Python-only runner, for isolating that half
   Computerwelt.WebAssembly/             a managed WebAssembly engine (interpreter + IL compiler)
   Computerwelt.Unkernel/                optional: a Linux kernel (unkernel) on that engine
+  Computerwelt.Containers/              optional: Docker images run as containers on it
+  Computerwelt.Agents/                  optional: coding-agent CLIs installed in a container, fluently
 tests/
   Computerwelt.Emulation.Bash.Tests/        shell unit tests
   Computerwelt.Emulation.Bash.SpecTests/    shell conformance over `tests/spec/**/*.test.sh`
@@ -222,6 +244,8 @@ tests/
   Computerwelt.AgentTests/                  the operations a caller performs, end to end
   Computerwelt.Playwright.Tests/            the navigation policy, and browser scenarios written as Python
   Computerwelt.Unkernel.Tests/              wire formats, and scenarios on a booted kernel
+  Computerwelt.Containers.Tests/            references, layers; containers from a registry (opt-in)
+  Computerwelt.Agents.Tests/                configuration, the cache; each CLI installed and run (opt-in)
   spec/                                     shell acceptance corpus (from bashkit)
   monty-spec/                               python acceptance corpus (from monty)
   monty-extensions/                         fixtures for what this port adds beyond monty
@@ -343,8 +367,10 @@ Both work with no arguments from the repository root, and keeping it that way is
 `Computerwelt.slnx` is the only solution, every project in it builds from a clean clone, and
 the suites are xunit on the standard test SDK, so nothing needs a runner selection or a
 `global.json`. The whole suite is a couple of minutes, most of it in the two conformance
-corpora. The solution needs the .NET 11 SDK, because `Computerwelt.WebAssembly` and
-`Computerwelt.Unkernel` target net11.0 (every other project stays on net10.0). Building
+corpora. The scenarios that need the internet — pulling images, installing each agent CLI —
+run only when asked: `COMPUTERWELT_CONTAINER_TESTS=1`, `COMPUTERWELT_AGENT_TESTS=1`
+(`COMPUTERWELT_TEST_CA` names a PEM an intercepting proxy needs trusted). The solution needs the .NET 11 SDK, because `Computerwelt.WebAssembly`,
+`Computerwelt.Unkernel`, `Computerwelt.Containers` and `Computerwelt.Agents` target net11.0 (every other project stays on net10.0). Building
 `Computerwelt.Unkernel` embeds the kernel: `artifacts/kernel/unkernel.wasm` when
 `build/build-kernel.sh` made one, otherwise the pinned npm release, downloaded once and
 checked by SHA-256 (`/p:UnkernelDownload=false` turns that off). It also copies and packs
@@ -354,8 +380,8 @@ checked by SHA-256 (`/p:UnkernelDownload=false` turns that off). It also copies 
 publishes the libraries; the only other build definition, `.devops/build-kernel.yml`, runs
 when queued by hand and publishes only the kernel package. It restores, builds, packs and pushes the three library
 packages (`Computerwelt`, `Computerwelt.Emulation.Bash`, `Computerwelt.Emulation.Python`)
-plus the optional `Computerwelt.Playwright`, `Computerwelt.WebAssembly` and `Computerwelt.Unkernel`
-(the kernel and its code image inside); the two CLIs, the image builder and the eight test
+plus the optional `Computerwelt.Playwright`, `Computerwelt.WebAssembly`, `Computerwelt.Unkernel`
+(the kernel and its code image inside), `Computerwelt.Containers` and `Computerwelt.Agents`; the two CLIs, the image builder and the ten test
 projects opt out with `IsPackable`.
 
 The version is CalVer computed in the pipeline — `yy.M.<build id mod 65536>`, the scheme the

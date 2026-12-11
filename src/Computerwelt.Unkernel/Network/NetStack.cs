@@ -103,7 +103,7 @@ public sealed class NetStack
         Log = log;
         Loop = new NetLoop(log);
         // The transport, the host's routes over it, and the policy in front of both: always.
-        INetBackend inner = options.Backend is { } own ? new HostOwnedBackend(own) : new DirectBackend();
+        INetBackend inner = options.Backend is { } own ? new HostOwnedBackend(own) : new DirectBackend(options.HttpProxy);
         var routes = new NetRoutes(inner, options, Loop, log);
         Backend = new NetPolicyBackend(routes.IsEmpty ? inner : routes, options, Loop, log, Stats);
         _output = output;

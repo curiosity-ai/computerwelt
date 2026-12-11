@@ -51,20 +51,28 @@ internal sealed class WasmBackgroundCompiler(string threadName)
         while (true)
         {
             _signal.Wait();
-            if (!_jobs.TryDequeue(out Action? job)) continue;
-            try
-            {
-                job();
-            }
-            catch (Exception)
-            {
-                // A job reports its own failures; one that throws leaves its
-                // function with its placeholder.
-            }
-            finally
-            {
-                Interlocked.Decrement(ref _pending);
-            }
+            RunOne();
+        }
+    }
+
+    // A frame of its own: the job (and through it an engine and its instance, memory and
+    // all) is unreachable once it has run, not kept by this thread's stack while it waits.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    void RunOne()
+    {
+        if (!_jobs.TryDequeue(out Action? job)) return;
+        try
+        {
+            job();
+        }
+        catch (Exception)
+        {
+            // A job reports its own failures; one that throws leaves its
+            // function with its placeholder.
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _pending);
         }
     }
 

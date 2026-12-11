@@ -8,6 +8,8 @@
     <Project Path="src/Computerwelt.Playwright/Computerwelt.Playwright.csproj" />
     <Project Path="src/Computerwelt.WebAssembly/Computerwelt.WebAssembly.csproj" />
     <Project Path="src/Computerwelt.Unkernel/Computerwelt.Unkernel.csproj" />
+    <Project Path="src/Computerwelt.Containers/Computerwelt.Containers.csproj" />
+    <Project Path="src/Computerwelt.Agents/Computerwelt.Agents.csproj" />
   </Folder>
   <Folder Name="/samples/">
     <Project Path="samples/Computerwelt.Sample.Extensibility/Computerwelt.Sample.Extensibility.csproj" />
@@ -28,5 +30,7 @@
     <Project Path="tests/Computerwelt.Emulation.Python.Tests/Computerwelt.Emulation.Python.Tests.csproj" />
     <Project Path="tests/Computerwelt.Playwright.Tests/Computerwelt.Playwright.Tests.csproj" />
     <Project Path="tests/Computerwelt.Unkernel.Tests/Computerwelt.Unkernel.Tests.csproj" />
+    <Project Path="tests/Computerwelt.Containers.Tests/Computerwelt.Containers.Tests.csproj" />
+    <Project Path="tests/Computerwelt.Agents.Tests/Computerwelt.Agents.Tests.csproj" />
   </Folder>
 </Solution>

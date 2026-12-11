@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>Computerwelt.Containers</RootNamespace>
+    <AssemblyName>Computerwelt.Containers</AssemblyName>
+    <PackageId>Computerwelt.Containers</PackageId>
+    <Description>Run OCI (Docker) images in the Computerwelt Linux sandbox: images pulled and cached by the host, run on unkernel with overlayfs and namespaces.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Computerwelt.Unkernel/Computerwelt.Unkernel.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Computerwelt.Containers.Tests" />
+    <InternalsVisibleTo Include="Computerwelt.Agents" />
+    <InternalsVisibleTo Include="Computerwelt.Agents.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" Condition="Exists('README.md')" />
+  </ItemGroup>
+
+</Project>
