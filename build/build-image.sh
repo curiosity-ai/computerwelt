@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds Computerwelt.Unkernel.Image.dll, the bundled kernel's code compiled
-# ahead of time (src/Computerwelt.Unkernel/KernelImage.cs), which
-# Computerwelt.Unkernel packs next to itself.
+# ahead of time (src/Computerwelt.Unkernel/KernelImage.cs), and
+# Computerwelt.Unkernel.Image.Smp.dll, the SMP kernel's (the bundle's patch
+# applied, another module), which Computerwelt.Unkernel packs next to itself.
 #
 #   build/build-image.sh [--no-build] [--configuration Release]
 #
@@ -31,15 +32,12 @@ while [ $# -gt 0 ]; do
 done
 
 tool="$repo/build/Computerwelt.Unkernel.ImageBuilder"
-il="$repo/artifacts/image/il/Computerwelt.Unkernel.Image.dll"
-out="$repo/artifacts/image/Computerwelt.Unkernel.Image.dll"
 engine="$repo/src/Computerwelt.WebAssembly/bin/$config/net11.0/Computerwelt.WebAssembly.dll"
 
 if [ "$build" = 1 ]; then
 	dotnet build -c "$config" "$tool"
 fi
 
-dotnet "$tool/bin/$config/net11.0/Computerwelt.Unkernel.ImageBuilder.dll" "$il"
 
 rid="$(dotnet msbuild "$tool" -getProperty:NETCoreSdkRuntimeIdentifier)"
 version="$(dotnet msbuild "$tool" -getProperty:BundledNETCoreAppPackageVersion)"
@@ -62,6 +60,13 @@ arch="${rid##*-}"
 run_crossgen() {
 	if [[ "$crossgen" == *.dll ]]; then dotnet "$crossgen" "$@"; else "$crossgen" "$@"; fi
 }
-run_crossgen "$il" -o "$out.tmp" -r "$framework/*.dll" -r "$engine" --targetos "$os" --targetarch "$arch" -O
-mv "$out.tmp" "$out"
-ls -la "$il" "$out"
+for image in Computerwelt.Unkernel.Image Computerwelt.Unkernel.Image.Smp; do
+	il="$repo/artifacts/image/il/$image.dll"
+	out="$repo/artifacts/image/$image.dll"
+	smp=()
+	[ "$image" = Computerwelt.Unkernel.Image.Smp ] && smp=(--smp)
+	dotnet "$tool/bin/$config/net11.0/Computerwelt.Unkernel.ImageBuilder.dll" "$il" "${smp[@]}"
+	run_crossgen "$il" -o "$out.tmp" -r "$framework/*.dll" -r "$engine" --targetos "$os" --targetarch "$arch" -O
+	mv "$out.tmp" "$out"
+	ls -la "$il" "$out"
+done

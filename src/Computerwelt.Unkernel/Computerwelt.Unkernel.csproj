@@ -113,19 +113,26 @@
   </UsingTask>
 
   <!--
-    The kernel's code compiled ahead of time (KernelImage): Computerwelt.Unkernel.Image.dll, which
+    The kernel's code compiled ahead of time (KernelImage): Computerwelt.Unkernel.Image.dll, and the
+    SMP kernel's, Computerwelt.Unkernel.Image.Smp.dll, which
     build/build-image.sh makes from this build (it must be the same Computerwelt.WebAssembly: the
     image is refused by any other). It goes next to this assembly, in the package and in the output
     of projects that reference this one. Without it kernels compile their code as they run.
-    /p:UnkernelImage=path picks another; /p:UnkernelImageRequired=true (the release pipeline) makes
-    its absence an error.
+    /p:UnkernelImage=path picks another (and /p:UnkernelImageSmp=path the SMP one);
+    /p:UnkernelImageRequired=true (the release pipeline) makes the absence of the first an error.
   -->
   <PropertyGroup>
     <UnkernelImage Condition="'$(UnkernelImage)' == '' And Exists('$(UnkernelRoot)artifacts/image/Computerwelt.Unkernel.Image.dll')">$(UnkernelRoot)artifacts/image/Computerwelt.Unkernel.Image.dll</UnkernelImage>
+    <UnkernelImageSmp Condition="'$(UnkernelImageSmp)' == '' And Exists('$(UnkernelRoot)artifacts/image/Computerwelt.Unkernel.Image.Smp.dll')">$(UnkernelRoot)artifacts/image/Computerwelt.Unkernel.Image.Smp.dll</UnkernelImageSmp>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(UnkernelImage)' != ''">
     <None Include="$(UnkernelImage)" Link="Computerwelt.Unkernel.Image.dll" Visible="false"
+          CopyToOutputDirectory="PreserveNewest" Pack="true" PackagePath="lib/$(TargetFramework)/" />
+  </ItemGroup>
+
+  <ItemGroup Condition="'$(UnkernelImageSmp)' != ''">
+    <None Include="$(UnkernelImageSmp)" Link="Computerwelt.Unkernel.Image.Smp.dll" Visible="false"
           CopyToOutputDirectory="PreserveNewest" Pack="true" PackagePath="lib/$(TargetFramework)/" />
   </ItemGroup>
 

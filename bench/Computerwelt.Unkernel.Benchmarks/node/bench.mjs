@@ -1,7 +1,7 @@
 // Runs ../workloads.json on the original unkernel SDK (the npm package) and
 // prints JSON lines in the shape Program.cs prints.
 //
-//   UNKERNEL_PKG=/path/to/node_modules/unkernel node bench.mjs [--rounds N] [--no-jit] [--cpus N]
+//   UNKERNEL_PKG=/path/to/node_modules/unkernel node bench.mjs [--rounds N] [--no-jit] [--cpus N] [--only substring]
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
@@ -17,6 +17,7 @@ const argv = process.argv.slice(2);
 const rounds = argv.includes("--rounds") ? Number(argv[argv.indexOf("--rounds") + 1]) : 3;
 const jit = !argv.includes("--no-jit");
 const cpus = argv.includes("--cpus") ? Number(argv[argv.indexOf("--cpus") + 1]) : 1;
+const only = argv.includes("--only") ? argv[argv.indexOf("--only") + 1] : null;
 const engine = (jit ? "node" : "node-nojit") + (cpus > 1 ? `-${cpus}cpu` : "");
 const workloads = JSON.parse(readFileSync(path.join(here, "../workloads.json"), "utf8"));
 const emit = (name, round, ms, note) => console.log(JSON.stringify({ engine, name, round, ms: Math.round(ms * 10) / 10, note: note ?? null }));
@@ -31,6 +32,7 @@ for (let round = 1; round <= rounds; round++) {
 	await k.exec("true", [], { timeout: 600000 });
 	emit("boot to first exec", round, performance.now() - t);
 	for (const w of workloads) {
+		if (only !== null && !w.name.includes(only)) continue;
 		const repeat = Math.max(1, w.repeat ?? 1);
 		const input = new Uint8Array(w.inputBytes ?? 0);
 		t = performance.now();
