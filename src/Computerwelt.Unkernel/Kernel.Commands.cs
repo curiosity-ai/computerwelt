@@ -6,6 +6,20 @@ namespace Computerwelt.Unkernel;
 public sealed partial class Kernel
 {
     HostCommandTable? _commandTable;
+    GuestFileServers? _guestFileServers;
+
+    /// <summary>The kwwasi file servers host commands reach the guest's files through (GuestFileSystem.cs).</summary>
+    internal GuestFileServers GuestFileServers
+    {
+        get
+        {
+            GuestFileServers? s = Volatile.Read(ref _guestFileServers);
+            if (s is not null) return s;
+            if (Interlocked.CompareExchange(ref _guestFileServers, new GuestFileServers(this), null) is null)
+                _ = Exited.ContinueWith(_ => _guestFileServers!.Shutdown(), TaskScheduler.Default);
+            return _guestFileServers!;
+        }
+    }
 
     internal HostCommandTable CommandTable
     {

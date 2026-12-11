@@ -96,6 +96,7 @@ public sealed class CommandSandbox : IAsyncLifetime
             names.Sort(StringComparer.Ordinal);
             return ExecResult.Ok(string.Join(' ', names) + "\n");
         })
+        .WithBuiltin("fsops", FsOps)
         .WithBuiltin("flood", ctx => ExecResult.Ok(StreamData.FromBytes(new byte[2 * MaxOutput])))
         .WithBuiltin("hooked", ctx =>
         {
@@ -109,6 +110,51 @@ public sealed class CommandSandbox : IAsyncLifetime
         }), new ExecutionLimits { Timeout = TimeSpan.FromSeconds(1) }))
         .WithBuiltin("withheld", ctx => ExecResult.Success)
         .WithoutBuiltin("withheld");
+
+    /// <summary><c>fsops VERB ARGS</c>: one IFileSystem operation of the command's file system per verb.</summary>
+    static async ValueTask<ExecResult> FsOps(BuiltinContext ctx, CancellationToken ct)
+    {
+        IFileSystem fs = ctx.FileSystem;
+        IReadOnlyList<string> a = ctx.Arguments;
+        VPath P(int i) => ctx.ResolvePath(a[i]);
+        var sb = new StringBuilder();
+        switch (a[0])
+        {
+            case "stat":
+                for (int i = 1; i < a.Count; i++)
+                {
+                    bool dir = a[i].StartsWith("dir:", StringComparison.Ordinal);
+                    string name = dir ? a[i][4..] : a[i];
+                    FileMetadata m = await fs.StatLinkAsync(ctx.ResolvePath(name), ct);
+                    sb.Append(name).Append(' ').Append(m.Type);
+                    if (m.IsFile) sb.Append(' ').Append(m.Size).Append(' ').Append(Convert.ToString(m.Mode, 8));
+                    if (m.IsSymlink) sb.Append(' ').Append(await fs.ReadSymlinkAsync(ctx.ResolvePath(name), ct));
+                    sb.Append('\n');
+                }
+                break;
+            case "ls":
+                var names = new List<string>();
+                foreach (DirectoryEntry e in await fs.ReadDirectoryAsync(P(1), ct)) names.Add(e.Name + ":" + e.Type);
+                names.Sort(StringComparer.Ordinal);
+                sb.Append(string.Join(' ', names)).Append('\n');
+                break;
+            case "mkdir": await fs.CreateDirectoryAsync(P(1), true, ct); break;
+            case "mkdir1": await fs.CreateDirectoryAsync(P(1), false, ct); break;
+            case "mv": await fs.RenameAsync(P(1), P(2), ct); break;
+            case "rm": await fs.RemoveAsync(P(1), false, ct); break;
+            case "rmr": await fs.RemoveAsync(P(1), true, ct); break;
+            case "ln": await fs.CreateSymlinkAsync(a[1], P(2), ct); break;
+            case "chmod": await fs.ChangeModeAsync(P(2), Convert.ToInt32(a[1], 8), ct); break;
+            case "touch": await fs.SetModifiedTimeAsync(P(1), new DateTimeOffset(2001, 2, 3, 4, 5, 6, TimeSpan.Zero), ct); break;
+            case "cp": await fs.CopyAsync(P(1), P(2), ct); break;
+            case "sha": sb.Append(Convert.ToHexStringLower(System.Security.Cryptography.SHA256.HashData(await fs.ReadFileAsync(P(1), ct)))).Append('\n'); break;
+            case "rewrite": await fs.WriteFileAsync(P(2), await fs.ReadFileAsync(P(1), ct), ct); break;
+            case "patch": await ((IRandomAccessFileSystem)fs).WriteAtAsync(P(1), long.Parse(a[2], System.Globalization.CultureInfo.InvariantCulture), Encoding.UTF8.GetBytes(a[3]), ct); break;
+            case "trunc": await ((IRandomAccessFileSystem)fs).TruncateAsync(P(1), long.Parse(a[2], System.Globalization.CultureInfo.InvariantCulture), ct); break;
+            default: return ExecResult.Usage("fsops", "fsops: unknown verb " + a[0]);
+        }
+        return ExecResult.Ok(sb.ToString());
+    }
 
     public async Task InitializeAsync()
     {
@@ -221,8 +267,8 @@ public class CommandTests(CommandSandbox fixture, ITestOutputHelper output) : IC
     [Fact]
     public async Task TheBuiltinsFileSystem_IsTheGuestsOwn_AtTheGuestsWorkingDirectory()
     {
-        // The guest's root is the host's: the base image, as the guest reads it.
-        Assert.NotNull(Linux.RootFileSystem);
+        // The root stays in guest memory: the builtin reaches it through the guest.
+        Assert.Null(Linux.RootFileSystem);
         string passwd = await Sh("cat /etc/passwd");
         Assert.Equal(passwd, await Sh("hostcat /etc/passwd"));
         Assert.Equal(passwd, await Sh("cd /etc && hostcat passwd"));
@@ -230,10 +276,10 @@ public class CommandTests(CommandSandbox fixture, ITestOutputHelper output) : IC
         Assert.Equal((await Sh("ls / | tr '\\n' ' '")).TrimEnd() + "\n", await Sh("hostls /"));
         // What a guest process wrote a moment ago, where it wrote it, relative to its cwd.
         Assert.Equal("from the guest\n", await Sh("cd /root && echo 'from the guest' > g.txt && hostcat g.txt"));
-        Assert.Equal("from the guest\n", Encoding.UTF8.GetString(await Linux.RootFileSystem!.ReadFileAsync("/root/g.txt")));
-        // Kernel views are not files of the host: empty directories.
-        Assert.Equal("\n", await Sh("hostls /proc"));
-        // Mounts keep their place, and read-only where they are.
+        // The guest's own kernel views, as the process sees them.
+        Assert.Equal("1\n", await Sh("hostcat /proc/self/status >/dev/null && hostls /proc | tr ' ' '\\n' | grep -c '^1$'"));
+        Assert.Contains("Name:", await Sh("hostcat /proc/1/status"), StringComparison.Ordinal);
+        // Mounts are where the guest has them, read-only where they are.
         Assert.Equal("read only\nread only\n", await Sh("cd /mnt/ro && hostcat r.txt /mnt/ro/r.txt"));
         Assert.Equal((await Sh("ls /mnt/work | tr '\\n' ' '")).TrimEnd() + "\n", await Sh("hostls /mnt/work"));
         Assert.Equal("written by the host\n", await Sh("cd /mnt/work/dir && echo 'written by the host' | hostwrite out.txt && cat /mnt/work/dir/out.txt"));
@@ -241,23 +287,111 @@ public class CommandTests(CommandSandbox fixture, ITestOutputHelper output) : IC
         ExecResult r = await Run("echo x | hostwrite /mnt/ro/new.txt");
         Assert.Contains("Read-only file system", r.Stderr.ToString(), StringComparison.Ordinal);
         Assert.False(await fixture.ReadOnly.ExistsAsync("/new.txt"));
+        // Absent, a directory, and a builtin that walks a tree.
+        r = await Run("hostcat /no/such/file");
+        Assert.Equal((1, "hostcat: /no/such/file: No such file or directory\n"), (r.ExitCode, r.Stderr.ToString()));
+        Assert.Contains("Is a directory", (await Run("hostcat /etc")).Stderr.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
     public async Task AFileTheCommandWrote_IsWhatTheGuestReadsNext()
     {
-        // The guest has the old file's name, size and pages cached; the command rewrites it and
-        // exits; the next guest command reads it at once (the caches were dropped before EXIT).
+        // The guest has the old file's name, size and pages cached; the command rewrites it
+        // through the guest kernel itself, so the next guest command reads it with no cache to drop.
         Assert.Equal("v1\nversion two, longer\n", await Sh("echo v1 > /tmp/c.txt; cat /tmp/c.txt; echo 'version two, longer' | hostwrite /tmp/c.txt; cat /tmp/c.txt"));
         Assert.Equal("new\n", await Sh("ls /tmp/n.txt 2>/dev/null; echo new | hostwrite /tmp/n.txt; cat /tmp/n.txt"));
         Assert.Equal("short\n", await Sh("cd /tmp && cat c.txt >/dev/null; echo short | hostwrite c.txt && cat c.txt"));
+        // And the other way: a file the guest changed while a server sat idle.
+        Assert.Equal("a\nb\n", await Sh("echo a > /tmp/t.txt; hostcat /tmp/t.txt; echo b > /tmp/t.txt; hostcat /tmp/t.txt"));
         var sw = Stopwatch.StartNew();
         await Sh("for i in $(seq 20); do echo $i | hostwrite /tmp/w.txt; done");
         double write = sw.Elapsed.TotalMilliseconds / 20;
         sw.Restart();
         await Sh("for i in $(seq 20); do hostcat /tmp/w.txt >/dev/null; done");
         double read = sw.Elapsed.TotalMilliseconds / 20;
-        output.WriteLine($"a builtin that writes: {write:F1} ms a call (the guest's caches dropped); one that reads: {read:F1} ms");
+        output.WriteLine($"a builtin that writes: {write:F1} ms a call; one that reads: {read:F1} ms");
+    }
+
+    [Fact]
+    public async Task TheGuestFileSystem_StatsListsRenamesRemovesAndLinks()
+    {
+        await Sh("rm -rf /tmp/ops && mkdir -p /tmp/ops/sub && printf 12345 > /tmp/ops/five && ln -s five /tmp/ops/link && mkfifo /tmp/ops/pipe");
+        string text = await Sh("cd /tmp/ops && fsops stat five link dir:sub pipe");
+        Assert.Equal("five File 5 644\nlink Symlink five\nsub Directory\npipe Fifo\n", text);
+        Assert.Equal("five:File link:Symlink pipe:Fifo sub:Directory\n", await Sh("fsops ls /tmp/ops"));
+        // mkdir -p, rename, unlink, rmdir -r, symlink, chmod, mtime: then the guest looks.
+        await Sh("cd /tmp/ops && fsops mkdir a/b/c && fsops mv five a/b/c/moved && fsops rm link && fsops ln ../moved a/b/l && fsops chmod 600 a/b/c/moved && fsops touch a/b/c/moved");
+        Assert.Equal("a/b/c/moved 600 12345 2001\n../moved\n",
+            await Sh("cd /tmp/ops && echo a/b/c/moved $(stat -c %a a/b/c/moved) $(cat a/b/c/moved) $(date -r a/b/c/moved +%Y); readlink a/b/l"));
+        Assert.False((await Run("test -e /tmp/ops/five || test -L /tmp/ops/link")).ExitCode == 0);
+        await Sh("fsops rmr /tmp/ops/a");
+        Assert.Equal("pipe sub\n", await Sh("ls /tmp/ops | tr '\\n' ' ' | sed 's/ $//'; echo"));
+        ExecResult r = await Run("fsops rm /tmp/ops");
+        Assert.Contains("Directory not empty", r.Stderr.ToString(), StringComparison.Ordinal);
+        r = await Run("fsops mkdir1 /tmp/ops/sub");
+        Assert.Contains("File exists", r.Stderr.ToString(), StringComparison.Ordinal);
+        // Part of a file, in place.
+        Assert.Equal("hello there\n", await Sh("printf 'hello world\\n' > /tmp/ra && fsops patch /tmp/ra 6 there && cat /tmp/ra"));
+        Assert.Equal("hel\n", await Sh("fsops trunc /tmp/ra 3 && cat /tmp/ra; echo"));
+    }
+
+    [Fact]
+    public async Task ABinaryFile_RoundTripsThroughTheGuestFileSystem()
+    {
+        // Several MiB of every byte value, made by the guest, copied and hashed by the host.
+        string guest = await Sh("head -c 6000000 /dev/urandom > /tmp/bin.dat && sha256sum /tmp/bin.dat | cut -d' ' -f1");
+        Assert.Equal(guest, await Sh("fsops sha /tmp/bin.dat"));
+        await Sh("fsops cp /tmp/bin.dat /tmp/bin2.dat");
+        Assert.Equal(guest, await Sh("sha256sum /tmp/bin2.dat | cut -d' ' -f1"));
+        // Written by the host in one call, read by the guest.
+        Assert.Equal("6000000 " + guest, await Sh("fsops rewrite /tmp/bin.dat /tmp/bin3.dat && echo $(stat -c %s /tmp/bin3.dat) $(sha256sum /tmp/bin3.dat | cut -d' ' -f1)"));
+    }
+
+    [Fact]
+    public async Task ACommand_HasTheInvokingUsersAccess_AndNoMore()
+    {
+        await Sh("id alice >/dev/null 2>&1 || adduser -D -H -u 1000 alice; addgroup team 2>/dev/null; addgroup alice team 2>/dev/null; " +
+            "echo secret > /root/secret && chmod 600 /root/secret; echo shared > /tmp/shared && chgrp team /tmp/shared && chmod 640 /tmp/shared; " +
+            "mkdir -p /tmp/home-a && chown alice /tmp/home-a; true");
+        // Root-only: refused to alice's command, as to alice.
+        ExecResult r = await Run("su alice -c 'hostcat /root/secret'");
+        Assert.Equal((1, "hostcat: /root/secret: Permission denied\n"), (r.ExitCode, r.Stderr.ToString()));
+        Assert.Equal("secret\n", await Sh("hostcat /root/secret"));
+        // Her writes are hers, under her umask; where she may not write, neither may it.
+        Assert.Equal("600 alice\n", await Sh("su alice -c 'cd /tmp/home-a && umask 077 && echo x | hostwrite mine.txt' && stat -c '%a %U' /tmp/home-a/mine.txt"));
+        r = await Run("su alice -c 'echo x | hostwrite /etc/evil'");
+        Assert.Contains("/etc/evil: Permission denied", r.Stderr.ToString(), StringComparison.Ordinal);
+        Assert.NotEqual(0, (await Run("test -e /etc/evil")).ExitCode);
+        // Supplementary groups are not carried: less than the process has, never more.
+        Assert.Equal("shared\n", await Sh("su alice -c 'cat /tmp/shared'"));
+        Assert.Contains("Permission denied", (await Run("su alice -c 'hostcat /tmp/shared'")).Stderr.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ACommandInAChroot_SeesTheChroot()
+    {
+        // kwbox and kwwasi bound into a jail: the command's paths are the jail's.
+        await Sh("""
+            J=/tmp/jail; mountpoint -q $J/bin/hostcat && exit 0
+            mkdir -p $J/bin $J/etc $J/dev $J/usr/lib/kw; echo inside > $J/etc/where; echo outside > /etc/where
+            touch $J/bin/hostcat $J/usr/lib/kw/kwwasi $J/dev/null
+            mount --bind /usr/bin/kwbox $J/bin/hostcat; mount --bind /dev/null $J/dev/null
+            """);
+        // Without kwwasi in the jail there is no server: refused, not served from outside.
+        ExecResult r = await Run("chroot /tmp/jail /bin/hostcat /etc/where");
+        Assert.Contains("the guest file system", r.Stderr.ToString(), StringComparison.Ordinal);
+        await Sh("mountpoint -q /tmp/jail/usr/lib/kw/kwwasi || mount --bind /usr/bin/kwbox /tmp/jail/usr/lib/kw/kwwasi");
+        Assert.Equal("inside\n", await Sh("chroot /tmp/jail /bin/hostcat /etc/where"));
+        r = await Run("chroot /tmp/jail /bin/hostcat ../../etc/passwd");
+        Assert.Contains("No such file", r.Stderr.ToString(), StringComparison.Ordinal);
+        Assert.Equal("outside\n", await Sh("hostcat /etc/where"));
+    }
+
+    [Fact]
+    public async Task Jq_ReadsAGuestFile()
+    {
+        Assert.Equal("[2,4,6]\n", await Sh("""cd /tmp && echo '{"a":{"b":[1,2,3]}}' > q.json && jq -c '.a.b | map(. * 2)' q.json"""));
+        Assert.Equal("3\n", await Sh("jq '.a.b | length' /tmp/q.json"));
     }
 
     [Fact]
@@ -348,6 +482,81 @@ public class CommandTests(CommandSandbox fixture, ITestOutputHelper output) : IC
     }
 }
 
+/// <summary>The opt-in host root (<see cref="LinuxSandboxBuilder.WithRootFileSystem"/>) with the same commands.</summary>
+public sealed class HostRootCommandSandbox : IAsyncLifetime
+{
+    public InMemoryFileSystem Work { get; } = new();
+
+    public InMemoryFileSystem ReadOnly { get; } = new();
+
+    public LinuxSandbox Linux { get; private set; } = null!;
+
+    public async Task InitializeAsync()
+    {
+        await ReadOnly.WriteFileAsync("/r.txt", "read only\n"u8.ToArray());
+        Linux = CommandSandbox.WithCommands(LinuxSandbox.CreateBuilder())
+            .WithRootFileSystem()
+            .WithMount("/mnt/work", Work)
+            .WithMount("/mnt/ro", ReadOnly, readOnly: true)
+            .WithLimits(CommandSandbox.Limits)
+            .Build();
+        await Linux.StartAsync();
+    }
+
+    public Task DisposeAsync() => Linux.DisposeAsync().AsTask();
+}
+
+public class HostRootCommandTests(HostRootCommandSandbox fixture, ITestOutputHelper output) : IClassFixture<HostRootCommandSandbox>
+{
+    LinuxSandbox Linux => fixture.Linux;
+
+    async Task<ExecResult> Run(string script)
+    {
+        ExecResult r = await Linux.ExecAsync(script);
+        output.WriteLine($"$ {script}\n[{r.ExitCode}] {r.Stdout}{r.Stderr}");
+        return r;
+    }
+
+    async Task<string> Sh(string script)
+    {
+        ExecResult r = await Run(script);
+        Assert.True(r.ExitCode == 0, $"exit {r.ExitCode} for: {script}\nstdout: {r.Stdout}\nstderr: {r.Stderr}");
+        return r.Stdout.ToString();
+    }
+
+    [Fact]
+    public async Task TheBuiltinsFileSystem_IsTheHostRoot_AtTheGuestsWorkingDirectory()
+    {
+        // The guest's root is the host's: the base image, as the guest reads it.
+        Assert.NotNull(Linux.RootFileSystem);
+        string passwd = await Sh("cat /etc/passwd");
+        Assert.Equal(passwd, await Sh("hostcat /etc/passwd"));
+        Assert.Equal(passwd, await Sh("cd /etc && hostcat passwd"));
+        Assert.Equal(passwd, await Sh("cd /mnt/work && hostcat ../../etc/passwd"));
+        Assert.Equal((await Sh("ls / | tr '\\n' ' '")).TrimEnd() + "\n", await Sh("hostls /"));
+        Assert.Equal("from the guest\n", await Sh("cd /root && echo 'from the guest' > g.txt && hostcat g.txt"));
+        Assert.Equal("from the guest\n", Encoding.UTF8.GetString(await Linux.RootFileSystem!.ReadFileAsync("/root/g.txt")));
+        // Kernel views are not files of the host: empty directories.
+        Assert.Equal("\n", await Sh("hostls /proc"));
+        Assert.Equal("read only\nread only\n", await Sh("cd /mnt/ro && hostcat r.txt /mnt/ro/r.txt"));
+        Assert.Equal("written by the host\n", await Sh("mkdir -p /mnt/work/dir && cd /mnt/work/dir && echo 'written by the host' | hostwrite out.txt && cat /mnt/work/dir/out.txt"));
+        Assert.Equal("written by the host\n", Encoding.UTF8.GetString(await fixture.Work.ReadFileAsync("/dir/out.txt")));
+        ExecResult r = await Run("echo x | hostwrite /mnt/ro/new.txt");
+        Assert.Contains("Read-only file system", r.Stderr.ToString(), StringComparison.Ordinal);
+        Assert.False(await fixture.ReadOnly.ExistsAsync("/new.txt"));
+    }
+
+    [Fact]
+    public async Task AFileTheCommandWrote_IsWhatTheGuestReadsNext_AfterTheCachesAreDropped()
+    {
+        // The guest has the old file's name, size and pages cached; the command rewrites it on
+        // the host and exits; the next guest command reads it at once (the caches were dropped before EXIT).
+        Assert.Equal("v1\nversion two, longer\n", await Sh("echo v1 > /tmp/c.txt; cat /tmp/c.txt; echo 'version two, longer' | hostwrite /tmp/c.txt; cat /tmp/c.txt"));
+        Assert.Equal("new\n", await Sh("ls /tmp/n.txt 2>/dev/null; echo new | hostwrite /tmp/n.txt; cat /tmp/n.txt"));
+        Assert.Equal("short\n", await Sh("cd /tmp && cat c.txt >/dev/null; echo short | hostwrite c.txt && cat c.txt"));
+    }
+}
+
 /// <summary>Commands are host state: a restore gets them from the builder again.</summary>
 public class CommandSnapshotTests(ITestOutputHelper output)
 {
@@ -358,15 +567,48 @@ public class CommandSnapshotTests(ITestOutputHelper output)
         await using (LinuxSandbox first = LinuxSandbox.CreateBuilder()
             .WithBuiltin("old", ctx => ExecResult.Ok("old\n"))
             .WithBuiltin("same", ctx => ExecResult.Ok("same, first\n"))
+            .WithBuiltin("rk", async (ctx, ct) => ExecResult.Ok(await ctx.ReadTextAsync("k.txt", ct)))
             .Build())
         {
-            Assert.Equal("old\nsame, first\n", (await first.ExecAsync("old; same; echo kept > /root/k.txt")).Stdout.ToString());
+            // A file server left idle by a command, across the snapshot point.
+            Assert.Equal("old\nsame, first\nkept\n", (await first.ExecAsync("old; same; echo kept > /root/k.txt; cd /root && rk")).Stdout.ToString());
             snap = await first.SnapshotAsync();
-            // A fork carries this sandbox's commands as they are now.
+            Assert.False(snap.HasRootFileSystem);
+            // A fork carries this sandbox's commands as they are now, and the guest's files in its memory.
             await first.AddBuiltinAsync(new DelegateBuiltin("added", ctx => ExecResult.Ok("added\n")));
             LinuxSandbox[] forks = first.Fork(snap, 1);
             await using LinuxSandbox fork = forks[0];
-            Assert.Equal("added\nold\nkept\n", (await fork.ExecAsync("added; old; cat /root/k.txt; echo fork > /root/k.txt")).Stdout.ToString());
+            Assert.Equal("added\nold\nkept\nkept\n", (await fork.ExecAsync("added; old; cat /root/k.txt; cd /root && rk; echo fork > /root/k.txt")).Stdout.ToString());
+            Assert.Equal("kept\nkept\n", (await first.ExecAsync("cat /root/k.txt; cd /root && rk")).Stdout.ToString());
+        }
+
+        await using LinuxSandbox restored = LinuxSandbox.CreateBuilder()
+            .FromSnapshot(KernelSnapshot.Decode(snap.Encode()))
+            .WithBuiltin("same", ctx => ExecResult.Ok("same, restored\n"))
+            .WithBuiltin("fresh", ctx => ExecResult.Ok($"fresh {ctx.Arguments[0]}\n"))
+            .WithBuiltin("rk", async (ctx, ct) => ExecResult.Ok(await ctx.ReadTextAsync("k.txt", ct)))
+            .Build();
+        ExecResult r = await restored.ExecAsync("same; fresh x; cd /root && rk; command -v old; old");
+        output.WriteLine($"{r.Stdout}{r.Stderr}");
+        // Even decoded: the guest's files are its memory, which the snapshot carries.
+        Assert.Equal("same, restored\nfresh x\nkept\n", r.Stdout.ToString());
+        Assert.Equal(127, r.ExitCode);
+    }
+
+    [Fact]
+    public async Task ARestoredMachine_WithAHostRoot_GetsACopyOfIt()
+    {
+        KernelSnapshot snap;
+        await using (LinuxSandbox first = LinuxSandbox.CreateBuilder()
+            .WithRootFileSystem()
+            .WithBuiltin("old", ctx => ExecResult.Ok("old\n"))
+            .Build())
+        {
+            Assert.Equal("old\n", (await first.ExecAsync("old; echo kept > /root/k.txt")).Stdout.ToString());
+            snap = await first.SnapshotAsync();
+            LinuxSandbox[] forks = first.Fork(snap, 1);
+            await using LinuxSandbox fork = forks[0];
+            Assert.Equal("old\nkept\n", (await fork.ExecAsync("old; cat /root/k.txt; echo fork > /root/k.txt")).Stdout.ToString());
             Assert.True(snap.HasRootFileSystem);
             Assert.NotSame(first.RootFileSystem, fork.RootFileSystem);
             Assert.Equal("kept\n", (await first.ExecAsync("cat /root/k.txt")).Stdout.ToString());
@@ -374,22 +616,17 @@ public class CommandSnapshotTests(ITestOutputHelper output)
 
         await using LinuxSandbox restored = LinuxSandbox.CreateBuilder()
             .FromSnapshot(snap)
-            .WithBuiltin("same", ctx => ExecResult.Ok("same, restored\n"))
-            .WithBuiltin("fresh", ctx => ExecResult.Ok($"fresh {ctx.Arguments[0]}\n"))
             .WithBuiltin("rk", async (ctx, ct) => ExecResult.Ok(await ctx.ReadTextAsync("k.txt", ct)))
             .Build();
-        ExecResult r = await restored.ExecAsync("same; fresh x; command -v old; old");
-        output.WriteLine($"{r.Stdout}{r.Stderr}");
-        Assert.Equal("same, restored\nfresh x\n", r.Stdout.ToString());
         // The restored machine's root is a copy of the snapshot's, which its builtins see.
         Assert.Equal("kept\n", (await restored.ExecAsync("cd /root && rk")).Stdout.ToString());
+        Assert.NotNull(restored.RootFileSystem);
 
         // Decoded, the snapshot has no copy of the root: the restore must be given one.
         await using LinuxSandbox decoded = LinuxSandbox.CreateBuilder().FromSnapshot(KernelSnapshot.Decode(snap.Encode()))
             .WithBuiltin("same", ctx => ExecResult.Success).Build();
         SnapshotException e = await Assert.ThrowsAsync<SnapshotException>(() => decoded.StartAsync());
         Assert.Contains("the snapshot carries no copy of it", e.Message, StringComparison.Ordinal);
-        Assert.Equal(127, r.ExitCode);
     }
 }
 
@@ -411,15 +648,49 @@ public class GuestRootTests
     }
 }
 
-/// <summary>What a host root costs against the initramfs root: numbers for the README (run under the bench lock).</summary>
+/// <summary>
+/// What builtins cost with the root in guest memory (the guest file system) against the opt-in
+/// host root: numbers for the README (run under the bench lock). The first sandbox of the
+/// process is a warm-up and is not reported.
+/// </summary>
 public class GuestRootCostTests(ITestOutputHelper output)
 {
+    static LinuxSandboxBuilder Builder() => LinuxSandbox.CreateBuilder()
+        .WithLimits(new ExecutionLimits { Timeout = TimeSpan.FromSeconds(300), MaxOutputBytes = 1 << 20 })
+        .WithBuiltin("nop", ctx => ExecResult.Success)
+        .WithBuiltin("rd", async (ctx, ct) => ExecResult.Ok(await ctx.FileSystem.ReadFileAsync(ctx.ResolvePath(ctx.Arguments[0]), ct)))
+        .WithBuiltin("wr", async (ctx, ct) =>
+        {
+            await ctx.FileSystem.WriteFileAsync(ctx.ResolvePath(ctx.Arguments[0]), "some text\n"u8.ToArray(), ct);
+            return ExecResult.Success;
+        })
+        .WithBuiltin("big", async (ctx, ct) =>
+        {
+            byte[] data = await ctx.FileSystem.ReadFileAsync(ctx.ResolvePath(ctx.Arguments[0]), ct);
+            await ctx.FileSystem.WriteFileAsync(ctx.ResolvePath(ctx.Arguments[1]), data, ct);
+            return ExecResult.Success;
+        })
+        .WithBuiltin("small", async (ctx, ct) =>
+        {
+            IFileSystem fs = ctx.FileSystem;
+            await fs.CreateDirectoryAsync(VPath.Parse("/tmp/sm"), true, ct);
+            for (int i = 0; i < 100; i++) await fs.WriteFileAsync(VPath.Parse($"/tmp/sm/f{i}"), Encoding.ASCII.GetBytes(i + "\n"), ct);
+            foreach (DirectoryEntry e in await fs.ReadDirectoryAsync(VPath.Parse("/tmp/sm"), ct)) await fs.ReadFileAsync(VPath.Parse("/tmp/sm/" + e.Name), ct);
+            await fs.RemoveAsync(VPath.Parse("/tmp/sm"), true, ct);
+            return ExecResult.Success;
+        });
+
     [Fact]
-    public async Task HostRoot_Costs()
+    public async Task GuestFileSystem_AgainstTheHostRoot_Costs()
     {
+        await using (LinuxSandbox warm = Builder().Build())
+        {
+            await warm.StartAsync();
+            await warm.ExecAsync("echo x > /tmp/x; rd /tmp/x; wr /tmp/y");
+        }
         foreach (bool hostRoot in new[] { false, true, false, true })
         {
-            LinuxSandboxBuilder b = LinuxSandbox.CreateBuilder().WithLimits(new ExecutionLimits { Timeout = TimeSpan.FromSeconds(120) });
+            LinuxSandboxBuilder b = Builder();
             if (hostRoot) b = b.WithRootFileSystem();
             await using LinuxSandbox l = b.Build();
             var sw = Stopwatch.StartNew();
@@ -427,24 +698,26 @@ public class GuestRootCostTests(ITestOutputHelper output)
             double boot = sw.Elapsed.TotalMilliseconds;
             async Task<double> Time(string script)
             {
-                await l.ExecAsync(script);
+                ExecResult r0 = await l.ExecAsync(script);
+                Assert.True(r0.ExitCode == 0, r0.Stderr.ToString());
                 var t = Stopwatch.StartNew();
                 ExecResult r = await l.ExecAsync(script);
                 Assert.True(r.ExitCode == 0, r.Stderr.ToString());
                 return t.Elapsed.TotalMilliseconds;
             }
+            await l.ExecAsync("echo small > /tmp/one; dd if=/dev/urandom of=/tmp/big bs=64k count=256 2>/dev/null");
             double execs = await Time("for i in $(seq 100); do /bin/true; done");
-            double write = await Time("dd if=/dev/zero of=/tmp/big bs=64k count=256 2>/dev/null");
-            double read = await Time("cat /tmp/big > /dev/null");
-            double small = await Time("for i in $(seq 100); do echo $i > /tmp/s$i; done; cat /tmp/s* > /dev/null; rm /tmp/s*");
-            string drop = "";
-            if (hostRoot)
-            {
-                var t = Stopwatch.StartNew();
-                for (int i = 0; i < 10; i++) await l.Kernel!.DropGuestCachesAsync();
-                drop = $", drop caches {t.Elapsed.TotalMilliseconds / 10:F1} ms";
-            }
-            output.WriteLine($"{(hostRoot ? "host root     " : "initramfs root")}: boot {boot:F0} ms, 100 execs {execs:F0} ms, 16 MiB write {16 / (write / 1000):F0} MB/s, read {16 / (read / 1000):F0} MB/s, 100 small files {small:F0} ms{drop}");
+            double nop = await Time("for i in $(seq 100); do nop; done") / 100;
+            double rd = await Time("for i in $(seq 100); do rd /tmp/one >/dev/null; done") / 100;
+            double wr = await Time("for i in $(seq 100); do wr /tmp/two; done") / 100;
+            double big = await Time("big /tmp/big /tmp/big2");
+            double small = await Time("small");
+            double gw = await Time("dd if=/dev/zero of=/tmp/gz bs=64k count=256 2>/dev/null");
+            double gsmall = await Time("for i in $(seq 100); do echo $i > /tmp/s$i; done; cat /tmp/s* > /dev/null; rm /tmp/s*");
+            string servers = hostRoot ? "" : $", file servers started {l.Kernel!.GuestFileServers.Started}";
+            output.WriteLine($"{(hostRoot ? "host root  " : "guest files")}: boot {boot:F0} ms, command round trip {nop:F1} ms, read one small file {rd:F1} ms, " +
+                $"write one {wr:F1} ms, 16 MiB read + write {big:F0} ms ({32 / (big / 1000):F0} MB/s), 100 small files {small:F0} ms; " +
+                $"in the guest: 100 execs {execs:F0} ms, 16 MiB write {16 / (gw / 1000):F0} MB/s, 100 small files {gsmall:F0} ms{servers}");
         }
     }
 }

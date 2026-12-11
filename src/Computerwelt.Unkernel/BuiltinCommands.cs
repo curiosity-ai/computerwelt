@@ -7,10 +7,12 @@
 //   name, arguments   the guest process's
 //   State             a fresh ShellState: the working directory is the guest's
 //                     cwd, the guest's environment as exported variables
-//   FileSystem        the guest's own file system (GuestMountView): with the
-//                     host root a builtin turns on (GuestRoot.cs) the whole
-//                     tree but /dev, /proc, /sys and /run, the mounts in place,
-//                     so the cwd and every path mean what they mean in the guest
+//   FileSystem        the guest's own files as the guest process sees them
+//                     (HostCommandContext.FileSystem): by default a file server
+//                     the guest runs as that process (GuestFileSystem.cs); with
+//                     the opt-in host root (GuestRoot.cs) that file system and
+//                     the mounts in place (GuestMountView). Either way the cwd
+//                     and every path mean what they mean in the guest
 //   Budget            the sandbox's ExecutionLimits, cancelled when the guest
 //                     process is gone or the timeout passes
 //   Stdin             the guest's stdin read to its end before the builtin runs

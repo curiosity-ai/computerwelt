@@ -1,6 +1,7 @@
 // What a host command sees as its file system (HostCommandContext.FileSystem,
-// and the BuiltinContext of a builtin run for the guest): the guest's own
-// namespace as far as it is made of host file systems. No upstream
+// and the BuiltinContext of a builtin run for the guest) when the guest's root
+// is on a host file system (the opt-in; by default it is GuestFileSystem.cs):
+// the guest's own namespace as far as it is made of host file systems. No upstream
 // counterpart: commands.ts gives a handler the guest's cwd as a string and no
 // file system at all.
 //
@@ -12,10 +13,11 @@
 // runtime state, not the host's: the view shows them as the empty directories
 // they are in the root file system.
 //
-// Without one (the root is the initramfs in guest memory) the view is the
-// mounts alone at their guest paths; every other path is absent (ENOENT,
-// "not on a host file system mounted in the guest"), and the directories
-// above a mount point are read-only and list only the mount points.
+// Without one (the root is the initramfs in guest memory) the view would be
+// the mounts alone at their guest paths, every other path absent (ENOENT,
+// "not on a host file system mounted in the guest"), the directories above a
+// mount point read-only and listing only the mount points; commands get the
+// guest file system there instead.
 //
 // Either way it is exactly the file systems the host gave the guest, with the
 // same read-only flags: paths are normalized lexically first ("/work/../etc"

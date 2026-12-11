@@ -312,19 +312,15 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
     /// at boot): a guest process that runs its name runs it here, under this sandbox's limits.
     /// Completes once the guest has the name on PATH.
     /// </summary>
-    /// <exception cref="InvalidOperationException">The sandbox's root is not a host file system (<see cref="LinuxSandboxBuilder.WithRootFileSystem"/>): the builtin could not see the guest's files.</exception>
     public async Task AddBuiltinAsync(IBuiltin builtin, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(builtin);
-        Kernel k = await Ready(cancellationToken).ConfigureAwait(false);
-        if (k.RootFileSystem is null)
-            throw new InvalidOperationException($"{builtin.Name}: this sandbox's root is in guest memory, where a builtin cannot see the guest's files; build it with WithRootFileSystem (or with a builtin)");
         await AddCommandAsync(builtin.Name, HostCommands.FromBuiltin(builtin, _limits), cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>
-    /// The guest's root file system when it is a host file system (<see cref="LinuxSandboxBuilder.WithRootFileSystem"/>,
-    /// or a builtin registered): every file of the guest but /dev, /proc, /sys and /run, read and
+    /// The guest's root file system when it is a host file system (<see cref="LinuxSandboxBuilder.WithRootFileSystem"/>):
+    /// every file of the guest but /dev, /proc, /sys and /run, read and
     /// written in place. Null when the root is in guest memory. A change made here shows in the
     /// guest within 1 s, or at once after <see cref="Kernel.DropGuestCachesAsync"/>.
     /// </summary>
@@ -493,9 +489,10 @@ public sealed class LinuxSandboxBuilder
     /// the guest gets <c>/run/kw/bin/NAME</c>, first on PATH, and a guest process that runs it
     /// runs <paramref name="builtin"/> here, the same shared instance, with a
     /// <see cref="BuiltinContext"/> of its own (<see cref="HostCommands.FromBuiltin"/>): the
-    /// guest's arguments, environment and working directory, its stdin, and the guest's own file
-    /// system: registering a builtin puts the guest's root on a host file system
-    /// (<see cref="WithRootFileSystem"/>), so the builtin sees what the guest process sees, under
+    /// guest's arguments, environment and working directory, its stdin, and the guest's own files
+    /// as the guest process sees them (<see cref="HostCommandContext.FileSystem"/>: reached
+    /// through a file server the guest runs as that process, or, with
+    /// <see cref="WithRootFileSystem"/>, the host file system the root is on), under
     /// <see cref="WithLimits"/>. A later registration of a name replaces an earlier one. The name
     /// must be a file name (letters, digits, <c>. _ + -</c>, not starting with <c>.</c> or <c>-</c>).
     /// </summary>
@@ -565,10 +562,12 @@ public sealed class LinuxSandboxBuilder
     /// the guest takes commands it pivots into <paramref name="fileSystem"/>, seeded with the base
     /// image unless it holds a root already (an <c>/init</c>), so every file of the guest but /dev,
     /// /proc, /sys and /run is the host's, and a builtin sees exactly what the guest process
-    /// running it sees (<see cref="LinuxSandbox.RootFileSystem"/>). Null: a fresh
-    /// <see cref="InMemoryFileSystem"/> capped, as the guest's own root was, at half the memory.
-    /// <see cref="WithBuiltin(IBuiltin)"/> and <see cref="WithExtension"/> turn this on. Costs: the
-    /// root seeded and pivoted at boot, and each program loaded over 9p.
+    /// running it sees (<see cref="LinuxSandbox.RootFileSystem"/>), read and written on the host
+    /// without a guest process in between. Null: a fresh <see cref="InMemoryFileSystem"/> capped,
+    /// as the guest's own root was, at half the memory. Opt-in: without it builtins reach the
+    /// guest's files through the guest. Costs: the root seeded and pivoted at boot, every file
+    /// operation of the guest a 9p round trip to the host (each program loaded over it), and the
+    /// guest's caches dropped after a command that wrote.
     /// </summary>
     public LinuxSandboxBuilder WithRootFileSystem(IFileSystem? fileSystem = null)
     {
@@ -638,20 +637,17 @@ public sealed class LinuxSandboxBuilder
         var commands = new Dictionary<string, HostCommand>(_commands, StringComparer.Ordinal);
         foreach ((string name, IBuiltin b) in _builtins) commands[name] = HostCommands.FromBuiltin(b, _limits);
         foreach (string name in _withheld) commands.Remove(name);
-        // A builtin sees the guest's files only when the root is a host file system.
-        bool builtins = false;
-        foreach (string name in _builtins.Keys) builtins |= !_withheld.Contains(name);
         IFileSystem? root = _root;
         if (_restore is null)
         {
-            if (root is null && (_hostRoot || builtins))
+            if (root is null && _hostRoot)
             {
                 long cap = (long)_memoryMiB << 19; // half the memory, as the initramfs root's tmpfs
                 root = new InMemoryFileSystem(new FsLimits { MaxTotalBytes = cap, MaxFileBytes = cap, MaxFiles = 1_000_000 });
             }
         }
-        else if ((_hostRoot || builtins) && root is null && !_restore.HasRootFileSystem && !SnapshotHasHostRoot(_restore))
-            throw new InvalidOperationException("the snapshot's machine has its root in guest memory: a builtin would not see the guest's files, and a restore cannot move the root (snapshot a machine built with WithRootFileSystem)");
+        else if (_hostRoot && root is null && !_restore.HasRootFileSystem && !SnapshotHasHostRoot(_restore))
+            throw new InvalidOperationException("the snapshot's machine has its root in guest memory: a restore cannot move it to a host file system (WithRootFileSystem)");
         var options = new KernelOptions
         {
             Module = _module,

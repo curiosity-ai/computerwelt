@@ -163,15 +163,17 @@ public sealed class HostCommandContext
     public CancellationToken CancellationToken { get; }
 
     /// <summary>
-    /// The guest's file system as far as it is the host's: with a host root
-    /// (<see cref="KernelOptions.RootFileSystem"/>) all of it but /dev, /proc, /sys and /run, the
-    /// root at "/" and each mount at its guest path, so <see cref="WorkingDirectory"/> and any path
-    /// the guest passes name the same files here; without one, the mounts alone, every other path
-    /// absent. Read-only where a mount is. Taken as the mounts stand when it is first read. A
-    /// change made through it shows in the guest at once: the guest's caches are dropped before
-    /// the process exits.
+    /// The guest's files as the guest process sees them. By default (the root in guest memory)
+    /// they are reached through the guest itself: on the first access a file server starts in
+    /// the guest as that process (its uid, gid, umask, root and mount namespace, read from the
+    /// guest kernel rather than taken from the claim), and every call is a system call there,
+    /// so permissions are the guest's, any path names what it names for the process (the cwd
+    /// is <see cref="WorkingDirectory"/>), and what the command writes the guest reads next.
+    /// It ends with the command. With a host root (<see cref="KernelOptions.RootFileSystem"/>)
+    /// it is that file system and the mounts at their guest paths instead, read and written on
+    /// the host; the guest's caches are dropped before the process exits when it was written.
     /// </summary>
-    public IFileSystem FileSystem => _fs ??= GuestMountView.Of(_kernel);
+    public IFileSystem FileSystem => _fs ??= _kernel.RootFileSystem is null ? new GuestFileSystem(_kernel, Pid, Name) : GuestMountView.Of(_kernel);
 
     internal IFileSystem? FileSystemIfOpened => _fs;
 
@@ -376,6 +378,37 @@ internal sealed class HostCommandTable
 
     internal Kernel Kernel => _kernel;
 
+    // The pid each live command connection claims, and the processes claiming it.
+    readonly Dictionary<uint, List<CommandProcess>> _claims = [];
+
+    /// <summary>
+    /// Records that a live connection claims <paramref name="pid"/>. A second claim of a pid
+    /// with a guest file server running revokes that server: one of the two is not that process.
+    /// </summary>
+    internal void Claim(uint pid, CommandProcess p)
+    {
+        List<CommandProcess> others;
+        lock (_claims)
+        {
+            if (!_claims.TryGetValue(pid, out List<CommandProcess>? list)) _claims[pid] = list = [];
+            others = [.. list];
+            list.Add(p);
+        }
+        foreach (CommandProcess o in others) o.RevokeFileSystem($"another host command connection claims pid {pid} too");
+    }
+
+    internal void Unclaim(uint pid, CommandProcess p)
+    {
+        lock (_claims)
+            if (_claims.TryGetValue(pid, out List<CommandProcess>? list) && list.Remove(p) && list.Count == 0) _claims.Remove(pid);
+    }
+
+    /// <summary>How many live connections claim <paramref name="pid"/>.</summary>
+    internal int ClaimCount(uint pid)
+    {
+        lock (_claims) return _claims.TryGetValue(pid, out List<CommandProcess>? list) ? list.Count : 0;
+    }
+
     internal bool TryGet(string name, out HostCommand handler)
     {
         lock (_gate) return _commands.TryGetValue(name, out handler!);
@@ -519,14 +552,42 @@ internal sealed class CommandProcess(HostCommandTable table, VsockConnection con
             await Refuse("the host does not provide this command").ConfigureAwait(false);
             return;
         }
+        uint pid = BinaryPrimitives.ReadUInt32LittleEndian(start.AsSpan(8));
+        table.Claim(pid, this);
+        try
+        {
+            await RunAsync(handler, start, pid, argv, env).ConfigureAwait(false);
+        }
+        finally
+        {
+            table.Unclaim(pid, this);
+        }
+    }
+
+    HostCommandContext? _ctx;
+
+    /// <summary>Ends this command's guest file server, if it has one.</summary>
+    internal void RevokeFileSystem(string why)
+    {
+        if (_ctx?.FileSystemIfOpened is GuestFileSystem g) g.Revoke(why);
+    }
+
+    async Task RunAsync(HostCommand handler, byte[] start, uint pid, List<string> argv, Dictionary<string, string> env)
+    {
         ushort ttys = BinaryPrimitives.ReadUInt16LittleEndian(start.AsSpan(2));
         _ = conn.Closed.ContinueWith(_ => _gone.Cancel(), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
         string cwd = Encoding.UTF8.GetString(start.AsSpan(20));
         var ctx = new HostCommandContext(table.Kernel, _name, argv.GetRange(1, argv.Count - 1), env, cwd.Length > 0 ? cwd : "/",
-            BinaryPrimitives.ReadUInt32LittleEndian(start.AsSpan(8)), BinaryPrimitives.ReadUInt32LittleEndian(start.AsSpan(12)),
+            pid, BinaryPrimitives.ReadUInt32LittleEndian(start.AsSpan(12)),
             BinaryPrimitives.ReadUInt32LittleEndian(start.AsSpan(16)), ttys,
             BinaryPrimitives.ReadUInt16LittleEndian(start.AsSpan(4)), BinaryPrimitives.ReadUInt16LittleEndian(start.AsSpan(6)),
             new StdinStream(this), new OutputStream(this, HostCommandTable.Data), new OutputStream(this, HostCommandTable.Stderr), _gone.Token);
+        _ctx = ctx;
+        // A guest file server ends with the guest process, even while the handler runs on.
+        using CancellationTokenRegistration onGone = _gone.Token.Register(static c =>
+        {
+            if (((HostCommandContext)c!).FileSystemIfOpened is GuestFileSystem g) _ = g.DisposeAsync().AsTask();
+        }, ctx);
 
         byte[] exit;
         try
@@ -543,7 +604,9 @@ internal sealed class CommandProcess(HostCommandTable table, VsockConnection con
                 table.Kernel.Log($"[host] command {_name} failed: {e}");
             }
         }
-        // A change the command made through its file system shows in the guest at once, not
+        // The guest file server's work is done in the guest: nothing to drop, and it ends here.
+        if (ctx.FileSystemIfOpened is GuestFileSystem gfs) await gfs.DisposeAsync().ConfigureAwait(false);
+        // With a host root, a change the command made through its file system shows in the guest at once, not
         // within kw9p's 1 s: the guest's caches are dropped before its process can go on.
         if (ctx.FileSystemIfOpened is GuestMountView { Mutated: true, IsEmpty: false } && !_gone.IsCancellationRequested)
         {
