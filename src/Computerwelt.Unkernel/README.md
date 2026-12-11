@@ -384,7 +384,10 @@ The pid in kwcmd's START is still a claim, so two defences sit on it: a server i
 refused while more than one live command connection claims the pid, and a running one
 is revoked when another connection claims its pid. A genuine kwcmd connects right after
 its exec, and the server starts milliseconds after that exec was seen, so a forged claim
-of another process's pid shows as two claims.
+of another process's pid shows as two claims. What is left is a forged claim that no
+procfs file can disprove (the guest's vsock source port per socket is not exposed): it
+matters only between guest users who distrust each other, which is outside what this
+sandbox is for (one agent per sandbox), so it is accepted rather than closed.
 
 Measured warm (not the first sandbox in the process), under the bench lock, with the
 code image, against the host root below (two runs each): boot 155 – 300 ms against

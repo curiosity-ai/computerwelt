@@ -612,7 +612,8 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
       PID -m -r -F -S UID -G GID kwwasi` (no supplementary groups), checked after it connects;
       the connection is matched by a token in its environment. Idle servers kept by identity (4
       per identity, 16 in all). A pid claimed by two live connections gets no server, and a
-      running one is revoked. Every `IFileSystem` call and `IRandomAccessFileSystem`; chmod by a
+      running one is revoked. The residual (a forged claim procfs cannot disprove) is accepted:
+      a sandbox serves one agent, so its guest users do not distrust each other. Every `IFileSystem` call and `IRandomAccessFileSystem`; chmod by a
       helper (`chmod` under the same nsenter). No cache drop: writes go through the guest kernel.
       Costs (code image, bench lock, warm): a command with no file access 1.2 - 1.4 ms, one that
       reads a small file 2.1 - 4.1 ms, writes one 2.9 - 3.2 ms; 16 MiB read + write 470 - 600
