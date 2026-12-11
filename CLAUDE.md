@@ -110,6 +110,8 @@ Liftoff IL compiler, vendored from the V8Sharp port).
 | Upstream (`js/core/`) | Port | Purpose |
 |---|---|---|
 | `kernel.ts` | `Kernel.cs` | instantiate, imports, task switching (a thread per kernel stack where JS uses JSPI), exit |
+| `cpu.ts`, `kpatch.ts`, `kremap.ts` | `Kernel.Smp.cs`, `KernelWaits.cs`, `KernelPatch.cs` | SMP: the SMP kernel from the bundle's patch, an instance and runtime per CPU on one shared memory, IPIs and idle waits |
+| a `WebAssembly.Memory` | `MappedMemory.cs` (engine), `GuestMemory.cs` | guest memory in a mapped region: never moves, shared by the CPUs, past 2 GiB (wasm64 past 4), copy-on-write forks |
 | `wasi.ts` | `WasiHost.cs` | the WASI subset the kernel imports: clock, poll, console, the initramfs |
 | `block.ts` | `Block.cs` | kwblk disks |
 | `vsock.ts` | `Vsock.cs` | kwvsock: connections, credit flow control |
