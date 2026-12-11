@@ -973,15 +973,23 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       loop headers), the JIT per CPU (`CapShared`; `Kernel.Jit` sums, `JitPerCpu`),
       `Stats.Cpus`, `Stats.CpuLimit` (`max`, `kernel-not-smp`, `unsupported`).
 - [x] wasm64 host: the memory type from the module (`IsMemory64`), more than 4 GiB, JIT caps
-      without `CapMem32`, snapshots record it. Not run against a real wasm64 kernel here
-      unless `COMPUTERWELT_UNKERNEL_WASM64` names one (the npm release has none; it comes
-      from `build/build-kernel.sh`).
-- [ ] No code image for the SMP kernel (the image is keyed to one module): its first boot
-      compiles at run time. A second image, trained on the SMP kernel, would fix it.
+      without `CapMem32`, snapshots record it. Run against the from-source `vmlinux64.wasm`
+      and `vmlinux64-smp.wasm` (build/build-kernel.sh; not in the npm release) with their
+      `base.cpio`: both boot with 4608 MiB, the SMP one on two CPUs, run a loop with the JIT
+      and snapshot. The test runs when `COMPUTERWELT_UNKERNEL_WASM64` names a kernel
+      (`_INITRD`, `_CMDLINE` for a bare vmlinux). The npm bundle's initramfs does not boot
+      the from-source vmlinux (no root fs): a bare vmlinux needs its own.
+- [x] A code image for the SMP kernel: `Computerwelt.Unkernel.Image.Smp.dll`, trained on two
+      CPUs (the SMP kernel is another module, so another image); build-image.sh makes both.
+      No image for a wasm64 kernel (not the bundled one).
 - [ ] Console from every CPU goes out directly under a lock (upstream: a console ring CPU 0
       empties); kwblk requests all go to CPU 0 (upstream: F_ANY_CPU disks read on any CPU).
 - [ ] Several CPUs need the IL tier: the interpreter has no interrupt check to stop a
       running CPU at the exit (`CpuLimit` `unsupported`).
+- [ ] The SMP kernel boots slower (a later boot about 1 s on 2 or 4 CPUs against 160 ms on
+      one; upstream 345 against 145) and single-threaded work on it costs up to a quarter
+      more; four parallel jobs on four CPUs run 2.7x faster than on one (upstream 3.1x).
+      Table in the Unkernel README ("Several CPUs").
 - [ ] A guard region (4 GiB + offset reserved, no bounds checks) is not possible: an access
       beyond the memory would fault in the process instead of trapping, and .NET cannot
       turn that fault into an exception.
