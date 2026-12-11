@@ -74,7 +74,45 @@ internal sealed partial class NetPolicyBackend : INetBackend
 
     static string Describe(NetPolicyInfo i) =>
         i.Transport == NetTransport.Dns ? "dns " + i.Host
-        : $"{(i.Transport == NetTransport.Tcp ? "tcp" : "udp")} {i.Host}:{i.Port}{(i.Name is { } n ? " (" + n + ")" : i.DnsName is { } d ? " (" + d + ")" : "")}";
+        : $"{(i.Transport == NetTransport.Tcp ? "tcp" : "udp")} {i.Host}:{i.Port}{(i.Name is { } n && n != i.Host ? " (" + n + ")" : i.DnsName is { } d ? " (" + d + ")" : "")}{(i.ViaProxy ? " via the proxy" : "")}";
+
+    /// <summary>A guest connection to the explicit HTTP proxy (on the loop): its end, or null when the interceptor refuses it.</summary>
+    internal INetConnection? AcceptProxy(INetConnectionEvents ev) => _intercept is { ExplicitProxy: true } http ? http.OpenProxy(this, _inner, ev) : null;
+
+    /// <summary>
+    /// Where a proxy request for <paramref name="host"/> (lower case, as the request named it)
+    /// and <paramref name="port"/> goes, as the policy decides it for a connection there:
+    /// null with a reason when refused. Blocks (a session thread asks).
+    /// </summary>
+    internal NetEndpoint? ProxyTarget(string host, int port, SniffProtocol? protocol, out string reason)
+    {
+        NetPolicyInfo info;
+        if (GuestAddress(host, out string? why) is { } literal)
+        {
+            if (literal.Length == 0)
+            {
+                Interlocked.Increment(ref _stats.Refused);
+                _log($"[net] refused tcp {host}:{port} via the proxy: {why}");
+                reason = why!;
+                return null;
+            }
+            info = new NetPolicyInfo { Transport = NetTransport.Tcp, Host = literal, Port = port, DnsName = DnsNameOf(literal), Protocol = protocol, ViaProxy = true };
+        }
+        else if (NormHost(host) is { } n)
+        {
+            info = new NetPolicyInfo { Transport = NetTransport.Tcp, Host = n, Port = port, Name = n, Protocol = protocol, ViaProxy = true };
+        }
+        else
+        {
+            Interlocked.Increment(ref _stats.Refused);
+            reason = "not a host name";
+            return null;
+        }
+        NetPolicyVerdict v = AskAsync(info).GetAwaiter().GetResult();
+        NetEndpoint? t = Target(info, v);
+        reason = t is null ? $"{host}:{port} is not allowed by the network policy" : "";
+        return t;
+    }
 
     /// <summary>The verdict: the allow list, then the policy; a throw refuses.</summary>
     async Task<NetPolicyVerdict> AskAsync(NetPolicyInfo info)

@@ -11,7 +11,8 @@
 //   10.0.2.0/24   virtual subnet
 //   10.0.2.2      gateway (TCP and UDP to it go to the host's loopback
 //                 with HostLoopback)
-//   10.0.2.3      DNS server (A queries resolved by the backend)
+//   10.0.2.3      DNS server (A queries resolved by the backend), and the
+//                 explicit HTTP proxy (TCP, HttpInterceptionOptions.ExplicitProxy)
 //   10.0.2.15     the guest (handed out by DHCP)
 //
 // UDP other than DHCP and DNS goes to the backend as flows (guest port,
@@ -105,7 +106,9 @@ public sealed class NetStack
         // The transport, the host's routes over it, and the policy in front of both: always.
         INetBackend inner = options.Backend is { } own ? new HostOwnedBackend(own) : new DirectBackend();
         var routes = new NetRoutes(inner, options, Loop, log);
-        Backend = new NetPolicyBackend(routes.IsEmpty ? inner : routes, options, Loop, log, Stats);
+        Policy = new NetPolicyBackend(routes.IsEmpty ? inner : routes, options, Loop, log, Stats);
+        Backend = Policy;
+        ProxyPort = options.HttpInterception is { ExplicitProxy: true } http ? http.ExplicitProxyPort : 0;
         _output = output;
         HostLoopback = options.HostLoopback;
         Mtu = options.Mtu;
@@ -123,6 +126,12 @@ public sealed class NetStack
 
     /// <summary>The backend, policy in front.</summary>
     internal INetBackend Backend { get; }
+
+    /// <summary>The policy backend (<see cref="Backend"/>).</summary>
+    internal NetPolicyBackend Policy { get; }
+
+    /// <summary>The explicit HTTP proxy's port on the DNS address (10.0.2.3), or 0 when there is none.</summary>
+    internal int ProxyPort { get; }
 
     internal bool HostLoopback { get; }
 

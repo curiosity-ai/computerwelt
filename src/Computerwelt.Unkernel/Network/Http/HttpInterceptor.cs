@@ -14,9 +14,17 @@
 // against the host's roots. The guest's only way out is this stack, so it
 // cannot go around the stage.
 //
-// Not taken from gvx: its explicit proxy (CONNECT), classification of other
-// ports and UDP (the network's policy decides those), bandwidth shaping, and
-// its JSON policy and audit sink (HttpInterceptionOptions is the surface).
+// The explicit proxy (HttpInterceptionOptions.ExplicitProxy) is gvx's: a
+// listener on the DNS address, absolute-form requests decided per request
+// with a new upstream per authority, or one CONNECT per connection, refused
+// at once when the network's policy would refuse a connection there, then
+// TLS (its server name must be the CONNECT host) or HTTP for that host.
+// Every endpoint a proxy request names is put to the same policy, with the
+// stack's address rules (NetPolicyBackend.ProxyTarget).
+//
+// Not taken from gvx: classification of other ports and UDP (the network's
+// policy decides those), bandwidth shaping, and its JSON policy and audit
+// sink (HttpInterceptionOptions is the surface).
 using System.Net.Security;
 using System.Security.Authentication;
 using System.Text;
@@ -43,6 +51,9 @@ internal sealed class HttpInterceptor
 
     /// <summary>The authority whose leaves the guest is shown.</summary>
     public ProxyCertificateAuthority Authority => _state.Authority;
+
+    /// <summary>Whether the explicit proxy is served.</summary>
+    public bool ExplicitProxy => _options.ExplicitProxy;
 
     /// <summary>Intercepted connections open now.</summary>
     public int Active => Volatile.Read(ref _active);
@@ -109,56 +120,11 @@ internal sealed class HttpInterceptor
 
     void Serve(GuestPipe pipe, string name, int port, bool tls, NetEndpoint target, INetBackend inner)
     {
-        SslStream? ssl = null;
         Exception? failure = null;
         try
         {
-            Stream guest = pipe;
-            CompiledHttpRules rules = _state.Rules;
-            if (tls)
-            {
-                ssl = new SslStream(pipe, leaveInnerStreamOpen: true);
-                pipe.ReadDeadline = DateTime.UtcNow.AddSeconds(rules.Limits.HeaderTimeoutSeconds);
-                try
-                {
-                    ssl.AuthenticateAsServer(new SslServerAuthenticationOptions
-                    {
-                        ServerCertificateContext = _state.Authority.Leaf(name),
-                        // HTTP/2 is not offered: the session speaks HTTP/1.1.
-                        ApplicationProtocols = [SslApplicationProtocol.Http11],
-                        ClientCertificateRequired = false,
-                        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
-                        CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
-                    });
-                }
-                catch (Exception ex) when (ex is AuthenticationException or IOException)
-                {
-                    Record(new HttpAuditRecord("error", "https", "", name, port, "", "", 0, "guest TLS handshake failed: " + ex.Message));
-                    failure = ex;
-                    return;
-                }
-                pipe.ReadDeadline = default;
-                guest = ssl;
-            }
-            SslStream? s = ssl;
-            var session = new HttpSession(guest, new SessionOptions
-            {
-                Rules = rules,
-                Scheme = tls ? HttpScheme.Https : HttpScheme.Http,
-                Host = Encoding.ASCII.GetBytes(name),
-                Port = port,
-                Connect = (out string reason) => ConnectUpstream(inner, target, name, tls, out reason),
-                Record = Record,
-                Log = _log,
-                SecretTimeout = _options.UpstreamTimeout,
-                SetReadDeadline = d => pipe.ReadDeadline = d,
-                CloseGuestWrite = () =>
-                {
-                    s?.ShutdownAsync().Wait(TimeSpan.FromSeconds(5));
-                    pipe.EndWrite();
-                },
-            });
-            session.Run();
+            if (tls) ServeTls(pipe, pipe, name, null, port, target, inner);
+            else ServeHttp(pipe, pipe, null, null, name, port, HttpScheme.Http, (string _, int _, bool _, out int st, out string reason) => Connect(inner, target, name, false, out st, out reason), false);
         }
         catch (Exception e)
         {
@@ -168,16 +134,198 @@ internal sealed class HttpInterceptor
         }
         finally
         {
+            pipe.Close(failure is null ? null : new IOException(failure.Message));
+            Interlocked.Decrement(ref _active);
+        }
+    }
+
+    /// <summary>
+    /// Takes over a guest connection to the explicit proxy (on the loop): its end, or null with
+    /// the connection refused when <see cref="HttpInterceptionOptions.MaxConnections"/> are open.
+    /// </summary>
+    public INetConnection? OpenProxy(NetPolicyBackend policy, INetBackend inner, INetConnectionEvents ev)
+    {
+        if (Interlocked.Increment(ref _active) > _options.MaxConnections)
+        {
+            Interlocked.Decrement(ref _active);
+            Interlocked.Increment(ref _stats.Refused);
+            string refusal = $"more than {_options.MaxConnections} intercepted connections (HttpInterception.MaxConnections)";
+            _log($"[net] http proxy refused a proxy connection: {refusal}");
+            Record(new HttpAuditRecord("error", "http", "", "", _options.ExplicitProxyPort, "", "", 0, refusal));
+            return null;
+        }
+        Interlocked.Increment(ref _stats.HttpConnections);
+        var pipe = new GuestPipe(ev);
+        ev.OnConnect();
+        var t = new Thread(() => ServeProxy(pipe, policy, inner), 256 << 10) { IsBackground = true, Name = "net-http-proxy" };
+        t.UnsafeStart();
+        return pipe;
+    }
+
+    // The explicit proxy: absolute-form requests (a session in explicit mode), or one CONNECT
+    // and then TLS or HTTP for its authority (gvx's ServeExplicit).
+    void ServeProxy(GuestPipe pipe, NetPolicyBackend policy, INetBackend inner)
+    {
+        Exception? failure = null;
+        CompiledHttpRules rules = _state.Rules;
+        var reader = new HttpReader(pipe, rules.Limits.MaxHeaderBytes + rules.Limits.MaxRequestLine + 16);
+        bool handed = false;
+        try
+        {
+            var head = new RequestHead(rules.Limits.MaxHeaders);
+            pipe.ReadDeadline = DateTime.UtcNow.AddSeconds(rules.Limits.HeaderTimeoutSeconds);
+            HeadError e = HeadParser.ParseRequest(reader, head, rules.Limits);
+            pipe.ReadDeadline = default;
+            if (e.IsError)
+            {
+                Record(new HttpAuditRecord("error", "http", "", "", _options.ExplicitProxyPort, "", "", e.Status, e.Reason));
+                pipe.Write(HttpSession.ErrorResponse(e.Status, e.Reason));
+                return;
+            }
+            if (head.HeadLength == 0) return;
+            if (head.Form != TargetForm.Authority)
+            {
+                // Absolute-form requests: the session parses this head again, and decides each request.
+                handed = true;
+                ServeHttp(pipe, pipe, null, reader, "", -1, HttpScheme.Http, (string host, int port, bool tls, out int st, out string reason) =>
+                {
+                    if (policy.ProxyTarget(host, port, tls ? SniffProtocol.Tls : SniffProtocol.Http, out reason) is not { } t)
+                    {
+                        st = 403;
+                        return null;
+                    }
+                    return Connect(inner, t, host, tls, out st, out reason);
+                }, true);
+                return;
+            }
+            string name = Encoding.ASCII.GetString(head.HostSpan);
+            int cport = head.Port;
+            if (policy.ProxyTarget(name, cport, null, out string why) is not { } target)
+            {
+                Record(new HttpAuditRecord("deny", "http", "CONNECT", name, cport, "", "network", 403, why));
+                pipe.Write(HttpSession.ErrorResponse(403, why, "deny"));
+                return;
+            }
+            reader.Start = head.HeadLength;
+            pipe.Write("HTTP/1.1 200 Connection established\r\n\r\n"u8);
+            pipe.ReadDeadline = DateTime.UtcNow.AddSeconds(rules.Limits.HeaderTimeoutSeconds);
+            if (reader.Count == 0 && !reader.Fill()) return;
+            if (reader.Buffer[reader.Start] == 22)
+            {
+                // TLS: the bytes read so far go first.
+                var replay = new ReplayStream(reader.Buffered.ToArray(), pipe);
+                ServeTls(pipe, replay, null, name, cport, target, inner);
+                return;
+            }
+            pipe.ReadDeadline = default;
+            handed = true;
+            ServeHttp(pipe, pipe, null, reader, name, cport, HttpScheme.Http, (string _, int _, bool _, out int st, out string reason) => Connect(inner, target, name, false, out st, out reason), false);
+        }
+        catch (Exception e)
+        {
+            failure = e;
+            if (e is not (IOException or ObjectDisposedException or AuthenticationException)) _log($"[net] http proxy: {e.GetType().Name}: {e.Message}");
+        }
+        finally
+        {
+            // A session disposes the reader it was handed.
+            if (!handed) reader.Dispose();
+            pipe.Close(failure is null ? null : new IOException(failure.Message));
+            Interlocked.Decrement(ref _active);
+        }
+    }
+
+    /// <summary>
+    /// Terminates the guest's TLS read from <paramref name="raw"/> with a leaf for its server name,
+    /// then serves its requests: <paramref name="sni"/> is the name sniffed already (transparent),
+    /// or <paramref name="connectHost"/> the CONNECT target, which the server name must equal.
+    /// </summary>
+    void ServeTls(GuestPipe pipe, Stream raw, string? sni, string? connectHost, int port, NetEndpoint target, INetBackend inner)
+    {
+        CompiledHttpRules rules = _state.Rules;
+        string name = sni ?? connectHost!;
+        var ssl = new SslStream(raw, leaveInnerStreamOpen: true);
+        try
+        {
+            pipe.ReadDeadline = DateTime.UtcNow.AddSeconds(rules.Limits.HeaderTimeoutSeconds);
+            string? refusal = null;
             try
             {
-                ssl?.Dispose();
+                using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(rules.Limits.HeaderTimeoutSeconds));
+                ssl.AuthenticateAsServerAsync((_, hello, _, _) =>
+                {
+                    if (connectHost is not null && !string.IsNullOrEmpty(hello.ServerName) && NetPolicyBackend.NormHost(hello.ServerName) != connectHost)
+                    {
+                        refusal = "the TLS server name differs from the CONNECT target";
+                        throw new AuthenticationException(refusal);
+                    }
+                    return ValueTask.FromResult(new SslServerAuthenticationOptions
+                    {
+                        ServerCertificateContext = _state.Authority.Leaf(name),
+                        ApplicationProtocols = _options.Http2 ? [SslApplicationProtocol.Http2, SslApplicationProtocol.Http11] : [SslApplicationProtocol.Http11],
+                        ClientCertificateRequired = false,
+                        EnabledSslProtocols = SslProtocols.Tls12 | SslProtocols.Tls13,
+                        CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
+                    });
+                }, null, cts.Token).GetAwaiter().GetResult();
+            }
+            catch (Exception ex) when (ex is AuthenticationException or IOException or OperationCanceledException)
+            {
+                Record(new HttpAuditRecord("error", "https", "", name, port, "", "", 0, refusal ?? "guest TLS handshake failed: " + ex.Message));
+                throw new IOException(refusal ?? ex.Message, ex);
+            }
+            pipe.ReadDeadline = default;
+            UpstreamConnector connect = (string _, int _, bool _, out int st, out string reason) => Connect(inner, target, name, true, out st, out reason);
+            if (ssl.NegotiatedApplicationProtocol == SslApplicationProtocol.Http2)
+            {
+                ServeHttp2(pipe, ssl, name, port, target, inner);
+                return;
+            }
+            ServeHttp(pipe, ssl, ssl, null, name, port, HttpScheme.Https, connect, false);
+        }
+        finally
+        {
+            try
+            {
+                ssl.Dispose();
             }
             catch (Exception e) when (e is IOException or ObjectDisposedException or InvalidOperationException)
             {
             }
-            pipe.Close(failure is null ? null : new IOException(failure.Message));
-            Interlocked.Decrement(ref _active);
         }
+    }
+
+    void ServeHttp(GuestPipe pipe, Stream guest, SslStream? ssl, HttpReader? reader, string name, int port, HttpScheme scheme, UpstreamConnector connect, bool explicitMode)
+    {
+        var session = new HttpSession(guest, new SessionOptions
+        {
+            Rules = _state.Rules,
+            Scheme = scheme,
+            Host = Encoding.ASCII.GetBytes(name),
+            Port = port,
+            Explicit = explicitMode,
+            Reader = reader,
+            Connect = connect,
+            Record = Record,
+            Log = _log,
+            SecretTimeout = _options.UpstreamTimeout,
+            SetReadDeadline = d => pipe.ReadDeadline = d,
+            CloseGuestWrite = () =>
+            {
+                ssl?.ShutdownAsync().Wait(TimeSpan.FromSeconds(5));
+                pipe.EndWrite();
+            },
+        });
+        session.Run();
+    }
+
+    void ServeHttp2(GuestPipe pipe, SslStream ssl, string name, int port, NetEndpoint target, INetBackend inner) =>
+        throw new IOException("HTTP/2 is not served yet");
+
+    Upstream? Connect(INetBackend inner, NetEndpoint target, string name, bool tls, out int status, out string reason)
+    {
+        status = 502;
+        return ConnectUpstream(inner, target, name, tls, out reason);
     }
 
     Upstream? ConnectUpstream(INetBackend inner, NetEndpoint target, string name, bool tls, out string reason)

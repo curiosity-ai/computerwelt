@@ -221,6 +221,8 @@ internal sealed class InterceptRig : IDisposable
     public readonly List<string> Log = [];
     public readonly NetPolicyBackend Backend;
     public readonly HttpInterceptionOptions Options;
+    /// <summary>What the policy was asked (denied.test is refused).</summary>
+    public readonly List<NetPolicyInfo> Asked = [];
 
     public InterceptRig(HttpInterceptionOptions http, bool extraRoots = true)
     {
@@ -240,7 +242,12 @@ internal sealed class InterceptRig : IDisposable
         var o = new NetworkOptions
         {
             Hosts = new Dictionary<string, string> { ["upstream.test"] = "127.0.0.1", ["other.test"] = "127.0.0.1", ["evil.test"] = "127.0.0.1" },
-            Policy = i => ValueTask.FromResult(i.Transport == NetTransport.Dns ? NetPolicyVerdict.Allow : NetPolicyVerdict.RouteTo(null, i.Port == 443 ? tls : plain)),
+            Policy = i =>
+            {
+                lock (Asked) Asked.Add(i);
+                return ValueTask.FromResult(i.Name == "denied.test" ? NetPolicyVerdict.Refuse
+                    : i.Transport == NetTransport.Dns ? NetPolicyVerdict.Allow : NetPolicyVerdict.RouteTo(null, i.Port == 443 ? tls : plain));
+            },
             HttpInterception = Options,
         };
         Loop = new NetLoop(log);
@@ -254,6 +261,42 @@ internal sealed class InterceptRig : IDisposable
     {
         UpstreamPipe p = UpstreamPipe.Open(Backend, Loop, new NetEndpoint("203.0.113.9", port), TimeSpan.FromSeconds(10));
         return new Deadline(p);
+    }
+
+    /// <summary>A guest connection to the explicit proxy, as the stack would open it.</summary>
+    public Stream ConnectProxy()
+    {
+        UpstreamPipe p = UpstreamPipe.Open(new ProxyEntry(Backend), Loop, new NetEndpoint("10.0.2.3", 3128), TimeSpan.FromSeconds(10));
+        return new Deadline(p);
+    }
+
+    sealed class ProxyEntry(NetPolicyBackend b) : INetBackend
+    {
+        public INetConnection Connect(NetEndpoint remote, INetConnectionEvents events)
+        {
+            if (b.AcceptProxy(events) is { } c) return c;
+            events.OnClose(NetPolicyBackend.RefusedError());
+            return new GuestPipe(events);
+        }
+
+        public INetDatagramSocket? Udp(NetEndpoint remote, INetDatagramEvents events) => null;
+        public Task<IReadOnlyList<string>> LookupAsync(string name, CancellationToken cancellationToken) => throw new NotSupportedException();
+        public void Close() { }
+    }
+
+    /// <summary>TLS over <paramref name="s"/> with SNI <paramref name="sni"/>, trusting only the sandbox CA.</summary>
+    public SslStream TlsOver(Stream s, string sni, params SslApplicationProtocol[] alpn)
+    {
+        var ssl = new SslStream(s, false);
+        var policy = new X509ChainPolicy { TrustMode = X509ChainTrustMode.CustomRootTrust, RevocationMode = X509RevocationMode.NoCheck };
+        policy.CustomTrustStore.Add(CA.Certificate);
+        ssl.AuthenticateAsClient(new SslClientAuthenticationOptions
+        {
+            TargetHost = sni,
+            CertificateChainPolicy = policy,
+            ApplicationProtocols = alpn.Length == 0 ? [SslApplicationProtocol.Http11] : [.. alpn],
+        });
+        return ssl;
     }
 
     /// <summary>A TLS guest connection with SNI <paramref name="sni"/>, trusting only the sandbox CA.</summary>

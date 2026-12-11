@@ -183,6 +183,9 @@ internal sealed class CompiledHttpRules
         if (l.MaxRequestLine > l.MaxHeaderBytes) Fail("Limits", "MaxRequestLine must not exceed MaxHeaderBytes");
         Range(o.MaxConnections, 1, 65536, "MaxConnections");
         if (o.UpstreamTimeout <= TimeSpan.Zero) Fail("UpstreamTimeout", "must be positive");
+        Range(o.ExplicitProxyPort, 1, 65535, "ExplicitProxyPort");
+        if (o.ExplicitProxyPort == 53) Fail("ExplicitProxyPort", "53 is the stack's DNS");
+        Range(o.Http2MaxConcurrentStreams, 1, 1000, "Http2MaxConcurrentStreams");
         p.Limits = new HttpLimits(l.MaxRequestLine, l.MaxHeaderBytes, l.MaxHeaders, (int)Math.Ceiling(l.HeaderTimeout.TotalSeconds));
         if (o.Rules.Count > MaxRules) Fail("Rules", $"more than {MaxRules} rules");
         var list = new CompiledHttpRule[o.Rules.Count];

@@ -175,6 +175,12 @@ internal sealed class TcpConn : INetConnectionEvents
         string? host = _stack.BackendHost(_ip);
         if (host is null)
         {
+            // The explicit HTTP proxy, served in this process: nothing else listens on the stack's addresses.
+            if (_ip == NetStack.DnsServer && _port == _stack.ProxyPort && _stack.Policy.AcceptProxy(this) is { } proxy)
+            {
+                _handle = proxy;
+                return;
+            }
             Refuse(null);
             return;
         }
