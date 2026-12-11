@@ -193,12 +193,12 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
         {
             if (!Stats.Enabled || _table is null || _runtime is null) throw new InvalidOperationException("JIT not enabled");
             if (!ValidSlot(slot)) throw new InvalidOperationException($"bad slot {slot}");
-            byte[] mem = kernel.Memory.Data;
+            GuestMemory mem = kernel.Memory;
             if (!(len > 0 && len <= MaxModule && ptr >= 0 && ptr + len <= mem.Length))
                 throw new InvalidOperationException($"bad module range {ptr}+{len}");
             // The guest's bytes are copied before they are decoded: kwemu
             // reuses its emit buffer for the next block.
-            byte[] bytes = mem.AsSpan((int)ptr, (int)len).ToArray();
+            byte[] bytes = mem.Span(ptr, (int)len).ToArray();
             bool seen = false;
             // Lazy bodies: the IL compiler reads the wire bytes, so the
             // interpreter's form of the function is never built unless a

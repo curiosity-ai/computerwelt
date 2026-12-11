@@ -46,19 +46,28 @@ internal sealed partial class LiftoffCompiler
         return (memory, offset);
     }
 
-    /// <summary>Loads memory <paramref name="memory"/>'s array.</summary>
-    void LoadMemoryArray(int memory)
+    static readonly MethodInfo s_memoryBaseOf = typeof(MemoryInstance).GetMethod(nameof(MemoryInstance.BaseOf))!;
+
+    /// <summary>
+    /// Whether a function may keep memory <paramref name="memory"/>'s base and size in locals.
+    /// A memory other threads grow may not; Computerwelt: a shared memory that cannot grow
+    /// (its maximum is its size, already in storage that never moves) may: an SMP kernel's.
+    /// </summary>
+    bool MemoryCacheable(int memory)
     {
-        if (_memArray[memory] is { } cached)
-        {
-            _il.Emit(OpCodes.Ldloc, cached);
-            return;
-        }
+        MemoryInstance m = _data.Memories[memory];
+        var l = m.Type.Limits;
+        return !l.Shared || (l.Maximum is long max && max == l.Minimum && max * 65536 <= m.Capacity);
+    }
+
+    /// <summary>Loads memory <paramref name="memory"/>'s first byte (a ref: mapped or managed storage).</summary>
+    void LoadMemoryBase(int memory)
+    {
         _il.Emit(OpCodes.Ldloc, _dataLocal);
         _il.Emit(OpCodes.Ldfld, s_dataMemories);
         _il.Emit(OpCodes.Ldc_I4, memory);
         _il.Emit(OpCodes.Ldelem_Ref);
-        _il.Emit(OpCodes.Ldfld, s_memoryData);
+        _il.Emit(OpCodes.Call, s_memoryBaseOf);
     }
 
     /// <summary>Loads memory <paramref name="memory"/>'s size in bytes (an int64).</summary>
@@ -283,8 +292,7 @@ internal sealed partial class LiftoffCompiler
         }
         else
         {
-            LoadMemoryArray(memory);
-            _il.Emit(OpCodes.Call, s_arrayDataReference);
+            LoadMemoryBase(memory);
         }
         _il.Emit(OpCodes.Ldloc, address);
         _il.Emit(OpCodes.Conv_I);

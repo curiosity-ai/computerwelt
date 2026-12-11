@@ -145,7 +145,6 @@ internal sealed partial class LiftoffCompiler
     LocalBuilder _pcsLocal = null!;
     LocalBuilder? _stackGuardLocal;
     // The cached memories (array and size) of memories that are not shared.
-    LocalBuilder?[] _memArray = [];
     LocalBuilder?[] _memSize = [];
     // A managed pointer to each cached memory's first byte (accesses add the
     // address to it: no array load or null check per access).
@@ -678,7 +677,6 @@ internal sealed partial class LiftoffCompiler
     static readonly FieldInfo s_framesFunc = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Func))!;
     static readonly FieldInfo s_framesPc = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Pc))!;
     static readonly FieldInfo s_framesReturns = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Returns))!;
-    static readonly FieldInfo s_memoryData = typeof(MemoryInstance).GetField(nameof(MemoryInstance.Data))!;
     static readonly MethodInfo s_memoryByteLength = typeof(MemoryInstance).GetProperty(nameof(MemoryInstance.ByteLength))!.GetMethod!;
     static readonly FieldInfo s_stackGuardPending = typeof(StackGuard).GetField(nameof(StackGuard._pending), BindingFlags.NonPublic | BindingFlags.Instance)!;
 
@@ -756,7 +754,6 @@ internal sealed partial class LiftoffCompiler
         il.Emit(OpCodes.Ldfld, s_framesPc);
         il.Emit(OpCodes.Stloc, _pcsLocal);
 
-        _memArray = new LocalBuilder?[_data.Memories.Length];
         _memSize = new LocalBuilder?[_data.Memories.Length];
         _memBase = new LocalBuilder?[_data.Memories.Length];
         _memoriesFixed = _data.AsmJs;
@@ -764,8 +761,7 @@ internal sealed partial class LiftoffCompiler
         {
             for (int m = 0; m < _data.Memories.Length; m++)
             {
-                if (_data.Memories[m].Type.Limits.Shared) continue;
-                _memArray[m] = il.DeclareLocal(typeof(byte[]));
+                if (!MemoryCacheable(m)) continue;
                 _memSize[m] = il.DeclareLocal(typeof(long));
                 _memBase[m] = il.DeclareLocal(typeof(byte).MakeByRefType());
             }
@@ -967,19 +963,16 @@ internal sealed partial class LiftoffCompiler
     void ReloadMemories(bool entry = false)
     {
         if (!_cacheMemories || (_memoriesFixed && !entry)) return;
-        for (int m = 0; m < _memArray.Length; m++)
+        for (int m = 0; m < _memBase.Length; m++)
         {
-            if (_memArray[m] is not { } array) continue;
+            if (_memBase[m] is not { } memBase) continue;
             _il.Emit(OpCodes.Ldloc, _dataLocal);
             _il.Emit(OpCodes.Ldfld, s_dataMemories);
             _il.Emit(OpCodes.Ldc_I4, m);
             _il.Emit(OpCodes.Ldelem_Ref);
             _il.Emit(OpCodes.Dup);
-            _il.Emit(OpCodes.Ldfld, s_memoryData);
-            _il.Emit(OpCodes.Dup);
-            _il.Emit(OpCodes.Stloc, array);
-            _il.Emit(OpCodes.Call, s_arrayDataReference);
-            _il.Emit(OpCodes.Stloc, _memBase[m]!);
+            _il.Emit(OpCodes.Call, s_memoryBaseOf);
+            _il.Emit(OpCodes.Stloc, memBase);
             _il.Emit(OpCodes.Call, s_memoryByteLength);
             _il.Emit(OpCodes.Conv_U8);
             _il.Emit(OpCodes.Stloc, _memSize[m]!);

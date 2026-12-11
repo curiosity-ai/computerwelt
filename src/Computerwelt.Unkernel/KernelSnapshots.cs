@@ -181,7 +181,7 @@ public sealed partial class Kernel
         try
         {
             ReadOnlySpan<byte> free = freeBits > 0 ? Memory.Span(freeMap, (int)((freeBits + 7) / 8)) : default;
-            memory = SnapshotMemory.Capture(Memory.Data, free, freeBits, out freeBytes);
+            memory = SnapshotMemory.Capture(Memory, free, freeBits, out freeBytes);
         }
         catch (OutOfMemoryException e)
         {
@@ -362,7 +362,7 @@ public sealed partial class Kernel
             throw new SnapshotException($"snapshot: saved by another kernel build (\"{s.Fingerprint}\", this one is \"{Fingerprint}\")");
         // Overwrites the data segments that instantiation applied; the
         // kernel then enters at kw_resume, never at _start.
-        s.Memory.RestoreInto(Memory.Data, kernelEnd);
+        s.Memory.RestoreInto(Memory, kernelEnd, onTemplate: Mapping is not null);
         // Requests raised before the snapshot are gone; a console of another
         // size makes hvc_wasm read the new one.
         bool resized = Console.Size != 0 && Console.Size != s.ConsoleSize;

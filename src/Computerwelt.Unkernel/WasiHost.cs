@@ -178,7 +178,7 @@ internal sealed class WasiHost
             }
             uint buf = (uint)a[1].Data.Int32;
             M.Span(buf, 64).Clear();
-            M.Data[buf + 16] = f switch { FileFd => FiletypeRegularFile, DirFd => FiletypeDirectory, _ => FiletypeCharacterDevice };
+            M.Span(buf + 16, 1)[0] = f switch { FileFd => FiletypeRegularFile, DirFd => FiletypeDirectory, _ => FiletypeCharacterDevice };
             M.SetU64(buf + 24, 1);
             if (f is FileFd file) M.SetU64(buf + 32, (ulong)file.Data.Length);
             r[0] = new Value(Success);
@@ -307,7 +307,7 @@ internal sealed class WasiHost
             uint b = inp + 48u * (uint)i;
             ref Subscription s = ref subs[i];
             s.Userdata = M.U64(b);
-            s.Tag = M.Data[b + 8];
+            s.Tag = M.Span(b + 8, 1)[0];
             if (s.Tag == EventtypeClock)
             {
                 s.Clock = (int)M.U32(b + 16);
@@ -366,7 +366,7 @@ internal sealed class WasiHost
                 M.Span(b, 32).Clear();
                 M.SetU64(b, s.Userdata);
                 M.SetU16(b + 8, error);
-                M.Data[b + 10] = s.Tag;
+                M.Span(b + 10, 1)[0] = s.Tag;
                 M.SetU64(b + 16, nbytes);
             }
             count++;

@@ -334,13 +334,9 @@ public sealed partial class Kernel : IDisposable
             MaxCallStack = 16384,
         });
 
-        int mib = _opts.MemoryMiB;
-        long pages = _opts.Restore is { } snap ? snap.MemoryBytes / 65536 : (long)mib * 1024 * 1024 / 65536;
-        if (pages * 65536 > Array.MaxLength)
-            throw new ArgumentOutOfRangeException(nameof(KernelOptions.MemoryMiB), mib, "guest memory is a managed array: at most 2047 MiB");
-        MemAddr memAddr = runtime.AllocateMemory(new MemoryType(new Limits(AddrType.I32, pages, pages)));
+        MemAddr memAddr = runtime.AddMemory(AllocateGuestMemory(kmod));
         var memInstance = runtime.RuntimeStore[memAddr];
-        Memory = new GuestMemory(memInstance.Data);
+        Memory = new GuestMemory(memInstance);
 
         var files = new Dictionary<string, ReadOnlyMemory<byte>>(StringComparer.Ordinal);
         if (initrd is { Length: > 0 } rd) files["initrd"] = rd;
@@ -518,7 +514,7 @@ public sealed partial class Kernel : IDisposable
         _imports.Add(U, "wasm_dump_stacktrace", (a, r) =>
         {
             long buf = a[0].Data.Int64, max = a[1].Data.Int64;
-            if (max > 0) k.Memory.Data[buf] = 0;
+            if (max > 0) k.Memory.Span(buf, 1)[0] = 0;
         });
         _imports.Add(U, "wasm_driver_console_size", (a, r) => r[0] = new Value(k.Console.Size));
         _imports.Add(U, "wasm_init_flag", (a, r) => r[0] = new Value(0L));

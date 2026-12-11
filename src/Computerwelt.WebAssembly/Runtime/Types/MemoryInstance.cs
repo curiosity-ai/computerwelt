@@ -39,8 +39,16 @@ namespace Wacs.Core.Runtime.Types
         public const long SharedReservationLimit = 64L * 1024 * 1024;
 
         // The storage. For a shared memory with a reservation, longer than
-        // the memory; _byteLength is the memory's size.
+        // the memory; _byteLength is the memory's size. Empty when the memory
+        // is mapped (Mapping): Base and the spans reach both kinds.
         public byte[] Data;
+
+        /// <summary>
+        /// Computerwelt: the mapped region the memory lives in, or null for a
+        /// managed array (<see cref="Data"/>). A mapped memory never moves
+        /// and grows within the region without copying.
+        /// </summary>
+        public MappedMemory? Mapping { get; }
 
         private long _byteLength;
 
@@ -84,6 +92,57 @@ namespace Wacs.Core.Runtime.Types
             }
             Data = new byte[reserved];
             _byteLength = initialSize;
+        }
+
+        /// <summary>
+        /// Computerwelt: a memory in <paramref name="mapping"/>, which must hold its
+        /// maximum (or, with none, is what it can grow to). The memory starts with
+        /// whatever the region holds (zeroes, or a copy-on-write view's bytes).
+        /// </summary>
+        public MemoryInstance(MemoryType type, MappedMemory mapping)
+        {
+            Type = type;
+            long initialSize = type.Limits.Minimum * Constants.PageSize;
+            if (initialSize > mapping.Capacity)
+                throw new InstantiationException($"Cannot allocate memory of size {type.Limits.Minimum} in a region of {mapping.Capacity} bytes");
+            Mapping = mapping;
+            Data = Array.Empty<byte>();
+            _byteLength = initialSize;
+        }
+
+        /// <summary>
+        /// Computerwelt: the first byte of the storage, mapped or managed. A ref,
+        /// not a pointer, so that the GC keeps a managed array alive and current.
+        /// </summary>
+        public ref byte Base
+        {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get
+            {
+                MappedMemory? m = Mapping;
+                if (m is not null) return ref m.Base;
+                return ref MemoryMarshal.GetArrayDataReference(Data);
+            }
+        }
+
+        /// <summary>Computerwelt: <see cref="Base"/> of <paramref name="memory"/> (a static method for compiled code).</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static ref byte BaseOf(MemoryInstance memory) => ref memory.Base;
+
+        /// <summary>Computerwelt: the bytes the storage holds: the most this memory can grow to without moving.</summary>
+        public long Capacity => Mapping?.Capacity ?? Data.LongLength;
+
+        /// <summary>
+        /// Computerwelt: a span over <paramref name="length"/> bytes at <paramref name="offset"/>,
+        /// checked against the storage (not the memory's length: callers check that).
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public Span<byte> Span(long offset, int length)
+        {
+            if (Mapping is null) return Data.AsSpan(checked((int)offset), length);
+            if ((ulong)offset > (ulong)Mapping.Capacity || (ulong)length > (ulong)(Mapping.Capacity - offset))
+                throw new ArgumentOutOfRangeException(nameof(offset));
+            return MemoryMarshal.CreateSpan(ref Unsafe.Add(ref Mapping.Base, (nint)offset), length);
         }
 
         public MemoryType Type { get; private set; }
@@ -130,8 +189,8 @@ namespace Wacs.Core.Runtime.Types
         {
             get
             {
-                var (offset, length) = range.GetOffsetAndLength((int)_byteLength);
-                return Data.AsSpan(offset, length);
+                var (offset, length) = range.GetOffsetAndLength((int)Math.Min(_byteLength, int.MaxValue));
+                return Span(offset, length);
             }
         }
 
@@ -140,14 +199,14 @@ namespace Wacs.Core.Runtime.Types
         /// retain the span past the next <see cref="Grow"/> on this instance —
         /// grow reallocates the backing storage and the span becomes stale.
         /// </summary>
-        public Span<byte> AsSpan(int offset, int length) => Data.AsSpan(offset, length);
+        public Span<byte> AsSpan(int offset, int length) => Span(offset, length);
 
         /// <summary>
         /// High-address sibling of <see cref="AsSpan(int, int)"/>. The byte[]
         /// is bounded by Array.MaxLength, so the <c>(int)offset</c> cast is
         /// safe for in-bounds offsets.
         /// </summary>
-        public Span<byte> AsSpan(nuint offset, int length) => Data.AsSpan((int)offset, length);
+        public Span<byte> AsSpan(nuint offset, int length) => Span((long)offset, length);
 
         /// <summary>
         /// V8Sharp: memory.grow: grows by <paramref name="numPages"/> and
@@ -210,7 +269,11 @@ namespace Wacs.Core.Runtime.Types
         // otherwise Array.Resize moves it (capped at ~2 GiB).
         private void GrowStorage(long newLenBytes, Limits newLimits)
         {
-            if (newLenBytes > Data.Length)
+            if (Mapping is not null)
+            {
+                // Within the region (Grow checked MaxPages): nothing moves.
+            }
+            else if (newLenBytes > Data.Length)
             {
                 var data = Data;
                 Array.Resize(ref data, (int)newLenBytes);
@@ -221,8 +284,9 @@ namespace Wacs.Core.Runtime.Types
         }
 
         // Page-count cap: what a byte[] can hold (Constants.HostMaxPages,
-        // ~2 GiB), for 32-bit and 64-bit memories alike.
-        private long MaxPages => Constants.HostMaxPages;
+        // ~2 GiB), for 32-bit and 64-bit memories alike; what the region
+        // holds for a mapped one.
+        private long MaxPages => Mapping is { } m ? m.Capacity / Constants.PageSize : Constants.HostMaxPages;
 
         public void Dispose()
         {
@@ -242,7 +306,7 @@ namespace Wacs.Core.Runtime.Types
             // never moves when it grows, so an atomic access needs no lock
             // against a grow (and pays none: a fixed-size shared memory, one
             // per kernel, takes millions of atomics a second).
-            if (Type.Limits.Maximum is long max && max <= Data.LongLength / Constants.PageSize)
+            if (Mapping is not null || (Type.Limits.Maximum is long max && max <= Data.LongLength / Constants.PageSize))
                 return;
             if (_growLock == null)
                 Interlocked.CompareExchange(ref _growLock,
@@ -276,12 +340,12 @@ namespace Wacs.Core.Runtime.Types
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ref T RefAs<T>(int ea) where T : unmanaged
-            => ref Unsafe.As<byte, T>(ref Data[ea]);
+            => ref Unsafe.As<byte, T>(ref Unsafe.Add(ref Base, (nint)ea));
 
         /// <summary>High-address sibling of <see cref="RefAs{T}(int)"/>.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ref T RefAs<T>(nuint ea) where T : unmanaged
-            => ref Unsafe.As<byte, T>(ref Data[(int)ea]);
+            => ref Unsafe.As<byte, T>(ref Unsafe.Add(ref Base, (nint)ea));
 
         /// <summary>Atomic 32-bit load at byte offset <paramref name="ea"/>.
         /// Caller guarantees <paramref name="ea"/> is in-bounds and 4-byte
@@ -550,9 +614,9 @@ namespace Wacs.Core.Runtime.Types
         public int WriteUtf8String(uint ptr, string str, bool nullTerminate = false)
         {
             var data = Encoding.UTF8.GetBytes(str);
-            Buffer.BlockCopy(data, 0, Data, (int)ptr, data.Length);
+            data.CopyTo(Span(ptr, data.Length));
             if (nullTerminate)
-                Data[ptr + data.Length] = 0;
+                Span(ptr + data.Length, 1)[0] = 0;
             return data.Length + (nullTerminate?1:0);
         }
 
@@ -577,7 +641,7 @@ namespace Wacs.Core.Runtime.Types
                 throw new ArgumentOutOfRangeException(nameof(ptr), "Pointer is out of bounds.");
             
             var scratchBuffer = BitConverter.GetBytes(x);
-            Buffer.BlockCopy(scratchBuffer, 0, Data, ptr, sizeof(int));
+            scratchBuffer.CopyTo(Span(ptr, sizeof(int)));
         }
 
         public void WriteInt32(uint ptr, int x)
@@ -586,7 +650,7 @@ namespace Wacs.Core.Runtime.Types
                 throw new ArgumentOutOfRangeException(nameof(ptr), "Pointer is out of bounds.");
             
             var scratchBuffer = BitConverter.GetBytes(x);
-            Buffer.BlockCopy(scratchBuffer, 0, Data, (int)ptr, sizeof(int));
+            scratchBuffer.CopyTo(Span(ptr, sizeof(int)));
         }
 
         public void WriteInt32(int ptr, uint x)
@@ -595,7 +659,7 @@ namespace Wacs.Core.Runtime.Types
                 throw new ArgumentOutOfRangeException(nameof(ptr), "Pointer is out of bounds.");
             
             var scratchBuffer = BitConverter.GetBytes(x);
-            Buffer.BlockCopy(scratchBuffer, 0, Data, ptr, sizeof(uint));
+            scratchBuffer.CopyTo(Span(ptr, sizeof(uint)));
         }
 
         public void WriteInt32(uint ptr, uint x)
@@ -604,7 +668,7 @@ namespace Wacs.Core.Runtime.Types
                 throw new ArgumentOutOfRangeException(nameof(ptr), "Pointer is out of bounds.");
             
             var scratchBuffer = BitConverter.GetBytes(x);
-            Buffer.BlockCopy(scratchBuffer, 0, Data, (int)ptr, sizeof(uint));
+            scratchBuffer.CopyTo(Span(ptr, sizeof(uint)));
         }
 
         public void WriteInt64(int ptr, long x)
@@ -613,7 +677,7 @@ namespace Wacs.Core.Runtime.Types
                 throw new ArgumentOutOfRangeException(nameof(ptr), "Pointer is out of bounds.");
             
             var scratchBuffer = BitConverter.GetBytes(x);
-            Buffer.BlockCopy(scratchBuffer, 0, Data, ptr, sizeof(long));
+            scratchBuffer.CopyTo(Span(ptr, sizeof(long)));
         }
 
         public void WriteInt64(uint ptr, long x)
@@ -622,7 +686,7 @@ namespace Wacs.Core.Runtime.Types
                 throw new ArgumentOutOfRangeException(nameof(ptr), "Pointer is out of bounds.");
             
             var scratchBuffer = BitConverter.GetBytes(x);
-            Buffer.BlockCopy(scratchBuffer, 0, Data, (int)ptr, sizeof(long));
+            scratchBuffer.CopyTo(Span(ptr, sizeof(long)));
         }
 
         public void WriteInt64(int ptr, ulong x)
@@ -631,7 +695,7 @@ namespace Wacs.Core.Runtime.Types
                 throw new ArgumentOutOfRangeException(nameof(ptr), "Pointer is out of bounds.");
             
             var scratchBuffer = BitConverter.GetBytes(x);
-            Buffer.BlockCopy(scratchBuffer, 0, Data, ptr, sizeof(ulong));
+            scratchBuffer.CopyTo(Span(ptr, sizeof(ulong)));
         }
 
         public void WriteInt64(uint ptr, ulong x)
@@ -640,7 +704,7 @@ namespace Wacs.Core.Runtime.Types
                 throw new ArgumentOutOfRangeException(nameof(ptr), "Pointer is out of bounds.");
             
             var scratchBuffer = BitConverter.GetBytes(x);
-            Buffer.BlockCopy(scratchBuffer, 0, Data, (int)ptr, sizeof(ulong));
+            scratchBuffer.CopyTo(Span(ptr, sizeof(ulong)));
         }
 
         public T[] ReadStructs<T>(uint iovsPtr, uint iovsLen)
