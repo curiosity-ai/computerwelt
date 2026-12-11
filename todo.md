@@ -1004,7 +1004,11 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       connections go through the inner backend: HTTP/2 when the origin offers it, else
       HTTP/1.1. 46 host tests (HttpClient forced to HTTP/2 directly and through CONNECT,
       a Kestrel HTTP/2 origin, raw-frame violations and attacks, RFC 7541's examples); no
-      guest test, as the base image has no HTTP/2 client.
+      guest test, as the base image has no HTTP/2 client. Measured host-side (HttpClient as
+      the guest, loopback HTTP/1.1 origin): small HTTPS p50 143 µs over HTTP/1.1, 172 µs
+      over HTTP/2 (59 µs direct); 16 at a time 20.0k against 21.1k req/s; 32 MiB 842
+      against 832 MiB/s. The explicit proxy adds nothing measurable over transparent
+      interception (plain HTTP p50 142 against 139 µs).
 - [ ] HTTP interception, not done: interception on ports other than 443/80 (the sniffer's
       ports) and the explicit proxy for other ports than the CONNECT target's; a validating
       HTTPS client in the base image (busybox `wget` has none, so in-guest HTTPS tests use

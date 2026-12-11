@@ -336,6 +336,16 @@ guest. Scope secret rules to the paths that need them, and to hosts that do not 
 Interception adds two host threads per open connection (bounded by `MaxConnections`, 128);
 an HTTP/2 connection's streams run as tasks on the thread pool.
 
+Measured host-side (bench lock, 2026-12-11, second of two rounds; a .NET `HttpClient` as
+the guest against loopback HTTP/1.1 echo servers through the policy backend, so no guest
+cost is in it): a small HTTPS request p50 59 µs direct, 143 µs intercepted over HTTP/1.1
+and 172 µs over HTTP/2; 16 requests at a time 57k req/s direct, 20.0k intercepted over
+HTTP/1.1 (16 connections) and 21.1k over HTTP/2 (one connection); a 32 MiB HTTPS download
+842 MiB/s over HTTP/1.1 and 832 MiB/s over HTTP/2. The explicit proxy costs nothing
+measurable over transparent interception: plain HTTP p50 142 µs through it against
+139 µs, 23.2k req/s against 20.4k; HTTPS through `CONNECT` 156 µs (HTTP/1.1) and
+176 µs (HTTP/2).
+
 Measured (bench lock, 2026-12-10, a loopback upstream, busybox `wget` in the guest, each
 in the warm second position): a 32 MiB HTTPS download takes 7.2 s intercepted and 7.15 s
 direct, both limited by TLS in the guest; a small HTTPS request 75 ms against 65 ms. Plain
