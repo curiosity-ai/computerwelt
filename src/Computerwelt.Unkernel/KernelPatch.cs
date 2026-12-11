@@ -219,7 +219,7 @@ internal static class KernelPatch
         return result;
     }
 
-    static (string Name, int Data) CustomName(byte[] w, int payload, int end)
+    internal static (string Name, int Data) CustomName(byte[] w, int payload, int end)
     {
         int p = payload, n = 0, shift = 0;
         byte c;

@@ -208,7 +208,7 @@ public sealed partial class Kernel
                 return -Ebusy;
             }
         }
-        var snap = new KernelSnapshot(Fingerprint, 1, false, memory, freeBytes, Wasi.MonotonicMs, Console.Size,
+        var snap = new KernelSnapshot(Fingerprint, _cpuCount, _module?.IsMemory64 ?? false, memory, freeBytes, Wasi.MonotonicMs, Console.Size,
             Console.PendingInput(), disks, SaveDevices(), contents, readOnly);
         // The detachable sessions open now (upstream KernelInstance's onSnapshot):
         // the restored guest keeps them through its connection reset.
@@ -343,11 +343,11 @@ public sealed partial class Kernel
         Kwtty.AttachPtyAsync(Vsock, session, options, cancellationToken);
 
     /// <summary>boot()'s checks of KernelOptions.Restore, before anything is allocated.</summary>
-    void CheckRestore(KernelSnapshot s)
+    void CheckRestore(KernelSnapshot s, KernelModule kmod)
     {
-        if (s.Memory64) throw new SnapshotException("snapshot: it is of the wasm64 kernel; this host runs the 32-bit one");
-        if (s.MemoryBytes > Array.MaxLength) throw new SnapshotException($"snapshot: its memory ({s.MemoryBytes >> 20} MiB) is larger than a managed array");
-        string? why = SnapshotChecks.CpuMismatch(s, 1)
+        if (s.Memory64 != kmod.IsMemory64)
+            throw new SnapshotException(s.Memory64 ? "snapshot: it is of the wasm64 kernel; this one is the 32-bit kernel" : "snapshot: it is of the 32-bit kernel; this one is the wasm64 kernel");
+        string? why = SnapshotChecks.CpuMismatch(s, _cpuCount)
             ?? SnapshotChecks.DiskMismatch(s.Disks, Block.Disks)
             ?? SnapshotChecks.DeviceMismatch(s.Devices, DevicePresent)
             ?? NetDev.Mismatch(s.Devices);

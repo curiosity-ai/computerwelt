@@ -396,7 +396,9 @@ internal sealed class WasiHost
             if (s.Tag == EventtypeClock) wait = Math.Min(wait, s.Deadline - ClockNs(s.Clock));
         }
         long idleStart = Stopwatch.GetTimestamp();
-        _k.IdleWait(wait == long.MaxValue ? Timeout.InfiniteTimeSpan : TimeSpan.FromTicks(Math.Max(0, wait / 100)));
+        // SMP: an IPI from another CPU (wasm_host_irqs is not 0) ends the wait
+        // too; its sender notifies, which wakes this one (watchIrqWord).
+        if (!_k.IrqPending) _k.IdleWait(wait == long.MaxValue ? Timeout.InfiniteTimeSpan : TimeSpan.FromTicks(Math.Max(0, wait / 100)));
         Interlocked.Add(ref _k.Stats.IdleTicks, Stopwatch.GetTimestamp() - idleStart);
         _k.ThrowIfExited();
         M.SetU32(nevents, (uint)WriteReady(subs, @out, write: true));
