@@ -36,6 +36,15 @@ mkdir -p "$work" "$out"
 find "$work" -mindepth 1 -maxdepth 1 ! -name vendor ! -name zig-out ! -name .zig-cache -exec rm -rf {} +
 cp -a "$src/." "$work/"
 
+# Upstream pins busybox-static 1.37.0-r31 from Alpine 3.24, which Alpine's CDN no
+# longer serves (it keeps only the latest revision of a branch). Pin the revision
+# it serves now, in the work copy only; .reference stays as upstream wrote it.
+# Override with BUSYBOX_STATIC_APK / BUSYBOX_STATIC_SHA256 when that moves again.
+bb_apk="${BUSYBOX_STATIC_APK:-busybox-static-1.37.0-r32.apk}"
+bb_sha="${BUSYBOX_STATIC_SHA256:-677be92640c267bb276d96701dbda9c771fcfea7a08a8b7b43d3b2c67e520834}"
+sed -i -e "s/^BUSYBOX_STATIC_APK=.*/BUSYBOX_STATIC_APK=\"$bb_apk\"/" \
+	-e "s/^BUSYBOX_STATIC_SHA256=.*/BUSYBOX_STATIC_SHA256=$bb_sha/" "$work/guest/base/pins.sh"
+
 cd "$work"
 if [ "${1:-}" = "--check" ]; then
 	exec ./setup.sh --check
