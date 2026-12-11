@@ -7,8 +7,9 @@ using Wacs.Core;
 namespace Computerwelt.Unkernel;
 
 /// <summary>
-/// A kernel module: vmlinux32.wasm, or the unkernel bundle of it (the base
-/// initramfs, its command line and the data disk template in custom sections).
+/// A kernel module: vmlinux (wasm64) or vmlinux32.wasm (lowered to a 32-bit memory), or an
+/// unkernel bundle of one (the base initramfs, its command line, the data disk template and
+/// the SMP patch in custom sections).
 /// Parsed once; any number of <see cref="Kernel"/>s boot from it, sharing
 /// its decoded module and its compiled code.
 /// </summary>

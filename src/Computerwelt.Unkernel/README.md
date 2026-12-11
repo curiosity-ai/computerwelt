@@ -764,8 +764,8 @@ Guest memory is a mapped region (`MappedMemory`): anonymous shared memory
 section of the paging file on Windows; no file on disk), mapped once at the memory's size.
 It never moves, so the CPUs of an SMP kernel share it and atomics on it are the
 processor's; pages are committed as the guest touches them; and it may be larger than a
-managed array: up to 4096 MiB for the 32-bit kernel, 16384 MiB for the wasm64 one
-(`WithMemory`). Every wasm access is still bounds-checked against the memory's length,
+managed array: up to 16384 MiB with the bundled kernel, the wasm64 one, and 4096 MiB with a
+32-bit one (`WithMemory`; the default stays 256). Every wasm access is still bounds-checked against the memory's length,
 so a trap stays a trap. The one piece of unsafe code is the ref to the region's first
 byte (`MappedMemory.Base`). `COMPUTERWELT_UNKERNEL_MEMORY=array` keeps the managed array
 (2047 MiB at most, no copy-on-write forks), for comparison. Against it, the mapped memory
@@ -774,12 +774,10 @@ costs nothing measurable (the same benchmark, one CPU: boot 161 / 221 ms, shell 
 three forks of a snapshot run to their first exec in 108 ms against 143, the process at
 867 MiB against 1444 (the forks share the snapshot's pages until they write them).
 
-The wasm64 kernel (`vmlinux`, memory64 and table64) runs as the 32-bit one does, with a
-64-bit memory; the committed bundle carries only the 32-bit kernel, so a wasm64 kernel
-comes from `build/build-kernel.sh`. Its `vmlinux64.wasm` and `vmlinux64-smp.wasm` boot
-here with more than 4 GiB, the SMP one on several CPUs (`KernelOptions.Module`, with the
-build's own initramfs as `Initrd`: the npm bundle's does not boot them). It has no code
-image.
+The bundled kernel is the wasm64 one (`vmlinux`, memory64 and table64), so a guest may have
+more than 4 GiB, on one CPU or several. A 32-bit kernel (upstream's `vmlinux32.wasm`, the same
+kernel lowered to a 32-bit memory) still runs when given as `KernelOptions.Module`, up to
+4 GiB; a snapshot of one restores only on a kernel of the same kind.
 
 ## Speed
 
@@ -788,7 +786,9 @@ Against unkernel's own Node SDK on the same machine
 than on V8, with kwemu's JIT and without. The first kernel in a process boots in about
 0.75 s with the code image (below) against V8's 0.2 s, and later kernels in about 0.4 s;
 starting a process in the guest (exec, fork) is still 7 – 10× V8's. `todo.md` has the
-table and where the rest of the gap is.
+table and where the rest of the gap is. Those were taken with the 32-bit kernel on both
+sides; Node still runs the npm release's 32-bit kernel, and this host now embeds the wasm64
+one, which runs as fast here (below, "The kernel in the package").
 
 ## The code image
 
@@ -815,10 +815,10 @@ an image is in use.
   With it, a hot ReadyToRun method is recompiled first with instrumentation, and a kernel
   function that loops for long from one call stays in that slower code (gzip 4 MB settled
   at 1.55 s against 0.9 s).
-- It is 44 MB of the package (24 MB compressed, with the kernel).
+- It is 40 MB of the package.
 - The SMP kernel (`WithCpus`) is another module, so it has its own image,
   `Computerwelt.Unkernel.Image.Smp.dll`, trained on two CPUs; `build/build-image.sh` makes
-  both and the package carries both (52 MB more).
+  both and the package carries both (48 MB more).
 
 ## The kernel in the package
 
@@ -830,6 +830,32 @@ against the SHA-256 the csproj pins; `kernel/README.md` records its sources and 
 to replace it. `KernelModules.Bundled`
 is the embedded kernel; `KernelOptions.Module` (or
 `LinuxSandboxBuilder.WithKernel`) takes another.
+
+The kernel is the wasm64 build, not the 32-bit one upstream's release bundles (the same
+kernel, lowered by `wasm-opt`): here it runs as fast, and it takes more than 4 GiB of guest
+memory. Measured with `bench/Computerwelt.Unkernel.Benchmarks` before the switch, bench lock,
+one CPU, kwemu's JIT, code images, the median of three processes of the last of three rounds,
+ms:
+
+| | 32-bit | wasm64 | wasm64, no code image |
+|---|---|---|---|
+| first boot to first exec | 482 | 466 | 3955 |
+| later boot (median of 22) | 166 | 166 | |
+| exec true | 2.1 | 2.0 | |
+| shell loop 20k | 2051 | 2074 | |
+| fork+exec 50x | 42 | 40 | |
+| seq\|sort\|md5sum 100k | 3560 | 3623 | |
+| gzip 4 MB | 330 | 347 | |
+| stdout 16 MB | 715 | 698 | |
+| stdin 16 MB | 512 | 538 | |
+| sha256 20 MB | 976 | 1045 | |
+| 4x sha256, 2 CPUs | 2183 | 2168 | |
+
+It took two changes to the engine: memory64 accesses were checked by a runtime call and none
+was elided (the wasm64 kernel ran 2 to 4.3 times slower), and a module without a data count
+section had every function body decoded when loaded. The bundle is 15.8 MiB against 12.5
+(`kernel/README.md` lists its sections); its code images are smaller (40 and 48 MB against 44
+and 52).
 
 Licences: this package is MIT; the kernel it carries is GPL-2.0 (Linux and
 its patches), with kwemu and the tools MIT.

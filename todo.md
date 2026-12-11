@@ -961,7 +961,7 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
 - [x] `MappedMemory`: guest memory in an anonymous mapped region at its full size (the
       engine's `MemoryInstance` takes either backing; the IL tier loads the base through
       `MemoryInstance.BaseOf`; a fixed-size shared memory keeps base and size in locals).
-      Up to 4096 MiB for the 32-bit kernel, 16384 MiB for wasm64. One unsafe block.
+      Up to 16384 MiB for the bundled (wasm64) kernel, 4096 MiB for a 32-bit one. One unsafe block.
       Copy-on-write forks. Host threads hold a use of the region while they touch it, so
       the exit unmaps it only when the last one is done.
 - [x] `KernelOptions.Cpus` / `WithCpus`: an instance and a runtime per CPU on the one memory,
@@ -972,15 +972,36 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       loop headers), the JIT per CPU (`CapShared`; `Kernel.Jit` sums, `JitPerCpu`),
       `Stats.Cpus`, `Stats.CpuLimit` (`max`, `kernel-not-smp`, `unsupported`).
 - [x] wasm64 host: the memory type from the module (`IsMemory64`), more than 4 GiB, JIT caps
-      without `CapMem32`, snapshots record it. Run against the from-source `vmlinux64.wasm`
-      and `vmlinux64-smp.wasm` (build/build-kernel.sh; not in the npm release) with their
-      `base.cpio`: both boot with 4608 MiB, the SMP one on two CPUs, run a loop with the JIT
-      and snapshot. The test runs when `COMPUTERWELT_UNKERNEL_WASM64` names a kernel
-      (`_INITRD`, `_CMDLINE` for a bare vmlinux). The npm bundle's initramfs does not boot
-      the from-source vmlinux (no root fs): a bare vmlinux needs its own.
+      without `CapMem32`, snapshots record it. `TheWasm64Kernel_Boots_WithMoreThan4GiB` boots
+      the bundled kernel with 4608 MiB on two CPUs, runs a loop with the JIT and snapshots
+      (`COMPUTERWELT_UNKERNEL_WASM64` names another: a bundle, or a bare vmlinux with
+      `_INITRD` and `_CMDLINE`). A 32-bit kernel still runs when given
+      (`KernelOptions.Module`); `A32BitKernel_RunsWhenGiven` runs upstream's 32-bit bundle
+      when `COMPUTERWELT_UNKERNEL_WASM32` names it (build-kernel.sh leaves it in
+      artifacts/kernel/unkernel32.wasm).
+- [x] The bundled kernel is the wasm64 one (it was upstream's 32-bit vmlinux32.wasm, lowered
+      from the same vmlinux by wasm-opt): bundled by upstream's bundle.mjs as upstream bundles
+      the 32-bit one (base initramfs, command line, data disk template, the UP->SMP patch made
+      against vmlinux64-smp.wasm; kpatch.ts and `KernelPatch` both derive vmlinux64-smp.wasm
+      from it, hash pinned in SmpModuleTests). 15.8 MiB against 12.5 MiB. First, two fixes in
+      the engine that the switch needed: every memory64 access called
+      `RuntimeWasm.EffectiveAddress64` and no memory64 check was elided (the wasm64 kernel ran
+      the benchmark 2 - 4.3x slower); the check is now inline with one branch (the count of
+      in-bounds indices, saturated at 0, against the index: no 64-bit overflow), and runs from
+      an unwritten local are checked once, as for a 32-bit memory. With two branches, kwemu's
+      blocks took RyuJIT twice as long to compile (gzip 12% slower). And a module without a
+      data count section (vmlinux has none; wasm-opt adds one) decoded every lazy body at load
+      to look for memory.init (0.5 s): only bodies whose bytes may hold one are decoded now.
+      Measured after (bench lock, 1 CPU, JIT on, code images, median of three processes, last
+      of three rounds, ms, 32-bit / 64-bit): first boot 482 / 466, later boot 166 / 166
+      (median of 22 boots), exec 2.1 / 2.0, shell loop 20k 2051 / 2074, fork+exec 50x 42 / 40,
+      seq|sort|md5sum 3560 / 3623, gzip 4 MB 330 / 347, stdout 16 MB 715 / 698, stdin 16 MB
+      512 / 538, sha256 20 MB 976 / 1045 (an earlier set: 954 / 946). Two CPUs, 4x sha256 in
+      parallel: 2183 / 2168. vmlinux through `wasm-opt -O2` (as the lowering does) was no
+      faster here, so the kernel is upstream's vmlinux as linked.
 - [x] A code image for the SMP kernel: `Computerwelt.Unkernel.Image.Smp.dll`, trained on two
-      CPUs (the SMP kernel is another module, so another image); build-image.sh makes both.
-      No image for a wasm64 kernel (not the bundled one).
+      CPUs (the SMP kernel is another module, so another image); build-image.sh makes both,
+      now for the wasm64 kernel (40.5 MB and 48.3 MB, against 44.3 and 51.8 for the 32-bit one).
 - [ ] Console from every CPU goes out directly under a lock (upstream: a console ring CPU 0
       empties); kwblk requests all go to CPU 0 (upstream: F_ANY_CPU disks read on any CPU).
 - [ ] Several CPUs need the IL tier: the interpreter has no interrupt check to stop a
@@ -1115,8 +1136,9 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
 - [x] That build is committed as kernel/unkernel.wasm and is what the release embeds, in
       place of the npm release (the Azure kernel pipeline and the Computerwelt.Unkernel.Kernel
       package are gone). A checkout with artifacts/kernel/unkernel.wasm embeds that instead.
-- [ ] compare.sh still runs Node on the npm release 0.3.0-261208-e33fa0c, a slightly different
-      kernel (Vulkan/VA drivers, busybox r31) from the one this host embeds.
+- [ ] compare.sh still runs Node on the npm release 0.3.0-261208-e33fa0c, a different kernel
+      from the one this host embeds: the 32-bit vmlinux32.wasm (this host embeds the wasm64
+      one), with the Vulkan/VA drivers and busybox r31.
 
 ## Known divergences
 

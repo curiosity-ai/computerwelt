@@ -11,15 +11,23 @@
 # as .github/workflows/release.yml runs them) for the UP kernel only:
 #
 #   toolchain   LLVM 22.1.8's wasm-ld with kernel/patches/llvm (about an hour, once)
-#   kernel      Linux v7.3.8 + kernel/patches/linux, kwemu, lowered to a 32-bit memory
+#   kernel      Linux v7.3.8 + kernel/patches/linux, kwemu: vmlinux (wasm64), and
+#               vmlinux32.wasm, the same lowered to a 32-bit memory
 #   datadisk    the empty ext4 data disk template the bundle carries
-#   base        the base initramfs, and the bundle vendor/build/bundle/unkernel.wasm
+#   base        the base initramfs, and upstream's bundle of vmlinux32.wasm
+#               (vendor/build/bundle/unkernel.wasm)
 #
-# The result is copied to artifacts/kernel/unkernel.wasm, where the
-# Computerwelt.Unkernel build looks first. The SMP kernel is built too and the
-# bundle carries it as the UP->SMP patch, as upstream's release does (KW_SMP=0
-# leaves both out). The wasm64 kernel, before its lowering to a 32-bit memory, is
-# copied to artifacts/kernel/vmlinux64.wasm (and the SMP one to vmlinux64-smp.wasm).
+# Computerwelt embeds the wasm64 kernel, not upstream's 32-bit one: here it runs
+# as fast (src/Computerwelt.Unkernel/README.md, "The kernel in the package") and
+# takes more than 4 GiB of guest memory. So the last step bundles vmlinux with
+# upstream's own bundler, exactly as `base` bundles vmlinux32.wasm (the base
+# initramfs, its command line, the data disk template, and the UP->SMP patch made
+# against the wasm64 SMP kernel), as vendor/build/bundle/unkernel64.wasm. That is
+# copied to artifacts/kernel/unkernel.wasm, where the Computerwelt.Unkernel build
+# looks first; upstream's 32-bit bundle to artifacts/kernel/unkernel32.wasm, for
+# comparison (KernelOptions.Module). The SMP kernel is built too, as upstream's
+# release does (KW_SMP=0 leaves it and the patch out); the bare wasm64 kernels are
+# copied to artifacts/kernel/vmlinux64.wasm and vmlinux64-smp.wasm.
 #
 # Prerequisites (setup.sh --check lists them): clang-22, lld-22, llvm-22,
 # cmake, ninja, flex, bison, bc, m4, e2fsprogs, patch, meson, pkg-config,
@@ -62,9 +70,22 @@ fi
 kernel/build.sh datadisk
 kernel/build.sh base
 
-cp vendor/build/bundle/unkernel.wasm "$out/unkernel.wasm"
+# The wasm64 bundle: bundle_base's command (kernel/build.sh) on vmlinux instead of
+# vmlinux32.wasm. bundle.mjs refuses an SMP kernel that is not the SMP build of the
+# same tree with the same memory type; the patch is cached in up64.kwpatch.
+smp=()
+if [ "$KW_SMP" != 0 ]; then
+	[ -f vendor/build/kernel-smp/vmlinux ] || { echo "build-kernel: no vendor/build/kernel-smp/vmlinux" >&2; exit 1; }
+	smp=(--smp vendor/build/kernel-smp/vmlinux --smp-patch vendor/build/kernel-smp/up64.kwpatch)
+fi
+node kernel/tools/bundle.mjs vendor/build/kernel/vmlinux vendor/build/initramfs/base.cpio \
+	-o vendor/build/bundle/unkernel64.wasm --cmdline "console=hvc0 rdinit=/init" --no-gzip \
+	--datadisk vendor/build/disk/kwdata.kwsparse.gz "${smp[@]}"
+
+cp vendor/build/bundle/unkernel64.wasm "$out/unkernel.wasm"
+cp vendor/build/bundle/unkernel.wasm "$out/unkernel32.wasm"
 cp vendor/build/kernel/vmlinux "$out/vmlinux64.wasm"
-if [ "$KW_SMP" != 0 ] && [ -f vendor/build/kernel-smp/vmlinux ]; then
+if [ "$KW_SMP" != 0 ]; then
 	cp vendor/build/kernel-smp/vmlinux "$out/vmlinux64-smp.wasm"
 fi
 ls -l "$out/unkernel.wasm"

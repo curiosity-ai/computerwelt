@@ -480,8 +480,8 @@ public sealed class LinuxSandboxBuilder
     }
 
     /// <summary>
-    /// Guest RAM in MiB: 16 to 4096 (guest memory is mapped, not a managed array), up to
-    /// 16384 with the wasm64 kernel. Default 256.
+    /// Guest RAM in MiB: 16 to 16384 with the bundled kernel, the wasm64 one (guest memory is
+    /// mapped, not a managed array); at most 4096 with a 32-bit kernel. Default 256.
     /// </summary>
     public LinuxSandboxBuilder WithMemory(int mebibytes)
     {

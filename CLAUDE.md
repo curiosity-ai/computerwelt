@@ -111,7 +111,7 @@ Liftoff IL compiler, vendored from the V8Sharp port).
 |---|---|---|
 | `kernel.ts` | `Kernel.cs` | instantiate, imports, task switching (a thread per kernel stack where JS uses JSPI), exit |
 | `cpu.ts`, `kpatch.ts`, `kremap.ts` | `Kernel.Smp.cs`, `KernelWaits.cs`, `KernelPatch.cs` | SMP: the SMP kernel from the bundle's patch, an instance and runtime per CPU on one shared memory, IPIs and idle waits |
-| a `WebAssembly.Memory` | `MappedMemory.cs` (engine), `GuestMemory.cs` | guest memory in a mapped region: never moves, shared by the CPUs, past 2 GiB (wasm64 past 4), copy-on-write forks |
+| a `WebAssembly.Memory` | `MappedMemory.cs` (engine), `GuestMemory.cs` | guest memory in a mapped region: never moves, shared by the CPUs, past 2 GiB and (the bundled wasm64 kernel) past 4, copy-on-write forks |
 | `wasi.ts` | `WasiHost.cs` | the WASI subset the kernel imports: clock, poll, console, the initramfs |
 | `block.ts` | `Block.cs` | kwblk disks |
 | `vsock.ts` | `Vsock.cs` | kwvsock: connections, credit flow control |
@@ -139,8 +139,13 @@ host registered: the guest can run only those names, and a builtin run for it se
 what the guest process that ran it sees, through a file server the guest runs with that
 process's credentials and root, never more.
 `build/build-kernel.sh` builds the kernel from `.reference/unkernel` on a developer machine, and the result is
-committed as `kernel/unkernel.wasm` (SHA-256 pinned in the csproj; `kernel/README.md` is its provenance). `build/build-image.sh` then
+committed as `kernel/unkernel.wasm` (SHA-256 pinned in the csproj; `kernel/README.md` is its provenance):
+one file, the wasm64 kernel (memory64, so more than 4 GiB of guest memory) bundled with the base
+initramfs, its command line, the data disk template and the patch to the SMP kernel. Upstream's
+release bundles the 32-bit lowering of the same kernel instead; it was measured no faster here, and
+still runs when given as `KernelOptions.Module`. `build/build-image.sh` then
 compiles the functions a training run of it calls into `Computerwelt.Unkernel.Image.dll`
+(and the SMP kernel's into `Computerwelt.Unkernel.Image.Smp.dll`)
 (`KernelImage`), which the package carries: without it the first kernel in a process spends
 seconds compiling. An image is refused by any other build of `Computerwelt.WebAssembly`, so
 it is made from the binaries that are packed.

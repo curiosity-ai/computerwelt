@@ -9,7 +9,7 @@ public sealed record KernelOptions
     /// <summary>The kernel; default: the bundled one (<see cref="KernelModules.Bundled"/>).</summary>
     public KernelModule? Module { get; init; }
 
-    /// <summary>Guest RAM in MiB: at most 4096 for the 32-bit kernel, 16384 for the wasm64 one (a mapped region). Default 256.</summary>
+    /// <summary>Guest RAM in MiB: at most 16384 for the wasm64 kernel (the bundled one), 4096 for a 32-bit one (a mapped region). Default 256.</summary>
     public int MemoryMiB { get; init; } = 256;
 
     /// <summary>The command line; default: the module's bundled one.</summary>

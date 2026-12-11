@@ -164,7 +164,7 @@ public class SnapshotTests(SnapshotMachine machine, ITestOutputHelper output) : 
         int hlen = (int)BinaryPrimitives.ReadUInt32LittleEndian(a.AsSpan(8));
         string header = Encoding.UTF8.GetString(a, 12, hlen);
         Assert.StartsWith("{\"version\":1,\"fingerprint\":\"Linux version ", header, StringComparison.Ordinal);
-        Assert.Contains("\"cpus\":1,\"memory64\":false,\"memoryBytes\":268435456,", header, StringComparison.Ordinal);
+        Assert.Contains("\"cpus\":1,\"memory64\":true,\"memoryBytes\":268435456,", header, StringComparison.Ordinal);
         Assert.Contains("\"disks\":[{\"name\":\"a memory disk\",\"identity\":\"memory ", header, StringComparison.Ordinal);
         Assert.Contains("\"devices\":{\"vsock\":{\"guestCid\":3,\"rxMax\":", header, StringComparison.Ordinal);
         Assert.Equal(snap.Fingerprint, machine.Linux.Kernel!.Fingerprint);
