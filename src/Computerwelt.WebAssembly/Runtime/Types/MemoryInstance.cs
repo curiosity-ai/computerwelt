@@ -101,6 +101,19 @@ namespace Wacs.Core.Runtime.Types
             Volatile.Write(ref _byteLength, byteLength);
         }
 
+        /// <summary>
+        /// Computerwelt: an access's effective address, index plus offset as
+        /// unsigned 64-bit numbers, or -1 (which no bounds check passes) when
+        /// the sum carries out of 64 bits: a memory64 index near 2^64 must
+        /// trap, not wrap around to a small address.
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public static long EffectiveAddress(long index, long offset)
+        {
+            ulong ea = (ulong)index + (ulong)offset;
+            return ea < (ulong)index ? -1 : (long)ea;
+        }
+
         public long Size => Volatile.Read(ref _byteLength) / Constants.PageSize;
 
         /// <summary>
@@ -225,6 +238,12 @@ namespace Wacs.Core.Runtime.Types
         /// </summary>
         public void EnableConcurrentGrow()
         {
+            // Computerwelt: a memory whose storage already holds its maximum
+            // never moves when it grows, so an atomic access needs no lock
+            // against a grow (and pays none: a fixed-size shared memory, one
+            // per kernel, takes millions of atomics a second).
+            if (Type.Limits.Maximum is long max && max <= Data.LongLength / Constants.PageSize)
+                return;
             if (_growLock == null)
                 Interlocked.CompareExchange(ref _growLock,
                     new ReaderWriterLockSlim(LockRecursionPolicy.NoRecursion), null);

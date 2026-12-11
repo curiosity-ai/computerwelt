@@ -143,7 +143,7 @@ namespace Wacs.Core.Instructions.Atomic
         /// Traps on out-of-bounds or unaligned access.</summary>
         protected long CheckEa(long offset)
         {
-            long ea = offset + M.Offset;
+            long ea = MemoryInstance.EffectiveAddress(offset, M.Offset);
             // V8Sharp: V8 checks the alignment before the bounds.
             if (ea >= 0 && (ea & (WidthBytes - 1)) != 0)
                 throw new TrapException(
