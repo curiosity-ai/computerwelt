@@ -50,7 +50,10 @@ if [ "${1:-}" = "--check" ]; then
 	exec ./setup.sh --check
 fi
 
-export KW_SMP="${KW_SMP:-1}" KW_RELEASE=1
+# KW_VK/KW_VA: the guest Vulkan ICD and VA-API driver serve the browser SDK's
+# vk and va options, which this host does not offer (and whose vk/, va/ trees
+# are not vendored), so the base layer leaves them out.
+export KW_SMP="${KW_SMP:-1}" KW_RELEASE=1 KW_VK="${KW_VK:-0}" KW_VA="${KW_VA:-0}"
 kernel/build.sh toolchain
 kernel/build.sh kernel
 if [ "$KW_SMP" != 0 ]; then

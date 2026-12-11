@@ -7,7 +7,8 @@ Only what building the kernel bundle (`unkernel.wasm`) needs is kept:
 `kernel/`, `guest/`, `src/`, `include/`, `build.zig*` (kwemu), `js/` (the
 bundle tools import its `.ts` modules; it is also the specification the C#
 host ports), `test/` (referenced by `build.zig`), `setup.sh` and the
-licences. The browser page (`web/`), the GL and Vulkan renderers, the CI
+licences. From `gl/` only `gl/bridge/vtest-bridge.c` is kept, because the base
+initramfs links it into `kwbox`. The browser page (`web/`), the GL and Vulkan renderers, the CI
 workflows and the docs are left out.
 
 Read-only, as the other trees under `.reference/`. `build/build-kernel.sh`
