@@ -616,9 +616,11 @@ an image is in use.
 ## The kernel in the package
 
 `build/build-kernel.sh` builds `unkernel.wasm` from `.reference/unkernel`
-with upstream's own `kernel/build.sh`; the release pipeline runs it and
-embeds the result. A local build without that toolchain embeds the pinned
-release from npm instead, checked against its SHA-256. `KernelModules.Bundled`
+with upstream's own `kernel/build.sh`, and a local build embeds what it built.
+The release embeds the pinned prebuilt release from npm, checked against its
+SHA-256. A separate, manual pipeline (`.devops/build-kernel.yml`) builds the
+kernel from source and publishes it as the package `Computerwelt.Unkernel.Kernel`,
+whose props points `UnkernelWasm` at it; the release does not use it yet. `KernelModules.Bundled`
 is the embedded kernel; `KernelOptions.Module` (or
 `LinuxSandboxBuilder.WithKernel`) takes another.
 

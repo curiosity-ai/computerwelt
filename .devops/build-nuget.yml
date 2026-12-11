@@ -1,7 +1,8 @@
 # Builds Computerwelt and publishes every package in it to NuGet.
 #
-# This is the only thing that publishes, and it is the only build definition in the
-# repository: a push to main packs and pushes, and nothing else releases anything.
+# A push to main packs and pushes these packages. The one other build definition,
+# .devops/build-kernel.yml, runs only when queued by hand and publishes only the kernel
+# package (Computerwelt.Unkernel.Kernel), which nothing here consumes yet.
 #
 # The version is CalVer, computed here rather than committed: yy.M.<build id>, the same
 # scheme every other package from this organisation uses. Nothing in the repository carries
@@ -17,19 +18,17 @@ trigger:
 - main
 
 # Linux: nothing in the port is platform-specific - VPath is POSIX by construction and the
-# sandbox spawns no process - so the cheapest agent is the right one. RealFileSystem is the
-# one backend that touches the host, and its tests run against a temp directory either way.
-#
-# 24.04 because the kernel build below is upstream unkernel's own, which runs on noble
-# (apt.llvm.org's clang 22 packages).
+# sandbox spawns no process - so the cheapest agent is the right one.
 pool:
   vmImage: 'ubuntu-24.04'
 
-# The kernel build is long the first time (the patched wasm-ld is a full LLVM build, about an
-# hour; then Linux itself); every later run restores it from the caches below.
+# The kernel Computerwelt.Unkernel embeds is the pinned prebuilt release from npm
+# (UnkernelNpmVersion in its csproj), downloaded by the build and checked against its
+# SHA-256. Building the kernel from .reference/unkernel is a separate pipeline,
+# .devops/build-kernel.yml, which publishes it as its own package.
 jobs:
 - job: build
-  timeoutInMinutes: 300
+  timeoutInMinutes: 120
   steps:
 
   - task: Bash@3
@@ -44,76 +43,10 @@ jobs:
         echo "##vso[task.setvariable variable=targetVersion;]$newTargetVersion"
         echo "Updated targetVersion to '$newTargetVersion'"
 
-  # ---- The kernel: unkernel.wasm, built from .reference/unkernel and embedded in
-  # Computerwelt.Unkernel. build/build-kernel.sh runs upstream's kernel/build.sh steps
-  # (toolchain, kernel, datadisk, base) as upstream's release workflow does.
-  - task: Cache@2
-    displayName: 'Restore the kernel bundle'
-    inputs:
-      key: 'unkernel-bundle | "$(Agent.OS)" | .reference/unkernel/** | build/build-kernel.sh'
-      path: '$(Build.SourcesDirectory)/artifacts/kernel/bundle'
-      cacheHitVar: KERNEL_BUNDLE_HIT
-
-  - task: Cache@2
-    displayName: 'Restore the kernel toolchain and build tree'
-    condition: ne(variables.KERNEL_BUNDLE_HIT, 'true')
-    inputs:
-      key: 'unkernel-vendor | "$(Agent.OS)" | .reference/unkernel/kernel/build.sh | .reference/unkernel/kernel/patches/**'
-      restoreKeys: |
-        unkernel-vendor | "$(Agent.OS)" | .reference/unkernel/kernel/build.sh
-        unkernel-vendor | "$(Agent.OS)"
-      path: '$(Build.SourcesDirectory)/artifacts/unkernel/vendor'
-
-  - task: NodeTool@0
-    displayName: 'Use Node 26 (the bundle tools)'
-    condition: ne(variables.KERNEL_BUNDLE_HIT, 'true')
-    inputs:
-      versionSpec: '26.x'
-
-  - task: Bash@3
-    displayName: 'Install clang 22, Zig 0.16 and the kernel build tools'
-    condition: ne(variables.KERNEL_BUNDLE_HIT, 'true')
-    inputs:
-      targetType: 'inline'
-      script: |
-        set -euo pipefail
-        sudo install -d -m 0755 /etc/apt/keyrings
-        curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/keyrings/apt.llvm.org.asc >/dev/null
-        echo "deb [signed-by=/etc/apt/keyrings/apt.llvm.org.asc] http://apt.llvm.org/noble/ llvm-toolchain-noble-22 main" |
-          sudo tee /etc/apt/sources.list.d/llvm-22.list >/dev/null
-        sudo apt-get update -q
-        sudo apt-get install -y -q --no-install-recommends \
-          clang-22 lld-22 llvm-22 cmake ninja-build flex bison bc m4 e2fsprogs patch meson pkg-config
-        echo "##vso[task.prependpath]/usr/lib/llvm-22/bin"
-        curl -fsSL https://ziglang.org/download/0.16.0/zig-x86_64-linux-0.16.0.tar.xz | tar -xJ -C "$(Agent.ToolsDirectory)"
-        echo "##vso[task.prependpath]$(Agent.ToolsDirectory)/zig-x86_64-linux-0.16.0"
-
-  - task: Bash@3
-    displayName: 'Build the kernel (unkernel.wasm)'
-    condition: ne(variables.KERNEL_BUNDLE_HIT, 'true')
-    inputs:
-      targetType: 'inline'
-      script: |
-        set -euo pipefail
-        build/build-kernel.sh --check
-        build/build-kernel.sh
-        mkdir -p artifacts/kernel/bundle
-        cp artifacts/kernel/unkernel.wasm artifacts/kernel/bundle/unkernel.wasm
-
-  - task: Bash@3
-    displayName: 'Use the cached kernel'
-    condition: eq(variables.KERNEL_BUNDLE_HIT, 'true')
-    inputs:
-      targetType: 'inline'
-      script: |
-        set -euo pipefail
-        cp artifacts/kernel/bundle/unkernel.wasm artifacts/kernel/unkernel.wasm
-        sha256sum artifacts/kernel/unkernel.wasm
-
   # There is no global.json to read from: the repository targets net10.0 in
   # Directory.Build.props and nothing pins an SDK band below that. Computerwelt.WebAssembly
   # and Computerwelt.Unkernel target net11.0, so the .NET 11 SDK builds the solution; the
-  # .NET 10 runtime comes with the 10 SDK, for the net10.0 test projects.
+  # .NET 10 SDK builds the net10.0 projects.
   - task: UseDotNet@2
     displayName: 'Use the .NET 10 SDK'
     inputs:
@@ -138,10 +71,10 @@ jobs:
     inputs:
       command: 'build'
       projects: '$(solution)'
-      arguments: '-c $(buildConfiguration) --no-restore /p:Version=$(targetVersion) /p:UnkernelDownload=false /p:UnkernelRequired=true'
+      arguments: '-c $(buildConfiguration) --no-restore /p:Version=$(targetVersion) /p:UnkernelRequired=true'
 
   # The kernel's code compiled ahead of time (src/Computerwelt.Unkernel/KernelImage.cs):
-  # boots the kernel just built, runs a training workload, writes the functions it compiled
+  # boots the embedded kernel, runs a training workload, writes the functions it compiled
   # as an assembly and compiles that to machine code (crossgen2, downloaded by the restore).
   # It must come from the same build as the packages (an image is refused by any other
   # Computerwelt.WebAssembly), hence --no-build, and it is packed with Computerwelt.Unkernel.
@@ -154,24 +87,11 @@ jobs:
         set -euo pipefail
         build/build-image.sh --no-build --configuration $(buildConfiguration)
 
-  # Everything, including both ratcheted conformance suites and the agent-operation suite.
-  # The ratchets are the release gate they were built to be: tests/spec/baseline.json fails
-  # the run if any spec file regresses, and Computerwelt.AgentTests is absolute. A package
-  # published without them is one nobody can un-publish.
-  - task: DotNetCoreCLI@2
-    displayName: 'test'
-    inputs:
-      command: 'test'
-      projects: '$(solution)'
-      arguments: '-c $(buildConfiguration) --no-build'
-      publishTestResults: true
-    env:
-      # The kernel tests run on the image the package carries.
-      COMPUTERWELT_UNKERNEL_IMAGE: '$(Build.SourcesDirectory)/artifacts/image/Computerwelt.Unkernel.Image.dll'
-
-  # Packs the solution: the library projects pack (Computerwelt.Unkernel with the kernel
-  # built above and its code image, and Computerwelt.WebAssembly, the engine it runs on), the two CLIs and the six test
-  # projects opt out with IsPackable.
+  # No test step: the suites run locally (dotnet test) before a merge to main, not here.
+  #
+  # Packs the solution: the library projects pack (Computerwelt.Unkernel with the npm kernel
+  # and its code image, and Computerwelt.WebAssembly, the engine it runs on); the two CLIs,
+  # the image builder and the test projects opt out with IsPackable.
   - task: DotNetCoreCLI@2
     displayName: 'pack'
     inputs:

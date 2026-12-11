@@ -25,12 +25,13 @@
     (KernelModules.Bundled). Where it comes from, first match wins:
       1. $(UnkernelWasm), when set (a path to a bundle);
       2. artifacts/kernel/unkernel.wasm, what build/build-kernel.sh builds from
-         .reference/unkernel (the pipeline does this);
+         .reference/unkernel (locally; .devops/build-kernel.yml publishes it as the
+         package Computerwelt.Unkernel.Kernel, whose props sets UnkernelWasm);
       3. the pinned prebuilt release on npm, downloaded once to artifacts/kernel/npm/ and
          checked against its SHA-256, so a clean clone builds without the kernel toolchain.
          /p:UnkernelDownload=false turns this off, and the assembly then carries no kernel
-         (/p:UnkernelRequired=true makes that an error: the release pipeline sets both, so a
-         published package always carries the kernel built from .reference/unkernel).
+         (/p:UnkernelRequired=true makes that an error: the release pipeline sets it, so a
+         published package always carries a kernel: today the pinned npm release).
   -->
   <PropertyGroup>
     <UnkernelRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../'))</UnkernelRoot>

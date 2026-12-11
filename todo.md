@@ -633,8 +633,10 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
       `ExecutionLimits` (124 on timeout, 127 not found, truncation flagged),
       `ImportAsync`/`ExportAsync` over `IFileSystem`, `BashBuilder.WithLinux`.
 - [x] The kernel in the package: `build/build-kernel.sh` (upstream's `kernel/build.sh`:
-      toolchain, kernel, datadisk, base; UP only), the pipeline stage with caches, and
-      the MSBuild embedding (built kernel, else the pinned npm release, SHA-256 checked).
+      toolchain, kernel, datadisk, base; UP only), and the MSBuild embedding (built kernel,
+      else the pinned npm release, SHA-256 checked). The release pipeline embeds the npm
+      release; the from-source build is its own manual pipeline, `.devops/build-kernel.yml`,
+      publishing `Computerwelt.Unkernel.Kernel` (build/Computerwelt.Unkernel.Kernel).
 
 ### kwtty: left
 
@@ -1004,8 +1006,10 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       the pinned kernel once released, or by building the fork with them through the pipeline;
       then rebuild the code image and rerun compare.sh. #297, #303 and #304 cut the block-entry
       cost that dominates this host's JIT profile.
-- [ ] The pipeline's kernel build has not run end to end here: this environment cannot
-      reach apt.llvm.org for clang 22. The embedding was tested with the npm release.
+- [ ] `.devops/build-kernel.yml` has not run yet (this environment cannot reach apt.llvm.org
+      for clang 22): run it, check the kernel boots and passes the Unkernel suite (build with
+      /p:UnkernelWasm=<its unkernel.wasm>, rebuild the code image), then switch the release
+      to the package. The package was test-packed here with the npm kernel.
 
 ## Known divergences
 

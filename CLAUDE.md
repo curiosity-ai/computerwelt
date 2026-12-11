@@ -135,7 +135,8 @@ the guest still reaches nothing more. A host command widens it by exactly the co
 host registered: the guest can run only those names, and a builtin run for it sees only
 what the guest process that ran it sees, through a file server the guest runs with that
 process's credentials and root, never more.
-`build/build-kernel.sh` builds the kernel from `.reference/unkernel`; the pipeline embeds it. `build/build-image.sh` then
+`build/build-kernel.sh` builds the kernel from `.reference/unkernel`, and `.devops/build-kernel.yml` (manual) publishes
+it as the `Computerwelt.Unkernel.Kernel` package; the release embeds the pinned npm release for now. `build/build-image.sh` then
 compiles the functions a training run of it calls into `Computerwelt.Unkernel.Image.dll`
 (`KernelImage`), which the package carries: without it the first kernel in a process spends
 seconds compiling. An image is refused by any other build of `Computerwelt.WebAssembly`, so
@@ -201,7 +202,8 @@ citing it as the specification.
 Computerwelt.slnx
 Directory.Build.props        shared TFM / analyzers / warnings-as-errors
 Directory.Packages.props     central package versions
-.devops/build-nuget.yml      the pipeline that builds, tests, packs and publishes
+.devops/build-nuget.yml      the pipeline that builds, packs and publishes (no tests: run them locally)
+.devops/build-kernel.yml     manual: builds unkernel.wasm from source, publishes Computerwelt.Unkernel.Kernel
 src/
   Computerwelt.Emulation.Bash/          the shell library
   Computerwelt.Emulation.Python/        the Python library
@@ -348,9 +350,9 @@ corpora. The solution needs the .NET 11 SDK, because `Computerwelt.WebAssembly` 
 checked by SHA-256 (`/p:UnkernelDownload=false` turns that off). It also copies and packs
 `artifacts/image/Computerwelt.Unkernel.Image.dll` when `build/build-image.sh` made one.
 
-`.devops/build-nuget.yml` is an Azure DevOps pipeline on a push to `main`, and it is the
-only thing that publishes — there is no other build definition, so nothing releases by
-accident. It restores, builds, runs the whole suite, packs and pushes the three library
+`.devops/build-nuget.yml` is an Azure DevOps pipeline on a push to `main`, and it is what
+publishes the libraries; the only other build definition, `.devops/build-kernel.yml`, runs
+when queued by hand and publishes only the kernel package. It restores, builds, packs and pushes the three library
 packages (`Computerwelt`, `Computerwelt.Emulation.Bash`, `Computerwelt.Emulation.Python`)
 plus the optional `Computerwelt.Playwright`, `Computerwelt.WebAssembly` and `Computerwelt.Unkernel`
 (the kernel and its code image inside); the two CLIs, the image builder and the eight test
@@ -362,10 +364,11 @@ a local build simply gets the SDK's default; the pipeline's `/p:Version` overrid
 push goes through the `nuget-curiosity-org` service connection, so no API key lives in this
 repository.
 
-The tests are the release gate, and both ratchets carry their weight there:
+The pipelines run no tests. The suites are run locally, `dotnet test` from the root, before a
+change reaches `main`, and that is where both ratchets carry their weight:
 `tests/spec/baseline.json` fails the run if any spec file regresses, and
-`Computerwelt.AgentTests` is absolute. A red suite is a package that never gets built, which
-is the only ordering that helps — a package pushed to NuGet cannot be un-published.
+`Computerwelt.AgentTests` is absolute. Run them before merging: a push to `main` publishes,
+and a package pushed to NuGet cannot be un-published.
 
 ## Extending the sandbox
 

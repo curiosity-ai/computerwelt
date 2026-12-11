@@ -1,0 +1,6 @@
+<Project>
+  <!-- The kernel this package carries, for Computerwelt.Unkernel's ResolveUnkernelWasm (first match wins). -->
+  <PropertyGroup>
+    <UnkernelWasm Condition="'$(UnkernelWasm)' == ''">$(MSBuildThisFileDirectory)../kernel/unkernel.wasm</UnkernelWasm>
+  </PropertyGroup>
+</Project>
