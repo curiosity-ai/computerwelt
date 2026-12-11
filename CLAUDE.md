@@ -352,8 +352,9 @@ checked by SHA-256 (`/p:UnkernelDownload=false` turns that off). It also copies 
 only thing that publishes — there is no other build definition, so nothing releases by
 accident. It restores, builds, runs the whole suite, packs and pushes the three library
 packages (`Computerwelt`, `Computerwelt.Emulation.Bash`, `Computerwelt.Emulation.Python`)
-plus the optional `Computerwelt.Playwright`; the two CLIs and the seven test projects opt
-out with `IsPackable`.
+plus the optional `Computerwelt.Playwright`, `Computerwelt.WebAssembly` and `Computerwelt.Unkernel`
+(the kernel and its code image inside); the two CLIs, the image builder and the eight test
+projects opt out with `IsPackable`.
 
 The version is CalVer computed in the pipeline — `yy.M.<build id mod 65536>`, the scheme the
 other packages from this organisation use — so no release version is committed anywhere and
