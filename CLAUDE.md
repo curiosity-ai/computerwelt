@@ -396,7 +396,8 @@ projects opt out with `IsPackable`.
 The version is CalVer computed in the pipeline — `yy.M.<build id mod 65536>`, the scheme the
 other packages from this organisation use — so no release version is committed anywhere and
 a local build simply gets the SDK's default; the pipeline's `/p:Version` overrides it. The
-push goes through the `nuget-curiosity-org` service connection, so no API key lives in this
+push is `dotnet nuget push` (the agent's Ubuntu 24.04 has no mono for the NuGet task) with its
+key in `NUGET_API_KEY`, a secret variable set on the pipeline, so no API key lives in this
 repository.
 
 The pipelines run no tests. The suites are run locally, `dotnet test` from the root, before a

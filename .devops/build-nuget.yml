@@ -11,6 +11,8 @@ variables:
   solution: 'Computerwelt.slnx'
   buildConfiguration: 'Release'
   targetVersion: yy.M.$(build.buildId)
+  # Where the push goes; NUGET_API_KEY (a secret variable set on the pipeline) is its key.
+  nugetSource: 'https://api.nuget.org/v3/index.json'
 
 trigger:
 - main
@@ -107,26 +109,28 @@ jobs:
       PathtoPublish: '$(Build.ArtifactStagingDirectory)'
       ArtifactName: 'packages'
 
-  # NuGetCommand@2 runs nuget.exe under mono, and the ubuntu-24.04 image no longer ships it
-  # (https://aka.ms/nuget-task-mono). It is installed here, for this step alone, rather than
-  # moving the push to `dotnet nuget push`: that cannot read the API key held by the
-  # nuget-curiosity-org service connection, and would need the key as a pipeline secret.
-  # mono-devel, not mono-runtime: nuget.exe needs the class libraries (System.ComponentModel.Composition)
-  # and Mono's certificate store (ca-certificates-mono) that come with it.
+  # The push is the .NET CLI's, not NuGetCommand@2's: that task runs nuget.exe under mono,
+  # which the ubuntu-24.04 image no longer ships (https://aka.ms/nuget-task-mono).
+  # NuGetAuthenticate@1 does not cover nuget.org: it cannot use a service connection that
+  # holds an API key, so the key comes from NUGET_API_KEY, a secret pipeline variable
+  # (Pipelines > this pipeline > Edit > Variables, "Keep this value secret"). A secret is not
+  # passed to scripts unless mapped, hence env: below.
   - task: Bash@3
-    displayName: 'Install mono for the NuGet task'
+    displayName: 'push nuget'
+    env:
+      NUGET_API_KEY: $(NUGET_API_KEY)
     inputs:
       targetType: 'inline'
+      workingDirectory: '$(Build.ArtifactStagingDirectory)'
       script: |
         set -euo pipefail
-        sudo apt-get update -qq
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends mono-devel
-        mono --version | head -1
-
-  - task: NuGetCommand@2
-    displayName: 'push nuget'
-    inputs:
-      command: 'push'
-      packagesToPush: '$(Build.ArtifactStagingDirectory)/*.nupkg'
-      nuGetFeedType: 'external'
-      publishFeedCredentials: 'nuget-curiosity-org'
+        # An undefined variable reaches the script as its own macro text, not as empty.
+        if [ -z "${NUGET_API_KEY:-}" ] || [ "$NUGET_API_KEY" = '$''(NUGET_API_KEY)' ]; then
+          echo "##vso[task.logissue type=error]NUGET_API_KEY is not set: add it to the pipeline as a secret variable"
+          exit 1
+        fi
+        # Each .nupkg, with its .snupkg beside it pushed along by the CLI.
+        dotnet nuget push '*.nupkg' \
+          --source '$(nugetSource)' \
+          --api-key "$NUGET_API_KEY" \
+          --skip-duplicate
