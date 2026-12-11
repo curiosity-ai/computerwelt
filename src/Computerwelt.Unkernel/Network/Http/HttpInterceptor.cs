@@ -25,6 +25,7 @@
 // Not taken from gvx: classification of other ports and UDP (the network's
 // policy decides those), bandwidth shaping, and its JSON policy and audit
 // sink (HttpInterceptionOptions is the surface).
+using System.Net;
 using System.Net.Security;
 using System.Security.Authentication;
 using System.Text;
@@ -319,8 +320,52 @@ internal sealed class HttpInterceptor
         session.Run();
     }
 
-    void ServeHttp2(GuestPipe pipe, SslStream ssl, string name, int port, NetEndpoint target, INetBackend inner) =>
-        throw new IOException("HTTP/2 is not served yet");
+    // HTTP/2 to the guest; upstream through a handler whose every connection is opened through
+    // the inner backend to the policy's target, HTTP/2 when the origin offers it, else HTTP/1.1.
+    void ServeHttp2(GuestPipe pipe, SslStream ssl, string name, int port, NetEndpoint target, INetBackend inner)
+    {
+        CompiledHttpRules rules = _state.Rules;
+        UpstreamTrust trust = _state.Trust;
+        using var handler = new SocketsHttpHandler
+        {
+            ConnectCallback = async (_, ct) => await UpstreamPipe.OpenAsync(inner, _loop, target, _options.UpstreamTimeout, ct).ConfigureAwait(false),
+            SslOptions = new SslClientAuthenticationOptions
+            {
+                RemoteCertificateValidationCallback = trust.Validate,
+                CertificateRevocationCheckMode = System.Security.Cryptography.X509Certificates.X509RevocationMode.NoCheck,
+            },
+            ConnectTimeout = _options.UpstreamTimeout,
+            AllowAutoRedirect = false,
+            UseCookies = false,
+            UseProxy = false,
+            AutomaticDecompression = DecompressionMethods.None,
+            MaxConnectionsPerServer = _options.Http2MaxConcurrentStreams,
+            MaxResponseHeadersLength = Math.Max(1, rules.Limits.MaxHeaderBytes >> 10),
+            PooledConnectionIdleTimeout = TimeSpan.FromSeconds(60),
+            ActivityHeadersPropagator = System.Diagnostics.DistributedContextPropagator.CreateNoOutputPropagator(),
+            // Header bytes go out and come back as they are.
+            RequestHeaderEncodingSelector = static (_, _) => Encoding.Latin1,
+            ResponseHeaderEncodingSelector = static (_, _) => Encoding.Latin1,
+        };
+        using var invoker = new HttpMessageInvoker(handler, disposeHandler: false);
+        new Http2Session(ssl, new Http2Options
+        {
+            Rules = rules,
+            Host = name,
+            Port = port,
+            MaxStreams = _options.Http2MaxConcurrentStreams,
+            Upstream = invoker,
+            Record = Record,
+            Log = _log,
+            SecretTimeout = _options.UpstreamTimeout,
+            SetReadDeadline = d => pipe.ReadDeadline = d,
+            CloseGuestWrite = () =>
+            {
+                ssl.ShutdownAsync().Wait(TimeSpan.FromSeconds(5));
+                pipe.EndWrite();
+            },
+        }).Run();
+    }
 
     Upstream? Connect(INetBackend inner, NetEndpoint target, string name, bool tls, out int status, out string reason)
     {

@@ -85,6 +85,8 @@ internal sealed class CompiledHttpRule
     public byte[][] Remove = [];
     public byte[] DenyKeepAlive = [];
     public byte[] DenyClose = [];
+    /// <summary>A deny rule's body (HTTP/2 answers carry it in a DATA frame).</summary>
+    public byte[] DenyBody = [];
     public int Status;
 
     public bool Edits => Set.Length != 0 || Add.Length != 0 || Remove.Length != 0;
@@ -272,6 +274,7 @@ internal sealed class CompiledHttpRules
             if (r.Body is { } body && Encoding.UTF8.GetByteCount(body) > MaxBodyBytes) Fail(path + ".Body", $"longer than {MaxBodyBytes} bytes");
             rule.Status = r.Status ?? 403;
             (rule.DenyKeepAlive, rule.DenyClose) = DenyResponses(rule.Status, r.Body ?? DefaultBody);
+            rule.DenyBody = Encoding.UTF8.GetBytes(r.Body ?? DefaultBody);
         }
         else if (r.Status is not null || r.Body is not null)
         {

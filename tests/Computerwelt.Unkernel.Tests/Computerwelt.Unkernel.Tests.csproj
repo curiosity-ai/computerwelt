@@ -21,6 +21,11 @@
   </ItemGroup>
 
   <ItemGroup>
+    <!-- Kestrel, from the shared framework (no package): an HTTP/2 origin on loopback for the interception tests. -->
+    <FrameworkReference Include="Microsoft.AspNetCore.App" />
+  </ItemGroup>
+
+  <ItemGroup>
     <ProjectReference Include="../../src/Computerwelt.Unkernel/Computerwelt.Unkernel.csproj" />
   </ItemGroup>
 

@@ -25,6 +25,15 @@ internal sealed class PipeQueue
     long _count;
     bool _eof;
     Exception? _error;
+    TaskCompletionSource? _waiter;   // an async reader waiting for bytes
+
+    void WakeLocked()
+    {
+        Monitor.PulseAll(_lock);
+        TaskCompletionSource? w = _waiter;
+        _waiter = null;
+        w?.TrySetResult();
+    }
 
     /// <summary>Bytes queued and not read.</summary>
     public long Count => Interlocked.Read(ref _count);
@@ -37,7 +46,7 @@ internal sealed class PipeQueue
             if (_eof || _error is not null) return;
             _chunks.Enqueue(data);
             Interlocked.Add(ref _count, data.Length);
-            Monitor.PulseAll(_lock);
+            WakeLocked();
         }
     }
 
@@ -47,7 +56,7 @@ internal sealed class PipeQueue
         lock (_lock)
         {
             _eof = true;
-            Monitor.PulseAll(_lock);
+            WakeLocked();
         }
     }
 
@@ -59,7 +68,7 @@ internal sealed class PipeQueue
             _error ??= error;
             _chunks.Clear();
             Interlocked.Exchange(ref _count, 0);
-            Monitor.PulseAll(_lock);
+            WakeLocked();
         }
     }
 
@@ -82,6 +91,44 @@ internal sealed class PipeQueue
                 if (left <= TimeSpan.Zero || !Monitor.Wait(_lock, left) && DateTime.UtcNow >= deadline)
                     throw new IOException("timed out", new SocketException((int)SocketError.TimedOut));
             }
+            return Take(dst);
+        }
+    }
+
+    /// <summary>As <see cref="Read"/>, without blocking a thread while it waits.</summary>
+    public async ValueTask<int> ReadAsync(Memory<byte> dst, DateTime deadline, CancellationToken ct)
+    {
+        while (true)
+        {
+            Task wait;
+            lock (_lock)
+            {
+                if (_chunks.Count > 0 || _eof || _error is not null) return Take(dst.Span);
+                _waiter ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                wait = _waiter.Task;
+            }
+            if (deadline == default)
+            {
+                await wait.WaitAsync(ct).ConfigureAwait(false);
+                continue;
+            }
+            TimeSpan left = deadline - DateTime.UtcNow;
+            try
+            {
+                if (left <= TimeSpan.Zero) throw new TimeoutException();
+                await wait.WaitAsync(left, ct).ConfigureAwait(false);
+            }
+            catch (TimeoutException)
+            {
+                throw new IOException("timed out", new SocketException((int)SocketError.TimedOut));
+            }
+        }
+    }
+
+    // Copies what is queued (under the lock).
+    int Take(Span<byte> dst)
+    {
+        {
             if (_error is not null) throw _error as IOException ?? new IOException(_error.Message, _error);
             if (dst.IsEmpty || _chunks.Count == 0) return 0;
             int n = 0;
@@ -136,18 +183,19 @@ internal abstract class PipeStream : Stream
     }
 
     public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
-        Task.FromResult(Read(buffer, offset, count));
+        ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
-    public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default) =>
-        ValueTask.FromResult(Read(buffer.Span));
+    public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        int n = await In.ReadAsync(buffer, ReadDeadline, cancellationToken).ConfigureAwait(false);
+        if (n > 0) Consumed();
+        return n;
+    }
 
     public override void Write(byte[] buffer, int offset, int count) => Write(buffer.AsSpan(offset, count));
 
-    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-    {
-        Write(buffer.AsSpan(offset, count));
-        return Task.CompletedTask;
-    }
+    public override Task WriteAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken) =>
+        WriteAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
 
     public override ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
     {
@@ -265,6 +313,8 @@ internal sealed class UpstreamPipe : PipeStream, INetConnectionEvents
     readonly NetLoop _loop;
     readonly object _lock = new();
     INetConnection? _conn;
+    TaskCompletionSource? _drained;   // an async writer waiting for the backlog to fall
+    TaskCompletionSource? _opened;    // OpenAsync waiting for the connection
     bool _connected, _closed, _pausedUp;
     Exception? _error;
     long _pending, _unsent;     // bytes posted to the loop and not yet written; the connection's Buffered
@@ -274,7 +324,54 @@ internal sealed class UpstreamPipe : PipeStream, INetConnectionEvents
     /// <summary>Opens <paramref name="remote"/> through <paramref name="backend"/> and waits for it; throws <see cref="IOException"/> with the reason.</summary>
     public static UpstreamPipe Open(INetBackend backend, NetLoop loop, NetEndpoint remote, TimeSpan timeout)
     {
-        var p = new UpstreamPipe(loop);
+        UpstreamPipe p = Start(backend, loop, remote);
+        lock (p._lock)
+        {
+            DateTime deadline = DateTime.UtcNow + timeout;
+            while (!p._connected && p._error is null && !p._closed)
+            {
+                TimeSpan left = deadline - DateTime.UtcNow;
+                if (left <= TimeSpan.Zero) break;
+                Monitor.Wait(p._lock, left);
+            }
+            if (p._connected) return p;
+        }
+        throw p.Failed(remote);
+    }
+
+    /// <summary>
+    /// <see cref="Open"/> without holding a thread while it connects (for SocketsHttpHandler's
+    /// ConnectCallback, whose many concurrent connects would otherwise starve the thread pool).
+    /// </summary>
+    public static async Task<UpstreamPipe> OpenAsync(INetBackend backend, NetLoop loop, NetEndpoint remote, TimeSpan timeout, CancellationToken ct)
+    {
+        var p = new UpstreamPipe(loop) { _opened = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously) };
+        Start(backend, loop, remote, p);
+        try
+        {
+            await p._opened.Task.WaitAsync(timeout, ct).ConfigureAwait(false);
+        }
+        catch (Exception e) when (e is TimeoutException or OperationCanceledException)
+        {
+        }
+        lock (p._lock)
+        {
+            if (p._connected) return p;
+        }
+        ct.ThrowIfCancellationRequested();
+        throw p.Failed(remote);
+    }
+
+    IOException Failed(NetEndpoint remote)
+    {
+        Exception? err = _error;
+        Dispose();
+        return new IOException(err is null ? $"connect {remote}: timed out" : $"connect {remote}: {err.Message}", err);
+    }
+
+    static UpstreamPipe Start(INetBackend backend, NetLoop loop, NetEndpoint remote, UpstreamPipe? pipe = null)
+    {
+        UpstreamPipe p = pipe ?? new UpstreamPipe(loop);
         loop.Post(() =>
         {
             lock (p._lock)
@@ -288,20 +385,7 @@ internal sealed class UpstreamPipe : PipeStream, INetConnectionEvents
                 if (p._closed) c.Destroy();
             }
         });
-        lock (p._lock)
-        {
-            DateTime deadline = DateTime.UtcNow + timeout;
-            while (!p._connected && p._error is null && !p._closed)
-            {
-                TimeSpan left = deadline - DateTime.UtcNow;
-                if (left <= TimeSpan.Zero) break;
-                Monitor.Wait(p._lock, left);
-            }
-            if (p._connected) return p;
-        }
-        Exception? err = p._error;
-        p.Dispose();
-        throw new IOException(err is null ? $"connect {remote}: timed out" : $"connect {remote}: {err.Message}", err);
+        return p;
     }
 
     // --- events from the backend: any thread ---
@@ -313,6 +397,7 @@ internal sealed class UpstreamPipe : PipeStream, INetConnectionEvents
             _connected = true;
             Monitor.PulseAll(_lock);
         }
+        _opened?.TrySetResult();
     }
 
     void INetConnectionEvents.OnData(ReadOnlyMemory<byte> data)
@@ -337,8 +422,9 @@ internal sealed class UpstreamPipe : PipeStream, INetConnectionEvents
         {
             _error ??= error;
             _closed = true;
-            Monitor.PulseAll(_lock);
+            WakeWritersLocked();
         }
+        _opened?.TrySetResult();
         if (error is null) In.End();
         else In.Fail(new IOException(error.Message, error));
     }
@@ -349,8 +435,16 @@ internal sealed class UpstreamPipe : PipeStream, INetConnectionEvents
         lock (_lock)
         {
             _unsent = b;
-            Monitor.PulseAll(_lock);
+            WakeWritersLocked();
         }
+    }
+
+    void WakeWritersLocked()
+    {
+        Monitor.PulseAll(_lock);
+        TaskCompletionSource? d = _drained;
+        _drained = null;
+        d?.TrySetResult();
     }
 
     // --- the session's side ---
@@ -369,7 +463,32 @@ internal sealed class UpstreamPipe : PipeStream, INetConnectionEvents
     public override void Write(ReadOnlySpan<byte> buffer)
     {
         if (buffer.IsEmpty) return;
-        byte[] copy = buffer.ToArray();
+        Post(buffer.ToArray());
+        lock (_lock)
+        {
+            while (_pending + _unsent > High && !_closed) Monitor.Wait(_lock);
+        }
+    }
+
+    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> buffer, CancellationToken cancellationToken = default)
+    {
+        if (buffer.IsEmpty) return;
+        Post(buffer.ToArray());
+        while (true)
+        {
+            Task wait;
+            lock (_lock)
+            {
+                if (_pending + _unsent <= High || _closed) return;
+                _drained ??= new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                wait = _drained.Task;
+            }
+            await wait.WaitAsync(cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    void Post(byte[] copy)
+    {
         lock (_lock)
         {
             if (_closed) throw new IOException("the upstream connection is closed" + (_error is null ? "" : ": " + _error.Message));
@@ -384,13 +503,9 @@ internal sealed class UpstreamPipe : PipeStream, INetConnectionEvents
             {
                 _pending -= copy.Length;
                 _unsent = b;
-                Monitor.PulseAll(_lock);
+                WakeWritersLocked();
             }
         });
-        lock (_lock)
-        {
-            while (_pending + _unsent > High && !_closed) Monitor.Wait(_lock);
-        }
     }
 
     /// <summary>Half-closes toward the upstream.</summary>
@@ -405,7 +520,7 @@ internal sealed class UpstreamPipe : PipeStream, INetConnectionEvents
             {
                 was = _closed;
                 _closed = true;
-                Monitor.PulseAll(_lock);
+                WakeWritersLocked();
             }
             In.Fail(new IOException("closed"));
             if (!was) _loop.Post(() => _conn?.Destroy());
