@@ -16,8 +16,10 @@
 #   base        the base initramfs, and the bundle vendor/build/bundle/unkernel.wasm
 #
 # The result is copied to artifacts/kernel/unkernel.wasm, where the
-# Computerwelt.Unkernel build looks first. KW_SMP=0: no SMP kernel and no
-# UP->SMP patch, which this host does not use (it runs one CPU).
+# Computerwelt.Unkernel build looks first. The SMP kernel is built too and the
+# bundle carries it as the UP->SMP patch, as upstream's release does (KW_SMP=0
+# leaves both out). The wasm64 kernel, before its lowering to a 32-bit memory, is
+# copied to artifacts/kernel/vmlinux64.wasm (and the SMP one to vmlinux64-smp.wasm).
 #
 # Prerequisites (setup.sh --check lists them): clang-22, lld-22, llvm-22,
 # cmake, ninja, flex, bison, bc, m4, e2fsprogs, patch, meson, pkg-config,
@@ -39,12 +41,19 @@ if [ "${1:-}" = "--check" ]; then
 	exec ./setup.sh --check
 fi
 
-export KW_SMP=0 KW_RELEASE=1
+export KW_SMP="${KW_SMP:-1}" KW_RELEASE=1
 kernel/build.sh toolchain
 kernel/build.sh kernel
+if [ "$KW_SMP" != 0 ]; then
+	kernel/build.sh smp
+fi
 kernel/build.sh datadisk
 kernel/build.sh base
 
 cp vendor/build/bundle/unkernel.wasm "$out/unkernel.wasm"
+cp vendor/build/kernel/vmlinux "$out/vmlinux64.wasm"
+if [ "$KW_SMP" != 0 ] && [ -f vendor/build/kernel-smp/vmlinux ]; then
+	cp vendor/build/kernel-smp/vmlinux "$out/vmlinux64-smp.wasm"
+fi
 ls -l "$out/unkernel.wasm"
 sha256sum "$out/unkernel.wasm"
