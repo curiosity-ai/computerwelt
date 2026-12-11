@@ -319,6 +319,7 @@ public sealed partial class Kernel
     {
         "vsock" => VsockDev.Enabled,
         "network" => NetDev.Enabled,
+        "display" => Display is not null,
         _ => false,
     };
 
@@ -328,6 +329,8 @@ public sealed partial class Kernel
         var d = new JsonObject();
         if (VsockDev.Enabled) d["vsock"] = VsockDev.SaveState();
         if (NetDev.Enabled) d["network"] = NetDev.SaveState();
+        if (Display is not null) d["display"] = Display.SaveState();
+        if (Input is not null) d["input"] = Input.SaveState();
         return d;
     }
 
@@ -336,6 +339,8 @@ public sealed partial class Kernel
     {
         if (d["vsock"] is JsonObject v) VsockDev.RestoreState(v);
         if (d["network"] is JsonObject n) NetDev.RestoreState(n);
+        if (d["display"] is JsonObject disp) Display?.RestoreState(disp);
+        if (d["input"] is JsonObject inp) Input?.RestoreState(inp);
     }
 
     /// <summary>Takes over a detachable pty session as a snapshot recorded it (<see cref="KernelSnapshot.Ttys"/>).</summary>
@@ -350,8 +355,22 @@ public sealed partial class Kernel
         string? why = SnapshotChecks.CpuMismatch(s, 1)
             ?? SnapshotChecks.DiskMismatch(s.Disks, Block.Disks)
             ?? SnapshotChecks.DeviceMismatch(s.Devices, DevicePresent)
-            ?? NetDev.Mismatch(s.Devices);
+            ?? NetDev.Mismatch(s.Devices)
+            ?? InputMismatch(s.Devices);
         if (why is not null) throw new SnapshotException("snapshot: " + why);
+    }
+
+    /// <summary>
+    /// Upstream's input comes only with a display, so its device check leaves input out; here
+    /// input can be given alone (<see cref="KernelOptions.Input"/>), and the restored kernel has
+    /// kwinput exactly when the snapshot's had, so its presence must match too.
+    /// </summary>
+    string? InputMismatch(JsonObject saved)
+    {
+        bool had = saved.ContainsKey("input");
+        if (had && Input is null) return "the snapshot has an input device, which this machine is not given";
+        if (!had && Input is not null) return "the snapshot has no input device, but this machine is given one";
+        return null;
     }
 
     /// <summary>Puts a snapshot into the fresh instance's memory (loadSnapshot), before kw_resume runs.</summary>

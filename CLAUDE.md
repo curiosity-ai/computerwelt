@@ -116,6 +116,7 @@ Liftoff IL compiler, vendored from the V8Sharp port).
 | `tty.ts` | `Tty.cs`, `TtySessions.cs` | kwtty: run a program and collect its output; pty sessions, attach, streaming subprocesses |
 | `net.ts`, `net-policy.ts`, `net-fetch.ts`, `js/node/net.ts` | `Network/` | kwnet and the user-mode TCP/IP stack; the direct backend over host sockets, always behind the allowlist / policy (`NetworkOptions`) |
 | — | `Network/Http/` | HTTP interception (`HttpInterceptionOptions`): a TLS-terminating proxy stage behind the policy, per-host header rules and secrets the guest never sees, a per-sandbox CA installed in the guest (adapted from gvx's HttpProxy) |
+| `display.ts`, `input.ts` | `Devices/` | kwfb and kwinput, off by default: `/dev/fb0` read by the host (`Display`: frames, RGBA, PPM), keyboard, mouse and tablet fed by it (`InputDevices`, `LinuxKeys`); through snapshots |
 | `jit.ts` | `JitHost.cs` | kwemu's JIT tier: a wasm module per hot aarch64 block, compiled and installed in the kernel's table |
 | `9p.ts`, `mounts.ts` | `NineP/`, `Mounts.cs`, `Kernel.Mounts.cs`, `MountSnapshots.cs` | host file systems in the guest: a 9P2000.L server over any `IFileSystem`, `WithMount`/`MountAsync`, through snapshots |
 | `commands.ts` | `Commands.cs`, `Kernel.Commands.cs`, `BuiltinCommands.cs` | host commands: guest programs (`/run/kw/bin/NAME`, kwcmd on vsock 1020) answered by host code; the Bash half's `IBuiltin`s run for them against the guest's own file system |

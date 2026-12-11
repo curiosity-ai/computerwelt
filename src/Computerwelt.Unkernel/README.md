@@ -40,6 +40,7 @@ code 124, a missing program 127).
 | `LinuxSandboxBuilder.FromSnapshot(snapshot)`, `Fork(snapshot, n)`, `ForkAsync(n)` | resume a saved machine, or several |
 | `LinuxSandboxBuilder.WithNetwork(NetworkOptions)` | eth0 for the guest, reaching only the hosts it allows |
 | `LinuxSandboxBuilder.WithMount(path, IFileSystem, readOnly)`, `MountAsync(...)` | a Computerwelt file system mounted in the guest, live: `Mount` |
+| `LinuxSandboxBuilder.WithDisplay(DisplayOptions)`, `WithInput()` | `/dev/fb0` read by the host, and `/dev/input/event0..2` fed by it: `Kernel.Display`, `Kernel.Input` |
 | `Kernel` | the low level: console, vsock (`Kernel.Vsock`: connect, listen), exit status, stats |
 
 ## Terminals and streaming programs
@@ -538,6 +539,57 @@ system holds, and opens the open files again by path (one that is gone answers
 Reading a 16 MB file through the mount runs at 130 – 210 MB/s, writing one at
 75 – 180 MB/s (an `InMemoryFileSystem`, two runs under the bench lock, 2026-12-10).
 
+## Display and input
+
+```csharp
+using Computerwelt.Unkernel.Devices;
+
+await using var linux = LinuxSandbox.CreateBuilder()
+    .WithDisplay(new DisplayOptions
+    {
+        Size = new DisplaySize(800, 600, Dpi: 96),          // offered at each first open of /dev/fb0
+        OnChange = mode => Console.WriteLine(mode),         // a program opened it (its mode) or closed it (null)
+    })
+    .Build();
+await linux.StartAsync();
+
+Display display = linux.Kernel!.Display!;
+DisplayFrame? frame = display.ReadFrame();                  // the guest's pixels, or null while nothing draws
+byte[]? ppm = frame?.ToPpm();                               // or ToRgba(), frame[x, y], ReadRgba(out mode, reuse)
+await foreach (DisplayFrame f in display.FramesAsync(TimeSpan.FromMilliseconds(33), ct)) Show(f);
+
+InputDevices input = linux.Kernel!.Input!;
+if (input.KeyboardOpen) input.Tap(LinuxKeys.FromName("a")!.Value);   // else send keys to the console
+input.Move(5, -3); input.Button(InputCodes.BtnLeft, true);           // the relative mouse
+input.MoveTo(0.5, 0.25);                                              // the tablet: 0..1 across the picture
+```
+
+`js/core/display.ts` and `input.ts` (`Devices/`). Both are off by default: without
+`WithDisplay` the guest has no `/dev/fb0`, and without a display or `WithInput` no
+`/dev/input`. kwfb's pixels exist only while a program has `/dev/fb0` open, and one
+program at a time (a second open is `EBUSY`); the kernel picks the mode at the first
+open from the size offered (64 to 4096 a side, at most 1M pixels; XRGB8888, or
+ARGB8888 with `kwfb.alpha=1`) and the host reads the pixels in place, from any thread.
+There is no flush or vsync, so a frame read while a program draws is torn, as
+upstream's. A display brings the keyboard, the relative mouse and the tablet
+(kwinput, Linux key codes; `LinuxKeys` maps DOM `KeyboardEvent.code` names, as
+upstream's `domCodeToLinux`, and short aliases like `"enter"` or `"up"`). Presses and
+motion reach the guest only while a program has the device open (`KeyboardOpen`,
+`StateChanged`); keys still held when it closes are released.
+
+A snapshot keeps both as upstream's `devices.display` and `devices.input` (the
+attachment, the size offered, the open mask, held keys and unread events), so a
+restored program keeps its picture and its open devices; a restore needs a display,
+or none, as the snapshot had (and here input alone too, which upstream cannot give).
+
+Copying a 1280x720 frame takes 0.26 ms, converting it to RGBA 0.9 ms; a key reaches the
+kernel's buffer in 0.04 ms (median; the bench lock, 2026-12-11).
+
+The virtio-gpu scanout, GL, Vulkan and video (`virtio-gpu.ts`, `gl*.ts`, `vk*.ts`,
+`va*.ts`) are browser renderers and are not ported. Sound (kwsnd) and the camera
+(kwcam) are not ported yet: the bundled kernel has both drivers, and their probes
+answer that there is no device.
+
 ## What the guest can reach
 
 Only what the kernel imports: its own memory (a managed array), the disks it
@@ -548,7 +600,8 @@ host's own kwtty client, the 9p server of the file systems it was given
 names the host registered, and the kwwasi file servers the host starts for them, which
 the guest runs and the host only sends requests to; and the network only when the host
 adds one (above), and then only the hosts it allows; HTTP interception changes what an
-allowed request carries, never what is allowed. No other host file system and no
+allowed request carries, never what is allowed. A display and input add nothing the guest
+reaches: the host reads the guest's pixels and queues events for it. No other host file system and no
 host process. Two sandboxes share nothing mutable; compiled code is shared
 between kernels of one module, and holds no state of either.
 
@@ -566,6 +619,7 @@ between kernels of one module, and holds no state of either.
 | the event loop under net.ts | `NetLoop`: a serial executor drained by whichever thread posts first |
 | `js/core/9p.ts`, `mounts.ts` | `P9Server` (`NineP/`), `MountTable`, `Mount` |
 | `js/core/commands.ts` | `HostCommandTable`, `HostCommand`, `HostCommandContext`; `HostCommands.FromBuiltin` for the Bash half's `IBuiltin` |
+| `js/core/display.ts`, `input.ts` | `Display`, `InputDevices`, `LinuxKeys` (`Devices/`) |
 | V8 (Liftoff, TurboFan) | the WACS interpreter and the Liftoff IL compiler |
 
 kwemu's JIT tier is the host's (`JitHost`, js/core/jit.ts): kwemu hands over a
@@ -575,7 +629,7 @@ the kernel's function table. `KernelOptions.Jit` turns it off; `Kernel.Jit`
 counts what it did.
 
 Not ported (yet): SMP, the network's Tailscale tunnel and Wisp backend, CONNECT (`connectGuest`),
-display, sound and the other devices.
+sound, the camera and the other devices but the display and input.
 
 ## Speed
 

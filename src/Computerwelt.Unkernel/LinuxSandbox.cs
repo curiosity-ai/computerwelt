@@ -389,6 +389,8 @@ public sealed class LinuxSandboxBuilder
     Action<ReadOnlyMemory<byte>>? _console;
     bool _compile = true;
     NetworkOptions? _network;
+    Devices.DisplayOptions? _display;
+    Devices.InputOptions? _input;
     readonly List<(IFileSystem, VPath, string)> _imports = [];
     readonly List<MountSpec> _mounts = [];
     readonly Dictionary<string, IBuiltin> _builtins = new(StringComparer.Ordinal);
@@ -616,6 +618,28 @@ public sealed class LinuxSandboxBuilder
     public LinuxSandboxBuilder WithNetwork(params string[] allowedHosts) =>
         WithNetwork(new NetworkOptions { AllowedHosts = [.. allowedHosts] });
 
+    /// <summary>
+    /// Gives the guest a framebuffer (/dev/fb0, the size <paramref name="options"/> wants, 640x480 by
+    /// default) and, with it, a keyboard, a mouse and a tablet (/dev/input/event0..2). The host reads
+    /// frames and sends input through <see cref="Kernel.Display"/> and <see cref="Kernel.Input"/>.
+    /// Without this the guest has neither.
+    /// </summary>
+    public LinuxSandboxBuilder WithDisplay(Devices.DisplayOptions? options = null)
+    {
+        _display = options ?? new Devices.DisplayOptions();
+        return this;
+    }
+
+    /// <summary>
+    /// Gives the guest a keyboard, a mouse and a tablet (/dev/input/event0..2) without a display, or
+    /// a callback for their open state (<see cref="Devices.InputOptions"/>).
+    /// </summary>
+    public LinuxSandboxBuilder WithInput(Devices.InputOptions? options = null)
+    {
+        _input = options ?? new Devices.InputOptions();
+        return this;
+    }
+
     /// <summary>Interpret every kernel function rather than compile them to IL (slow; for diagnosis).</summary>
     public LinuxSandboxBuilder WithoutCompilation()
     {
@@ -659,6 +683,8 @@ public sealed class LinuxSandboxBuilder
             Compile = _compile,
             ConsoleOutput = console,
             Network = _network,
+            Display = _display,
+            Input = _input,
             Mounts = [.. _mounts],
             Commands = commands,
             RootFileSystem = root,
