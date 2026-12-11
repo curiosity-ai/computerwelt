@@ -998,6 +998,12 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       full suite twice (after the four-branch merge, and again after the host-commands and
       HTTP merges; no message kept either time) in about 25 full runs;
       the change shows after about 1.0 s each time.
+- [ ] kwemu JIT improvements proposed upstream (pithings/unkernel#306: PRs 295, 297, 298, 303,
+      304, 305, 307, 308; -19.5% JIT wasm, -13% compiles, -22% decodes, -9% to -12% wall on
+      Node). They live in kwemu, inside unkernel.wasm, not in this host: take them by bumping
+      the pinned kernel once released, or by building the fork with them through the pipeline;
+      then rebuild the code image and rerun compare.sh. #297, #303 and #304 cut the block-entry
+      cost that dominates this host's JIT profile.
 - [ ] The pipeline's kernel build has not run end to end here: this environment cannot
       reach apt.llvm.org for clang 22. The embedding was tested with the npm release.
 
