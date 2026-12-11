@@ -984,12 +984,37 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       and variables installed, no secret or key in the guest, snapshot/restore and another
       CA refused). Measured: 32 MiB over HTTPS 7.2 s against 7.15 s direct (TLS in the
       guest dominates); plain HTTP 0.18 s against 0.08 s.
-- [ ] HTTP interception, not done: an explicit proxy (`HTTP_PROXY`, `CONNECT`) for clients
-      that ignore the system bundle but honour a proxy; HTTP/2 to the guest; interception on
-      ports other than 443/80 (the sniffer's ports); a validating HTTPS client in the base
-      image (busybox `wget` has none, so in-guest HTTPS tests use `--no-check-certificate`
-      and the leaf is validated host-side); response header rules; two threads per
-      connection rather than the event loop.
+- [x] A sniffed Host or SNI that is an address literal (`127.0.0.1`, `127.1`, `2130706433`,
+      `0x7f000001`) is held to the stack's address rules before connect-by-name: with
+      `AllowedHosts = ["*"]` it reached the host's loopback. 11 cases.
+- [x] Explicit proxy (`HttpInterceptionOptions.ExplicitProxy`, off by default) on
+      `10.0.2.3:3128`: absolute form decided per request with an upstream per authority
+      (`https://` absolute form, as busybox `wget` sends it, gets a validated upstream TLS
+      connection); `CONNECT` first-request-only, its target put to the policy before the
+      tunnel opens (`403` at once, unroutable addresses included), TLS inside intercepted
+      with SNI required to equal the CONNECT host, plain HTTP inside parsed for that host;
+      `Proxy-Connection`/`Proxy-Authorization` dropped; `NetPolicyInfo.ViaProxy`. Programs
+      get `http_proxy`/`https_proxy`/`no_proxy` (both cases) unless the host sets a proxy
+      variable. 19 host tests, 5 in a booted guest (busybox `wget` through it, HTTP and
+      HTTPS with the secret, refusals, deny, a direct connection still intercepted).
+- [x] HTTP/2 to the guest (`Http2`, off by default): `Http2Session` and `Hpack` (RFC 9113,
+      7541, no dependency), rules per stream on decoded fields, `421` per stream, limits
+      against rapid reset, ping/settings/empty-frame/priority floods, CONTINUATION floods,
+      HPACK bombs, unread-response buffering. Upstream through `SocketsHttpHandler` whose
+      connections go through the inner backend: HTTP/2 when the origin offers it, else
+      HTTP/1.1. 46 host tests (HttpClient forced to HTTP/2 directly and through CONNECT,
+      a Kestrel HTTP/2 origin, raw-frame violations and attacks, RFC 7541's examples); no
+      guest test, as the base image has no HTTP/2 client.
+- [ ] HTTP interception, not done: interception on ports other than 443/80 (the sniffer's
+      ports) and the explicit proxy for other ports than the CONNECT target's; a validating
+      HTTPS client in the base image (busybox `wget` has none, so in-guest HTTPS tests use
+      `--no-check-certificate` or the proxy's `https://` absolute form); response header
+      rules; two threads per HTTP/1.1 connection rather than the event loop. HTTP/2: no
+      request trailers (the stream is reset), no extended CONNECT (WebSocket over HTTP/2;
+      clients fall back to HTTP/1.1), no server push; secrets on the HTTP/2 path pass
+      through `HttpRequestMessage` strings, which cannot be zeroed (HTTP/1.1 zeroes its
+      bytes); with an HTTP/1.1 origin one guest connection can open up to
+      `Http2MaxConcurrentStreams` upstream connections, outside `MaxConnections`.
 - [ ] Not ported: the Tailscale tunnel, Wisp, the remote tunnel; the backend's `ping`
       hook (no built-in backend upstream has one: other pings are "administratively
       prohibited"); prefetching of pipelined route requests. Inbound connections, IPv6 and

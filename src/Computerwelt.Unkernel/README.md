@@ -247,8 +247,10 @@ and forwarded on a new upstream connection. Without it (the default) nothing cha
   request the proxy did not see can never be smuggled behind one it did. `Limits` bounds
   the request line (`414`), the header block and field count (`431`) and the time to a head
   (`408`). Responses are relayed with their framing checked. ALPN offers `http/1.1` only
-  (no HTTP/2 to the guest); a WebSocket upgrade is decided like any request, then relayed
-  raw. Errors carry `X-Sandbox-Policy: error`, are logged (method, host, path and reason,
+  unless `Http2` is set (below); a WebSocket upgrade is decided like any request, then
+  relayed raw. A sniffed `Host` or SNI that is itself an address (`127.0.0.1`, `127.1`,
+  `2130706433`) is held to the stack's address rules, so a name never reaches what the
+  address could not. Errors carry `X-Sandbox-Policy: error`, are logged (method, host, path and reason,
   never a header value), counted (`Kernel.Network.Stats`: `HttpConnections`,
   `HttpRequests`, `HttpDenied`, `HttpErrors`) and reported to `Audit`.
 - **Trust.** At boot (and after a restore) the CA certificate, never its key, is installed
@@ -273,10 +275,66 @@ and forwarded on a new upstream connection. Without it (the default) nothing cha
   interception uses another CA is refused ("the snapshot's guest trusts another HTTP
   interception CA ..."); a restore without interception is allowed.
 
+### An explicit proxy
+
+`ExplicitProxy = true` adds a proxy for programs that are told to use one, alongside the
+transparent interception (which keeps working for the rest). It listens on the DNS
+server's address, `10.0.2.3:3128` (`ExplicitProxyPort`), because nothing else answers TCP
+there: the gateway `10.0.2.2` is the host's loopback when `HostLoopback` is on, and a
+proxy port there would shadow a host service. Programs the sandbox starts get
+`http_proxy`, `https_proxy`, `HTTP_PROXY`, `HTTPS_PROXY` (`http://10.0.2.3:3128`) and
+`no_proxy` / `NO_PROXY` (`localhost,127.0.0.1,::1,10.0.2.2,10.0.2.3`), unless the host's
+environment sets any proxy variable itself.
+
+- **Absolute form** (`GET http://host/path`) is decided per request, as gvx does: each
+  request asks `AllowedHosts` / `Policy` (`NetPolicyInfo.ViaProxy`, `Protocol` Http) for
+  its own authority, then the rules, and gets an upstream per authority. `https://`
+  absolute form, which busybox `wget` sends for HTTPS through a proxy, is answered with an
+  upstream TLS connection validated as above, so the guest does no TLS at all.
+  `Proxy-Connection` and `Proxy-Authorization` are dropped; an origin-form target is `400`.
+- **`CONNECT host:port`** is the first request of its connection or nothing (`405`). The
+  target is put to the policy *before* the tunnel opens, and one it refuses, an address
+  the stack would not route (loopback, the subnet, IPv6) included, is `403` at once with
+  an audit record; nothing reaches the network. Inside the tunnel, TLS is intercepted as
+  for a transparent connection, with one more check: the SNI must be the CONNECT host,
+  else the handshake is refused (a tunnel opened for one name cannot carry another);
+  plain HTTP inside is parsed with the CONNECT host as the connection's host.
+- Every request through it still meets `MaxConnections`, the rules, `421` for another
+  host, and the parser's limits; a refused one is `403` with `X-Sandbox-Policy: deny`.
+
+### HTTP/2
+
+`Http2 = true` offers `h2` in ALPN on intercepted TLS (transparent or in a CONNECT
+tunnel); off by default, as HTTP/1.1 alone is the smaller attack surface. The server is
+this package's own (`Http2Session`, `Hpack`; RFC 9113 and 7541, no new dependency), and
+applies the same rules per stream to the HPACK-decoded fields: a deny is answered on its
+stream, a secret is set on the upstream request, and an `:authority` (or `host`) other
+than the SNI, or another port, is `421` on that stream while the connection goes on.
+Upstream, each guest connection gets a `SocketsHttpHandler` whose every connection is
+opened through the same backends to the policy's target and validated against the same
+roots: HTTP/2 when the origin offers it in ALPN, HTTP/1.1 when it does not (then up to
+`Http2MaxConcurrentStreams` upstream connections for one guest connection). `h2c`
+(cleartext upgrade) is still stripped, and server push, extended CONNECT (WebSocket over
+HTTP/2) and request trailers are not served (a client falls back, or the stream is reset).
+
+Its limits, and the attacks they answer: `Http2MaxConcurrentStreams` (100) counts a stream
+until its upstream request has ended, even after the guest reset it, and a stream past it
+is refused (rapid reset, CVE-2023-44487); PING, SETTINGS, PRIORITY, RST_STREAM, empty
+DATA and CONTINUATION frames, unknown frame types and refused streams spend a token
+bucket (1000, refilled at 200 a second), and an empty bucket is `GOAWAY
+ENHANCE_YOUR_CALM` (CVE-2019-9512, 9515, 9518); a header block is at most 256 frames and
+twice `Limits.MaxHeaderBytes` compressed (CONTINUATION flood, CVE-2024-27316); the HPACK
+table is 4096 bytes and the decoded list is held to `MaxHeaderBytes` and `MaxHeaders`
+(`431`; the HPACK bomb); receive windows are 256 KiB a stream and 1 MiB the connection,
+given back as the upstream reads; response data waits for the guest's windows and for at
+most 1 MiB queued (CVE-2019-9517); frames over 16 KiB, rising-id and frame-order
+violations, and windows past 2^31-1 are connection errors.
+
 The caveat that no proxy can remove: an upstream that reflects request headers (an echo
 service, a debug endpoint, an error page quoting the request) hands the secret to the
 guest. Scope secret rules to the paths that need them, and to hosts that do not echo.
-Interception adds two host threads per open connection (bounded by `MaxConnections`, 128).
+Interception adds two host threads per open connection (bounded by `MaxConnections`, 128);
+an HTTP/2 connection's streams run as tasks on the thread pool.
 
 Measured (bench lock, 2026-12-10, a loopback upstream, busybox `wget` in the guest, each
 in the warm second position): a 32 MiB HTTPS download takes 7.2 s intercepted and 7.15 s

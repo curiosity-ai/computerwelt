@@ -56,6 +56,7 @@ public sealed class EchoUpstream : IDisposable
                 return;
             }
             Interlocked.Increment(ref Accepted);
+            c.NoDelay = true;
             new Thread(() => Serve(c)) { IsBackground = true }.Start();
         }
     }
