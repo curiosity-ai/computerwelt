@@ -319,10 +319,10 @@ fires. Builder commands are linked at boot and execs wait for them; `Kernel.AddC
 / `RemoveCommandAsync` (and the sandbox's) change the set at run time. Errors are
 `HostCommandException` with upstream's codes (`EINVAL` for a name that is not a file
 name, or `kwbox`/`kwcmd`; `ENODEV` without vsock; `ENOENT` without kwbox in the guest;
-`ETIMEDOUT`). A trivial command costs about 1 ms per call from a guest shell loop on
-the initramfs root (100 calls, against 0.7 ms for `/bin/true`), and 3.7 – 3.9 ms on a
-host root (against 2.0 – 2.1 ms for `/bin/true`, which is loaded over 9p there too),
-under the bench lock with the code image while the rest of the suite ran.
+`ETIMEDOUT`). A trivial command costs 1.2 – 2 ms per call from a guest shell loop on
+the guest's own root (100 calls, against 0.5 – 1 ms for `/bin/true`), and 2.4 – 3.9 ms on
+a host root (where `/bin/true` is loaded over 9p too), under the bench lock with the code
+image.
 
 `WithBuiltin` and `WithExtension` take the Bash half's own types, so the commands a
 host registers with `BashBuilder` register here unchanged (`HostCommands.FromBuiltin`
@@ -340,30 +340,80 @@ Bash. There is no `WithCommandResolver`: the guest needs every name as a link be
 it can run it, so names must be enumerable.
 
 The builtin sees the file system the guest process sees, with no path translation: its
-`FileSystem` is the guest's whole tree and its working directory is the guest process's
-cwd, unchanged, as a Bash builtin gets the session's one `IFileSystem` and the shell's
-cwd. That works because a builtin turns on a host-held root (below): every file of the
-guest but /dev, /proc, /sys and /run is a file of an `IFileSystem` this process holds,
-and each `WithMount` file system sits at its guest path inside it, read-only where the
-mount is. So `cd /root && jq . data.json`, `jq . /root/data.json` and
-`jq . ../root/data.json` from /tmp read the same bytes the guest's `cat` reads.
-/dev, /proc, /sys and /run are the kernel's views and runtime state, not files: the
-builtin sees them as the empty directories they are in the root file system.
+`FileSystem` is the guest's whole tree as that process sees it, and its working
+directory is the process's cwd, unchanged, as a Bash builtin gets the session's one
+`IFileSystem` and the shell's cwd. So `cd /root && jq . data.json`, `jq . /root/data.json`
+and `jq . ../root/data.json` from /tmp read the same bytes the guest's `cat` reads,
+mounts included, read-only where the mount is. There are two ways to get there, and the
+default keeps the guest as it is without commands.
 
-Coherence both ways: a guest `write(2)` reaches the file system before it returns, so a
-builtin reads what a guest process just wrote. The other way, the guest keeps names,
-attributes and pages it looked up for up to 1 s (kw9p's fixed `metatimeout=1000`), so
-when a command changed anything through its file system the host drops the guest's
-caches (`echo 2 > /proc/sys/vm/drop_caches`, as root through kwtty) before it sends the
-process its exit status: `cat f; echo new | hostwrite f; cat f` reads the new content.
-That costs 5 – 9 ms, once per command that wrote (a builtin that writes runs in 16 –
-28 ms, one that only reads in about 3.5 ms); a file a guest process holds open keeps its
+**The guest's own files (default).** The root stays the initramfs in guest memory, and
+the command's file system is served by the guest itself (`GuestFileSystem.cs`): on the
+command's first file access the host starts a file server in the guest *as the process
+that ran the command*, and every `IFileSystem` call becomes system calls there. The
+server is kwwasi, the base's runner for WASI programs (guest/src/kwwasi.c, host side
+js/core/wasi-exec.ts): a guest process that connects to vsock port 1021 and performs
+every file operation the host asks for (openat, read, write, getdents, fstatat, mkdirat,
+unlinkat, renameat, symlinkat, readlinkat, ftruncate, utimensat) with its own
+descriptors and credentials. Here the host is the "program": it answers kwwasi's START
+with "the host has the module" and sends the requests itself; no wasm is involved.
+Before one starts, a root control server (one per kernel, also kwwasi) reads the
+process from the guest kernel: `/proc/PID/exe` must be kwbox (a host command's process,
+not any process), and its file-system uid and gid, umask, root directory and mount
+namespace are read there (the uid and gid kwcmd sent are not used). The server is
+then `nsenter -t PID -m -r -F -S UID -G GID kwwasi` with that umask, started through
+kwtty, and the control server checks it runs as meant (ids, no supplementary groups,
+root, namespace). Its connection is matched by a random token in its environment.
+
+What follows from it: permissions are the guest kernel's for that process (alice's
+command cannot read root's 0600 file, and what it writes is alice's, under her umask);
+a chrooted process's command sees the chroot (and gets no server when kwwasi is not in
+it); a path means what it means to the process; and nothing is cached on the host, so
+a write the command made is what the guest reads next and a guest write is what the
+command reads next, with no caches to drop. Less than the process has, never more:
+supplementary groups are not carried (a file reachable only through one is refused),
+nor capabilities beyond the uid, nor a user namespace. Not in the protocol: owners in
+`stat` (`Uid`/`Gid` read 0) and `statfs` (`GetUsage` is zero); `chmod`, which WASI
+lacks, runs as `chmod` under the same `nsenter`, one guest process per call. A server
+outlives its command: it goes back to an idle set kept by identity (up to 4 per
+identity, 16 in all; they are kwwasi processes in the guest's `ps`), so the next
+command of the same user starts nothing. One whose call was cancelled, or whose
+process was killed, is ended instead.
+
+The pid in kwcmd's START is still a claim, so two defences sit on it: a server is
+refused while more than one live command connection claims the pid, and a running one
+is revoked when another connection claims its pid. A genuine kwcmd connects right after
+its exec, and the server starts milliseconds after that exec was seen, so a forged claim
+of another process's pid shows as two claims.
+
+Measured warm (not the first sandbox in the process), under the bench lock, with the
+code image, against the host root below (two runs each): boot 155 – 300 ms against
+285 – 400 ms; a command with no file access 1.2 – 1.4 ms against 2.4 – 2.9 ms; one
+that reads a small file 2.1 – 4.1 ms against 2.3 ms; one that writes one 2.9 – 3.2 ms
+against 12 – 13 ms (the cache drop); 16 MiB read and written by a builtin 54 – 68 ms
+(470 – 600 MB/s) against 23 – 26 ms; 100 small files written, listed, read and removed
+by a builtin 123 ms against 10 – 19 ms (each operation is a round trip into the guest).
+The guest itself runs as without commands: 16 MiB written to /tmp at 1.4 – 1.8 GB/s
+against 134 – 375 MB/s, 100 small files 17 ms against 240 – 360 ms, 100 execs
+51 – 117 ms against 164 – 193 ms.
+
+**The root on a host file system (opt-in, `WithRootFileSystem`, below).** Every file of
+the guest but /dev, /proc, /sys and /run is a file of an `IFileSystem` this process holds,
+and the command's file system is that one with each `WithMount` file system at its guest
+path inside it (`GuestMountView.cs`): reads and writes happen on the host with no guest
+process in between, which is what a host that owns the files wants, and what bulk work
+from the host side is fastest on. /dev, /proc, /sys and /run are the kernel's views and
+runtime state, not files: the builtin sees them as the empty directories they are in the
+root file system, and its access is the host's (no guest permissions). Coherence: a guest
+`write(2)` reaches the file system before it returns, so a builtin reads what a guest
+process just wrote; the other way the guest keeps names, attributes and pages it looked
+up for up to 1 s (kw9p's fixed `metatimeout=1000`), so when a command changed anything
+through its file system the host drops the guest's caches (`echo 2 > /proc/sys/vm/drop_caches`,
+as root through kwtty) before it sends the process its exit status. That costs 7 – 10 ms,
+once per command that wrote, and is global; a file a guest process holds open keeps its
 cache. `Kernel.DropGuestCachesAsync` does the same for any other host change.
 
-The low-level form's `HostCommandContext.FileSystem` is the same view. On a sandbox whose
-root is in guest memory (no builtin, no `WithRootFileSystem`) it is the mounts alone,
-every other path absent ("not on a host file system mounted in the guest"), and
-`AddBuiltinAsync` refuses rather than run a builtin that cannot see the guest's files.
+The low-level form's `HostCommandContext.FileSystem` is the same in either mode.
 
 The authority stays the host's: the guest runs only names the host registered (a link
 the guest makes itself, `kwbox cmd sync evil`, or `kwbox cmd run evil` reaches the host
@@ -378,22 +428,26 @@ handlers. A restore built with `FromSnapshot(...).WithBuiltin(...)` links its ow
 (`kwbox cmd sync` replaces the snapshot's links), so a name the restored machine no
 longer has disappears from `PATH`; `LinuxSandbox.Fork` gives each fork the sandbox's
 commands as they are at the fork. The root's files are host state too; see below for
-how a snapshot carries them. A command running at the snapshot point has its
-connection reset in the restored machine (the guest process exits 126).
+how a snapshot carries them; with the root in guest memory the files are the snapshot's
+memory and nothing more is needed. A command running at the snapshot point has its
+connection reset in the restored machine (the guest process exits 126), and so has each
+kwwasi file server (they exit; the restored machine starts its own).
 
 ## The root on a host file system
 
 ```csharp
 var root = new InMemoryFileSystem(new FsLimits { MaxTotalBytes = 256L << 20 });
 await using var linux = LinuxSandbox.CreateBuilder()
-    .WithRootFileSystem(root)                 // or none: a fresh one; a builtin turns this on
+    .WithRootFileSystem(root)                 // or none: a fresh one
     .Build();
 await linux.ExecAsync("echo hi > /root/note");
 byte[] note = await root.ReadFileAsync("/root/note");     // the guest's file, in place
 ```
 
 No upstream counterpart (`GuestRoot.cs`): the base shell runs on its initramfs, in guest
-memory, which the host cannot read. With a host root, once kwtty answers, the host seeds
+memory, which the host reads only through the guest (a command's `FileSystem`, above,
+or `ReadFileAsync`/`ExportAsync`). Opt-in, for a host that wants to own the guest's files.
+With a host root, once kwtty answers, the host seeds
 the `IFileSystem` with the initramfs it booted (the same cpio the guest unpacked;
 skipped when it already holds a root, an `/init`), serves it over 9p with every file
 owned by root, and runs what the base's `/init` does for a distro: kw9p mounts it, /dev,
@@ -421,7 +475,8 @@ also carries a copy of them taken at the snapshot point (`KernelSnapshot.HasRoot
 and a machine resumed from it without a root of its own (`FromSnapshot`, `Fork`) gets a
 fresh copy, so forks never share one. A decoded snapshot has no copy: give the root
 (`WithRootFileSystem`) or the restore is refused. A snapshot of a machine whose root was
-in guest memory cannot be resumed onto a host root (the builder refuses it with a builtin).
+in guest memory cannot be resumed onto a host root (the builder refuses it with
+`WithRootFileSystem`).
 
 ## Mount host files
 
@@ -486,8 +541,9 @@ Only what the kernel imports: its own memory (a managed array), the disks it
 was given, the console, and vsock to this host, where the only servers are the
 host's own kwtty client, the 9p server of the file systems it was given
 (`WithMount`, and the root when it is a host file system), each confined to its
-`IFileSystem`, and the host commands it was given (above), which answer only the
-names the host registered; and the network only when the host
+`IFileSystem`, the host commands it was given (above), which answer only the
+names the host registered, and the kwwasi file servers the host starts for them, which
+the guest runs and the host only sends requests to; and the network only when the host
 adds one (above), and then only the hosts it allows; HTTP interception changes what an
 allowed request carries, never what is allowed. No other host file system and no
 host process. Two sandboxes share nothing mutable; compiled code is shared

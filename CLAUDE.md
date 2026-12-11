@@ -118,8 +118,9 @@ Liftoff IL compiler, vendored from the V8Sharp port).
 | — | `Network/Http/` | HTTP interception (`HttpInterceptionOptions`): a TLS-terminating proxy stage behind the policy, per-host header rules and secrets the guest never sees, a per-sandbox CA installed in the guest (adapted from gvx's HttpProxy) |
 | `jit.ts` | `JitHost.cs` | kwemu's JIT tier: a wasm module per hot aarch64 block, compiled and installed in the kernel's table |
 | `9p.ts`, `mounts.ts` | `NineP/`, `Mounts.cs`, `Kernel.Mounts.cs`, `MountSnapshots.cs` | host file systems in the guest: a 9P2000.L server over any `IFileSystem`, `WithMount`/`MountAsync`, through snapshots |
-| `commands.ts` | `Commands.cs`, `Kernel.Commands.cs`, `BuiltinCommands.cs`, `GuestMountView.cs` | host commands: guest programs (`/run/kw/bin/NAME`, kwcmd on vsock 1020) answered by host code; the Bash half's `IBuiltin`s run for them against the guest's own file system |
-| — | `GuestRoot.cs` | the guest's root on a host `IFileSystem`: seeded from the initramfs, served over 9p, pivoted into; what a builtin run for the guest sees |
+| `commands.ts` | `Commands.cs`, `Kernel.Commands.cs`, `BuiltinCommands.cs` | host commands: guest programs (`/run/kw/bin/NAME`, kwcmd on vsock 1020) answered by host code; the Bash half's `IBuiltin`s run for them against the guest's own file system |
+| `wasi-exec.ts` (protocol) | `GuestFileSystem.cs` | what a command sees by default: the guest's own files through a kwwasi file server (vsock 1021) the guest runs as the invoking process, idle servers kept by identity |
+| — | `GuestRoot.cs`, `GuestMountView.cs` | opt-in: the guest's root on a host `IFileSystem` (seeded from the initramfs, served over 9p, pivoted into); then what a command sees |
 | — | `LinuxSandbox.cs`, `LinuxSandbox.Sessions.cs` | the facade, in `Bash`'s shape: `ExecResult`, `ExecutionLimits`, `IFileSystem` import/export, `WithLinux` |
 | `snapshot.ts` | `Snapshot.cs`, `KernelSnapshots.cs`, `LinuxSandbox.Snapshots.cs` | save, restore and fork a machine: the park handshake, upstream's KWSNAP1 encoding, the restore's checks |
 | — | `KernelImage.cs` | the kernel's code compiled ahead of time: an assembly the package carries, ReadyToRun |
@@ -132,7 +133,8 @@ kernel is a module in this process, not a process. A mount widens that by exactl
 host files; a host root (`WithRootFileSystem`) moves the guest's own files into one, so
 the guest still reaches nothing more. A host command widens it by exactly the code the
 host registered: the guest can run only those names, and a builtin run for it sees only
-what the guest itself sees.
+what the guest process that ran it sees, through a file server the guest runs with that
+process's credentials and root, never more.
 `build/build-kernel.sh` builds the kernel from `.reference/unkernel`; the pipeline embeds it. `build/build-image.sh` then
 compiles the functions a training run of it calls into `Computerwelt.Unkernel.Image.dll`
 (`KernelImage`), which the package carries: without it the first kernel in a process spends
@@ -376,7 +378,7 @@ not already have.
 | `BashBuilder.WithExtension` | `IShellExtension` | a set of commands granted as one unit |
 | `BashBuilder.WithCommandResolver` | `ICommandResolver` | consulted **last**, so it can never shadow a function, a command or a script; its names are not enumerable |
 | `BashBuilder.WithoutBuiltin` | a name | applied after every registration, so it loses to nothing; the name is absent, not refusing |
-| `LinuxSandboxBuilder.WithBuiltin` / `WithExtension` / `WithoutBuiltin` / `WithCommand` | `IBuiltin`, a delegate, an `IShellExtension`, or a low-level `HostCommand` | the same commands as a guest program on `PATH`; a builtin puts the guest's root on a host `IFileSystem` and sees exactly the guest process's files and cwd, under the sandbox's limits; the guest can run only registered names |
+| `LinuxSandboxBuilder.WithBuiltin` / `WithExtension` / `WithoutBuiltin` / `WithCommand` | `IBuiltin`, a delegate, an `IShellExtension`, or a low-level `HostCommand` | the same commands as a guest program on `PATH`; a builtin sees exactly the guest process's files (served by the guest as that process; or the opt-in host root) and cwd, under the sandbox's limits; the guest can run only registered names |
 | `PythonRunner.Libraries` / `PythonOptions.Libraries` | `PythonLibrary` | built **per run**, on first import; written in C# (`FromFactory`, `FromFunctions`) or in Python (`FromSource`) |
 | `PythonRunner.HostFunctions` / `PythonOptions.HostFunctions` | `Func<PythonHostContext, PyObject[], PyObject>` | a C# function in the program's globals, handed the run's environment |
 | `PythonRunner.ExternalFunctions` | `Func<PyObject[], PyObject>` | the same, for host code that needs no environment |

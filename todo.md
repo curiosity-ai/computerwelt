@@ -600,15 +600,28 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
       codes. The Bash bridge: `LinuxSandboxBuilder.WithBuiltin` (an `IBuiltin` or a delegate),
       `WithBuiltins`, `WithExtension`, `WithoutBuiltin`, `WithCommand`; `LinuxSandbox.AddBuiltinAsync`,
       `AddCommandAsync`, `RemoveCommandAsync`; `HostCommands.FromBuiltin`. A builtin runs with a
-      `BuiltinContext` per guest process: the guest's own file system (the host root below, the
-      mounts in place) and its cwd unchanged; stdin read whole (none on a terminal); the
-      sandbox's limits (timeout 124; `MaxOutputBytes` on stdin, stdout and stderr fails the
-      command with a message). A command that wrote drops the guest's caches before its process
-      exits (5 - 9 ms), so the next guest read sees the change. Commands carry into a fork and
-      are re-linked by a restore's builder.
+      `BuiltinContext` per guest process: the guest's own files as that process sees them and
+      its cwd unchanged; stdin read whole (none on a terminal); the sandbox's limits (timeout
+      124; `MaxOutputBytes` on stdin, stdout and stderr fails the command with a message).
+      Commands carry into a fork and are re-linked by a restore's builder.
+- [x] The guest file system (`GuestFileSystem.cs`; no upstream counterpart), the default for
+      `HostCommandContext.FileSystem` and a builtin's `FileSystem`: the root stays in guest memory
+      and a kwwasi process (guest/src/kwwasi.c, vsock 1021, protocol 3) serves the command's
+      calls as the invoking process. A root control server per kernel checks `/proc/PID/exe` is
+      kwbox and reads the fs uid/gid, umask, root and mount namespace; the server is `nsenter -t
+      PID -m -r -F -S UID -G GID kwwasi` (no supplementary groups), checked after it connects;
+      the connection is matched by a token in its environment. Idle servers kept by identity (4
+      per identity, 16 in all). A pid claimed by two live connections gets no server, and a
+      running one is revoked. Every `IFileSystem` call and `IRandomAccessFileSystem`; chmod by a
+      helper (`chmod` under the same nsenter). No cache drop: writes go through the guest kernel.
+      Costs (code image, bench lock, warm): a command with no file access 1.2 - 1.4 ms, one that
+      reads a small file 2.1 - 4.1 ms, writes one 2.9 - 3.2 ms; 16 MiB read + write 470 - 600
+      MB/s; 100 small files 123 ms (host root: 10 - 19 ms); boot as without commands.
 - [x] The root on a host file system (`GuestRoot.cs`; no upstream counterpart):
-      `KernelOptions.RootFileSystem`, `LinuxSandboxBuilder.WithRootFileSystem` (a builtin turns
-      it on), `LinuxSandbox.RootFileSystem`, `Kernel.DropGuestCachesAsync`. Seeded from the
+      `KernelOptions.RootFileSystem`, `LinuxSandboxBuilder.WithRootFileSystem` (opt-in: a builtin
+      no longer turns it on), `LinuxSandbox.RootFileSystem`, `Kernel.DropGuestCachesAsync`. A
+      command's file system is the root and the mounts on the host (`GuestMountView`); a command
+      that wrote drops the guest's caches before its process exits (7 - 10 ms). Seeded from the
       initramfs (cpio newc), served over 9p (files owned by root), pivoted into as the base's
       /init does for a distro; /dev, /proc, /sys, /run stay guest-only. Through snapshots as a
       mount, with a copy of its files carried by the in-process snapshot for restores and forks.
@@ -666,8 +679,19 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
       restored machine anyway). Hard links, device nodes, FIFOs and sockets cannot be made in it.
       Every program is loaded over 9p (about 1 ms more per exec); a writable overlay over a
       read-only image (`OverlayFileSystem`, not ported) would let the image's pages be shared.
-- [ ] Dropping the guest's caches after a writing command is global (`drop_caches`), not per
-      file: kw9p's metatimeout is compiled in, and 9P2000.L has no server-to-client invalidation.
+- [ ] Host root: dropping the guest's caches after a writing command is global (`drop_caches`),
+      not per file: kw9p's metatimeout is compiled in, and 9P2000.L has no server-to-client
+      invalidation. (The default guest file system needs none.)
+- [ ] Guest file system: supplementary groups are not carried (busybox has no tool that sets an
+      arbitrary group list; `su`/kwtty's USER would take /etc/group's, which can be more), nor
+      capabilities beyond the uid, nor a user namespace: less access, never more. kwwasi's stat
+      has no owner (`Uid`/`Gid` read 0) and there is no statfs (`GetUsage` is zero). chmod costs
+      a guest process per call. One request at a time per server, so 100 small files cost about
+      5 round trips each (pipelining the requests of one call would cut it). A chrooted process
+      gets a server only when its root has `/usr/lib/kw/kwwasi` and `/dev/null`. The pid in
+      kwcmd's START stays a claim: the two-claims check closes it in practice, not in principle
+      (a kernel-side proof would need the vsock port of the process's socket, which no procfs
+      file gives).
 
 ### Snapshots: left
 
