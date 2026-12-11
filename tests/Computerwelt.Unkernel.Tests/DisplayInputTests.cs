@@ -40,7 +40,9 @@ public class DisplayInputTests(DisplayMachine machine) : IClassFixture<DisplayMa
 
     LinuxSandbox Linux => machine.Linux;
 
+    // 128 MiB: these machines run beside the other classes' (each guest is one managed array).
     internal static LinuxSandboxBuilder Builder() => LinuxSandbox.CreateBuilder()
+        .WithMemory(128)
         .WithLimits(new ExecutionLimits { Timeout = TimeSpan.FromSeconds(60), MaxOutputBytes = 1 << 20 })
         .WithLog(_ => { });
 
