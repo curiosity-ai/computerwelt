@@ -1,0 +1,369 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Mon, 16 Nov 2026 16:06:57 +0000
+Subject: [PATCH] mm: allow percpu-km on SMP with a flat vmalloc
+
+An architecture whose vmalloc returns directly mapped memory
+(VMALLOC_FLAT) cannot vmap() the scattered pages that percpu-vm maps
+into each chunk. percpu-km allocates every chunk as one contiguous
+block instead and only needs a single group, which a UMA machine
+has. Let such an SMP architecture use it.
+
+On SMP that block holds the units of all CPUs, a high order (8 for
+16 CPUs of 16-page units). pcpu_alloc() makes it with GFP_NOIO under
+pcpu_alloc_mutex, which cannot compact, so once the page cache fills
+memory no free block of that order is left, and fork, unshare and
+cgroup mkdir fail with -ENOMEM. A gfp that can compact is not enough:
+while reads keep the page cache full, compaction rarely makes such a
+block (2 of about 100 chunks at 16 CPUs).
+
+So when that allocation fails and the caller may do IO and FS
+reclaim, take the block outside the mutex with alloc_contig_pages(),
+which isolates an aligned range, drops its clean page cache and
+migrates the rest, and free such a chunk with free_contig_range()
+(NEED_PER_CPU_KM selects MEMORY_ISOLATION for it). If that fails too,
+search the chunks once more without dropping the mutex, as another
+task may have added one meanwhile. A work item keeps one spare chunk
+made ahead: it runs when async management starts at boot and when an
+allocation takes the last free chunk, and tries the free lists before
+a range. No IO or FS reclaim runs under the mutex, as before.
+
+Isolation works on whole pageblocks: it refuses a range when an
+unmovable page lies anywhere in the range's pageblocks. With
+pageblocks larger than the block most ranges fail once memory is
+full, so an architecture that uses this should keep its pageblocks
+small.
+---
+ mm/Kconfig           |   8 +-
+ mm/percpu-internal.h |   4 +
+ mm/percpu-km.c       | 172 ++++++++++++++++++++++++++++++++++++++++++-
+ mm/percpu-vm.c       |  19 +++++
+ mm/percpu.c          |  26 ++++++-
+ 5 files changed, 223 insertions(+), 6 deletions(-)
+
+diff --git a/mm/Kconfig b/mm/Kconfig
+--- a/mm/Kconfig
++++ b/mm/Kconfig
+@@ -1041,12 +1041,16 @@ config VMALLOC_FLAT
+ 	bool
+ 
+ #
+-# UP and nommu archs use km based percpu allocator
++# UP and nommu archs use km based percpu allocator, and so do SMP archs
++# whose vmalloc returns directly mapped memory (VMALLOC_FLAT), which cannot
++# vmap() the scattered pages percpu-vm needs; their chunks of every CPU's
++# unit are made with alloc_contig_pages() when no free block is left
+ #
+ config NEED_PER_CPU_KM
+-	depends on !SMP || !MMU
++	depends on !SMP || !MMU || VMALLOC_FLAT
+ 	bool
+ 	default y
++	select MEMORY_ISOLATION if SMP && VMALLOC_FLAT && COMPACTION
+ 
+ config NEED_PER_CPU_EMBED_FIRST_CHUNK
+ 	bool
+diff --git a/mm/percpu-internal.h b/mm/percpu-internal.h
+--- a/mm/percpu-internal.h
++++ b/mm/percpu-internal.h
+@@ -71,6 +71,10 @@ struct pcpu_chunk {
+ 	bool			immutable;	/* no [de]population allowed */
+ 	bool			isolated;	/* isolated from active chunk
+ 						   slots */
++#if defined(CONFIG_NEED_PER_CPU_KM) && defined(CONFIG_SMP) && \
++	defined(CONFIG_CONTIG_ALLOC)
++	bool			contig_pages;	/* from alloc_contig_pages() */
++#endif
+ 	int			start_offset;	/* the overlap with the previous
+ 						   region to have a page aligned
+ 						   base_addr */
+diff --git a/mm/percpu-km.c b/mm/percpu-km.c
+--- a/mm/percpu-km.c
++++ b/mm/percpu-km.c
+@@ -50,7 +50,60 @@ static void pcpu_depopulate_chunk(struct pcpu_chunk *chunk,
+ 	/* nada */
+ }
+ 
+-static struct pcpu_chunk *pcpu_create_chunk(gfp_t gfp)
++/* where __pcpu_create_chunk() takes a chunk's pages from */
++enum pcpu_km_from {
++	PCPU_KM_FREE_LISTS,	/* alloc_pages() */
++	PCPU_KM_RANGE,		/* alloc_contig_pages(), may wait for a folio lock */
++	PCPU_KM_RANGE_NOWAIT,	/* alloc_contig_pages(), skips locked folios */
++};
++
++#if defined(CONFIG_SMP) && defined(CONFIG_CONTIG_ALLOC)
++/*
++ * Empty an aligned range: its clean page cache is dropped, the rest migrated.
++ * @nowait: the caller may hold a locked folio in the range, so migration must
++ * not wait for one (PF_MEMALLOC, as in direct compaction)
++ */
++static struct page *pcpu_km_alloc_contig(struct pcpu_chunk *chunk, int order,
++					 bool nowait)
++{
++	unsigned int noreclaim = 0;
++	struct page *pages;
++
++	if (nowait)
++		noreclaim = memalloc_noreclaim_save();
++	pages = alloc_contig_pages(1UL << order, GFP_KERNEL | __GFP_NOWARN,
++				   numa_mem_id(), NULL);
++	if (nowait)
++		memalloc_noreclaim_restore(noreclaim);
++	if (pages)
++		chunk->contig_pages = true;
++	return pages;
++}
++
++static void pcpu_km_free_pages(struct pcpu_chunk *chunk, struct page *pages,
++			       int order)
++{
++	if (chunk->contig_pages)
++		free_contig_range(page_to_pfn(pages), 1UL << order);
++	else
++		__free_pages(pages, order);
++}
++#else
++static struct page *pcpu_km_alloc_contig(struct pcpu_chunk *chunk, int order,
++					 bool nowait)
++{
++	return NULL;
++}
++
++static void pcpu_km_free_pages(struct pcpu_chunk *chunk, struct page *pages,
++			       int order)
++{
++	__free_pages(pages, order);
++}
++#endif
++
++static struct pcpu_chunk *__pcpu_create_chunk(gfp_t gfp,
++					      enum pcpu_km_from from)
+ {
+ 	const int nr_pages = pcpu_group_sizes[0] >> PAGE_SHIFT;
+ 	struct pcpu_chunk *chunk;
+@@ -62,7 +115,11 @@ static struct pcpu_chunk *pcpu_create_chunk(gfp_t gfp)
+ 	if (!chunk)
+ 		return NULL;
+ 
+-	pages = alloc_pages(gfp, order_base_2(nr_pages));
++	if (from == PCPU_KM_FREE_LISTS)
++		pages = alloc_pages(gfp, order_base_2(nr_pages));
++	else
++		pages = pcpu_km_alloc_contig(chunk, order_base_2(nr_pages),
++					     from == PCPU_KM_RANGE_NOWAIT);
+ 	if (!pages) {
+ 		pcpu_free_chunk(chunk);
+ 		return NULL;
+@@ -84,6 +141,11 @@ static struct pcpu_chunk *pcpu_create_chunk(gfp_t gfp)
+ 	return chunk;
+ }
+ 
++static struct pcpu_chunk *pcpu_create_chunk(gfp_t gfp)
++{
++	return __pcpu_create_chunk(gfp, PCPU_KM_FREE_LISTS);
++}
++
+ static void pcpu_destroy_chunk(struct pcpu_chunk *chunk)
+ {
+ 	const int nr_pages = pcpu_group_sizes[0] >> PAGE_SHIFT;
+@@ -101,7 +163,7 @@ static void pcpu_destroy_chunk(struct pcpu_chunk *chunk)
+ 		/* clear chunk info from each page before free them */
+ 		for (i = 0; i < nr_pages; i++)
+ 			pcpu_set_page_chunk(pages + i, NULL);
+-		__free_pages(chunk->data, order_base_2(nr_pages));
++		pcpu_km_free_pages(chunk, chunk->data, order_base_2(nr_pages));
+ 	}
+ 	pcpu_free_chunk(chunk);
+ }
+@@ -135,3 +197,107 @@ static bool pcpu_should_reclaim_chunk(struct pcpu_chunk *chunk)
+ {
+ 	return false;
+ }
++
++#if defined(CONFIG_SMP) && defined(CONFIG_CONTIG_ALLOC)
++/* keeps one free chunk made ahead */
++static void pcpu_km_spare_workfn(struct work_struct *work);
++static DECLARE_WORK(pcpu_km_spare_work, pcpu_km_spare_workfn);
++
++/* may the caller (@gfp after current_gfp_context()) reclaim with IO and FS? */
++static bool pcpu_may_create_chunk_unlocked(gfp_t gfp)
++{
++	return (gfp & GFP_KERNEL) == GFP_KERNEL;
++}
++
++/* add a new chunk; the balance work trims the free chunks to one */
++static void pcpu_km_add_chunk(struct pcpu_chunk *chunk)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&pcpu_lock, flags);
++	pcpu_chunk_relocate(chunk, -1);
++	if (!list_is_singular(&pcpu_chunk_lists[pcpu_free_slot]))
++		pcpu_schedule_balance_work();
++	spin_unlock_irqrestore(&pcpu_lock, flags);
++}
++
++/*
++ * Make a chunk from alloc_contig_pages() with pcpu_alloc_mutex dropped.
++ * Returns 0 or -ENOMEM with the mutex held again, -EINTR without it.
++ */
++static int pcpu_create_chunk_unlocked(gfp_t gfp)
++{
++	gfp_t chunk_gfp = GFP_KERNEL | (gfp & (__GFP_NORETRY | __GFP_NOWARN));
++	struct pcpu_chunk *chunk;
++
++	lockdep_assert_held(&pcpu_alloc_mutex);
++	if (!(gfp & __GFP_NORETRY))
++		chunk_gfp |= __GFP_RETRY_MAYFAIL;
++
++	mutex_unlock(&pcpu_alloc_mutex);
++	chunk = __pcpu_create_chunk(chunk_gfp, PCPU_KM_RANGE_NOWAIT);
++	if (chunk)
++		pcpu_km_add_chunk(chunk);
++
++	if (gfp & __GFP_NOFAIL)
++		mutex_lock(&pcpu_alloc_mutex);
++	else if (mutex_lock_killable(&pcpu_alloc_mutex))
++		return -EINTR;
++
++	return chunk ? 0 : -ENOMEM;
++}
++
++/* an allocation took a free chunk: if it was the last, make the next one */
++static void pcpu_spare_chunk_taken(void)
++{
++	lockdep_assert_held(&pcpu_lock);
++
++	if (list_empty(&pcpu_chunk_lists[pcpu_free_slot]) && pcpu_async_enabled)
++		schedule_work(&pcpu_km_spare_work);
++}
++
++/* async management starts: make the spare while memory is still fresh */
++static void pcpu_queue_spare_chunk(void)
++{
++	schedule_work(&pcpu_km_spare_work);
++}
++
++/* outside every percpu lock and NOIO scope: the free lists, then a range */
++static void pcpu_km_spare_workfn(struct work_struct *work)
++{
++	struct pcpu_chunk *chunk;
++	bool have_free;
++
++	spin_lock_irq(&pcpu_lock);
++	have_free = !list_empty(&pcpu_chunk_lists[pcpu_free_slot]);
++	spin_unlock_irq(&pcpu_lock);
++	if (have_free)
++		return;
++
++	chunk = pcpu_create_chunk(GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
++	if (!chunk)
++		chunk = __pcpu_create_chunk(GFP_KERNEL | __GFP_RETRY_MAYFAIL |
++					    __GFP_NOWARN, PCPU_KM_RANGE);
++	if (chunk)
++		pcpu_km_add_chunk(chunk);
++}
++#else
++/* a UP chunk is one unit; without CONTIG_ALLOC only GFP_NOIO is tried */
++static bool pcpu_may_create_chunk_unlocked(gfp_t gfp)
++{
++	return false;
++}
++
++static int pcpu_create_chunk_unlocked(gfp_t gfp)
++{
++	return -ENOMEM;
++}
++
++static void pcpu_spare_chunk_taken(void)
++{
++}
++
++static void pcpu_queue_spare_chunk(void)
++{
++}
++#endif
+diff --git a/mm/percpu-vm.c b/mm/percpu-vm.c
+--- a/mm/percpu-vm.c
++++ b/mm/percpu-vm.c
+@@ -429,3 +429,22 @@ static bool pcpu_should_reclaim_chunk(struct pcpu_chunk *chunk)
+ 		 (PCPU_EMPTY_POP_PAGES_HIGH + chunk->nr_empty_pop_pages) &&
+ 		 chunk->nr_empty_pop_pages >= chunk->nr_pages / 4));
+ }
++
++/* chunks are mapped from single pages, so GFP_NOIO is enough to make one */
++static bool pcpu_may_create_chunk_unlocked(gfp_t gfp)
++{
++	return false;
++}
++
++static int pcpu_create_chunk_unlocked(gfp_t gfp)
++{
++	return -ENOMEM;
++}
++
++static void pcpu_spare_chunk_taken(void)
++{
++}
++
++static void pcpu_queue_spare_chunk(void)
++{
++}
+diff --git a/mm/percpu.c b/mm/percpu.c
+--- a/mm/percpu.c
++++ b/mm/percpu.c
+@@ -1739,6 +1739,7 @@ void __percpu *pcpu_alloc_noprof(size_t size, size_t align, bool reserved,
+ 	gfp_t pcpu_gfp;
+ 	bool is_atomic;
+ 	bool do_warn;
++	bool unlocked_failed = false;
+ 	struct obj_cgroup *objcg = NULL;
+ 	static atomic_t warn_limit = ATOMIC_INIT(10);
+ 	struct pcpu_chunk *chunk, *next;
+@@ -1836,6 +1837,8 @@ void __percpu *pcpu_alloc_noprof(size_t size, size_t align, bool reserved,
+ 			off = pcpu_alloc_area(chunk, bits, bit_align, off);
+ 			if (off >= 0) {
+ 				pcpu_reintegrate_chunk(chunk);
++				if (slot == pcpu_free_slot)
++					pcpu_spare_chunk_taken();
+ 				goto area_found;
+ 			}
+ 		}
+@@ -1850,7 +1853,27 @@ void __percpu *pcpu_alloc_noprof(size_t size, size_t align, bool reserved,
+ 
+ 	/* No space left.  Create a new chunk. */
+ 	if (list_empty(&pcpu_chunk_lists[pcpu_free_slot])) {
+-		chunk = pcpu_create_chunk(pcpu_gfp);
++		bool try_unlocked = !unlocked_failed &&
++				    pcpu_may_create_chunk_unlocked(gfp);
++
++		/* if this fails, alloc_contig_pages() is tried next */
++		chunk = pcpu_create_chunk(pcpu_gfp |
++					  (try_unlocked ? __GFP_NOWARN : 0));
++		if (!chunk && try_unlocked) {
++			ret = pcpu_create_chunk_unlocked(gfp);
++			if (ret == -EINTR) {
++				pcpu_memcg_post_alloc_hook(objcg, NULL, 0,
++							   size);
++				return NULL;
++			}
++			/*
++			 * After -ENOMEM search once more, without dropping the
++			 * mutex: another task may have added a chunk meanwhile.
++			 */
++			unlocked_failed = ret == -ENOMEM;
++			spin_lock_irqsave(&pcpu_lock, flags);
++			goto restart;
++		}
+ 		if (!chunk) {
+ 			err = "failed to allocate new chunk";
+ 			goto fail;
+@@ -3392,6 +3415,7 @@ unsigned long pcpu_nr_pages(void)
+ static int __init percpu_enable_async(void)
+ {
+ 	pcpu_async_enabled = true;
++	pcpu_queue_spare_chunk();
+ 	return 0;
+ }
+ subsys_initcall(percpu_enable_async);

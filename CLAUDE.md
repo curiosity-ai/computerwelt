@@ -99,6 +99,49 @@ and every driver call is **translated**, so no .NET exception reaches a program.
 `src/Computerwelt.Playwright/README.md` is the full mapping and the list of what is
 deliberately absent.
 
+### Linux — `src/Computerwelt.Unkernel/` (optional package, .NET 11)
+
+Upstream is [unkernel](https://github.com/curiosity-ai/unkernel) (vendored at
+`.reference/unkernel/`): Linux compiled to one WebAssembly module, aarch64 user space run by
+kwemu inside it. Its `js/core/` is the specification for the host, as the Rust trees are
+for the other halves; `src/Computerwelt.WebAssembly/` is the engine (WACS and V8Sharp's
+Liftoff IL compiler, vendored from the V8Sharp port).
+
+| Upstream (`js/core/`) | Port | Purpose |
+|---|---|---|
+| `kernel.ts` | `Kernel.cs` | instantiate, imports, task switching (a thread per kernel stack where JS uses JSPI), exit |
+| `wasi.ts` | `WasiHost.cs` | the WASI subset the kernel imports: clock, poll, console, the initramfs |
+| `block.ts` | `Block.cs` | kwblk disks |
+| `vsock.ts` | `Vsock.cs` | kwvsock: connections, credit flow control |
+| `tty.ts` | `Tty.cs`, `TtySessions.cs` | kwtty: run a program and collect its output; pty sessions, attach, streaming subprocesses |
+| `net.ts`, `net-policy.ts`, `net-fetch.ts`, `js/node/net.ts` | `Network/` | kwnet and the user-mode TCP/IP stack; the direct backend over host sockets, always behind the allowlist / policy (`NetworkOptions`) |
+| — | `Network/Http/` | HTTP interception (`HttpInterceptionOptions`): a TLS-terminating proxy stage behind the policy, per-host header rules and secrets the guest never sees, a per-sandbox CA installed in the guest (adapted from gvx's HttpProxy) |
+| `jit.ts` | `JitHost.cs` | kwemu's JIT tier: a wasm module per hot aarch64 block, compiled and installed in the kernel's table |
+| `9p.ts`, `mounts.ts` | `NineP/`, `Mounts.cs`, `Kernel.Mounts.cs`, `MountSnapshots.cs` | host file systems in the guest: a 9P2000.L server over any `IFileSystem`, `WithMount`/`MountAsync`, through snapshots |
+| `commands.ts` | `Commands.cs`, `Kernel.Commands.cs`, `BuiltinCommands.cs` | host commands: guest programs (`/run/kw/bin/NAME`, kwcmd on vsock 1020) answered by host code; the Bash half's `IBuiltin`s run for them against the guest's own file system |
+| `wasi-exec.ts` (protocol) | `GuestFileSystem.cs` | what a command sees by default: the guest's own files through a kwwasi file server (vsock 1021) the guest runs as the invoking process, idle servers kept by identity |
+| — | `GuestRoot.cs`, `GuestMountView.cs` | opt-in: the guest's root on a host `IFileSystem` (seeded from the initramfs, served over 9p, pivoted into); then what a command sees |
+| — | `LinuxSandbox.cs`, `LinuxSandbox.Sessions.cs` | the facade, in `Bash`'s shape: `ExecResult`, `ExecutionLimits`, `IFileSystem` import/export, `WithLinux` |
+| `snapshot.ts` | `Snapshot.cs`, `KernelSnapshots.cs`, `LinuxSandbox.Snapshots.cs` | save, restore and fork a machine: the park handshake, upstream's KWSNAP1 encoding, the restore's checks |
+| — | `KernelImage.cs` | the kernel's code compiled ahead of time: an assembly the package carries, ReadyToRun |
+
+The sandbox rules hold here by construction: the guest reaches only what the kernel
+imports — its memory, the disks it was given, the console and vsock to this host, and a
+network only when the host adds one, reaching only the hosts it allows — and the
+kernel is a module in this process, not a process. A mount widens that by exactly one
+`IFileSystem`: the 9p server answers within it, and `RealFileSystem` is the only route to
+host files; a host root (`WithRootFileSystem`) moves the guest's own files into one, so
+the guest still reaches nothing more. A host command widens it by exactly the code the
+host registered: the guest can run only those names, and a builtin run for it sees only
+what the guest process that ran it sees, through a file server the guest runs with that
+process's credentials and root, never more.
+`build/build-kernel.sh` builds the kernel from `.reference/unkernel`, and `.devops/build-kernel.yml` (manual) publishes
+it as the `Computerwelt.Unkernel.Kernel` package; the release embeds the pinned npm release for now. `build/build-image.sh` then
+compiles the functions a training run of it calls into `Computerwelt.Unkernel.Image.dll`
+(`KernelImage`), which the package carries: without it the first kernel in a process spends
+seconds compiling. An image is refused by any other build of `Computerwelt.WebAssembly`, so
+it is made from the binaries that are packed.
+
 ### Python — `src/Computerwelt.Emulation.Python/`
 
 Monty is a compiler plus a bytecode VM, not a tree walker, and the port keeps that shape:
@@ -159,7 +202,8 @@ citing it as the specification.
 Computerwelt.slnx
 Directory.Build.props        shared TFM / analyzers / warnings-as-errors
 Directory.Packages.props     central package versions
-.devops/build-nuget.yml      the pipeline that builds, tests, packs and publishes
+.devops/build-nuget.yml      the pipeline that builds, packs and publishes (no tests: run them locally)
+.devops/build-kernel.yml     manual: builds unkernel.wasm from source, publishes Computerwelt.Unkernel.Kernel
 src/
   Computerwelt.Emulation.Bash/          the shell library
   Computerwelt.Emulation.Python/        the Python library
@@ -167,6 +211,8 @@ src/
   Computerwelt/                         the two joined: `python` as a shell command over one VFS
   Computerwelt.Cli/                     a REPL / script runner over the whole product
   Computerwelt.Emulation.Python.Cli/    a Python-only runner, for isolating that half
+  Computerwelt.WebAssembly/             a managed WebAssembly engine (interpreter + IL compiler)
+  Computerwelt.Unkernel/                optional: a Linux kernel (unkernel) on that engine
 tests/
   Computerwelt.Emulation.Bash.Tests/        shell unit tests
   Computerwelt.Emulation.Bash.SpecTests/    shell conformance over `tests/spec/**/*.test.sh`
@@ -175,15 +221,20 @@ tests/
   Computerwelt.Tests/                       integration: both interpreters over one filesystem
   Computerwelt.AgentTests/                  the operations a caller performs, end to end
   Computerwelt.Playwright.Tests/            the navigation policy, and browser scenarios written as Python
+  Computerwelt.Unkernel.Tests/              wire formats, and scenarios on a booted kernel
   spec/                                     shell acceptance corpus (from bashkit)
   monty-spec/                               python acceptance corpus (from monty)
   monty-extensions/                         fixtures for what this port adds beyond monty
 bench/
   Computerwelt.Benchmarks/                  upstream's benchmark corpus, and micro-benchmarks
+  Computerwelt.Unkernel.Benchmarks/         the Linux sandbox against unkernel's own Node SDK
 samples/
   Computerwelt.Sample.Extensibility/        a runnable tour of every extension point
 .reference/bashkit/          vendored bashkit source (read-only)
 .reference/monty/            vendored monty source (read-only)
+.reference/unkernel/         vendored unkernel source: the kernel build and the JS host (read-only)
+build/build-kernel.sh        builds unkernel.wasm from it (needs clang 22, Zig 0.16, Node)
+build/build-image.sh         compiles the kernel's code ahead of time (Computerwelt.Unkernel.ImageBuilder, crossgen2)
 ```
 
 ## The spec suites are the acceptance criteria
@@ -292,14 +343,20 @@ Both work with no arguments from the repository root, and keeping it that way is
 `Computerwelt.slnx` is the only solution, every project in it builds from a clean clone, and
 the suites are xunit on the standard test SDK, so nothing needs a runner selection or a
 `global.json`. The whole suite is a couple of minutes, most of it in the two conformance
-corpora.
+corpora. The solution needs the .NET 11 SDK, because `Computerwelt.WebAssembly` and
+`Computerwelt.Unkernel` target net11.0 (every other project stays on net10.0). Building
+`Computerwelt.Unkernel` embeds the kernel: `artifacts/kernel/unkernel.wasm` when
+`build/build-kernel.sh` made one, otherwise the pinned npm release, downloaded once and
+checked by SHA-256 (`/p:UnkernelDownload=false` turns that off). It also copies and packs
+`artifacts/image/Computerwelt.Unkernel.Image.dll` when `build/build-image.sh` made one.
 
-`.devops/build-nuget.yml` is an Azure DevOps pipeline on a push to `main`, and it is the
-only thing that publishes — there is no other build definition, so nothing releases by
-accident. It restores, builds, runs the whole suite, packs and pushes the three library
+`.devops/build-nuget.yml` is an Azure DevOps pipeline on a push to `main`, and it is what
+publishes the libraries; the only other build definition, `.devops/build-kernel.yml`, runs
+when queued by hand and publishes only the kernel package. It restores, builds, packs and pushes the three library
 packages (`Computerwelt`, `Computerwelt.Emulation.Bash`, `Computerwelt.Emulation.Python`)
-plus the optional `Computerwelt.Playwright`; the two CLIs and the seven test projects opt
-out with `IsPackable`.
+plus the optional `Computerwelt.Playwright`, `Computerwelt.WebAssembly` and `Computerwelt.Unkernel`
+(the kernel and its code image inside); the two CLIs, the image builder and the eight test
+projects opt out with `IsPackable`.
 
 The version is CalVer computed in the pipeline — `yy.M.<build id mod 65536>`, the scheme the
 other packages from this organisation use — so no release version is committed anywhere and
@@ -307,10 +364,11 @@ a local build simply gets the SDK's default; the pipeline's `/p:Version` overrid
 push goes through the `nuget-curiosity-org` service connection, so no API key lives in this
 repository.
 
-The tests are the release gate, and both ratchets carry their weight there:
+The pipelines run no tests. The suites are run locally, `dotnet test` from the root, before a
+change reaches `main`, and that is where both ratchets carry their weight:
 `tests/spec/baseline.json` fails the run if any spec file regresses, and
-`Computerwelt.AgentTests` is absolute. A red suite is a package that never gets built, which
-is the only ordering that helps — a package pushed to NuGet cannot be un-published.
+`Computerwelt.AgentTests` is absolute. Run them before merging: a push to `main` publishes,
+and a package pushed to NuGet cannot be un-published.
 
 ## Extending the sandbox
 
@@ -324,6 +382,7 @@ not already have.
 | `BashBuilder.WithExtension` | `IShellExtension` | a set of commands granted as one unit |
 | `BashBuilder.WithCommandResolver` | `ICommandResolver` | consulted **last**, so it can never shadow a function, a command or a script; its names are not enumerable |
 | `BashBuilder.WithoutBuiltin` | a name | applied after every registration, so it loses to nothing; the name is absent, not refusing |
+| `LinuxSandboxBuilder.WithBuiltin` / `WithExtension` / `WithoutBuiltin` / `WithCommand` | `IBuiltin`, a delegate, an `IShellExtension`, or a low-level `HostCommand` | the same commands as a guest program on `PATH`; a builtin sees exactly the guest process's files (served by the guest as that process; or the opt-in host root) and cwd, under the sandbox's limits; the guest can run only registered names |
 | `PythonRunner.Libraries` / `PythonOptions.Libraries` | `PythonLibrary` | built **per run**, on first import; written in C# (`FromFactory`, `FromFunctions`) or in Python (`FromSource`) |
 | `PythonRunner.HostFunctions` / `PythonOptions.HostFunctions` | `Func<PythonHostContext, PyObject[], PyObject>` | a C# function in the program's globals, handed the run's environment |
 | `PythonRunner.ExternalFunctions` | `Func<PyObject[], PyObject>` | the same, for host code that needs no environment |

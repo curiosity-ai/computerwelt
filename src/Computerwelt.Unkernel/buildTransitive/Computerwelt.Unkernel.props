@@ -1,0 +1,17 @@
+<Project>
+
+  <!--
+    Profile-guided tiering and the kernel's code image (KernelImage.cs). With TieredPGO (the
+    runtime's default), a hot method of a ReadyToRun image is recompiled first as optimized
+    code with instrumentation, and only after more calls without it. A kernel function that
+    loops for a long time from one call (kwemu's dispatch, a compression loop) stays in the
+    instrumented code: gzip of 4 MB settled at 1.55 s against 0.9 s without TieredPGO, and the
+    first boot took 1.1 s against 0.9 s. The setting is the application's, so this file is in
+    the package to set it for the application that references Computerwelt.Unkernel; set
+    ComputerweltUnkernelTieredPGO to keep the runtime's default.
+  -->
+  <ItemGroup Condition="'$(ComputerweltUnkernelTieredPGO)' != 'true'">
+    <RuntimeHostConfigurationOption Include="System.Runtime.TieredPGO" Value="false" />
+  </ItemGroup>
+
+</Project>

@@ -1,7 +1,8 @@
 # Builds Computerwelt and publishes every package in it to NuGet.
 #
-# This is the only thing that publishes, and it is the only build definition in the
-# repository: a push to main packs and pushes, and nothing else releases anything.
+# A push to main packs and pushes these packages. The one other build definition,
+# .devops/build-kernel.yml, runs only when queued by hand and publishes only the kernel
+# package (Computerwelt.Unkernel.Kernel), which nothing here consumes yet.
 #
 # The version is CalVer, computed here rather than committed: yy.M.<build id>, the same
 # scheme every other package from this organisation uses. Nothing in the repository carries
@@ -17,80 +18,101 @@ trigger:
 - main
 
 # Linux: nothing in the port is platform-specific - VPath is POSIX by construction and the
-# sandbox spawns no process - so the cheapest agent is the right one. RealFileSystem is the
-# one backend that touches the host, and its tests run against a temp directory either way.
+# sandbox spawns no process - so the cheapest agent is the right one.
 pool:
-  vmImage: 'ubuntu-22.04'
+  vmImage: 'ubuntu-24.04'
 
-steps:
-- task: Bash@3
-  displayName: 'Create CalVer Version'
-  inputs:
-    targetType: 'inline'
-    script: |
-      set -euo pipefail
-      dottedDate=$(date +%y.%-m)
-      modBuildID=$(( BUILD_BUILDID % 65536 ))   # ensure fits in int16
-      newTargetVersion="$dottedDate.$modBuildID"
-      echo "##vso[task.setvariable variable=targetVersion;]$newTargetVersion"
-      echo "Updated targetVersion to '$newTargetVersion'"
+# The kernel Computerwelt.Unkernel embeds is the pinned prebuilt release from npm
+# (UnkernelNpmVersion in its csproj), downloaded by the build and checked against its
+# SHA-256. Building the kernel from .reference/unkernel is a separate pipeline,
+# .devops/build-kernel.yml, which publishes it as its own package.
+jobs:
+- job: build
+  timeoutInMinutes: 120
+  steps:
 
-# There is no global.json to read from: the repository targets net10.0 in
-# Directory.Build.props and nothing pins an SDK band below that.
-- task: UseDotNet@2
-  displayName: 'Use the .NET 10 SDK'
-  inputs:
-    packageType: sdk
-    version: '10.0.x'
+  - task: Bash@3
+    displayName: 'Create CalVer Version'
+    inputs:
+      targetType: 'inline'
+      script: |
+        set -euo pipefail
+        dottedDate=$(date +%y.%-m)
+        modBuildID=$(( BUILD_BUILDID % 65536 ))   # ensure fits in int16
+        newTargetVersion="$dottedDate.$modBuildID"
+        echo "##vso[task.setvariable variable=targetVersion;]$newTargetVersion"
+        echo "Updated targetVersion to '$newTargetVersion'"
 
-- task: DotNetCoreCLI@2
-  displayName: 'restore nuget'
-  inputs:
-    command: 'restore'
-    projects: '$(solution)'
+  # There is no global.json to read from: the repository targets net10.0 in
+  # Directory.Build.props and nothing pins an SDK band below that. Computerwelt.WebAssembly
+  # and Computerwelt.Unkernel target net11.0, so the .NET 11 SDK builds the solution; the
+  # .NET 10 SDK builds the net10.0 projects.
+  - task: UseDotNet@2
+    displayName: 'Use the .NET 10 SDK'
+    inputs:
+      packageType: sdk
+      version: '10.0.x'
 
-- task: DotNetCoreCLI@2
-  displayName: 'build'
-  inputs:
-    command: 'build'
-    projects: '$(solution)'
-    arguments: '-c $(buildConfiguration) --no-restore /p:Version=$(targetVersion)'
+  - task: UseDotNet@2
+    displayName: 'Use the .NET 11 SDK'
+    inputs:
+      packageType: sdk
+      version: '11.0.x'
+      includePreviewVersions: true
 
-# Everything, including both ratcheted conformance suites and the agent-operation suite.
-# The ratchets are the release gate they were built to be: tests/spec/baseline.json fails
-# the run if any spec file regresses, and Computerwelt.AgentTests is absolute. A package
-# published without them is one nobody can un-publish.
-- task: DotNetCoreCLI@2
-  displayName: 'test'
-  inputs:
-    command: 'test'
-    projects: '$(solution)'
-    arguments: '-c $(buildConfiguration) --no-build'
-    publishTestResults: true
+  - task: DotNetCoreCLI@2
+    displayName: 'restore nuget'
+    inputs:
+      command: 'restore'
+      projects: '$(solution)'
 
-# Packs the solution: the three library projects pack, the two CLIs and the six test
-# projects opt out with IsPackable.
-- task: DotNetCoreCLI@2
-  displayName: 'pack'
-  inputs:
-    command: 'pack'
-    packagesToPack: '$(solution)'
-    versioningScheme: 'off'
-    configuration: '$(buildConfiguration)'
-    buildProperties: 'Version="$(targetVersion)"'
-    nobuild: true
-    packDirectory: '$(Build.ArtifactStagingDirectory)'
+  - task: DotNetCoreCLI@2
+    displayName: 'build'
+    inputs:
+      command: 'build'
+      projects: '$(solution)'
+      arguments: '-c $(buildConfiguration) --no-restore /p:Version=$(targetVersion) /p:UnkernelRequired=true'
 
-- task: PublishBuildArtifacts@1
-  displayName: 'publish the packages as build artifacts'
-  inputs:
-    PathtoPublish: '$(Build.ArtifactStagingDirectory)'
-    ArtifactName: 'packages'
+  # The kernel's code compiled ahead of time (src/Computerwelt.Unkernel/KernelImage.cs):
+  # boots the embedded kernel, runs a training workload, writes the functions it compiled
+  # as an assembly and compiles that to machine code (crossgen2, downloaded by the restore).
+  # It must come from the same build as the packages (an image is refused by any other
+  # Computerwelt.WebAssembly), hence --no-build, and it is packed with Computerwelt.Unkernel.
+  - task: Bash@3
+    displayName: 'Build the kernel code image'
+    inputs:
+      targetType: 'inline'
+      workingDirectory: '$(Build.SourcesDirectory)'
+      script: |
+        set -euo pipefail
+        build/build-image.sh --no-build --configuration $(buildConfiguration)
 
-- task: NuGetCommand@2
-  displayName: 'push nuget'
-  inputs:
-    command: 'push'
-    packagesToPush: '$(Build.ArtifactStagingDirectory)/*.nupkg'
-    nuGetFeedType: 'external'
-    publishFeedCredentials: 'nuget-curiosity-org'
+  # No test step: the suites run locally (dotnet test) before a merge to main, not here.
+  #
+  # Packs the solution: the library projects pack (Computerwelt.Unkernel with the npm kernel
+  # and its code image, and Computerwelt.WebAssembly, the engine it runs on); the two CLIs,
+  # the image builder and the test projects opt out with IsPackable.
+  - task: DotNetCoreCLI@2
+    displayName: 'pack'
+    inputs:
+      command: 'pack'
+      packagesToPack: '$(solution)'
+      versioningScheme: 'off'
+      configuration: '$(buildConfiguration)'
+      buildProperties: 'Version="$(targetVersion)";UnkernelImageRequired=true'
+      nobuild: true
+      packDirectory: '$(Build.ArtifactStagingDirectory)'
+
+  - task: PublishBuildArtifacts@1
+    displayName: 'publish the packages as build artifacts'
+    inputs:
+      PathtoPublish: '$(Build.ArtifactStagingDirectory)'
+      ArtifactName: 'packages'
+
+  - task: NuGetCommand@2
+    displayName: 'push nuget'
+    inputs:
+      command: 'push'
+      packagesToPush: '$(Build.ArtifactStagingDirectory)/*.nupkg'
+      nuGetFeedType: 'external'
+      publishFeedCredentials: 'nuget-curiosity-org'

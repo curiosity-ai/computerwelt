@@ -39,6 +39,14 @@ driver. 40 tests: the navigation policy on its own, 22 browser scenarios written
 and run through the shell's `python` command, and 5 covering what happens to a context when
 the script that opened it stops caring. See "The browser add-on" below.
 
+**Current state — linux:** `Computerwelt.Unkernel` is a separate, optional package (.NET 11)
+that runs unkernel (Linux 7.3 compiled to wasm, aarch64 user space) on a managed wasm
+engine, `Computerwelt.WebAssembly`. It boots the bundled base shell, runs programs through
+kwtty over vsock, and takes `Bash`'s shapes (`ExecResult`, `ExecutionLimits`, `IFileSystem`,
+`WithLinux`), with pty sessions, streaming subprocesses, snapshots (save, restore,
+fork), and a network that is off unless the host adds one and reaches only the hosts it
+allows. See "The Linux sandbox" below.
+
 The one remaining fixture is a documented divergence, not a gap — see below.
 
 | suite | passing |
@@ -526,6 +534,483 @@ matching any value; an absent attribute has no value to match and still fails.
   run on the driver's thread while the interpreter is blocked, which is the same obstacle
   the event API hits.
 
+## The Linux sandbox  (`src/Computerwelt.Unkernel/`, `src/Computerwelt.WebAssembly/`)
+
+Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
+`.reference/unkernel/` (commit `8d0d14a`; `VENDORED.md` says what was kept). Its
+`js/core/` is the specification for the host.
+
+### Done
+
+- [x] `Computerwelt.WebAssembly`: V8Sharp.Wasm (WACS) and V8Sharp's Liftoff IL compiler,
+      without the JS wrappers and asm.js; per-thread execution context and frames (a kernel
+      runs each task on its own thread).
+- [x] Compiled code shared between instances of one module (`WasmSharedCode`): call sites
+      and feedback per instance, direct callees installed before their caller. Found by
+      two kernels booting at once: shared call sites called the other instance's functions,
+      and a shared caller could call a callee still lazy in this instance.
+- [x] `Kernel`: imports, the WASI subset, task switching on threads (JSPI in JS), exit, stop.
+- [x] kwblk (`MemoryDisk`, `FileDisk`, `CowDisk`), kwvsock (connect, listen, credit flow
+      control, orderly close and reset), kwtty on pipes (exec: stdin, stdout, stderr, exit
+      status, signals, cwd, env, user, output cap, timeout).
+- [x] kwtty sessions (`TtySessions.cs`, tty.ts spawnPty / attachPty / spawnSubprocess):
+      `GuestPty` (size, TERM, write, read as a Stream or chunks, resize, signals, hangup,
+      `TtyEnd`), `GuestSubprocess` (stdin written as it goes and closable, stdout and stderr
+      streamed apart), the feature bits, start failures with stage and errno
+      (ttyStartFailure), detachable sessions (DETACH, ATTACH, REPLAY: takeover by id).
+      Under the sandbox's limits (timeout, output per stream: SIGKILL, then ETIMEDOUT /
+      ENOBUFS); the token kills the program. `LinuxSandbox.OpenTerminalAsync`,
+      `AttachTerminalAsync`, `SpawnAsync`. Keystroke echo 0.13 ms, a line through `cat`
+      0.2 – 0.4 ms.
+- [x] Snapshots (`Snapshot.cs`, `KernelSnapshots.cs`; snapshot.ts and kernel.ts): the
+      wasm_snapshot_point handshake (park, copy the memory without free pages, seal the
+      disks; `Stop`, `Commit` with its timeout, `Hold`, `DropCaches`), `KernelSnapshot`
+      with upstream's KWSNAP1 encoding (checked both ways against the Node SDK with the
+      same kernel: a Node snapshot restores here and re-encodes byte for byte, one of
+      ours restores in Node), the restore's refusals (kernel build, CPUs, disks, devices)
+      with upstream's messages, `KernelOptions.Restore` entering at kw_resume, the guest
+      clock carried on, vsock connections reset, detachable terminals kept
+      (`KernelSnapshot.Ttys`, `AttachTerminalAsync(TtySessionSnapshot)`). Fork:
+      `Kernel.Fork`, `LinuxSandbox.Fork`/`ForkAsync`, `LinuxSandboxBuilder.FromSnapshot`;
+      `MemoryDisk` and `CowDisk` freeze at a seal so each fork gets a `CowDisk` over the
+      snapshot's disks. 17 MiB for the idle 256 MiB base shell, taken in about 50 ms;
+      decode and restore to the first exec 125 – 170 ms against 320 – 475 ms for a boot
+      (bench lock, with the code image); snapshot plus 3 forks to their first exec
+      340 – 400 ms.
+- [x] Host file systems (9p mounts; `NineP/`, `Mounts.cs`, `MountSnapshots.cs`; 9p.ts and
+      mounts.ts): a 9P2000.L server on vsock port 564 over any `IFileSystem`, mounted by
+      the guest's `kwbox 9p` with upstream's options (cache=readahead, metatimeout=1000,
+      msize 128 KiB). `WithMount` (at boot, execs wait for it), `MountAsync` /
+      `UnmountAsync` at run time, `Mount.Changed`, `Mount.Stats`, `MountException` codes.
+      Read-only enforced in the server (EROFS). `FsLimits` reach the guest as EFBIG /
+      ENOSPC / ENAMETOOLONG. Fids are invalidated (ESTALE) once their path is removed, so a
+      kept fid cannot reach through a name swapped for a symlink. A mount survives a
+      snapshot with its open files (upstream's `devices.vsock.mounts` JSON, the restore's
+      refusals, the connections kept with `VsockDevice.Keep`, `VsockHost.Adopt`).
+      `RealFileSystem` (host folder) and `ReadOnlyFileSystem` ported for it. A Bash
+      session's own file system mounts, so guest and Bash share one VFS. 16 MB through
+      the mount: read 130 – 210 MB/s, write 75 – 180 MB/s (bench lock).
+- [x] Host commands (`Commands.cs`, `Kernel.Commands.cs`; commands.ts): host code the guest
+      runs as programs, `/run/kw/bin/NAME` links made by `kwbox cmd sync` through kwtty, kwcmd's
+      frames on vsock port 1020 (ARG/ENV/START, STDIN pulls, DATA/STDERR, EXIT with a status or a
+      signal, ERROR for a name the host does not have). `KernelOptions.Commands`,
+      `Kernel.AddCommandAsync`/`RemoveCommandAsync`, `HostCommandContext` (arguments, env, cwd,
+      pid/uid/gid, tty flags and size, stdin on demand, stdout/stderr streams, cancellation when
+      the guest process dies), a throw → `NAME: message` and exit 1, `HostCommandException`
+      codes. The Bash bridge: `LinuxSandboxBuilder.WithBuiltin` (an `IBuiltin` or a delegate),
+      `WithBuiltins`, `WithExtension`, `WithoutBuiltin`, `WithCommand`; `LinuxSandbox.AddBuiltinAsync`,
+      `AddCommandAsync`, `RemoveCommandAsync`; `HostCommands.FromBuiltin`. A builtin runs with a
+      `BuiltinContext` per guest process: the guest's own files as that process sees them and
+      its cwd unchanged; stdin read whole (none on a terminal); the sandbox's limits (timeout
+      124; `MaxOutputBytes` on stdin, stdout and stderr fails the command with a message).
+      Commands carry into a fork and are re-linked by a restore's builder.
+- [x] The guest file system (`GuestFileSystem.cs`; no upstream counterpart), the default for
+      `HostCommandContext.FileSystem` and a builtin's `FileSystem`: the root stays in guest memory
+      and a kwwasi process (guest/src/kwwasi.c, vsock 1021, protocol 3) serves the command's
+      calls as the invoking process. A root control server per kernel checks `/proc/PID/exe` is
+      kwbox and reads the fs uid/gid, umask, root and mount namespace; the server is `nsenter -t
+      PID -m -r -F -S UID -G GID kwwasi` (no supplementary groups), checked after it connects;
+      the connection is matched by a token in its environment. Idle servers kept by identity (4
+      per identity, 16 in all). A pid claimed by two live connections gets no server, and a
+      running one is revoked. The residual (a forged claim procfs cannot disprove) is accepted:
+      a sandbox serves one agent, so its guest users do not distrust each other. Every `IFileSystem` call and `IRandomAccessFileSystem`; chmod by a
+      helper (`chmod` under the same nsenter). No cache drop: writes go through the guest kernel.
+      Costs (code image, bench lock, warm): a command with no file access 1.2 - 1.4 ms, one that
+      reads a small file 2.1 - 4.1 ms, writes one 2.9 - 3.2 ms; 16 MiB read + write 470 - 600
+      MB/s; 100 small files 123 ms (host root: 10 - 19 ms); boot as without commands.
+- [x] The root on a host file system (`GuestRoot.cs`; no upstream counterpart):
+      `KernelOptions.RootFileSystem`, `LinuxSandboxBuilder.WithRootFileSystem` (opt-in: a builtin
+      no longer turns it on), `LinuxSandbox.RootFileSystem`, `Kernel.DropGuestCachesAsync`. A
+      command's file system is the root and the mounts on the host (`GuestMountView`); a command
+      that wrote drops the guest's caches before its process exits (7 - 10 ms). Seeded from the
+      initramfs (cpio newc), served over 9p (files owned by root), pivoted into as the base's
+      /init does for a distro; /dev, /proc, /sys, /run stay guest-only. Through snapshots as a
+      mount, with a copy of its files carried by the in-process snapshot for restores and forks.
+      Costs (code image, bench lock): boot 150 → 290 – 350 ms, a program start 0.5 → 1.3 ms,
+      16 MiB to /tmp 1.6 GB/s → 125 – 270 MB/s, small-file create/read/remove about 10× slower
+      than tmpfs; a trivial host command 1 → 3.7 ms a call.
+- [x] `LinuxSandbox` / `LinuxSandboxBuilder`: `ExecAsync` → `ExecResult` under
+      `ExecutionLimits` (124 on timeout, 127 not found, truncation flagged),
+      `ImportAsync`/`ExportAsync` over `IFileSystem`, `BashBuilder.WithLinux`.
+- [x] The kernel in the package: `build/build-kernel.sh` (upstream's `kernel/build.sh`:
+      toolchain, kernel, datadisk, base; UP only), and the MSBuild embedding (built kernel,
+      else the pinned npm release, SHA-256 checked). The release pipeline embeds the npm
+      release; the from-source build is its own manual pipeline, `.devops/build-kernel.yml`,
+      publishing `Computerwelt.Unkernel.Kernel` (build/Computerwelt.Unkernel.Kernel).
+
+### kwtty: left
+
+- [ ] CONNECT (connectGuest: a raw stream to a TCP port on the guest's loopback) and the
+      default-user probe of distro images (watchDefaultUser): the base shell is root's.
+- [ ] `ExecAsync` keeps its own tuned path rather than being built on `GuestSubprocess`.
+- [ ] An interactive terminal in `Computerwelt.Cli` (it does not host the Linux sandbox yet).
+
+### Mounts: left
+
+- [ ] Requests of one connection run one at a time (9p.ts runs 16 behind a path gate);
+      fids are found by path only (an `IFileSystem` has no inode numbers, so 9p.ts's
+      lookup by directory identity has nothing to key on, and a restore takes a file at
+      the same path as the same file).
+- [ ] An open file is a path: once the guest unlinks or replaces its name, its reads and
+      writes answer ESTALE (upstream's MemoryFs keeps the orphaned node).
+- [ ] Owners are not kept (uid/gid 1000, chown accepted and ignored, as nodeFs); hard
+      links EPERM; xattrs and device nodes EOPNOTSUPP; access times not settable.
+- [ ] The object-tree shorthand of `mounts` (a plain object as a MemoryFs) is not
+      ported: give an `InMemoryFileSystem`. `MemoryFs.onChange` (host-side changes) has no
+      `IFileSystem` counterpart; `Mount.Changed` reports the guest's changes.
+- [ ] Worker mode (a mount served on the owner while the worker holds the kernel) does
+      not exist here: the server runs in the kernel's process, as inline mode.
+- [ ] `OverlayFileSystem` and `MountableFileSystem` are not ported yet (Phase 3), so
+      they cannot be mounted.
+
+### Host commands: left
+
+- [ ] A builtin's stdin is read whole before it runs (a Bash builtin takes it whole), so a host
+      command whose stdin is a pipe that never ends waits for it (redirect `</dev/null`); on a
+      terminal it gets none. The low-level `HostCommand` reads on demand, as upstream.
+- [ ] A builtin has no shell hooks (`xargs`, `find -exec`, `timeout CMD` fail, saying so): there
+      is no shell on the host side to run the inner command in.
+- [ ] No `WithCommandResolver` counterpart: the guest needs every name as a link, so the names
+      must be enumerable before a guest process can run one.
+- [ ] Upstream's `string`/`Uint8Array` return shorthand (written to stdout) is not ported: a
+      handler writes to `Stdout` and returns a status.
+- [ ] `SpawnAsync`/`SpawnPtyAsync` do not wait for the boot commands (nor for the boot mounts);
+      `ExecAsync`/`RunAsync` and the sandbox's `StartAsync` do.
+- [ ] Host root: the copy a snapshot carries is in-process only (not in the KWSNAP1 encoding),
+      so a decoded snapshot needs the root given; it is taken at the snapshot point while a host
+      command may still be writing through its view (that command's connection is reset in the
+      restored machine anyway). Hard links, device nodes, FIFOs and sockets cannot be made in it.
+      Every program is loaded over 9p (about 1 ms more per exec); a writable overlay over a
+      read-only image (`OverlayFileSystem`, not ported) would let the image's pages be shared.
+- [ ] Host root: dropping the guest's caches after a writing command is global (`drop_caches`),
+      not per file: kw9p's metatimeout is compiled in, and 9P2000.L has no server-to-client
+      invalidation. (The default guest file system needs none.)
+- [ ] Guest file system: supplementary groups are not carried (busybox has no tool that sets an
+      arbitrary group list; `su`/kwtty's USER would take /etc/group's, which can be more), nor
+      capabilities beyond the uid, nor a user namespace: less access, never more. kwwasi's stat
+      has no owner (`Uid`/`Gid` read 0) and there is no statfs (`GetUsage` is zero). chmod costs
+      a guest process per call. One request at a time per server, so 100 small files cost about
+      5 round trips each (pipelining the requests of one call would cut it). A chrooted process
+      gets a server only when its root has `/usr/lib/kw/kwwasi` and `/dev/null`. The pid in
+      kwcmd's START stays a claim: the two-claims check closes it in practice, not in principle
+      (a kernel-side proof would need the vsock port of the process's socket, which no procfs
+      file gives).
+
+### Snapshots: left
+
+- [ ] Other devices (display, sound, ...): `KernelSnapshot.Devices` keeps what a
+      snapshot of another host had, and the device check refuses a mismatch; vsock and
+      the network (its MAC, as upstream) save and restore state here.
+- [ ] SMP and wasm64 snapshots: refused (this host runs the UP, 32-bit kernel).
+- [ ] A writable `FileDisk` in a snapshot (upstream keeps its generation in a
+      `<image>.kwsnap` sidecar file); refused here. A read-only one's stamp has the mtime
+      in 100 ns units, so it does not match a stamp the Node host made for the same file.
+- [ ] Memory pages are not shared between forks (each restore copies the used chunks).
+- [ ] With `Stop`, the kernel stack unwinds at the snapshot point instead of answering 0
+      and ending at the next suspension point: nothing at all runs after the copy.
+
+### Measured  (`bench/Computerwelt.Unkernel.Benchmarks/compare.sh`, 4 vCPU, ms)
+
+The same workloads through this host (with the code image, below) and through unkernel's
+own Node SDK (V8, Node 24 with `--experimental-wasm-jspi`), with and without kwemu's JIT
+(`--no-jit`), third round, one session under the bench lock, nothing else running
+(2026-12-10, after the JIT-capabilities and exec-latency rounds, with terminals, snapshots,
+the network and mounts merged):
+
+| workload | C# (kwemu JIT) | C# `--no-jit` | node (kwemu JIT) | node `--no-jit` |
+|---|---|---|---|---|
+| boot to first exec, first kernel in the process | 470 | 481 | 188 | 188 |
+| boot to first exec, later kernels | 146 | 152 | 142 | 142 |
+| `exec true` (latency) | 2.0 | 1.8 | 1.1 | 1.1 |
+| shell loop, 20k iterations | 2,054 | 3,454 | 871 | 2,195 |
+| 50 × fork+exec `/bin/true` | 41 | 42 | 16 | 15 |
+| `seq 1 100000 \| sort -r \| md5sum` | 3,504 | 8,680 | 1,742 | 4,318 |
+| gzip -1, 4 MB | 329 | 2,239 | 218 | 1,161 |
+| 16 MB out of the guest | 681 | 4,237 | 509 | 1,927 |
+| 16 MB into the guest | 510 | 3,409 | 394 | 1,749 |
+
+The previous session (the JIT agent's, under load): first boot 479 / 484, later boots
+290 / 149, `exec true` 2.1 / 1.7, shell loop 2,070 / 3,284, fork+exec 43 / 28, seq
+3,532 / 8,837, gzip 334 / 2,236, out 756 / 4,062, in 513 / 3,527.
+
+The session before the JIT-capabilities round (SIMD, tail calls and chaining off): shell
+loop 2,469, seq 4,575, gzip 824, out 762, in 597 with the JIT (Node 934 / 1,852 / 227 /
+529 / 402).
+
+Before the exec-latency work, from the previous clean session: boot 756 / 619 and
+446 / 316, `exec true` 8.2 / 9, fork+exec 171 / 74 (Node: 182 / 195, 145 / 148, 1.1 / 1.3,
+16 / 15). Node's first boot measured 182 there and 354 in the loaded session.
+
+Without kwemu's JIT the kernel runs 1.5 – 2.1× slower than on V8; with it, 1.3 – 2.2× on
+the throughput rows (kwemu's JIT gives V8 2.3×, this host 1.6×, on the shell loop; on
+gzip V8 5.4×, this host 6.7×). The
+first boot is 4× V8's (it was 16 – 25× before the code image: 4,787 / 4,234); exec and
+fork+exec were 5 – 10× and are now 1.6 – 2× (see "Exec and fork latency"). Before the round of compiled-code work below the throughput rows
+were 4,143 / 11,579 / 3,713 (shell loop, seq, gzip, `--no-jit`) and kwemu's JIT gave
+nothing (shell loop 5,850 with it).
+
+### Not at parity yet: where the remaining gap is
+
+- [ ] Per JIT block entry (shell loop, steady state, chaining on): about 39 % of the
+      samples in block roots are their entry, before the first instruction of the guest
+      block: the thread-static read of the frames (`__tls_get_addr`), the frame push and
+      native-stack check, the memory's base and length, ~20 guest registers loaded from
+      the register file, and the `br_table` dispatch. Then `CallIndirect*` 7 %
+      (megamorphic, into another instance), `kw_run` 5 %, the delegate thunk 1 %.
+      kwemu's blocks are about 10,000 wasm instructions, so most are split into regions,
+      which copy the live guest registers each way (10 % of the time).
+- [ ] Without the JIT, `kw_run` (kwemu's interpreter dispatch) is the hottest function
+      and runs 1.5 – 2.1× V8's time; its image code calls property getters of the
+      engine out of line and reads field offsets through indirection cells (ReadyToRun,
+      no cross-assembly inlining) until it tiers up.
+- [x] First boot 4.8 s → 0.75 s: the code image (`KernelImage`, below).
+- [ ] First boot, the rest (0.75 s vs 0.18 s): decode 50 ms, instantiate 90 ms, then the
+      boot itself, in ReadyToRun code (no cross-assembly inlining until a method is hot
+      enough for tier 1) and in the functions the training did not reach.
+- [x] Exec and fork latency 8 – 9 ms → 2.1 ms (Node 1.2 – 1.3), fork+exec 74 – 171 →
+      31 – 37 ms (Node 15 – 18): see "Exec and fork latency" below.
+- [ ] Exec and fork latency, the rest: guest CPU in kernel code (kw_run and the exec
+      path), the first exec after a boot (12 – 37 ms: RyuJIT tier-1 promotions and
+      tier-ups still compiling), kwemu block compiles decoded and instantiated on the
+      kernel's thread (`JitHost`, about 1.3 – 2 ms per new process with the JIT on).
+- [x] kwemu's SIMD, tail-call and chaining capabilities: on by default (below).
+
+### Compiled code: what RyuJIT gets, and what it costs
+
+- **MinOpts.** RyuJIT compiles a method over its limits (60000 bytes of IL, 20000
+  instructions, 2000 basic blocks or locals, 8000 local references; release builds ignore
+  `DOTNET_JITMinOpts*`) without optimizing it. Large functions are split into region
+  methods (`LiftoffCompiler.Outlining.cs`); `ILStats` measures every emitted method the
+  way RyuJIT counts, and a function with a method over a limit is compiled again with a
+  smaller budget and inlining limit. Check with `DOTNET_JitDisasmSummary=1`. Still over:
+  the roots of wasm functions 15790 and 15803 (cold) and some kwemu blocks' roots, where a
+  smaller budget makes the root bigger (each region call copies its locals).
+- **Region calls copy only live locals.** A liveness pass over the block structure
+  decides per local whether a region needs it in, out, both or neither (LLVM reuses wasm
+  locals for unrelated values). kw_run's hottest region copied 45 locals each way, now 1.
+  The planner no longer moves most of a method into one region (a kwemu module's loop
+  body, called per iteration).
+- **kwemu's blocks** compile on a background thread (`JitHost`, the stub stands in until
+  the code is installed: a RyuJIT compile of one is 10 – 20 ms, which on the kernel's
+  thread cost more than the blocks saved). Their register loads share one bounds check
+  (checks implied by an earlier one on every path are elided), frames are not zeroed, the
+  native stack check is a compare with a per-thread limit, and the megamorphic
+  call_indirect into them skips the type lookup once a target was checked.
+- **A block's regions compile on the background thread too.** RyuJIT compiles a
+  DynamicMethod at its first call, so the regions of a background-compiled block were
+  compiled on the kernel's thread when it first ran. The compiler emits a warmer
+  (`WasmCode.RegionWarmer`) that calls each region once with no frames (a region given
+  none returns at once); the background compile runs it before installing the code.
+- **No feedback or tier-up in a module with one function.** A kwemu block module has
+  nothing to inline but itself; its tier-up recompiled the same code synchronously on
+  the kernel's thread (with chaining on, first run of the shell loop 3,870 → 2,790 ms).
+  A tier-up with no site that saw a same-instance target is skipped.
+- **call_indirect across instances compares types by hash.** WACS's canonical type
+  identity is `DefType`'s hash, so the cross-instance fast path and the slow path accept
+  a target whose type hashes the same instead of remembering the last matched
+  `DefType` object, which thrashed between kwemu's identical block types (8 M slow-path
+  calls per shell-loop run with chaining on).
+- **Left, per block entry**: see "Not at parity yet". Ideas: pass the frames to direct
+  callees instead of a thread-static read; make the megamorphic cross-instance call
+  cheaper (no feedback stores once a site is megamorphic); keep hot dispatch inline by
+  profile (count region entries in the first tier, plan the tier-up around them).
+- **Tiered code** waited for the call-counting delay, which restarts whenever a method is
+  first called, so hot kernel code stayed at Tier0 through a boot (`exec true` 8 – 10 ms,
+  fork+exec 115 – 150 ms). The engine's package sets the application's
+  `System.Runtime.TieredCompilation.CallCountingDelayMs` to 0 (`buildTransitive/`; the
+  benchmark and the tests import it), which also took the first boot from 5.6 to 4.8 s.
+
+### Exec and fork latency
+
+Measured with a harness that boots once and times `exec true` and 50 × fork+exec in a
+loop (`perf` with `DOTNET_PerfMapEnabled=1`, `KernelStats`), under the bench lock:
+
+- **Tier-ups compiled on the kernel's thread.** The second exec after a boot took about
+  100 ms: a function crossing its tiering budget was recompiled with inlining (IL, then
+  RyuJIT's fully optimized compile of the `DynamicMethod` on its first call) in the
+  middle of the guest's work, and more did on later execs. Tier-ups now compile on their
+  own background thread (`WasmBackgroundCompiler.TierUps`; the inlining plan is taken on
+  the caller's thread, the methods are JIT-compiled with `PrepareMethod` before they are
+  installed; `wasm_sync_tier_up` restores the old behaviour). `exec true` 10 → 4 ms.
+- **A thread per kernel stack.** A fork starts a stack, an exec and an exit end some: a
+  thread start cost about 170 us and each new thread's execution context about 300 KB
+  (the frames arrays). Ended stacks' threads now wait for the next stack (up to 8 kept,
+  their execution context reused once its call stack is empty). fork+exec 64 – 70 → 41 –
+  46 ms, `exec true` 3.1 – 3.5 → 2.4 – 2.8 ms (harness, steady state).
+- **The handoff.** About 17 switches per `exec true`. Waking the next stack with a
+  `Monitor.Pulse` under the switch lock, while the woken thread is pinned to the waker's
+  CPU, made the wakee preempt the waker and spin on the lock. Stacks now wake through an
+  eventfd (`ThreadGate`, a `Monitor` elsewhere or with `UNKERNEL_EVENTFD=0`), outside the
+  lock: median 3.0 → 2.5 ms per exec, 38.5 → 34.8 ms per fork+exec. Pinning still wins
+  with it (3.1 vs 3.8 ms, 44 vs 56 ms with pinning off).
+- **kwtty's connect retry.** Upstream's host retries a refused kwtty connect when the
+  guest's server knocks (a request to a port nothing listens on); the host now does too
+  (`Vsock.OnKnock`). The bundled kernel's kwtty does not knock yet, so a boot still waits
+  on the 100 ms retries, like Node's.
+- **Left:** most of the kernel thread is now wasm (kw_run and the kernel's exec path),
+  which runs 2 – 3× slower than on V8; RyuJIT's background thread keeps promoting the
+  ReadyToRun image's methods to tier 1 for thousands of execs after a boot (about 20 %
+  of samples); a guest sleep under 1 ms becomes a re-poll (`ManualResetEventSlim` waits
+  in whole milliseconds, as `setTimeout` does).
+
+### Where the I/O rows' time goes
+
+Measured with `UNKERNEL_BENCH_STATS=1` (switches, idle waits, wake-up time, process CPU per
+workload) and `perf` with `DOTNET_PerfMapEnabled=1`, `--no-jit`:
+
+- **The kernel never waits for the host.** In every I/O row the kernel's thread is busy
+  the whole time (idle waits: 0 to 0.6 ms per run); process CPU is at or above wall time.
+  The gap to Node is guest CPU. In `stdout 16 MB` about half of the kernel thread's
+  samples are one function, kwemu's interpreter loop, which RyuJIT compiles with MinOpts
+  (it is over its size limits), and 5 % more are calls to `StackGuard.HasPendingInterrupts`
+  that MinOpts does not inline. (Both fixed since: see "Compiled code" above.)
+- **Task switches** (25k for 16 MB out, 7.5k in, 17 per `exec true`) cost 20 to 50 us of
+  wake-up each when the woken thread lands on an idle CPU. A switch now pins the thread it
+  resumes to the CPU it frees (`KernelAffinity`): wake-up time 450 → 200 ms for 16 MB out,
+  180 → 60 ms in. Spinning instead of sleeping was tried and lost (it takes the CPU the
+  running stack needs).
+- **Host imports** (`Value[]` per call through `CallWithValues`) and vsock packets are
+  under 2 % of the kernel thread. Output now collects in chunks rather than a doubling
+  `MemoryStream`, and payloads are not copied again on receipt: 131 → 83 MiB allocated
+  for 16 MB out.
+- **Tiered code and exec latency:** with the Tier0-first code space, `exec true` and
+  fork+exec measured 8 – 10 and 120 – 150 ms (6 – 7 and 80 – 100 before it): the
+  call-counting delay kept hot kernel code at Tier0. Fixed by the package's
+  `CallCountingDelayMs=0` (above).
+
+### Caching compiled code
+
+What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
+
+| | before | now: first kernel | now: later kernels |
+|---|---|---|---|
+| decode the module (WACS) | 0.8 – 1.3 s per kernel | 50 – 90 ms, once per process | none: shared |
+| instantiate | 0.25 – 1.6 s | 80 – 130 ms | 20 – 30 ms |
+| boot to first exec | 9.3 s, then 1.5 – 2.3 s | 4.2 – 4.9 s | 0.34 – 0.6 s |
+| heap after boot, besides guest memory | about 290 MB per kernel | about 80 MB | |
+
+- **Decode once, link lazily.** `KernelModule` decodes with
+  `BinaryModuleParser.ParseWasm(bytes, lazyFunctionBodies: true)`: the function bodies
+  stay undecoded, an instance decodes a body when it uses it and links it (for the
+  interpreter) on its first interpreted call. The decoded module is then not changed by
+  instantiation, so every kernel shares it. The IL tier compiles from the wire bytes, so
+  with it a kernel links nothing (no function bails out) and the interpreter's millions
+  of instruction objects are never made.
+- **Tier0 first.** A `DynamicMethod` is compiled fully optimized on its first call;
+  compiled functions that serve every instance (`WasmSharedCode.TieredJit`) are emitted
+  instead as static methods of a dynamic assembly (`WasmCodeSpace`), which RyuJIT tiers:
+  Tier0 first, optimized in the background when hot, OSR for hot loops. That took the
+  JIT of the first boot from about 7 s to 2.5 s with the same steady-state speed. Their
+  `WasmILGenerator` caches metadata tokens (the runtime's generator resolves one per
+  emit, which cost seconds), and a background thread JIT-compiles each method as its
+  type is created. Code of one instance (tier-ups, instance-specific constants) stays a
+  `DynamicMethod`, so those types are only ever made once per module.
+- **Left in the first boot:** IL generation (about 1.2 s), Tier0 JIT on the boot thread
+  of what the background thread has not reached (about 1 s), `TypeBuilder.CreateType`
+  (about 0.2 ms per function, 0.75 s), and the guest's own work.
+- **Across processes: the code image** (`WasmCodeImage`, `KernelImage`,
+  `build/build-image.sh`). The image builder boots the kernel twice (kwemu's JIT on and
+  off) through `KernelImage.DefaultTraining`, then compiles the 3,880 functions those
+  compiled (4,094 with what compile-ahead adds) into a `PersistedAssemblyBuilder`, with a
+  manifest of each function's method, constants (floats, call sites, default values:
+  every function of this kernel's had only those), direct callees and feedback sites.
+  crossgen2 compiles it to machine code; the package carries it (44 MB, 24 MB of the
+  compressed package with the kernel). A kernel of that module installs a function from
+  it on the first call, as code another instance compiled. Building it takes about 20 s.
+
+  | first kernel, boot to first exec | ms |
+  |---|---|
+  | no image | 4,800 |
+  | IL image (no machine code) | 3,400 |
+  | ReadyToRun image | 1,250 |
+  | ReadyToRun image, TieredPGO off | 760 (620 `--no-jit`) |
+
+  TieredPGO is off for applications of the package (`buildTransitive/`): with it, a hot
+  ReadyToRun method is recompiled with instrumentation first, and a function that loops
+  for long from one call stays there (gzip 4 MB settled at 1.55 s, not 0.9 s).
+  Functions compiled at run time call image functions directly only when the image is
+  the one its name binds to (`WasmCodeSpace.CanCallDirectly`): a test loads a second
+  image from bytes, whose calls by name reached the first one's methods.
+
+### Not yet
+
+- [x] kwemu's JIT (`kw_host_jit_*`): the kernel emits wasm for hot aarch64 code, compiled
+      here in the background (`JitHost`). 1.6 – 6.9× over `--no-jit`; V8 gets 2.3 – 5.4×.
+- [x] kwemu's JIT capabilities SIMD, tail calls and chaining: offered by default
+      (`KW_JIT_SIMD=0`, `KW_JIT_TAIL=0`, `KW_JIT_CHAIN=0` turn them off). SIMD took gzip
+      from 824 to 334 ms (kwemu otherwise interprets every NEON instruction); chaining,
+      once block tier-ups and the type-check thrash were fixed, the shell loop 2,201 →
+      2,038 and seq 4,680 → 3,496 in one session.
+- [ ] V2 (`KW_JIT_V2=1`) is opt-in, not measured faster. FMA (relaxed SIMD) and WIDE_MUL
+      (`i64.mul_wide`) need engine support WACS does not have; Node 24 offers no
+      WIDE_MUL either.
+- [ ] The persisted compiled assembly (above).
+- [x] Lazy decode (above).
+- [ ] SMP, the distro images (9p mounts, the network, pty sessions, snapshots: done).
+
+### Network  (`Network/`: net.ts, net-policy.ts, net-fetch.ts, js/node/net.ts)
+
+- [x] kwnet (`NetDevice`) and `NetStack`: ARP, DHCP, DNS, ICMP echo to the gateway and
+      DNS address, TCP (flow control, half-close, retransmission, window probes), UDP
+      flows; upstream's addresses and constants. Snapshots keep the MAC; a restore needs
+      the same network (or none), and the guest's connections are reset.
+- [x] Backends: `INetBackend`; `DirectBackend` over host sockets (the only code that
+      reaches the network; a name never connects to loopback); `NetRoutes` (`Hosts`
+      mapping, and net-fetch.ts's routes with an `HttpMessageHandler`).
+- [x] Policy, always in front: `AllowedHosts` (empty: nothing), then `Policy`; SNI and
+      Host sniffing on 443/80 with connect-by-name; name lookups are policed too
+      (upstream passes them through: a refused name never reaches the host's resolver).
+- [x] `KernelOptions.Network`, `LinuxSandboxBuilder.WithNetwork`, `Kernel.Network` (stats).
+      12 tests: interface and route, ping, DNS allowed and refused, multi-MB both ways with
+      half-close, refusals that never reach the server, sniffed Host routed by the policy,
+      reset on port 80, HTTP routes, UDP round trip, snapshot and fork, no interface without
+      a network; unit tests for the allow list and the sniffers (a real .NET ClientHello).
+- Measured (32 MiB through the gateway, `nc`, bench lock): download 31.6 MB/s against
+  Node's 38.4; upload from a pipe 21.7 against 32.1 (from a file 160 MB/s). Segments to the
+  guest are MSS-sized (1460) as upstream: about 23k frames, each two imports and a copy.
+- [x] HTTP interception (`Network/Http/`, adapted from gvx's HttpProxy): with
+      `NetworkOptions.HttpInterception`, allowed connections on 443/80 are terminated
+      here (a per-sandbox ECDSA CA, leaves per SNI in an LRU of 1024), each HTTP/1.1
+      request is parsed strictly (gvx's smuggling rules), matched against `HttpRule`s
+      (set/add/remove headers, deny) and sent on a validated upstream connection to the
+      SNI name. Secrets (`HttpSecret`, values or per-request providers) only in `https`
+      rules naming one host; never in the guest, logs, audit or stats. `Host` must equal the
+      connection's name (`421`). The CA is installed in the guest's bundles at boot with the
+      trust variables; a snapshot records its SHA-256 and a restore with another CA is
+      refused. 101 tests: the parser corpus, rule validation and matching, the CA and
+      leaves, whole sessions through the policy backend (HTTP and HTTPS loopback upstreams,
+      secrets, providers failing, 421, deny, smuggling, upstream validation, caps); 8 in a
+      booted guest (header over HTTP and HTTPS, other hosts untouched, 421, deny, the CA
+      and variables installed, no secret or key in the guest, snapshot/restore and another
+      CA refused). Measured: 32 MiB over HTTPS 7.2 s against 7.15 s direct (TLS in the
+      guest dominates); plain HTTP 0.18 s against 0.08 s.
+- [ ] HTTP interception, not done: an explicit proxy (`HTTP_PROXY`, `CONNECT`) for clients
+      that ignore the system bundle but honour a proxy; HTTP/2 to the guest; interception on
+      ports other than 443/80 (the sniffer's ports); a validating HTTPS client in the base
+      image (busybox `wget` has none, so in-guest HTTPS tests use `--no-check-certificate`
+      and the leaf is validated host-side); response header rules; two threads per
+      connection rather than the event loop.
+- [ ] Not ported: the Tailscale tunnel, Wisp, the remote tunnel; the backend's `ping`
+      hook (no built-in backend upstream has one: other pings are "administratively
+      prohibited"); prefetching of pipelined route requests. Inbound connections, IPv6 and
+      IP fragments are absent upstream too.
+- [ ] A host-supplied `Backend` is not closed when a kernel exits (forks share it); its
+      connections are.
+- [ ] `MountTests.AHostChange_ShowsInTheGuestWithinTheMetadataTimeout` failed once in the
+      full suite twice (after the four-branch merge, and again after the host-commands and
+      HTTP merges; no message kept either time) in about 25 full runs;
+      the change shows after about 1.0 s each time.
+- [ ] kwemu JIT improvements proposed upstream (pithings/unkernel#306: PRs 295, 297, 298, 303,
+      304, 305, 307, 308; -19.5% JIT wasm, -13% compiles, -22% decodes, -9% to -12% wall on
+      Node). They live in kwemu, inside unkernel.wasm, not in this host: take them by bumping
+      the pinned kernel once released, or by building the fork with them through the pipeline;
+      then rebuild the code image and rerun compare.sh. #297, #303 and #304 cut the block-entry
+      cost that dominates this host's JIT profile.
+- [ ] `.devops/build-kernel.yml` has not run yet (this environment cannot reach apt.llvm.org
+      for clang 22): run it, check the kernel boots and passes the Unkernel suite (build with
+      /p:UnkernelWasm=<its unkernel.wasm>, rebuild the code image), then switch the release
+      to the package. The package was test-packed here with the npm kernel.
+
 ## Known divergences
 
 | Fixture | Why |
@@ -579,8 +1064,13 @@ Upstream: `fs/` (~400 KB)
 - [ ] Symlink loop detection + `O_NOFOLLOW`-equivalent resolution rules
 - [ ] `OverlayFileSystem` — copy-on-write lower/upper with whiteouts
 - [ ] `MountableFileSystem` — mount table, longest-prefix routing
-- [ ] `ReadOnlyFileSystem` wrapper
-- [ ] `RealFileSystem` — opt-in host backend with jail root + escape checks
+- [x] `ReadOnlyFileSystem` wrapper (refuses with `ReadOnly`, EROFS, where readonly.rs
+      uses PermissionDenied)
+- [x] `RealFileSystem` — opt-in host backend with jail root + escape checks (realfs.rs:
+      virtual resolution one name at a time, links resolved against the root, no writes
+      through a leaf symlink, no link that could lead out, atomic writes via a temp sibling)
+- [x] `IRandomAccessFileSystem` (port addition): block reads and writes, truncate; the
+      in-memory, read-only and real backends implement it (the 9p server uses it)
 - [ ] `ISearchCapable` fast-path for `grep`/`rg`/`find`
 - [ ] Namespace / `posix.rs` path-resolution conformance suite
       (`tests/support/filesystem_security_conformance.rs` upstream)

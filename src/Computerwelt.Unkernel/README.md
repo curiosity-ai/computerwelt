@@ -1,0 +1,628 @@
+# Computerwelt.Unkernel
+
+A real Linux machine inside the Computerwelt sandbox, in pure managed code.
+
+[unkernel](https://github.com/curiosity-ai/unkernel) is Linux 7.3 compiled to
+one WebAssembly module, with aarch64 user space run by kwemu inside the
+kernel. This package hosts that module on `Computerwelt.WebAssembly` (a
+managed wasm interpreter plus an IL compiler): no browser, no Node, no native
+library, no process. The kernel is embedded in the assembly.
+
+```csharp
+await using var linux = LinuxSandbox.CreateBuilder()
+    .WithMemory(256)
+    .WithLimits(new ExecutionLimits { Timeout = TimeSpan.FromSeconds(30) })
+    .Build();
+
+ExecResult r = await linux.ExecAsync("uname -a; echo $((6 * 7))");
+Console.Write(r.Stdout);          // Linux unkernel 7.3.8+ ... aarch64 Linux / 42
+```
+
+## Shape
+
+It follows `Bash`: a builder, then `ExecAsync(script)` returning the same
+`ExecResult` under the same `ExecutionLimits` (`Timeout`, `MaxOutputBytes`,
+`MaxInputBytes`; output past the limit is cut and flagged, a timeout is exit
+code 124, a missing program 127).
+
+| | |
+|---|---|
+| `LinuxSandbox.ExecAsync(script[, stdin])` | `/bin/sh -c script` in the guest |
+| `LinuxSandbox.RunAsync(file, args, stdin, cwd)` | a program, no shell |
+| `ImportAsync(IFileSystem, from, to)` / `ExportAsync(from, IFileSystem, to)` | copy trees between a Computerwelt file system and the guest |
+| `WriteFileAsync` / `ReadFileAsync` | one file |
+| `BashBuilder.WithLinux(sandbox)` | a `linux CMD ARGS...` command in a Bash session: `echo hi \| linux tr a-z A-Z` |
+| `LinuxSandboxBuilder.WithDisk(IBlockDevice)` | `/dev/wda`, `/dev/wdb`, ...: `MemoryDisk`, `FileDisk`, `CowDisk` |
+| `OpenTerminalAsync(file, args, GuestPtyOptions)` | a program (default a login shell) on a pty of its own: `GuestPty` |
+| `AttachTerminalAsync(sessionId)` | take over a detachable terminal |
+| `SpawnAsync(file, args, GuestSpawnOptions)` | a program on pipes, streaming: `GuestSubprocess` |
+| `SnapshotAsync(SnapshotOptions)` | save the running machine: `KernelSnapshot` |
+| `LinuxSandboxBuilder.FromSnapshot(snapshot)`, `Fork(snapshot, n)`, `ForkAsync(n)` | resume a saved machine, or several |
+| `LinuxSandboxBuilder.WithNetwork(NetworkOptions)` | eth0 for the guest, reaching only the hosts it allows |
+| `LinuxSandboxBuilder.WithMount(path, IFileSystem, readOnly)`, `MountAsync(...)` | a Computerwelt file system mounted in the guest, live: `Mount` |
+| `Kernel` | the low level: console, vsock (`Kernel.Vsock`: connect, listen), exit status, stats |
+
+## Terminals and streaming programs
+
+```csharp
+await using GuestPty sh = await linux.OpenTerminalAsync(options: new GuestPtyOptions { Columns = 120, Rows = 40 });
+_ = sh.Output.CopyToAsync(Console.OpenStandardOutput());   // keep reading: the program waits while nobody does
+await sh.WriteAsync("cat /etc/os-release; exit\n");
+TtyEnd end = await sh.WaitForExitAsync();                  // Exited 0
+
+await using GuestSubprocess gz = await linux.SpawnAsync("gzip", ["-c"]);
+gz.DiscardStandardError();                                 // read both outputs, or discard one
+Task copy = gz.StandardOutput.CopyToAsync(zipped);
+await using (Stream stdin = gz.StandardInput) await stdin.WriteAsync(data);  // then EOF
+await copy;
+```
+
+kwtty's sessions (`js/core/tty.ts` spawn() and attach(), in `TtySessions.cs`). A
+`GuestPty` is a program on a pseudo-terminal: `Output` (a duplex `Stream`: reads are
+what it prints, writes are typed in), `ReadAsync`, `ReadAllAsync` (chunks as they
+come), `WriteAsync`, `Resize` (SIGWINCH), `Kill(signal)` (default SIGHUP; Ctrl-C is
+`"\u0003"` typed into it, as on any terminal), `CloseAsync` (a hangup) and
+`WaitForExitAsync` (`TtyEnd`: exited with a code, killed by a signal, closed by the
+host, or lost). A `GuestSubprocess` is a program on pipes: `StandardInput` (disposing
+it, or `CloseStandardInput`, is EOF), `StandardOutput` and `StandardError` streamed
+apart while it runs, `Kill` (default SIGTERM). Output is a pull: vsock credit follows
+what is read, so a program nobody reads blocks, and `WaitForExitAsync` reads (and
+holds) output while it waits.
+
+The sandbox's limits apply as to an exec: `ExecutionLimits.Timeout` over the session's
+life and `MaxOutputBytes` per output (options may lower them, not raise them); past
+either the program gets SIGKILL and the session fails with `GuestProcessException`
+`ETIMEDOUT` or `ENOBUFS`, after the bytes up to the limit. The `CancellationToken`
+given to `OpenTerminalAsync` or `SpawnAsync` kills the program (`ABORTED`) for the
+session's whole life (upstream's `signal` only aborts the opening). A program that
+cannot start is `EREMOTE` with `Stage` (`exec`, `chdir`, `user`) and `GuestCode`
+(`ENOENT`, ...).
+
+With `GuestPtyOptions.Detachable` the guest keeps the session (program and pty) when
+its connection is reset under it, for `DetachTimeout` (default 60 s), and
+`AttachTerminalAsync(pty.SessionId)` takes it over: the same pid and pty, with the
+last 64 KiB of output replayed first; a connection that still had it ends `Lost`. Only
+a snapshot restore resets a connection that way (a host close hangs the session up), so
+a detachable terminal is what survives a restore: the snapshot lists it
+(`KernelSnapshot.Ttys`), and `AttachTerminalAsync(snapshot.Ttys[0])` takes it over in
+the restored machine.
+
+Keystroke echo (the pty's line discipline) round-trips in about 0.13 ms, a line
+through `cat` in 0.2 – 0.4 ms (median, steady state).
+
+## Save and restore a machine
+
+```csharp
+await using GuestPty sh = await linux.OpenTerminalAsync(options: new GuestPtyOptions { Detachable = true });
+KernelSnapshot snap = await linux.SnapshotAsync(new SnapshotOptions
+{
+    Commit = (s, ct) => File.WriteAllBytesAsync("vm.snap", s.Encode(), ct),   // stored, then stopped
+});
+
+KernelSnapshot saved = KernelSnapshot.Decode(await File.ReadAllBytesAsync("vm.snap"));
+await using LinuxSandbox restored = LinuxSandbox.CreateBuilder().FromSnapshot(saved).Build();
+await using GuestPty again = await restored.AttachTerminalAsync(saved.Ttys[0]);
+
+LinuxSandbox[] forks = await linux.ForkAsync(4);   // four machines from this point; this one runs on
+```
+
+`js/core/snapshot.ts` and the snapshot half of `kernel.ts` (`Snapshot.cs`,
+`KernelSnapshots.cs`). The kernel parks every task (`arch/wasm/kernel/park.c`), so a
+snapshot is the guest's memory, without its free pages and (when it stops) its clean
+file cache, plus a few host values: the idle base shell in a 256 MiB guest is 17 MiB,
+taken in about 50 ms with `Stop` (which drops the caches first). `SnapshotAsync()` alone lets the machine run on, `Stop`
+stops it, and `Commit` stops it only once the commit has stored the snapshot, so a
+failed save (`SnapshotCommitException`, also after `CommitTimeout`) never loses the
+machine; `Hold` then decides whether it stops or goes on. A restore needs the same
+kernel build, the same devices and CPU count and the same disks, unwritten since, or
+it is refused with the reason (`SnapshotException`). The guest's monotonic clock goes
+on from the snapshot; vsock connections are reset (an exec in progress fails), except
+that the guest keeps detachable terminals for an attach.
+
+`Encode` writes upstream's format (`KWSNAP1`), byte for byte: a snapshot the Node
+host saved restores here, and one saved here restores there, with the same kernel.
+
+Disks are not in the encoding, as upstream: the snapshot records each disk's identity
+and write generation (`ISnapshotDisk`). In this process it also keeps a read-only view
+of each disk's content at the snapshot point, which upstream does not need: a
+`MemoryDisk` or a `CowDisk` freezes its content at a seal (a block written later is
+copied first), so `ForkDisks()` gives each fork a `CowDisk` of its own over the
+snapshot's disks, and a fork's disk becomes a disk of its own at its first write.
+A decoded snapshot has none: restore it with its machine's own disks. A read-only
+`FileDisk` takes part (identified by its size and mtime); a writable one is refused.
+Each restore and each fork copies the saved memory into a managed array of its own
+(no page sharing).
+
+Decoding the 17 MiB and restoring to the first exec takes 125 – 170 ms, against
+320 – 475 ms for a boot to the first exec in the same process (with the code image,
+three runs under the bench lock, 2026-12-10); a snapshot of a running machine and 3
+forks of it to their first exec take 340 – 400 ms.
+
+## Add a network
+
+```csharp
+await using var linux = LinuxSandbox.CreateBuilder()
+    .WithNetwork(new NetworkOptions
+    {
+        AllowedHosts = ["example.org", "*.npmjs.org:443", "db.test", "api.test"],
+        Hosts = new Dictionary<string, string> { ["db.test"] = "127.0.0.1" },     // a name mapped by the host
+        HttpRoutes = new Dictionary<string, HttpMessageHandler> { ["api.test"] = myHandler },   // plain HTTP, answered here
+    })
+    .Build();
+await linux.ExecAsync("wget -q -O - https://example.org/");
+```
+
+`js/core/net.ts`, `net-policy.ts`, `net-fetch.ts` and `js/node/net.ts` (`Network/`).
+The guest's kwnet device hands Ethernet frames to a user-mode stack in this process
+(`NetStack`): ARP, DHCP, a DNS server, ICMP echo for the gateway, TCP terminated here with
+flow control and half-close, and UDP as flows, at upstream's addresses (10.0.2.15 for the
+guest, 10.0.2.2 the gateway, 10.0.2.3 DNS). Each connection is carried by a backend
+(`INetBackend`: `Connect`, `Udp`, `LookupAsync`); the default, `DirectBackend`, uses this
+host's sockets and resolver, and is the only code here that reaches the network.
+
+Without `WithNetwork` the guest has no network interface at all. With it, nothing is
+reachable until the host says so: every TCP connection, UDP flow and name lookup goes
+through the policy before the backend sees it. `AllowedHosts` (empty by default) takes
+`host`, `host:port`, `*.domain` and `*`, as `PlaywrightOptions.AllowedHosts` does;
+what it does not allow goes to `Policy` (allow, refuse, or `RouteTo` elsewhere), and
+without one is refused. A refused TCP connection is reset, a UDP flow gets ICMP port
+unreachable, a name is NXDOMAIN without the host's resolver being asked.
+
+On ports 443 and 80 the stack reads the name from the guest's TLS ClientHello (SNI) or
+HTTP `Host` before deciding, and connects to that name (`ConnectByName`), not to the
+address the guest dialled: allowing `example.org` lets the guest reach `example.org`
+and nothing that merely shares its address. Elsewhere the address is checked, or the name
+the guest looked up through this stack that resolved to it. A sniffed port is accepted
+before the policy decides, so a refusal there is a reset after the connect, as upstream.
+`HostLoopback` sends the gateway to this host's 127.0.0.1 (the policy sees `127.0.0.1`);
+`DirectBackend` never connects a *name* to loopback, so allowing a name cannot reach this
+host's own services.
+
+A snapshot keeps the network device (its MAC), as upstream: a restore needs a network with
+the same MAC, or none if the snapshot had none, and the restored guest keeps its address;
+its connections are gone (their segments get a reset) and new ones go through the new
+machine's policy.
+
+Measured (32 MiB through the gateway to a loopback server, `nc` in the guest, under the
+bench lock, 2026-12-10): download 31.6 MB/s here, 38.4 MB/s on Node; upload from a pipe
+21.7 MB/s here, 32.1 MB/s on Node (an upload from a file reached 160 MB/s here).
+
+## Inject credentials into HTTP
+
+```csharp
+await using var linux = LinuxSandbox.CreateBuilder()
+    .WithNetwork(new NetworkOptions
+    {
+        AllowedHosts = ["api.github.com", "pypi.org"],
+        HttpInterception = new HttpInterceptionOptions
+        {
+            Rules =
+            [
+                new HttpRule
+                {
+                    Scheme = "https",
+                    Host = "api.github.com",
+                    SetHeaders = [new HttpHeaderValue("Authorization", HttpSecret.FromProvider(ct => vault.GetTokenAsync(ct)), "Bearer ")],
+                },
+                new HttpRule { Action = HttpRuleAction.Deny, Host = "api.github.com", Methods = ["DELETE"] },
+            ],
+        },
+    })
+    .Build();
+await linux.ExecAsync("curl -s https://api.github.com/user");   // carries the token; the guest never had it
+```
+
+`Network/Http/`, adapted from gvx's HTTP proxy (`src/Gvx.Netbackend/HttpProxy/`, the same
+organisation's sandbox). With `NetworkOptions.HttpInterception` set, every connection the
+policy allows on the sniffed ports (443 and 80) is terminated in this process instead of
+being relayed as bytes: TLS is answered with a leaf for the name the guest sent (SNI),
+signed by a per-sandbox CA, and each HTTP/1.1 request is parsed, matched against `Rules`
+and forwarded on a new upstream connection. Without it (the default) nothing changes.
+
+- **Rules** are tried in order; the first that matches decides, and a request no rule
+  matches is forwarded unchanged. A rule matches on scheme, host (exact or `*.domain`),
+  port, methods, path (prefix, exact or glob) and headers; an allow rule edits the request
+  (`SetHeaders`, `AddHeaders`, `RemoveHeaders`), a deny rule answers it here (403 by
+  default, `X-Sandbox-Policy: deny`). Interception decides *what a request carries*, not
+  *where it may go*: the request must first be allowed by `AllowedHosts` / `Policy`.
+- **Secrets** (`HttpSecret.FromValue`, or a provider asked per request, bounded by
+  `UpstreamTimeout`) are host values: they are written into the upstream request and
+  nowhere else, never into the guest, a log line, an audit record or the stats. A rule that
+  injects one must say `Scheme = "https"` and name one host exactly, so a secret never
+  travels in clear text or to a name the guest chose. A provider that fails, or a value
+  that is not a valid header value, is a `502` and nothing is sent.
+- **One host per connection.** Every request's `Host` must be the name the connection was
+  allowed for (the SNI for TLS, the first request's `Host` for HTTP), with the port the
+  guest dialled, or it is answered `421 Misdirected Request`: a guest cannot open a
+  connection to an allowed name and then ask it for the host that gets the token (domain
+  fronting). TLS without SNI, and bytes that are not the expected protocol, are reset.
+- **Upstream** is a new connection through the same backends (so `Hosts`, `HttpRoutes`,
+  `RouteTo` and the loopback rule of `DirectBackend` still apply) and, for HTTPS, a fully
+  validated TLS client to the SNI name: this host's roots (`UseSystemRoots`) plus
+  `UpstreamRoots`. A failed validation is a `502`, never a fallback to plain bytes.
+- **Parsing** is strict HTTP/1.1, as gvx's: conflicting or duplicate framing
+  (`Content-Length` with `Transfer-Encoding`, two lengths), bare LF, obs-fold, control
+  bytes, dot segments and encoded slashes in the path, and an absolute target naming
+  another host are refused (`400`, `501`, `505`) and the connection is closed, so a
+  request the proxy did not see can never be smuggled behind one it did. `Limits` bounds
+  the request line (`414`), the header block and field count (`431`) and the time to a head
+  (`408`). Responses are relayed with their framing checked. ALPN offers `http/1.1` only
+  (no HTTP/2 to the guest); a WebSocket upgrade is decided like any request, then relayed
+  raw. Errors carry `X-Sandbox-Policy: error`, are logged (method, host, path and reason,
+  never a header value), counted (`Kernel.Network.Stats`: `HttpConnections`,
+  `HttpRequests`, `HttpDenied`, `HttpErrors`) and reported to `Audit`.
+- **Trust.** At boot (and after a restore) the CA certificate, never its key, is installed
+  in the guest as root: appended to each system bundle that exists
+  (`/etc/ssl/certs/ca-certificates.crt`, `/etc/pki/tls/certs/ca-bundle.crt`, ...), created
+  at `/etc/ssl/certs/ca-certificates.crt` when there is none, kept alone at
+  `/etc/computerwelt/http-proxy-ca.pem`, and copied to `/usr/local/share/ca-certificates`
+  and `/etc/pki/ca-trust/source/anchors` when they exist, so an `update-ca-certificates`
+  keeps it. Programs the sandbox starts get `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`,
+  `NODE_EXTRA_CA_CERTS`, and `SSL_CERT_FILE` where the bundle is the one created (the host's
+  own environment wins). Not covered: certifi's bundled roots without `REQUESTS_CA_BUNDLE`,
+  Java key stores, NSS databases, roots compiled into a binary, and clients that pin. The
+  bundled base image has no validating HTTPS client at all: its busybox `wget` refuses
+  `https://` without `--no-check-certificate` ("TLS certificate validation not
+  implemented"), and has no curl or openssl; with a distro image (`WithDisk`) the bundle
+  is what curl, Python and Node read. `InstallCertificate = false` leaves the guest alone.
+- **The CA** is made when the options are first used (ECDSA P-256, a year) and shared by
+  every sandbox and fork built from that options instance; its key stays in this
+  process. To restore a snapshot elsewhere, give the same `CertificateAuthority` (an
+  `X509Certificate2` with its key; `HttpInterceptionOptions.CreateCertificateAuthority`
+  makes one to keep). A snapshot records the CA's SHA-256, and a restore whose
+  interception uses another CA is refused ("the snapshot's guest trusts another HTTP
+  interception CA ..."); a restore without interception is allowed.
+
+The caveat that no proxy can remove: an upstream that reflects request headers (an echo
+service, a debug endpoint, an error page quoting the request) hands the secret to the
+guest. Scope secret rules to the paths that need them, and to hosts that do not echo.
+Interception adds two host threads per open connection (bounded by `MaxConnections`, 128).
+
+Measured (bench lock, 2026-12-10, a loopback upstream, busybox `wget` in the guest, each
+in the warm second position): a 32 MiB HTTPS download takes 7.2 s intercepted and 7.15 s
+direct, both limited by TLS in the guest; a small HTTPS request 75 ms against 65 ms. Plain
+HTTP, where the guest does no crypto, shows the proxy's own cost: 32 MiB in 0.18 s against
+0.08 s, a small request 9 ms against 2 ms.
+
+## Host commands
+
+```csharp
+await using var linux = LinuxSandbox.CreateBuilder()
+    .WithMount("/mnt/work", bash.FileSystem)
+    .WithBuiltin(new JqBuiltin())                                       // a command of the Bash half
+    .WithExtension(new TicketsExtension())                              // an IShellExtension, as one unit
+    .WithBuiltin("greet", ctx => ExecResult.Ok($"hi {ctx.Arguments[0]}\n"))  // a DelegateBuiltin
+    .WithCommand("upper", async c =>                                    // the low-level form
+    {
+        var buf = new byte[4096];
+        for (int n; (n = await c.Stdin.ReadAsync(buf, c.CancellationToken)) > 0;)
+            await c.Stdout.WriteAsync(Encoding.ASCII.GetBytes(Encoding.ASCII.GetString(buf, 0, n).ToUpperInvariant()), c.CancellationToken);
+        return 0;                                                       // or HostCommandResult.Killed("TERM")
+    })
+    .Build();
+
+await linux.ExecAsync("cd /mnt/work && jq -r .name data.json | upper; greet you");
+await linux.AddBuiltinAsync(new DelegateBuiltin("late", ctx => ExecResult.Ok("late\n")));  // RemoveCommandAsync too
+```
+
+`js/core/commands.ts` (`Commands.cs`, `Kernel.Commands.cs`): the reverse of exec. Each
+name becomes `/run/kw/bin/NAME`, a link to the guest's `kwbox`, first on `PATH`, made by
+`kwbox cmd sync NAME...` run as root through kwtty whenever the set changes. A guest
+process that runs it is a real process (`kwcmd` under that name) that connects to vsock
+port 1020 here and relays: its arguments, environment, working directory, pid, uid, gid
+and terminal flags and size arrive first, stdin is read only as the host reads it (a
+pull per read, so a command leaves alone what it does not read), stdout and stderr are
+written back as they come, and the handler's result ends the process: an exit status,
+or a signal it dies by. A throw prints `NAME: message` on its stderr and exits 1; when
+the guest process is killed the connection ends and the handler's `CancellationToken`
+fires. Builder commands are linked at boot and execs wait for them; `Kernel.AddCommandAsync`
+/ `RemoveCommandAsync` (and the sandbox's) change the set at run time. Errors are
+`HostCommandException` with upstream's codes (`EINVAL` for a name that is not a file
+name, or `kwbox`/`kwcmd`; `ENODEV` without vsock; `ENOENT` without kwbox in the guest;
+`ETIMEDOUT`). A trivial command costs 1.2 – 2 ms per call from a guest shell loop on
+the guest's own root (100 calls, against 0.5 – 1 ms for `/bin/true`), and 2.4 – 3.9 ms on
+a host root (where `/bin/true` is loaded over 9p too), under the bench lock with the code
+image.
+
+`WithBuiltin` and `WithExtension` take the Bash half's own types, so the commands a
+host registers with `BashBuilder` register here unchanged (`HostCommands.FromBuiltin`
+is the adapter). The same shared instance runs for every guest process, with a
+`BuiltinContext` of its own: the guest's name and arguments; a fresh `ShellState` whose
+working directory is the guest's and whose exported variables are the guest's
+environment; its stdin read to the end before it runs (a Bash builtin takes its input
+whole), or none when stdin is a terminal, as in Bash with nothing piped; no shell hooks
+(there is no shell to call back into: `xargs` or `find -exec` fail, saying so); and the
+sandbox's `ExecutionLimits`: the timeout (exit 124, cancelled also when the guest
+process dies), and `MaxOutputBytes` on stdin, stdout and stderr each, past which the
+command fails with a message rather than passing on a silent prefix. Its `ExecResult`
+goes back as bytes. `WithoutBuiltin` withholds a name after every registration, as in
+Bash. There is no `WithCommandResolver`: the guest needs every name as a link before
+it can run it, so names must be enumerable.
+
+The builtin sees the file system the guest process sees, with no path translation: its
+`FileSystem` is the guest's whole tree as that process sees it, and its working
+directory is the process's cwd, unchanged, as a Bash builtin gets the session's one
+`IFileSystem` and the shell's cwd. So `cd /root && jq . data.json`, `jq . /root/data.json`
+and `jq . ../root/data.json` from /tmp read the same bytes the guest's `cat` reads,
+mounts included, read-only where the mount is. There are two ways to get there, and the
+default keeps the guest as it is without commands.
+
+**The guest's own files (default).** The root stays the initramfs in guest memory, and
+the command's file system is served by the guest itself (`GuestFileSystem.cs`): on the
+command's first file access the host starts a file server in the guest *as the process
+that ran the command*, and every `IFileSystem` call becomes system calls there. The
+server is kwwasi, the base's runner for WASI programs (guest/src/kwwasi.c, host side
+js/core/wasi-exec.ts): a guest process that connects to vsock port 1021 and performs
+every file operation the host asks for (openat, read, write, getdents, fstatat, mkdirat,
+unlinkat, renameat, symlinkat, readlinkat, ftruncate, utimensat) with its own
+descriptors and credentials. Here the host is the "program": it answers kwwasi's START
+with "the host has the module" and sends the requests itself; no wasm is involved.
+Before one starts, a root control server (one per kernel, also kwwasi) reads the
+process from the guest kernel: `/proc/PID/exe` must be kwbox (a host command's process,
+not any process), and its file-system uid and gid, umask, root directory and mount
+namespace are read there (the uid and gid kwcmd sent are not used). The server is
+then `nsenter -t PID -m -r -F -S UID -G GID kwwasi` with that umask, started through
+kwtty, and the control server checks it runs as meant (ids, no supplementary groups,
+root, namespace). Its connection is matched by a random token in its environment.
+
+What follows from it: permissions are the guest kernel's for that process (alice's
+command cannot read root's 0600 file, and what it writes is alice's, under her umask);
+a chrooted process's command sees the chroot (and gets no server when kwwasi is not in
+it); a path means what it means to the process; and nothing is cached on the host, so
+a write the command made is what the guest reads next and a guest write is what the
+command reads next, with no caches to drop. Less than the process has, never more:
+supplementary groups are not carried (a file reachable only through one is refused),
+nor capabilities beyond the uid, nor a user namespace. Not in the protocol: owners in
+`stat` (`Uid`/`Gid` read 0) and `statfs` (`GetUsage` is zero); `chmod`, which WASI
+lacks, runs as `chmod` under the same `nsenter`, one guest process per call. A server
+outlives its command: it goes back to an idle set kept by identity (up to 4 per
+identity, 16 in all; they are kwwasi processes in the guest's `ps`), so the next
+command of the same user starts nothing. One whose call was cancelled, or whose
+process was killed, is ended instead.
+
+The pid in kwcmd's START is still a claim, so two defences sit on it: a server is
+refused while more than one live command connection claims the pid, and a running one
+is revoked when another connection claims its pid. A genuine kwcmd connects right after
+its exec, and the server starts milliseconds after that exec was seen, so a forged claim
+of another process's pid shows as two claims. What is left is a forged claim that no
+procfs file can disprove (the guest's vsock source port per socket is not exposed): it
+matters only between guest users who distrust each other, which is outside what this
+sandbox is for (one agent per sandbox), so it is accepted rather than closed.
+
+Measured warm (not the first sandbox in the process), under the bench lock, with the
+code image, against the host root below (two runs each): boot 155 – 300 ms against
+285 – 400 ms; a command with no file access 1.2 – 1.4 ms against 2.4 – 2.9 ms; one
+that reads a small file 2.1 – 4.1 ms against 2.3 ms; one that writes one 2.9 – 3.2 ms
+against 12 – 13 ms (the cache drop); 16 MiB read and written by a builtin 54 – 68 ms
+(470 – 600 MB/s) against 23 – 26 ms; 100 small files written, listed, read and removed
+by a builtin 123 ms against 10 – 19 ms (each operation is a round trip into the guest).
+The guest itself runs as without commands: 16 MiB written to /tmp at 1.4 – 1.8 GB/s
+against 134 – 375 MB/s, 100 small files 17 ms against 240 – 360 ms, 100 execs
+51 – 117 ms against 164 – 193 ms.
+
+**The root on a host file system (opt-in, `WithRootFileSystem`, below).** Every file of
+the guest but /dev, /proc, /sys and /run is a file of an `IFileSystem` this process holds,
+and the command's file system is that one with each `WithMount` file system at its guest
+path inside it (`GuestMountView.cs`): reads and writes happen on the host with no guest
+process in between, which is what a host that owns the files wants, and what bulk work
+from the host side is fastest on. /dev, /proc, /sys and /run are the kernel's views and
+runtime state, not files: the builtin sees them as the empty directories they are in the
+root file system, and its access is the host's (no guest permissions). Coherence: a guest
+`write(2)` reaches the file system before it returns, so a builtin reads what a guest
+process just wrote; the other way the guest keeps names, attributes and pages it looked
+up for up to 1 s (kw9p's fixed `metatimeout=1000`), so when a command changed anything
+through its file system the host drops the guest's caches (`echo 2 > /proc/sys/vm/drop_caches`,
+as root through kwtty) before it sends the process its exit status. That costs 7 – 10 ms,
+once per command that wrote, and is global; a file a guest process holds open keeps its
+cache. `Kernel.DropGuestCachesAsync` does the same for any other host change.
+
+The low-level form's `HostCommandContext.FileSystem` is the same in either mode.
+
+The authority stays the host's: the guest runs only names the host registered (a link
+the guest makes itself, `kwbox cmd sync evil`, or `kwbox cmd run evil` reaches the host
+and is answered "the host does not provide this command", exit 127), a handler is code
+the host wrote, and nothing in the guest can add one. Everything the guest sends (name,
+arguments, cwd, pid, uid) is a claim any guest process can make by connecting to port
+1020, so treat it as input, never as identity. A low-level `WithCommand` handler runs
+under no limit of the sandbox's: it is host code and enforces what it needs.
+
+Commands are host state, as upstream: a snapshot keeps the guest's links but not the
+handlers. A restore built with `FromSnapshot(...).WithBuiltin(...)` links its own set
+(`kwbox cmd sync` replaces the snapshot's links), so a name the restored machine no
+longer has disappears from `PATH`; `LinuxSandbox.Fork` gives each fork the sandbox's
+commands as they are at the fork. The root's files are host state too; see below for
+how a snapshot carries them; with the root in guest memory the files are the snapshot's
+memory and nothing more is needed. A command running at the snapshot point has its
+connection reset in the restored machine (the guest process exits 126), and so has each
+kwwasi file server (they exit; the restored machine starts its own).
+
+## The root on a host file system
+
+```csharp
+var root = new InMemoryFileSystem(new FsLimits { MaxTotalBytes = 256L << 20 });
+await using var linux = LinuxSandbox.CreateBuilder()
+    .WithRootFileSystem(root)                 // or none: a fresh one
+    .Build();
+await linux.ExecAsync("echo hi > /root/note");
+byte[] note = await root.ReadFileAsync("/root/note");     // the guest's file, in place
+```
+
+No upstream counterpart (`GuestRoot.cs`): the base shell runs on its initramfs, in guest
+memory, which the host reads only through the guest (a command's `FileSystem`, above,
+or `ReadFileAsync`/`ExportAsync`). Opt-in, for a host that wants to own the guest's files.
+With a host root, once kwtty answers, the host seeds
+the `IFileSystem` with the initramfs it booted (the same cpio the guest unpacked;
+skipped when it already holds a root, an `/init`), serves it over 9p with every file
+owned by root, and runs what the base's `/init` does for a distro: kw9p mounts it, /dev,
+/proc, /sys and /run move into it, `pivot_root` makes it the root of every process
+(busybox init and the kwtty server included), the old root is detached and its /tmp
+dropped. Builder mounts are then mounted inside it, and execs wait for all of it. What
+stays guest-only is what is a kernel view or runtime state on any Linux: /dev (devtmpfs,
+devpts, /dev/shm), /proc, /sys and /run (where the host commands' links live).
+
+The costs, against the initramfs root (the same machine, under the bench lock, the
+quiet run of each pair, with the code image): boot to the first exec 150 ms becomes
+290 – 350 ms; a program start 0.5 ms becomes 1.3 – 1.4 ms (each is loaded over 9p);
+16 MiB written to /tmp 1.6 GB/s becomes 125 – 270 MB/s, read back 4.6 – 4.9 GB/s becomes
+1.1 – 3.0 GB/s; 100 small files created, read and removed 18 ms becomes 200 – 245 ms
+(each create is several 9p round trips). Under load (the same test running beside the
+rest of the suite) every figure is 2 – 4 times worse, and the gap keeps its shape. The guest's memory no longer holds the root's files; this
+process does, capped (by default) at half the guest memory as the guest's own root was.
+Owners are root's (an `IFileSystem` keeps none), hard links, device nodes, FIFOs and
+sockets cannot be made in it (/dev, /run and /dev/shm can), and the coherence window is
+the mounts' (1 s, or `DropGuestCachesAsync`).
+
+Snapshots: the root is a mount like the others and survives a snapshot with its open
+files. Its files are not in the KWSNAP1 encoding, so a snapshot taken in this process
+also carries a copy of them taken at the snapshot point (`KernelSnapshot.HasRootFileSystem`),
+and a machine resumed from it without a root of its own (`FromSnapshot`, `Fork`) gets a
+fresh copy, so forks never share one. A decoded snapshot has no copy: give the root
+(`WithRootFileSystem`) or the restore is refused. A snapshot of a machine whose root was
+in guest memory cannot be resumed onto a host root (the builder refuses it with
+`WithRootFileSystem`).
+
+## Mount host files
+
+```csharp
+var bash = Bash.CreateBuilder().Build();                     // its file system, shared below
+await using var linux = LinuxSandbox.CreateBuilder()
+    .WithMount("/mnt/work", bash.FileSystem)                 // read-write, mounted as it boots
+    .WithMount("/mnt/src", new RealFileSystem("/home/me/src"), readOnly: true)
+    .Build();
+
+await linux.ExecAsync("make -C /mnt/src O=/mnt/work");      // the guest's writes land in bash's VFS
+Mount m = await linux.MountAsync("/mnt/scratch", new InMemoryFileSystem());
+m.Changed += c => Console.WriteLine($"{c.Kind} {c.Path}");   // what the guest changed
+await m.UnmountAsync();
+```
+
+`js/core/9p.ts` and `mounts.ts` (`NineP/`, `Mounts.cs`, `MountSnapshots.cs`): a
+9P2000.L server on vsock port 564 whose backend is any `IFileSystem`, and the guest's
+`kwbox 9p NAME PATH [ro]`, run as root through kwtty, which mounts it with upstream's
+options (`cache=readahead,metatimeout=1000`, msize 128 KiB). Nothing is copied: the
+guest reads and writes the file system itself, so Bash, Python and Linux can share one
+VFS. The guest reuses names and attributes for up to 1 s, so a change the host makes
+shows within that; each guest `write(2)` reaches the file system before it returns.
+
+Mounts given to the builder are mounted at boot, before the first exec runs (an exec
+fails with the mount's error when one fails); `MountAsync` mounts at run time, and
+`UnmountAsync` (or `umount` in the guest) ends it. Errors are `MountException` with
+upstream's codes (`EBUSY` for a path mounted twice or busy at unmount, `EINVAL` for a
+bad path, `ENOTDIR`, `ENODEV` without vsock, `ETIMEDOUT`).
+
+The containment is the `IFileSystem`'s: the server resolves every request to a path
+inside it, refuses `..` past the root, and never follows a symlink itself (the guest
+resolves links, within the mount). A read-only mount answers every change with
+`EROFS` in the server, whatever flags the guest remounts it with. The file system's
+`FsLimits` reach the guest as errors: past `MaxFileBytes` `EFBIG`, past
+`MaxTotalBytes` or `MaxFiles` `ENOSPC`, a name or path too long or too deep
+`ENAMETOOLONG`; never a short write. `RealFileSystem(root, mode)` is the one way to
+put host files in front of the guest: it resolves every name itself, one component at
+a time, so a link on the host that points outside the folder resolves inside it, and
+it refuses to create a link that could lead out.
+
+Owners are not kept (an `IFileSystem` has none): files show as uid/gid 1000 and
+`chown` is accepted and ignored, as upstream's Node backend. Hard links answer `EPERM`,
+extended attributes and device nodes `EOPNOTSUPP`. An open file is a path: it follows
+the guest's renames, but once the guest unlinks or replaces its name its reads and
+writes answer `ESTALE` (upstream's in-memory backend keeps the orphaned node).
+
+A mount survives a snapshot with its open files, as upstream: the snapshot carries each
+mount's path, whether it is read-only, and its 9p session (fids, and the vsock
+connection's counters) in upstream's JSON (`devices.vsock.mounts`), and a restore must
+be given a file system at each saved path, read-only as it was, or it is refused. The
+files themselves are not in the snapshot: the restore serves whatever the given file
+system holds, and opens the open files again by path (one that is gone answers
+`ESTALE`). Builder mounts that were not in the snapshot are mounted as at boot.
+
+Reading a 16 MB file through the mount runs at 130 – 210 MB/s, writing one at
+75 – 180 MB/s (an `InMemoryFileSystem`, two runs under the bench lock, 2026-12-10).
+
+## What the guest can reach
+
+Only what the kernel imports: its own memory (a managed array), the disks it
+was given, the console, and vsock to this host, where the only servers are the
+host's own kwtty client, the 9p server of the file systems it was given
+(`WithMount`, and the root when it is a host file system), each confined to its
+`IFileSystem`, the host commands it was given (above), which answer only the
+names the host registered, and the kwwasi file servers the host starts for them, which
+the guest runs and the host only sends requests to; and the network only when the host
+adds one (above), and then only the hosts it allows; HTTP interception changes what an
+allowed request carries, never what is allowed. No other host file system and no
+host process. Two sandboxes share nothing mutable; compiled code is shared
+between kernels of one module, and holds no state of either.
+
+## How it runs
+
+| unkernel (JavaScript) | here |
+|---|---|
+| `js/core/kernel.ts` | `Kernel` |
+| JSPI: a wasm stack per kernel task, suspended on `wasm_switch_to` | a thread per kernel task, exactly one running (`KernelStack`) |
+| `js/core/wasi.ts` | `WasiHost` |
+| `js/core/vsock.ts` | `VsockDevice`, `VsockHost`, `VsockConnection` |
+| `js/core/tty.ts` | `Kwtty` (exec), `GuestPty`, `GuestSubprocess` |
+| `js/core/block.ts` | `BlockHost`, `IBlockDevice` |
+| `js/core/net.ts`, `net-policy.ts`, `net-fetch.ts`, `js/node/net.ts` | `NetStack`, `NetPolicyBackend`, `NetRoutes`, `DirectBackend` (`Network/`) |
+| the event loop under net.ts | `NetLoop`: a serial executor drained by whichever thread posts first |
+| `js/core/9p.ts`, `mounts.ts` | `P9Server` (`NineP/`), `MountTable`, `Mount` |
+| `js/core/commands.ts` | `HostCommandTable`, `HostCommand`, `HostCommandContext`; `HostCommands.FromBuiltin` for the Bash half's `IBuiltin` |
+| V8 (Liftoff, TurboFan) | the WACS interpreter and the Liftoff IL compiler |
+
+kwemu's JIT tier is the host's (`JitHost`, js/core/jit.ts): kwemu hands over a
+wasm module per hot aarch64 block, which this engine compiles (on a background
+thread; kwemu interprets the block until its code is installed) and installs in
+the kernel's function table. `KernelOptions.Jit` turns it off; `Kernel.Jit`
+counts what it did.
+
+Not ported (yet): SMP, the network's Tailscale tunnel and Wisp backend, CONNECT (`connectGuest`),
+display, sound and the other devices.
+
+## Speed
+
+Against unkernel's own Node SDK on the same machine
+(`bench/Computerwelt.Unkernel.Benchmarks/compare.sh`): guest code runs 1.4 – 3.7× slower
+than on V8, with kwemu's JIT and without. The first kernel in a process boots in about
+0.75 s with the code image (below) against V8's 0.2 s, and later kernels in about 0.4 s;
+starting a process in the guest (exec, fork) is still 7 – 10× V8's. `todo.md` has the
+table and where the rest of the gap is.
+
+## The code image
+
+A kernel compiles its functions as it calls them: without help, the first kernel in a
+process spent about 4.8 s on that (the IL compiler over the ~3,800 functions a boot runs,
+then RyuJIT over their IL). `KernelImage.BuildAsync` boots the kernel, runs a training
+workload (`KernelImage.DefaultTraining`), and writes every function it compiled as an
+assembly of its own, `Computerwelt.Unkernel.Image.dll` (`WasmCodeImage`);
+`build/build-image.sh` then compiles it to machine code with crossgen2 (ReadyToRun), and
+the package carries it next to `Computerwelt.Unkernel.dll`. A kernel of the module the
+image was made from takes those functions instead of compiling them; one the training did
+not reach is compiled when first called, as before. `KernelModule.CodeImage` says whether
+an image is in use.
+
+- An image applies to one kernel (the SHA-256 of its wire bytes) and one build of
+  `Computerwelt.WebAssembly` (its module version id): any other pairing is refused, and
+  the kernel compiles as it would without one. `COMPUTERWELT_UNKERNEL_IMAGE=0` turns it
+  off; `=path` loads another.
+- The machine code is for the build machine's platform (linux-x64 in the pipeline). On
+  another platform the runtime compiles the image's IL instead, which still saves the IL
+  compiler's work.
+- The package sets the application's `System.Runtime.TieredPGO` to false
+  (`buildTransitive/`; `ComputerweltUnkernelTieredPGO=true` keeps the runtime's default).
+  With it, a hot ReadyToRun method is recompiled first with instrumentation, and a kernel
+  function that loops for long from one call stays in that slower code (gzip 4 MB settled
+  at 1.55 s against 0.9 s).
+- It is 44 MB of the package (24 MB compressed, with the kernel).
+
+## The kernel in the package
+
+`build/build-kernel.sh` builds `unkernel.wasm` from `.reference/unkernel`
+with upstream's own `kernel/build.sh`, and a local build embeds what it built.
+The release embeds the pinned prebuilt release from npm, checked against its
+SHA-256. A separate, manual pipeline (`.devops/build-kernel.yml`) builds the
+kernel from source and publishes it as the package `Computerwelt.Unkernel.Kernel`,
+whose props points `UnkernelWasm` at it; the release does not use it yet. `KernelModules.Bundled`
+is the embedded kernel; `KernelOptions.Module` (or
+`LinuxSandboxBuilder.WithKernel`) takes another.
+
+Licences: this package is MIT; the kernel it carries is GPL-2.0 (Linux and
+its patches), with kwemu and the tools MIT.

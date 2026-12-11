@@ -1,0 +1,45 @@
+// Runs ../workloads.json on the original unkernel SDK (the npm package) and
+// prints JSON lines in the shape Program.cs prints.
+//
+//   UNKERNEL_PKG=/path/to/node_modules/unkernel node bench.mjs [--rounds N] [--no-jit]
+import { readFileSync } from "node:fs";
+import path from "node:path";
+import { pathToFileURL, fileURLToPath } from "node:url";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const pkg = process.env.UNKERNEL_PKG;
+if (!pkg) {
+	console.error("set UNKERNEL_PKG to an unpacked unkernel npm package");
+	process.exit(2);
+}
+const sdk = await import(pathToFileURL(path.join(pkg, "dist/node.mjs")).href);
+const argv = process.argv.slice(2);
+const rounds = argv.includes("--rounds") ? Number(argv[argv.indexOf("--rounds") + 1]) : 3;
+const jit = !argv.includes("--no-jit");
+const engine = jit ? "node" : "node-nojit";
+const workloads = JSON.parse(readFileSync(path.join(here, "../workloads.json"), "utf8"));
+const emit = (name, round, ms, note) => console.log(JSON.stringify({ engine, name, round, ms: Math.round(ms * 10) / 10, note: note ?? null }));
+
+let t = performance.now();
+const module = await sdk.loadKernelModule(sdk.bundledKernelUrl);
+emit("load module", 0, performance.now() - t);
+
+for (let round = 1; round <= rounds; round++) {
+	t = performance.now();
+	const k = await sdk.createKernel({ kernel: module, jit, log: () => {} });
+	await k.exec("true", [], { timeout: 600000 });
+	emit("boot to first exec", round, performance.now() - t);
+	for (const w of workloads) {
+		const repeat = Math.max(1, w.repeat ?? 1);
+		const input = new Uint8Array(w.inputBytes ?? 0);
+		t = performance.now();
+		let r;
+		for (let i = 0; i < repeat; i++) r = await k.exec(w.file, w.args, { input, encoding: "buffer", maxBuffer: 64 << 20 });
+		const ms = (performance.now() - t) / repeat;
+		const out = new TextDecoder().decode(r.stdout);
+		const bad = r.exitCode !== 0 ? `exit ${r.exitCode}` : w.expect && out !== w.expect ? `unexpected output ${out}` : w.outputBytes && r.stdout.length !== w.outputBytes ? `${r.stdout.length} bytes of output` : null;
+		emit(w.name, round, ms, bad);
+	}
+	await k.stop();
+}
+process.exit(0);

@@ -1,0 +1,37 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    Computerwelt.Unkernel.Kernel: unkernel.wasm built from .reference/unkernel by
+    build/build-kernel.sh, as a package of its own. Packed only by
+    .devops/build-kernel.yml, never by the solution build (this project is not in
+    Computerwelt.slnx), because building the kernel needs clang 22, Zig 0.16 and Node.
+
+    The package holds the module under kernel/ and a buildTransitive props that points
+    UnkernelWasm at it, which is how Computerwelt.Unkernel picks a kernel to embed
+    (its csproj, ResolveUnkernelWasm). Computerwelt.Unkernel does not reference this
+    package yet: its release still embeds the pinned npm release.
+
+      dotnet pack build/Computerwelt.Unkernel.Kernel -c Release /p:Version=... /p:UnkernelWasm=artifacts/kernel/unkernel.wasm
+  -->
+  <PropertyGroup>
+    <TargetFramework>netstandard2.0</TargetFramework>
+    <IncludeBuildOutput>false</IncludeBuildOutput>
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+    <NoWarn>$(NoWarn);NU5128</NoWarn>
+    <IsPackable>true</IsPackable>
+    <PackageId>Computerwelt.Unkernel.Kernel</PackageId>
+    <Description>The unkernel Linux kernel (unkernel.wasm), built from source, for Computerwelt.Unkernel.</Description>
+    <PackageLicenseExpression>GPL-2.0-only AND MIT</PackageLicenseExpression>
+    <UnkernelWasm Condition="'$(UnkernelWasm)' == ''">$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../artifacts/kernel/unkernel.wasm'))</UnkernelWasm>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="$(UnkernelWasm)" Pack="true" PackagePath="kernel/unkernel.wasm" Visible="false" />
+    <None Include="buildTransitive/Computerwelt.Unkernel.Kernel.props" Pack="true" PackagePath="buildTransitive/" />
+  </ItemGroup>
+
+  <Target Name="CheckUnkernelWasm" BeforeTargets="GenerateNuspec">
+    <Error Condition="!Exists('$(UnkernelWasm)')" Text="UnkernelWasm: $(UnkernelWasm) does not exist (run build/build-kernel.sh)" />
+  </Target>
+
+</Project>

@@ -1,0 +1,99 @@
+using Computerwelt.Unkernel.Network;
+
+namespace Computerwelt.Unkernel;
+
+/// <summary>How a <see cref="Kernel"/> is built (js/core/kernel.ts KernelConfig).</summary>
+public sealed record KernelOptions
+{
+    /// <summary>The kernel; default: the bundled one (<see cref="KernelModules.Bundled"/>).</summary>
+    public KernelModule? Module { get; init; }
+
+    /// <summary>Guest RAM in MiB (a managed array: at most 2047). Default 256.</summary>
+    public int MemoryMiB { get; init; } = 256;
+
+    /// <summary>The command line; default: the module's bundled one.</summary>
+    public string? Cmdline { get; init; }
+
+    /// <summary>Appended to the command line.</summary>
+    public string? AppendCmdline { get; init; }
+
+    /// <summary>The initramfs; default: the module's bundled one.</summary>
+    public ReadOnlyMemory<byte>? Initrd { get; init; }
+
+    /// <summary>kwblk disks: /dev/wda, wdb, ...</summary>
+    public IReadOnlyList<IBlockDevice> Disks { get; init; } = [];
+
+    /// <summary>Offer kwvsock (AF_VSOCK, guest CID 3, host CID 2): what exec and sessions ride on.</summary>
+    public bool Vsock { get; init; } = true;
+
+    /// <summary>
+    /// The guest's network (kwnet): null (the default) gives the guest no network interface.
+    /// With one, the guest gets eth0 and an address by DHCP, and reaches only what
+    /// <see cref="NetworkOptions.AllowedHosts"/> or its policy allows.
+    /// </summary>
+    public NetworkOptions? Network { get; init; }
+
+    /// <summary>
+    /// Host file systems the guest mounts once it takes commands (mounts.ts createKernel({ mounts })):
+    /// execs wait for them, and fail with the first <see cref="MountException"/>. Needs <see cref="Vsock"/>.
+    /// </summary>
+    public IReadOnlyList<MountSpec> Mounts { get; init; } = [];
+
+    /// <summary>
+    /// The guest's root on a host file system (GuestRoot.cs): once kwtty answers, the host seeds it
+    /// with the initramfs (unless it holds a root already, an <c>/init</c>), serves it over 9p and
+    /// the guest pivots into it, so every file the guest has, but for /dev, /proc, /sys and /run,
+    /// is a file of this <see cref="Computerwelt.Emulation.Bash.IFileSystem"/>. Null (the default): the root is the initramfs in
+    /// guest memory. Needs <see cref="Vsock"/>. With <see cref="Restore"/>: the root the snapshot's
+    /// machine had (null takes a copy of the one the snapshot carries).
+    /// </summary>
+    public Computerwelt.Emulation.Bash.IFileSystem? RootFileSystem { get; init; }
+
+    /// <summary>
+    /// Host commands (commands.ts createKernel({ commands })): names to handlers the guest runs
+    /// as programs, linked in <c>/run/kw/bin</c> (first on PATH) once kwtty answers. Execs wait
+    /// for the links, and fail with the <see cref="HostCommandException"/> if making them failed.
+    /// Needs <see cref="Vsock"/>. With <see cref="Restore"/>, the snapshot's links are replaced by these.
+    /// </summary>
+    public IReadOnlyDictionary<string, HostCommand> Commands { get; init; } = new Dictionary<string, HostCommand>();
+
+    /// <summary>The console's columns (0: unknown).</summary>
+    public int ConsoleColumns { get; init; }
+
+    /// <summary>The console's rows (0: unknown).</summary>
+    public int ConsoleRows { get; init; }
+
+    /// <summary>Receives the console's output (also <see cref="Kernel.Console"/>'s event).</summary>
+    public Action<ReadOnlyMemory<byte>>? ConsoleOutput { get; init; }
+
+    /// <summary>Host diagnostics; default: standard error.</summary>
+    public Action<string>? Log { get; init; }
+
+    /// <summary>Log the imports this host does not provide (they are stubbed).</summary>
+    public bool LogMissingImports { get; init; }
+
+    /// <summary>
+    /// Compile the kernel's functions to IL on their first call (default),
+    /// rather than interpret every one of them.
+    /// </summary>
+    public bool Compile { get; init; } = true;
+
+    /// <summary>
+    /// Offer kwemu's JIT tier (default): hot guest code is compiled to small
+    /// wasm modules, which this host compiles to IL. False: kwemu interprets
+    /// everything.
+    /// </summary>
+    public bool Jit { get; init; } = true;
+
+    /// <summary>
+    /// Resume this snapshot (<see cref="Kernel.SnapshotAsync"/>) instead of
+    /// booting: same kernel build, and <see cref="Disks"/> must be the
+    /// snapshot's, unchanged (<see cref="KernelSnapshot.ForkDisks"/> gives
+    /// fresh ones). The memory size is the snapshot's; the command line and
+    /// the initrd are ignored.
+    /// </summary>
+    public KernelSnapshot? Restore { get; init; }
+
+    /// <summary>Skip validating the module when it is instantiated (a trusted, bundled kernel).</summary>
+    public bool SkipValidation { get; init; } = true;
+}

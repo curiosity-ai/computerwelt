@@ -1,0 +1,182 @@
+// Port of the module helpers of js/core/kernel.ts (moduleIsMemory64,
+// moduleIsSharedMemory, bundledBoot) and js/core/load.ts: a compiled kernel
+// and what its bundle carries in custom sections.
+using System.Text;
+using Wacs.Core;
+
+namespace Computerwelt.Unkernel;
+
+/// <summary>
+/// A kernel module: vmlinux32.wasm, or the unkernel bundle of it (the base
+/// initramfs, its command line and the data disk template in custom sections).
+/// Parsed once; any number of <see cref="Kernel"/>s boot from it, sharing
+/// its decoded module and its compiled code.
+/// </summary>
+public sealed class KernelModule
+{
+    /// <summary>The bundle's custom section holding the base initramfs.</summary>
+    public const string InitrdSection = "unkernel.initrd";
+    /// <summary>The bundle's custom section holding the default command line.</summary>
+    public const string CmdlineSection = "unkernel.cmdline";
+    /// <summary>The bundle's custom section holding the gzipped kwsparse data disk template.</summary>
+    public const string DataDiskSection = "unkernel.datadisk";
+    /// <summary>The bundle's patch from the UP kernel to the SMP one (js/core/kpatch.ts).</summary>
+    public const string SmpPatchSection = "unkernel.kernel.smp.kwpatch";
+
+    readonly Dictionary<string, ReadOnlyMemory<byte>> _custom;
+
+    KernelModule(byte[] bytes)
+    {
+        WireBytes = bytes;
+        _custom = ReadCustomSections(bytes);
+    }
+
+    /// <summary>The module's bytes.</summary>
+    public ReadOnlyMemory<byte> Bytes => WireBytes;
+
+    internal byte[] WireBytes { get; }
+
+    /// <summary>
+    /// The IL compiled for this module's functions, shared by every kernel
+    /// booted from it in this process: the first kernel compiles a function,
+    /// the later ones reuse its code (and its machine code).
+    /// </summary>
+    Computerwelt.WebAssembly.Compiler.WasmSharedCode? _sharedCode;
+    readonly object _sharedLock = new();
+
+    /// <summary>
+    /// The compiled code every kernel of this module shares: what the first
+    /// kernels compiled, and the precompiled code image when one was made for
+    /// this module (<see cref="KernelImage"/>).
+    /// </summary>
+    internal Computerwelt.WebAssembly.Compiler.WasmSharedCode SharedCode
+    {
+        get
+        {
+            lock (_sharedLock) return _sharedCode ??= KernelImage.SharedCodeFor(this, out _imageStatus);
+        }
+    }
+
+    /// <summary>Compiles this module's functions into <paramref name="code"/> (KernelImage.Build) instead.</summary>
+    internal void UseSharedCode(Computerwelt.WebAssembly.Compiler.WasmSharedCode code)
+    {
+        lock (_sharedLock) _sharedCode = code;
+    }
+
+    string? _imageStatus;
+
+    /// <summary>
+    /// Whether the kernels of this module run precompiled code
+    /// (<see cref="KernelImage"/>): the number of functions, or why not.
+    /// Known once a kernel of the module was booted.
+    /// </summary>
+    public string? CodeImage
+    {
+        get
+        {
+            lock (_sharedLock) return _imageStatus;
+        }
+    }
+
+    /// <summary>kwemu's compiled blocks, shared by every kernel of this module.</summary>
+    internal JitCodeCache JitCache { get; } = new();
+
+    /// <summary>Loads a module from its bytes (validated when it is decoded for a kernel).</summary>
+    public static KernelModule FromBytes(byte[] bytes)
+    {
+        ArgumentNullException.ThrowIfNull(bytes);
+        if (bytes.Length < 8 || bytes[0] != 0 || bytes[1] != (byte)'a' || bytes[2] != (byte)'s' || bytes[3] != (byte)'m')
+            throw new InvalidDataException("not a WebAssembly module");
+        return new KernelModule(bytes);
+    }
+
+    /// <summary>Loads a module from a file.</summary>
+    public static KernelModule FromFile(string path) => FromBytes(File.ReadAllBytes(path));
+
+    /// <summary>A custom section's payload, if the module has one of that name.</summary>
+    public ReadOnlyMemory<byte>? CustomSection(string name) => _custom.TryGetValue(name, out var s) ? s : null;
+
+    /// <summary>The bundled base initramfs (newc cpio), or null.</summary>
+    public ReadOnlyMemory<byte>? BundledInitrd => CustomSection(InitrdSection);
+
+    /// <summary>The bundled command line, or null.</summary>
+    public string? BundledCmdline => CustomSection(CmdlineSection) is { } s ? Encoding.UTF8.GetString(s.Span) : null;
+
+    /// <summary>The bundled data disk template (gzipped kwsparse), or null.</summary>
+    public ReadOnlyMemory<byte>? BundledDataDisk => CustomSection(DataDiskSection);
+
+    /// <summary>moduleIsMemory64: the linker's target_features lists memory64 (the unlowered vmlinux).</summary>
+    public bool IsMemory64 => Feature("memory64") ?? true;
+
+    /// <summary>moduleIsSharedMemory: a guess from wasm atomics (an SMP or KW_SHARED_MEMORY kernel).</summary>
+    public bool IsSharedMemory => Feature("atomics") ?? false;
+
+    Module? _decoded;
+    readonly object _decodeLock = new();
+
+    /// <summary>
+    /// The decoded module, shared by every kernel booted from this one: its
+    /// function bodies are decoded per instance and only when used (the IL
+    /// tier compiles from the wire bytes, so most never are), which leaves
+    /// the decoded module unchanged by instantiation.
+    /// </summary>
+    internal Module Decode()
+    {
+        lock (_decodeLock)
+        {
+            return _decoded ??= BinaryModuleParser.ParseWasm(WireBytes, lazyFunctionBodies: true);
+        }
+    }
+
+    bool? Feature(string feature)
+    {
+        if (CustomSection("target_features") is not { } sec) return null;
+        ReadOnlySpan<byte> b = sec.Span;
+        int p = 0;
+        for (uint n = Leb(b, ref p); n > 0 && p < b.Length; n--)
+        {
+            byte prefix = b[p++];
+            int len = (int)Leb(b, ref p);
+            string name = Encoding.UTF8.GetString(b.Slice(p, len));
+            p += len;
+            if (name == feature) return prefix != (byte)'-';
+        }
+        return false;
+    }
+
+    static uint Leb(ReadOnlySpan<byte> b, ref int p)
+    {
+        uint v = 0;
+        int shift = 0;
+        byte c;
+        do
+        {
+            c = b[p++];
+            v |= (uint)(c & 0x7f) << shift;
+            shift += 7;
+        } while ((c & 0x80) != 0);
+        return v;
+    }
+
+    static Dictionary<string, ReadOnlyMemory<byte>> ReadCustomSections(byte[] bytes)
+    {
+        var result = new Dictionary<string, ReadOnlyMemory<byte>>(StringComparer.Ordinal);
+        int p = 8;
+        while (p < bytes.Length)
+        {
+            byte id = bytes[p++];
+            int size = (int)Leb(bytes, ref p);
+            int end = p + size;
+            if (id == 0)
+            {
+                int q = p;
+                int nameLen = (int)Leb(bytes, ref q);
+                string name = Encoding.UTF8.GetString(bytes, q, nameLen);
+                q += nameLen;
+                result.TryAdd(name, new ReadOnlyMemory<byte>(bytes, q, end - q));
+            }
+            p = end;
+        }
+        return result;
+    }
+}

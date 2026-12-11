@@ -1,0 +1,36 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- The WebAssembly engine under Computerwelt.Unkernel: WACS (decoder,
+       validator, store, interpreter), vendored through V8Sharp's copy
+       (V8Sharp.Wasm, README.md, NOTICE). The vendored code keeps WACS's
+       namespaces (Wacs.Core.*) and its own style so that it can be diffed
+       against upstream, so this project's analyzers, implicit usings and
+       warnings-as-errors are off. -->
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>Wacs.Core</RootNamespace>
+    <AssemblyName>Computerwelt.WebAssembly</AssemblyName>
+    <PackageId>Computerwelt.WebAssembly</PackageId>
+    <Description>A managed WebAssembly engine (interpreter and IL compiler) for the Computerwelt sandbox, from WACS and V8Sharp.</Description>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <Nullable>enable</Nullable>
+    <EnableNETAnalyzers>false</EnableNETAnalyzers>
+    <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <WarningLevel>0</WarningLevel>
+    <NoWarn>$(NoWarn);CS1591;CS1573;CS1572;CS1574;CS1584;CS1658;CS1587;CS1570;CS1734;CS8600;CS8601;CS8602;CS8603;CS8604;CS8618;CS8625;CS8765;CS8767;CS0162;CS0168;CS0219;CS0414;CS0649;CS0169;CS0067</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="LICENSE;NOTICE;README.md" Pack="true" PackagePath="\" />
+    <None Include="buildTransitive/Computerwelt.WebAssembly.props" Pack="true" PackagePath="buildTransitive/" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Computerwelt.Unkernel" />
+    <InternalsVisibleTo Include="Computerwelt.WebAssembly.Tests" />
+    <InternalsVisibleTo Include="Computerwelt.Unkernel.Tests" />
+  </ItemGroup>
+
+</Project>
