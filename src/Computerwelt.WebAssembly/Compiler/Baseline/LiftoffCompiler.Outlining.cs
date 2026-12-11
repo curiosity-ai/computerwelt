@@ -763,15 +763,13 @@ internal sealed partial class LiftoffCompiler
         il.Emit(OpCodes.Ldfld, s_framesPc);
         il.Emit(OpCodes.Stloc, _pcsLocal);
 
-        _memArray = new LocalBuilder?[_data.Memories.Length];
         _memSize = new LocalBuilder?[_data.Memories.Length];
         _memBase = new LocalBuilder?[_data.Memories.Length];
         if (_cacheMemories)
         {
             for (int m = 0; m < _data.Memories.Length; m++)
             {
-                if (_data.Memories[m].Type.Limits.Shared) continue;
-                _memArray[m] = il.DeclareLocal(typeof(byte[]));
+                if (!MemoryCacheable(m)) continue;
                 _memSize[m] = il.DeclareLocal(typeof(long));
                 _memBase[m] = il.DeclareLocal(typeof(byte).MakeByRefType());
             }

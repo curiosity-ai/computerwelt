@@ -7,7 +7,8 @@
 // promising export `ret_from_fork`) the next one. A managed host has no
 // JSPI, so a wasm stack is an OS thread here (KernelStack): the engine keeps
 // one execution context per thread, so each thread's interpreter frames and
-// operands are that task's stack. Exactly one of them runs at a time:
+// operands are that task's stack. Exactly one of them runs at a time on
+// each CPU (an SMP kernel's other CPUs are other instances: Kernel.Smp.cs):
 // `wasm_switch_to` releases the next task's thread and blocks the current one
 // until some later switch releases it again, which makes the threads
 // coroutines (and KernelAffinity keeps a switch's wake-up on the CPU the
@@ -15,6 +16,7 @@
 // the running thread until a deadline or wake() (WasiHost).
 using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
+using Computerwelt.Unkernel.Devices;
 using Computerwelt.Unkernel.Network;
 using Wacs.Core.Runtime;
 using Wacs.Core.Runtime.Types;
@@ -53,6 +55,10 @@ public sealed class KernelStats
     public long HandoffTicks;
     /// <summary>Time spent waking parked stacks.</summary>
     public TimeSpan HandoffTime => System.Diagnostics.Stopwatch.GetElapsedTime(0, Interlocked.Read(ref HandoffTicks));
+    /// <summary>The CPUs the kernel runs on (stats().cpus).</summary>
+    public int Cpus { get; internal set; } = 1;
+    /// <summary>Why <see cref="Cpus"/> is fewer than asked for (stats().cpuLimit); null when it is not.</summary>
+    public CpuLimit? CpuLimit { get; internal set; }
 }
 
 /// <summary>
@@ -66,6 +72,7 @@ public sealed partial class Kernel : IDisposable
     internal const int IrqNet = 2;
     internal const int IrqBlock = 3;
     internal const int IrqSync = 4;
+    internal const int IrqInput = 5;
     internal const int IrqVsock = 6;
     const int Enodev = 19;
 
@@ -74,12 +81,11 @@ public sealed partial class Kernel : IDisposable
 
     readonly KernelOptions _opts;
     readonly TaskCompletionSource<ExitResult> _exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    readonly Dictionary<long, KernelStack> _parked = [];
-    readonly object _switchLock = new();
     readonly ManualResetEventSlim _idle = new(false);
     readonly HostImports _imports = new();
-    WasmRuntime? _runtime;
-    FuncAddr _retFromFork;
+    /// <summary>CPU 0: the one every device is served on (and the only one of a UP kernel).</summary>
+    readonly KernelCpu _cpu0;
+    readonly object _exitLock = new();
     long _irqAddr = -1;
     volatile ExitResult? _result;
     int _booted;
@@ -100,8 +106,19 @@ public sealed partial class Kernel : IDisposable
         InitMounts();
         HostCommandTable.Check(options.Commands, options.Vsock);
         JitHost = new JitHost(this, options.Jit);
+        _cpu0 = new KernelCpu(0, JitHost);
+        _cpus = [_cpu0];
         NetDev = new NetDevice(this, options.Network);
+        if (options.Display is { } display) Display = new Display(this, display);
+        // A display brings the keyboard, mouse and tablet with it, as upstream's.
+        if (options.Input is not null || options.Display is not null) Input = new InputDevices(this, options.Input ?? new InputOptions());
     }
+
+    /// <summary>The guest's framebuffer, /dev/fb0 (<see cref="KernelOptions.Display"/>); null without one.</summary>
+    public Display? Display { get; }
+
+    /// <summary>The guest's keyboard, mouse and tablet (<see cref="KernelOptions.Input"/>, or a display); null without.</summary>
+    public InputDevices? Input { get; }
 
     /// <summary>The console (hvc0).</summary>
     public KernelConsole Console { get; }
@@ -144,8 +161,8 @@ public sealed partial class Kernel : IDisposable
     /// <summary>The guest's network (<see cref="KernelOptions.Network"/>), once its driver started; null without one.</summary>
     public NetStack? Network => NetDev.Stack;
 
-    /// <summary>kwemu's JIT tier: what it compiled (<see cref="KernelOptions.Jit"/>).</summary>
-    public JitStats Jit => JitHost.Stats;
+    /// <summary>kwemu's JIT tier: what it compiled (<see cref="KernelOptions.Jit"/>), on every CPU together.</summary>
+    public JitStats Jit => JitStatsAll();
 
     /// <summary>Whether the kernel's functions compile to IL (<see cref="KernelOptions.Compile"/>).</summary>
     internal bool Compiling => _opts.Compile;
@@ -158,21 +175,34 @@ public sealed partial class Kernel : IDisposable
         if (_result is not null) throw new StackDroppedException();
     }
 
-    /// <summary>Records the exit (the first one wins), and unwinds every parked stack.</summary>
+    /// <summary>
+    /// Records the exit (the first one wins), and unwinds every parked stack, on every
+    /// CPU: a waiting CPU's wait and a running one's next loop header throw
+    /// StackDroppedException (StopCpus).
+    /// </summary>
     internal void Exit(ExitResult res)
     {
-        lock (_switchLock)
+        lock (_exitLock)
         {
             if (_result is not null) return;
             _result = res;
-            foreach (KernelStack s in _parked.Values) s.Drop();
-            _parked.Clear();
-            while (_idleThreads.TryPop(out StackThread? idle)) idle.Quit();
         }
+        foreach (KernelCpu cpu in CpusSnapshot())
+        {
+            lock (cpu.SwitchLock)
+            {
+                foreach (KernelStack s in cpu.Parked.Values) s.Drop();
+                cpu.Parked.Clear();
+                while (cpu.IdleThreads.TryPop(out StackThread? idle)) idle.Quit();
+            }
+        }
+        StopCpus();
         _idle.Set();
         VsockDev.Close();
         NetDev.Close();
         SnapshotOnExit(res);
+        // Unmapped once the last thread that runs kernel code is gone (each holds a use).
+        Mapping?.Dispose();
         _exited.TrySetResult(res);
     }
 
@@ -223,6 +253,9 @@ public sealed partial class Kernel : IDisposable
         Wake();
     }
 
+    /// <summary>Whether CPU 0 has interrupts pending (an IPI from another CPU ends its idle wait: watchIrqWord).</summary>
+    internal bool IrqPending => _cpus.Count > 1 && _irqAddr >= 0 && Memory.LoadU32(_irqAddr) != 0;
+
     internal void ClearIrqBits(int bits)
     {
         if (_irqAddr >= 0) Memory.AndU32(_irqAddr, ~bits);
@@ -244,7 +277,18 @@ public sealed partial class Kernel : IDisposable
     {
     }
 
-    internal void ConsoleWrite(ReadOnlySpan<byte> bytes) => Console.Emit(bytes);
+    internal void ConsoleWrite(ReadOnlySpan<byte> bytes)
+    {
+        // Deviation: upstream's CPUs write into a console ring (console-ring.ts) that CPU 0's
+        // host empties in order; here every CPU's thread is in this process, so each write
+        // goes out directly, one at a time.
+        if (_cpus.Count == 1)
+        {
+            Console.Emit(bytes);
+            return;
+        }
+        lock (_consoleLock) Console.Emit(bytes);
+    }
 
     /// <summary>
     /// Instantiates and boots. Completes with the <see cref="ExitResult"/>
@@ -256,6 +300,7 @@ public sealed partial class Kernel : IDisposable
         if (Interlocked.Exchange(ref _booted, 1) != 0) throw new InvalidOperationException("the kernel was booted already");
         var started = Stopwatch.StartNew();
         (WasmRuntime runtime, ModuleInstance instance, ReadOnlyMemory<byte>? initrd) = Instantiate(started);
+        Memory.Instance.Mapping?.AddUser(); // BootAsync's own reads, until the first stack runs
         _initrd = initrd;
 
         long Global(string name)
@@ -276,6 +321,7 @@ public sealed partial class Kernel : IDisposable
         }
 
         _irqAddr = Global("wasm_host_irqs");
+        if (_waits is not null) _waits.IrqWord0 = _irqAddr;
         Fingerprint = Memory.CString(Global("linux_banner"), 512).Trim();
         foreach (ExportInstance e in instance.Exports) _canResume |= e.Name == "kw_resume" && e.Value is ExternalValue.Function;
         if (initrd is { Length: > 0 } r2)
@@ -291,11 +337,20 @@ public sealed partial class Kernel : IDisposable
         // Console input that arrived before the IRQ word was known.
         if (Console.InputQueued > 0 || (Console.Size != 0 && restore is null)) Memory.OrU32(_irqAddr, 1 << IrqConsole);
 
-        _retFromFork = Func("ret_from_fork");
+        _cpu0.RetFromFork = Func("ret_from_fork");
+        foreach (ExportInstance e in instance.Exports)
+        {
+            if (e.Name == "__wasm_init_memory_flag" && e.Value is ExternalValue.Global g)
+            {
+                Value v = runtime.RuntimeStore[g.Address].Value;
+                _initFlag = v.Type == ValType.I64 ? v.Data.Int64 : (uint)v.Data.Int32;
+            }
+        }
         string entryName = restore is null ? "_start" : "kw_resume";
         FuncAddr entry = Func(entryName);
         InstantiateTime = started.Elapsed;
-        StartStack(new KernelStack(Stats), () => runtime.Invoke(entry, []), entryName);
+        StartStack(_cpu0, new KernelStack(_cpu0, Stats), () => runtime.Invoke(entry, []), entryName);
+        Memory.Instance.Mapping?.RemoveUser();
         if (restore is { Input.Length: > 0 }) Console.Write(restore.Input.Span);
         StartBootMounts();
         StartBootCommands();
@@ -309,34 +364,21 @@ public sealed partial class Kernel : IDisposable
     /// </summary>
     internal (WasmRuntime Runtime, ModuleInstance Instance, ReadOnlyMemory<byte>? Initrd) Instantiate(Stopwatch started)
     {
-        KernelModule kmod = _opts.Module ?? KernelModules.Bundled;
-        if (kmod.IsMemory64)
-            throw new NotSupportedException("this host runs the lowered kernel (vmlinux32.wasm, 32-bit memory); the wasm64 vmlinux is not supported");
-        if (kmod.IsSharedMemory)
-            throw new NotSupportedException("this host runs the UP kernel; an SMP kernel (shared memory) is not supported");
+        KernelModule kmod = ChooseModule(_opts.Module ?? KernelModules.Bundled);
 
         // A restore takes neither an initrd nor the configured memory size: the snapshot's memory is the machine.
-        if (_opts.Restore is { } restore) CheckRestore(restore);
+        if (_opts.Restore is { } restore) CheckRestore(restore, kmod);
         ReadOnlyMemory<byte>? initrd = _opts.Restore is null ? _opts.Initrd ?? kmod.BundledInitrd : null;
         string cmdline = _opts.Cmdline ?? kmod.BundledCmdline ?? "";
         if (_opts.AppendCmdline is { Length: > 0 } extra) cmdline = cmdline.Length == 0 ? extra : cmdline + " " + extra;
 
         WasmModule module = kmod.Decode();
         DecodeTime = started.Elapsed;
-        var runtime = _runtime = new WasmRuntime(new RuntimeAttributes
-        {
-            // The kernel's own stack is in linear memory (__stack_pointer);
-            // the engine's frames are the wasm call depth of one task.
-            MaxCallStack = 16384,
-        });
+        var runtime = _cpu0.Runtime = NewCpuRuntime();
 
-        int mib = _opts.MemoryMiB;
-        long pages = _opts.Restore is { } snap ? snap.MemoryBytes / 65536 : (long)mib * 1024 * 1024 / 65536;
-        if (pages * 65536 > Array.MaxLength)
-            throw new ArgumentOutOfRangeException(nameof(KernelOptions.MemoryMiB), mib, "guest memory is a managed array: at most 2047 MiB");
-        MemAddr memAddr = runtime.AllocateMemory(new MemoryType(new Limits(AddrType.I32, pages, pages)));
+        MemAddr memAddr = runtime.AddMemory(AllocateGuestMemory(kmod));
         var memInstance = runtime.RuntimeStore[memAddr];
-        Memory = new GuestMemory(memInstance.Data);
+        Memory = new GuestMemory(memInstance);
 
         var files = new Dictionary<string, ReadOnlyMemory<byte>>(StringComparer.Ordinal);
         if (initrd is { Length: > 0 } rd) files["initrd"] = rd;
@@ -349,15 +391,9 @@ public sealed partial class Kernel : IDisposable
         ModuleInstance instance = runtime.InstantiateModule(module, imports,
             new RuntimeOptions { SkipModuleValidation = _opts.SkipValidation });
         InstantiateOnlyTime = started.Elapsed - DecodeTime;
-        if (_opts.Compile)
-        {
-            // The IL tier (V8Sharp's Liftoff port): functions compile to IL on
-            // their first call, which RyuJIT compiles to machine code.
-            var engine = Computerwelt.WebAssembly.Compiler.WasmEngine.Get(runtime);
-            engine.Attach(instance, kmod.WireBytes, kmod.SharedCode);
-        }
-
-        JitHost.Attach(runtime, instance, memAddr, kmod.JitCache);
+        _cpu0.Instance = instance;
+        AttachCpu(_cpu0, kmod, memAddr);
+        _module = kmod;
         return (runtime, instance, initrd);
     }
 
@@ -374,12 +410,12 @@ public sealed partial class Kernel : IDisposable
     /// few hundred KiB) cost 150 - 350 us of a switch, where waking a kept
     /// one costs what a task switch does.
     /// </remarks>
-    void StartStack(KernelStack stack, Action body, string what)
+    void StartStack(KernelCpu cpu, KernelStack stack, Action body, string what)
     {
         Interlocked.Increment(ref Stats.StacksStarted);
         long started = Stopwatch.GetTimestamp();
         StackThread? kept;
-        lock (_switchLock) _idleThreads.TryPop(out kept);
+        lock (cpu.SwitchLock) cpu.IdleThreads.TryPop(out kept);
         if (kept is not null)
         {
             // The caller parks or ends right after (a switch): wake the
@@ -390,22 +426,22 @@ public sealed partial class Kernel : IDisposable
         }
         var thread = new StackThread();
         thread.Assign(stack, body, what, started, pinned: false);
-        new Thread(() => RunStackThread(thread), TaskThreadStackSize)
+        new Thread(() => RunStackThread(cpu, thread), TaskThreadStackSize)
         {
             IsBackground = true,
-            Name = "unkernel task",
+            Name = cpu.Index == 0 ? "unkernel task" : "unkernel task (CPU " + cpu.Index + ")",
         }.Start();
     }
-
-    /// <summary>Idle stack threads kept for the next stack (<see cref="MaxIdleThreads"/> at most).</summary>
-    readonly Stack<StackThread> _idleThreads = new();
 
     /// <summary>The most stack threads kept idle: a burst of exits leaves no more than this many behind.</summary>
     const int MaxIdleThreads = 8;
 
-    void RunStackThread(StackThread thread)
+    void RunStackThread(KernelCpu cpu, StackThread thread)
     {
         thread.Tid = KernelAffinity.CurrentThreadId();
+        // A use of the mapped memory: it stays mapped while this thread may run kernel code.
+        MappedMemory? mapping = Memory.Instance.Mapping;
+        if (mapping is not null && !mapping.AddUser()) return;
         try
         {
             while (thread.Take(out KernelStack? stack, out Action? body, out string? what, out long started, out bool pinned))
@@ -428,7 +464,7 @@ public sealed partial class Kernel : IDisposable
                 }
                 catch (Exception e)
                 {
-                    OnTrap(e);
+                    OnTrap(e, cpu.Index);
                 }
                 finally
                 {
@@ -437,18 +473,19 @@ public sealed partial class Kernel : IDisposable
                 // The invocation unwound everything it pushed on this thread's
                 // execution context (WasmRuntime.Invoke), so the next stack
                 // can start on it. Anything else ends the thread.
-                if (_runtime!.CallStackHeight != 0) return;
-                lock (_switchLock)
+                if (cpu.Runtime.CallStackHeight != 0) return;
+                lock (cpu.SwitchLock)
                 {
-                    if (_result is not null || _idleThreads.Count >= MaxIdleThreads) return;
-                    _idleThreads.Push(thread);
+                    if (_result is not null || cpu.IdleThreads.Count >= MaxIdleThreads) return;
+                    cpu.IdleThreads.Push(thread);
                 }
             }
         }
         finally
         {
-            _runtime!.ReleaseExecContext();
+            cpu.Runtime.ReleaseExecContext();
             thread.Gate.Dispose();
+            mapping?.RemoveUser();
         }
     }
 
@@ -461,11 +498,12 @@ public sealed partial class Kernel : IDisposable
         return false;
     }
 
-    void OnTrap(Exception e)
+    void OnTrap(Exception e, int cpu = 0)
     {
         if (_result is not null) return;
-        Log("[host] wasm trap: " + e.Message);
-        Exit(new ExitResult(254, e.Message, ExitKind.Trap, e));
+        string msg = cpu > 0 ? $"CPU {cpu}: {e.Message}" : e.Message;
+        Log("[host] wasm trap: " + msg);
+        Exit(new ExitResult(254, msg, ExitKind.Trap, e));
     }
 
     /// <summary>
@@ -477,23 +515,24 @@ public sealed partial class Kernel : IDisposable
     long SwitchTo(long prev, long next, bool isNew, bool prevDead)
     {
         KernelStack cur = t_stack ?? throw new InvalidOperationException("wasm_switch_to outside a kernel stack");
+        KernelCpu cpu = cur.Cpu;
         KernelStack? resume = null, stale = null;
-        lock (_switchLock)
+        lock (cpu.SwitchLock)
         {
             ThrowIfExited();
-            Stats.Switches++;
-            if (!prevDead) _parked[prev] = cur;
+            Interlocked.Increment(ref Stats.Switches);
+            if (!prevDead) cpu.Parked[prev] = cur;
             // A task struct reused: whatever was parked under it is gone.
-            if (isNew) _parked.Remove(next, out stale);
-            else if (!_parked.Remove(next, out resume)) Fatal($"switch to unknown task 0x{next:x}");
+            if (isNew) cpu.Parked.Remove(next, out stale);
+            else if (!cpu.Parked.Remove(next, out resume)) Fatal($"switch to unknown task 0x{next:x}" + (cpu.Index > 0 ? $" on CPU {cpu.Index}" : ""));
         }
         // Wake the next stack outside the lock: pinned to this CPU, it
         // preempts this thread at once, and would find the lock still held.
         stale?.Drop();
         if (isNew)
         {
-            FuncAddr retFromFork = _retFromFork;
-            StartStack(new KernelStack(Stats), () => _runtime!.Invoke(retFromFork, [new Value(prev), new Value(next)]), "ret_from_fork");
+            FuncAddr retFromFork = cpu.RetFromFork;
+            StartStack(cpu, new KernelStack(cpu, Stats), () => cpu.Runtime.Invoke(retFromFork, [new Value(prev), new Value(next)]), "ret_from_fork");
         }
         else if (resume is not null)
         {
@@ -514,18 +553,22 @@ public sealed partial class Kernel : IDisposable
         _imports.Add(U, "wasm_dump_stacktrace", (a, r) =>
         {
             long buf = a[0].Data.Int64, max = a[1].Data.Int64;
-            if (max > 0) k.Memory.Data[buf] = 0;
+            if (max > 0) k.Memory.Span(buf, 1)[0] = 0;
         });
         _imports.Add(U, "wasm_driver_console_size", (a, r) => r[0] = new Value(k.Console.Size));
-        _imports.Add(U, "wasm_init_flag", (a, r) => r[0] = new Value(0L));
-        _imports.Add(U, "wasm_cpu_count", (a, r) => r[0] = new Value(1));
-        _imports.Add(U, "wasm_cpu_start", (a, r) => r[0] = new Value(-38));
+        _imports.Add(U, "wasm_init_flag", (a, r) => r[0] = new Value(k._initFlag));
+        _imports.Add(U, "wasm_cpu_count", (a, r) => r[0] = new Value(k.CpuCount));
+        _imports.Add(U, "wasm_cpu_start", (a, r) => r[0] = new Value(k.StartCpu(a[0].Data.Int32, a[1].Data.Int64)));
+        _imports.Add(U, "wasm_stack_drop", (a, r) => k.DropStack(a[0].Data.Int64));
         // kwemu's JIT tier (JitHost.cs).
         JitHost.Register(_imports);
         // kwnet: without a network (KernelOptions.Network) the guest has no interface.
         NetDev.Register(_imports);
         Block.Register(_imports);
         VsockDev.Register(_imports);
+        // kwfb and kwinput: without them, their probes answer -ENODEV (HostImports) and the guest has no such device.
+        Display?.Register(_imports);
+        Input?.Register(_imports);
         Wasi.Register(_imports);
         _ = Enodev;
     }
@@ -546,9 +589,12 @@ public sealed partial class Kernel : IDisposable
 /// one that runs. What makes the wake-up cheap is where it happens
 /// (<see cref="KernelAffinity"/>).
 /// </summary>
-internal sealed class KernelStack(KernelStats stats)
+internal sealed class KernelStack(KernelCpu cpu, KernelStats stats)
 {
     readonly KernelStats _stats = stats;
+
+    /// <summary>The CPU the stack's task runs on: its stack lives in that CPU's instance.</summary>
+    public readonly KernelCpu Cpu = cpu;
     long _resumeWith;
     long _resumedAt;
     int _signaled;

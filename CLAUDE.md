@@ -110,12 +110,15 @@ Liftoff IL compiler, vendored from the V8Sharp port).
 | Upstream (`js/core/`) | Port | Purpose |
 |---|---|---|
 | `kernel.ts` | `Kernel.cs` | instantiate, imports, task switching (a thread per kernel stack where JS uses JSPI), exit |
+| `cpu.ts`, `kpatch.ts`, `kremap.ts` | `Kernel.Smp.cs`, `KernelWaits.cs`, `KernelPatch.cs` | SMP: the SMP kernel from the bundle's patch, an instance and runtime per CPU on one shared memory, IPIs and idle waits |
+| a `WebAssembly.Memory` | `MappedMemory.cs` (engine), `GuestMemory.cs` | guest memory in a mapped region: never moves, shared by the CPUs, past 2 GiB and (the bundled wasm64 kernel) past 4, copy-on-write forks |
 | `wasi.ts` | `WasiHost.cs` | the WASI subset the kernel imports: clock, poll, console, the initramfs |
 | `block.ts` | `Block.cs` | kwblk disks |
 | `vsock.ts` | `Vsock.cs` | kwvsock: connections, credit flow control |
 | `tty.ts` | `Tty.cs`, `TtySessions.cs` | kwtty: run a program and collect its output; pty sessions, attach, streaming subprocesses |
 | `net.ts`, `net-policy.ts`, `net-fetch.ts`, `js/node/net.ts` | `Network/` | kwnet and the user-mode TCP/IP stack; the direct backend over host sockets, always behind the allowlist / policy (`NetworkOptions`) |
-| — | `Network/Http/` | HTTP interception (`HttpInterceptionOptions`): a TLS-terminating proxy stage behind the policy, per-host header rules and secrets the guest never sees, a per-sandbox CA installed in the guest (adapted from gvx's HttpProxy) |
+| — | `Network/Http/` | HTTP interception (`HttpInterceptionOptions`): a TLS-terminating proxy stage behind the policy, per-host header rules and secrets the guest never sees, a per-sandbox CA installed in the guest (adapted from gvx's HttpProxy); an opt-in explicit proxy on 10.0.2.3:3128 (absolute form, `CONNECT`), and opt-in HTTP/2 to the guest (`Http2Session`, `Hpack`) |
+| `display.ts`, `input.ts` | `Devices/` | kwfb and kwinput, off by default: `/dev/fb0` read by the host (`Display`: frames, RGBA, PPM), keyboard, mouse and tablet fed by it (`InputDevices`, `LinuxKeys`); through snapshots |
 | `jit.ts` | `JitHost.cs` | kwemu's JIT tier: a wasm module per hot aarch64 block, compiled and installed in the kernel's table |
 | `9p.ts`, `mounts.ts` | `NineP/`, `Mounts.cs`, `Kernel.Mounts.cs`, `MountSnapshots.cs` | host file systems in the guest: a 9P2000.L server over any `IFileSystem`, `WithMount`/`MountAsync`, through snapshots |
 | `commands.ts` | `Commands.cs`, `Kernel.Commands.cs`, `BuiltinCommands.cs` | host commands: guest programs (`/run/kw/bin/NAME`, kwcmd on vsock 1020) answered by host code; the Bash half's `IBuiltin`s run for them against the guest's own file system |
@@ -135,9 +138,14 @@ the guest still reaches nothing more. A host command widens it by exactly the co
 host registered: the guest can run only those names, and a builtin run for it sees only
 what the guest process that ran it sees, through a file server the guest runs with that
 process's credentials and root, never more.
-`build/build-kernel.sh` builds the kernel from `.reference/unkernel`, and `.devops/build-kernel.yml` (manual) publishes
-it as the `Computerwelt.Unkernel.Kernel` package; the release embeds the pinned npm release for now. `build/build-image.sh` then
+`build/build-kernel.sh` builds the kernel from `.reference/unkernel` on a developer machine, and the result is
+committed as `kernel/unkernel.wasm` (SHA-256 pinned in the csproj; `kernel/README.md` is its provenance):
+one file, the wasm64 kernel (memory64, so more than 4 GiB of guest memory) bundled with the base
+initramfs, its command line, the data disk template and the patch to the SMP kernel. Upstream's
+release bundles the 32-bit lowering of the same kernel instead; it was measured no faster here, and
+still runs when given as `KernelOptions.Module`. `build/build-image.sh` then
 compiles the functions a training run of it calls into `Computerwelt.Unkernel.Image.dll`
+(and the SMP kernel's into `Computerwelt.Unkernel.Image.Smp.dll`)
 (`KernelImage`), which the package carries: without it the first kernel in a process spends
 seconds compiling. An image is refused by any other build of `Computerwelt.WebAssembly`, so
 it is made from the binaries that are packed.
@@ -223,7 +231,6 @@ Computerwelt.slnx
 Directory.Build.props        shared TFM / analyzers / warnings-as-errors
 Directory.Packages.props     central package versions
 .devops/build-nuget.yml      the pipeline that builds, packs and publishes (no tests: run them locally)
-.devops/build-kernel.yml     manual: builds unkernel.wasm from source, publishes Computerwelt.Unkernel.Kernel
 src/
   Computerwelt.Emulation.Bash/          the shell library
   Computerwelt.Emulation.Python/        the Python library
@@ -257,7 +264,8 @@ samples/
 .reference/bashkit/          vendored bashkit source (read-only)
 .reference/monty/            vendored monty source (read-only)
 .reference/unkernel/         vendored unkernel source: the kernel build and the JS host (read-only)
-build/build-kernel.sh        builds unkernel.wasm from it (needs clang 22, Zig 0.16, Node)
+kernel/unkernel.wasm         the kernel the package embeds, built by build/build-kernel.sh and committed
+build/build-kernel.sh        builds unkernel.wasm from it (needs clang 22, Zig 0.16, Node; about 45 min)
 build/build-image.sh         compiles the kernel's code ahead of time (Computerwelt.Unkernel.ImageBuilder, crossgen2)
 ```
 
@@ -372,13 +380,13 @@ run only when asked: `COMPUTERWELT_CONTAINER_TESTS=1`, `COMPUTERWELT_AGENT_TESTS
 (`COMPUTERWELT_TEST_CA` names a PEM an intercepting proxy needs trusted). The solution needs the .NET 11 SDK, because `Computerwelt.WebAssembly`,
 `Computerwelt.Unkernel`, `Computerwelt.Containers` and `Computerwelt.Agents` target net11.0 (every other project stays on net10.0). Building
 `Computerwelt.Unkernel` embeds the kernel: `artifacts/kernel/unkernel.wasm` when
-`build/build-kernel.sh` made one, otherwise the pinned npm release, downloaded once and
-checked by SHA-256 (`/p:UnkernelDownload=false` turns that off). It also copies and packs
+`build/build-kernel.sh` made one, otherwise the committed `kernel/unkernel.wasm`, checked
+against its pinned SHA-256. It also copies and packs
 `artifacts/image/Computerwelt.Unkernel.Image.dll` when `build/build-image.sh` made one.
 
 `.devops/build-nuget.yml` is an Azure DevOps pipeline on a push to `main`, and it is what
-publishes the libraries; the only other build definition, `.devops/build-kernel.yml`, runs
-when queued by hand and publishes only the kernel package. It restores, builds, packs and pushes the three library
+publishes the libraries, and it is the only build definition: the kernel is committed, not
+built there. It restores, builds, packs and pushes the three library
 packages (`Computerwelt`, `Computerwelt.Emulation.Bash`, `Computerwelt.Emulation.Python`)
 plus the optional `Computerwelt.Playwright`, `Computerwelt.WebAssembly`, `Computerwelt.Unkernel`
 (the kernel and its code image inside), `Computerwelt.Containers` and `Computerwelt.Agents`; the two CLIs, the image builder and the ten test

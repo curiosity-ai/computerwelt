@@ -181,7 +181,7 @@ public sealed partial class Kernel
         try
         {
             ReadOnlySpan<byte> free = freeBits > 0 ? Memory.Span(freeMap, (int)((freeBits + 7) / 8)) : default;
-            memory = SnapshotMemory.Capture(Memory.Data, free, freeBits, out freeBytes);
+            memory = SnapshotMemory.Capture(Memory, free, freeBits, out freeBytes);
         }
         catch (OutOfMemoryException e)
         {
@@ -208,7 +208,7 @@ public sealed partial class Kernel
                 return -Ebusy;
             }
         }
-        var snap = new KernelSnapshot(Fingerprint, 1, false, memory, freeBytes, Wasi.MonotonicMs, Console.Size,
+        var snap = new KernelSnapshot(Fingerprint, _cpuCount, _module?.IsMemory64 ?? false, memory, freeBytes, Wasi.MonotonicMs, Console.Size,
             Console.PendingInput(), disks, SaveDevices(), contents, readOnly);
         // The detachable sessions open now (upstream KernelInstance's onSnapshot):
         // the restored guest keeps them through its connection reset.
@@ -319,6 +319,7 @@ public sealed partial class Kernel
     {
         "vsock" => VsockDev.Enabled,
         "network" => NetDev.Enabled,
+        "display" => Display is not null,
         _ => false,
     };
 
@@ -328,6 +329,8 @@ public sealed partial class Kernel
         var d = new JsonObject();
         if (VsockDev.Enabled) d["vsock"] = VsockDev.SaveState();
         if (NetDev.Enabled) d["network"] = NetDev.SaveState();
+        if (Display is not null) d["display"] = Display.SaveState();
+        if (Input is not null) d["input"] = Input.SaveState();
         return d;
     }
 
@@ -336,6 +339,8 @@ public sealed partial class Kernel
     {
         if (d["vsock"] is JsonObject v) VsockDev.RestoreState(v);
         if (d["network"] is JsonObject n) NetDev.RestoreState(n);
+        if (d["display"] is JsonObject disp) Display?.RestoreState(disp);
+        if (d["input"] is JsonObject inp) Input?.RestoreState(inp);
     }
 
     /// <summary>Takes over a detachable pty session as a snapshot recorded it (<see cref="KernelSnapshot.Ttys"/>).</summary>
@@ -343,15 +348,29 @@ public sealed partial class Kernel
         Kwtty.AttachPtyAsync(Vsock, session, options, cancellationToken);
 
     /// <summary>boot()'s checks of KernelOptions.Restore, before anything is allocated.</summary>
-    void CheckRestore(KernelSnapshot s)
+    void CheckRestore(KernelSnapshot s, KernelModule kmod)
     {
-        if (s.Memory64) throw new SnapshotException("snapshot: it is of the wasm64 kernel; this host runs the 32-bit one");
-        if (s.MemoryBytes > Array.MaxLength) throw new SnapshotException($"snapshot: its memory ({s.MemoryBytes >> 20} MiB) is larger than a managed array");
-        string? why = SnapshotChecks.CpuMismatch(s, 1)
+        if (s.Memory64 != kmod.IsMemory64)
+            throw new SnapshotException(s.Memory64 ? "snapshot: it is of the wasm64 kernel; this one is the 32-bit kernel" : "snapshot: it is of the 32-bit kernel; this one is the wasm64 kernel");
+        string? why = SnapshotChecks.CpuMismatch(s, _cpuCount)
             ?? SnapshotChecks.DiskMismatch(s.Disks, Block.Disks)
             ?? SnapshotChecks.DeviceMismatch(s.Devices, DevicePresent)
-            ?? NetDev.Mismatch(s.Devices);
+            ?? NetDev.Mismatch(s.Devices)
+            ?? InputMismatch(s.Devices);
         if (why is not null) throw new SnapshotException("snapshot: " + why);
+    }
+
+    /// <summary>
+    /// Upstream's input comes only with a display, so its device check leaves input out; here
+    /// input can be given alone (<see cref="KernelOptions.Input"/>), and the restored kernel has
+    /// kwinput exactly when the snapshot's had, so its presence must match too.
+    /// </summary>
+    string? InputMismatch(JsonObject saved)
+    {
+        bool had = saved.ContainsKey("input");
+        if (had && Input is null) return "the snapshot has an input device, which this machine is not given";
+        if (!had && Input is not null) return "the snapshot has no input device, but this machine is given one";
+        return null;
     }
 
     /// <summary>Puts a snapshot into the fresh instance's memory (loadSnapshot), before kw_resume runs.</summary>
@@ -362,7 +381,7 @@ public sealed partial class Kernel
             throw new SnapshotException($"snapshot: saved by another kernel build (\"{s.Fingerprint}\", this one is \"{Fingerprint}\")");
         // Overwrites the data segments that instantiation applied; the
         // kernel then enters at kw_resume, never at _start.
-        s.Memory.RestoreInto(Memory.Data, kernelEnd);
+        s.Memory.RestoreInto(Memory, kernelEnd, onTemplate: Mapping is not null);
         // Requests raised before the snapshot are gone; a console of another
         // size makes hvc_wasm read the new one.
         bool resized = Console.Size != 0 && Console.Size != s.ConsoleSize;

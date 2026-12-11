@@ -407,6 +407,7 @@ namespace Wacs.Core.Runtime
             // also concurrent-accessible under threads-1.0 runtimes.
             bool moduleThreadingActive =
                 _shared.Attributes.ConcurrencyPolicy.Mode == Concurrency.ConcurrencyPolicyMode.HostDefined
+                && _shared.Attributes.ShareInstanceStateWithSharedMemory
                 && ModuleHasSharedMemory(moduleInstance);
 
             for (int i = 0; i < moduleInstance.GlobalAddrs.Count; i++)

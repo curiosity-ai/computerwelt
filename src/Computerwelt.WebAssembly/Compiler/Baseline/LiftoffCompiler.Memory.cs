@@ -46,19 +46,28 @@ internal sealed partial class LiftoffCompiler
         return (memory, offset);
     }
 
-    /// <summary>Loads memory <paramref name="memory"/>'s array.</summary>
-    void LoadMemoryArray(int memory)
+    static readonly MethodInfo s_memoryBaseOf = typeof(MemoryInstance).GetMethod(nameof(MemoryInstance.BaseOf))!;
+
+    /// <summary>
+    /// Whether a function may keep memory <paramref name="memory"/>'s base and size in locals.
+    /// A memory other threads grow may not; Computerwelt: a shared memory that cannot grow
+    /// (its maximum is its size, already in storage that never moves) may: an SMP kernel's.
+    /// </summary>
+    bool MemoryCacheable(int memory)
     {
-        if (_memArray[memory] is { } cached)
-        {
-            _il.Emit(OpCodes.Ldloc, cached);
-            return;
-        }
+        MemoryInstance m = _data.Memories[memory];
+        var l = m.Type.Limits;
+        return !l.Shared || (l.Maximum is long max && max == l.Minimum && max * 65536 <= m.Capacity);
+    }
+
+    /// <summary>Loads memory <paramref name="memory"/>'s first byte (a ref: mapped or managed storage).</summary>
+    void LoadMemoryBase(int memory)
+    {
         _il.Emit(OpCodes.Ldloc, _dataLocal);
         _il.Emit(OpCodes.Ldfld, s_dataMemories);
         _il.Emit(OpCodes.Ldc_I4, memory);
         _il.Emit(OpCodes.Ldelem_Ref);
-        _il.Emit(OpCodes.Ldfld, s_memoryData);
+        _il.Emit(OpCodes.Call, s_memoryBaseOf);
     }
 
     /// <summary>Loads memory <paramref name="memory"/>'s size in bytes (an int64).</summary>
@@ -84,6 +93,39 @@ internal sealed partial class LiftoffCompiler
     /// </summary>
     void BoundsCheck(int memory, ulong offset, int size, LocalBuilder address)
     {
+        if (IsMemory64(memory) && offset < 1UL << 32)
+        {
+            // Computerwelt: inline, as the 32-bit check is (the helper call cost the wasm64
+            // kernel a factor of two and more), and with one branch, as it is: the index is
+            // in bounds if it is below the count of in-bounds indices, size - (offset + size)
+            // + 1, taken as 0 when negative (a memory smaller than offset + size), so that
+            // index + offset + size never has to be computed and cannot overflow 64 bits.
+            // A branch and its trap are two basic blocks, which keeps a function of many
+            // accesses under RyuJIT's limits as long as the 32-bit one, and costs RyuJIT
+            // no more to compile.
+            Label inBounds64 = _il.DefineLabel();
+            _il.Emit(OpCodes.Stloc, address);
+            _il.Emit(OpCodes.Ldloc, address);
+            LoadMemorySize(memory);
+            _il.Emit(OpCodes.Ldc_I8, (long)offset + size - 1);
+            _il.Emit(OpCodes.Sub);
+            _il.Emit(OpCodes.Dup);
+            _il.Emit(OpCodes.Ldc_I4, 63);
+            _il.Emit(OpCodes.Shr);
+            _il.Emit(OpCodes.Not);
+            _il.Emit(OpCodes.And);
+            _il.Emit(OpCodes.Blt_Un, inBounds64);
+            EmitTrap(MessageTemplate.WasmTrapMemOutOfBounds);
+            _il.MarkLabel(inBounds64);
+            if (offset != 0)
+            {
+                _il.Emit(OpCodes.Ldloc, address);
+                _il.Emit(OpCodes.Ldc_I8, (long)offset);
+                _il.Emit(OpCodes.Add);
+                _il.Emit(OpCodes.Stloc, address);
+            }
+            return;
+        }
         if (IsMemory64(memory))
         {
             // address + offset may overflow 64 bits: the helper checks.
@@ -164,7 +206,7 @@ internal sealed partial class LiftoffCompiler
     /// <summary>The local the address (under <paramref name="under"/> values) is read from, if it is never written; else -1.</summary>
     int KnownBase(int under, int memory, ulong offset)
     {
-        if (_localWritten is null || IsMemory64(memory) || offset >= 1UL << 32) return -1;
+        if (_localWritten is null || offset >= 1UL << 32) return -1;
         VarState a = _asm.Stack[^(under + 1)];
         if (a.Location != VarState.Loc.Local || _localWritten[(int)a.Value]) return -1;
         return (int)a.Value;
@@ -209,7 +251,8 @@ internal sealed partial class LiftoffCompiler
     long RunExtent(int memory, int baseLocal, long extent)
     {
         const int kMaxRun = 256;
-        bool wide = _localKinds[baseLocal] == WasmKind.I64;
+        // An i64 local addresses a 32-bit memory through i32.wrap_i64; a memory64 directly.
+        bool wide = _localKinds[baseLocal] == WasmKind.I64 && !IsMemory64(memory);
         for (int j = _instIndex + 1, end = Math.Min(_offsets.Length, _instIndex + kMaxRun); j < end; j++)
         {
             int pos = (int)_offsets[j];
@@ -283,8 +326,7 @@ internal sealed partial class LiftoffCompiler
         }
         else
         {
-            LoadMemoryArray(memory);
-            _il.Emit(OpCodes.Call, s_arrayDataReference);
+            LoadMemoryBase(memory);
         }
         _il.Emit(OpCodes.Ldloc, address);
         _il.Emit(OpCodes.Conv_I);

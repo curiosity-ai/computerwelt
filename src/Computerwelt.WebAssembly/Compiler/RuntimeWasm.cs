@@ -149,7 +149,22 @@ public static partial class RuntimeWasm
             Trap(MessageTemplate.WasmTrapMemOutOfBounds, code, pc);
         }
         if (n == 0) return;
-        Buffer.BlockCopy(s.Data, (int)src, d.Data, (int)dst, (int)n);
+        // Computerwelt: memmove over the storage, mapped or managed (n may pass 2 GiB on a memory64).
+        ref byte from = ref Unsafe.Add(ref s.Base, (nint)src), to = ref Unsafe.Add(ref d.Base, (nint)dst);
+        if (n <= int.MaxValue)
+        {
+            MemoryMarshal.CreateReadOnlySpan(ref from, (int)n).CopyTo(MemoryMarshal.CreateSpan(ref to, (int)n));
+            return;
+        }
+        bool backward = (ulong)dst > (ulong)src && ReferenceEquals(s, d);
+        for (long done = 0; done < n;)
+        {
+            int chunk = (int)Math.Min(n - done, 1L << 30);
+            long at = backward ? n - done - chunk : done;
+            MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref from, (nint)at), chunk)
+                .CopyTo(MemoryMarshal.CreateSpan(ref Unsafe.Add(ref to, (nint)at), chunk));
+            done += chunk;
+        }
     }
 
     /// <summary>memory.fill (Liftoff: the MemoryFill builtin).</summary>
@@ -162,7 +177,12 @@ public static partial class RuntimeWasm
             Trap(MessageTemplate.WasmTrapMemOutOfBounds, code, pc);
         }
         if (n == 0) return;
-        m.Data.AsSpan((int)dst, (int)n).Fill((byte)value);
+        for (long done = 0; done < n;)
+        {
+            int chunk = (int)Math.Min(n - done, 1L << 30);
+            m.Span(dst + done, chunk).Fill((byte)value);
+            done += chunk;
+        }
     }
 
     // ---- Calls ---------------------------------------------------------------------------

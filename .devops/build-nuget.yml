@@ -1,8 +1,6 @@
 # Builds Computerwelt and publishes every package in it to NuGet.
 #
-# A push to main packs and pushes these packages. The one other build definition,
-# .devops/build-kernel.yml, runs only when queued by hand and publishes only the kernel
-# package (Computerwelt.Unkernel.Kernel), which nothing here consumes yet.
+# A push to main packs and pushes these packages. It is the only build definition.
 #
 # The version is CalVer, computed here rather than committed: yy.M.<build id>, the same
 # scheme every other package from this organisation uses. Nothing in the repository carries
@@ -22,10 +20,9 @@ trigger:
 pool:
   vmImage: 'ubuntu-24.04'
 
-# The kernel Computerwelt.Unkernel embeds is the pinned prebuilt release from npm
-# (UnkernelNpmVersion in its csproj), downloaded by the build and checked against its
-# SHA-256. Building the kernel from .reference/unkernel is a separate pipeline,
-# .devops/build-kernel.yml, which publishes it as its own package.
+# The kernel Computerwelt.Unkernel embeds is committed (kernel/unkernel.wasm, checked against
+# UnkernelSha256 in its csproj): it is built from .reference/unkernel by build/build-kernel.sh
+# on a developer machine, not here (kernel/README.md).
 jobs:
 - job: build
   timeoutInMinutes: 120
@@ -71,7 +68,7 @@ jobs:
     inputs:
       command: 'build'
       projects: '$(solution)'
-      arguments: '-c $(buildConfiguration) --no-restore /p:Version=$(targetVersion) /p:UnkernelRequired=true'
+      arguments: '-c $(buildConfiguration) --no-restore /p:Version=$(targetVersion)'
 
   # The kernel's code compiled ahead of time (src/Computerwelt.Unkernel/KernelImage.cs):
   # boots the embedded kernel, runs a training workload, writes the functions it compiled
@@ -89,8 +86,8 @@ jobs:
 
   # No test step: the suites run locally (dotnet test) before a merge to main, not here.
   #
-  # Packs the solution: the library projects pack (Computerwelt.Unkernel with the npm kernel
-  # and its code image, Computerwelt.WebAssembly, the engine it runs on, and
+  # Packs the solution: the library projects pack (Computerwelt.Unkernel with the kernel
+  # and its code images, Computerwelt.WebAssembly, the engine it runs on, and
   # Computerwelt.Containers and Computerwelt.Agents on top of it); the two CLIs,
   # the image builder and the test projects opt out with IsPackable.
   - task: DotNetCoreCLI@2

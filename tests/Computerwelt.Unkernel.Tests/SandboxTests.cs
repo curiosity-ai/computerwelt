@@ -202,7 +202,7 @@ public class KernelLifecycleTests
     public void TheBundledKernel_CarriesItsInitramfsAndCommandLine()
     {
         KernelModule m = KernelModules.Bundled;
-        Assert.False(m.IsMemory64);
+        Assert.True(m.IsMemory64);
         Assert.NotNull(m.BundledInitrd);
         Assert.Contains("rdinit=/init", m.BundledCmdline, StringComparison.Ordinal);
     }

@@ -41,7 +41,7 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
     Task? _started;
     // Set inside BootAsync: the imports it runs must not wait for the boot they are part of.
     readonly AsyncLocal<bool> _booting = new();
-    // What programs get: the trust variables of HTTP interception (set at boot), then the host's.
+    // What programs get: the trust and proxy variables of HTTP interception (set at boot), then the host's.
     IReadOnlyDictionary<string, string> _execEnv;
 
     internal LinuxSandbox(KernelOptions kernelOptions, ExecutionLimits limits, IReadOnlyDictionary<string, string> env, string? cwd, string? user,
@@ -105,7 +105,20 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
         if (first == exited)
             throw new InvalidOperationException($"the kernel exited while booting: {exited.Result.Reason} (code {exited.Result.Code})", exited.Result.Error);
         await ready.ConfigureAwait(false);
-        if (_kernelOptions.Network?.HttpInterception is { InstallCertificate: true } http) await InstallInterceptionTrustAsync(k, http).ConfigureAwait(false);
+        if (_kernelOptions.Network?.HttpInterception is { } http)
+        {
+            var env = new Dictionary<string, string>(StringComparer.Ordinal);
+            if (http.InstallCertificate)
+            {
+                foreach ((string key, string value) in await InstallInterceptionTrustAsync(k, http).ConfigureAwait(false)) env[key] = value;
+            }
+            if (http.ExplicitProxy && !HostSetsAProxy(_env))
+            {
+                foreach ((string key, string value) in ProxyEnvironment(http.ExplicitProxyPort)) env[key] = value;
+            }
+            foreach ((string key, string value) in _env) env[key] = value;
+            _execEnv = env;
+        }
         foreach ((IFileSystem fs, VPath from, string to) in _imports) await ImportAsync(fs, from, to).ConfigureAwait(false);
     }
 
@@ -114,7 +127,7 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
     /// as root, and gives its programs the trust variables the host did not set itself. Run at
     /// every boot, a restore included: it changes nothing where the CA is installed already.
     /// </summary>
-    async Task InstallInterceptionTrustAsync(Kernel k, HttpInterceptionOptions http)
+    async Task<Dictionary<string, string>> InstallInterceptionTrustAsync(Kernel k, HttpInterceptionOptions http)
     {
         TimeSpan timeout = TimeSpan.FromMinutes(1);
         Dictionary<string, string> trust = await GuestTrust.InstallAsync(async (script, args, input) =>
@@ -123,8 +136,41 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
                 new GuestExecOptions { User = "root", WorkingDirectory = "/", Input = input, Timeout = timeout, ConnectTimeout = timeout }).ConfigureAwait(false);
             return (r.Status, System.Text.Encoding.UTF8.GetString(r.StdoutBytes), r.Stderr);
         }, HttpInterceptionState.Of(http).Authority).ConfigureAwait(false);
-        foreach ((string key, string value) in _env) trust[key] = value;
-        _execEnv = trust;
+        return trust;
+    }
+
+    static readonly string[] s_proxyVariables = ["http_proxy", "https_proxy", "no_proxy", "all_proxy"];
+
+    /// <summary>Whether the host's own environment names a proxy (any case): then none is added.</summary>
+    internal static bool HostSetsAProxy(IReadOnlyDictionary<string, string> env)
+    {
+        foreach (string key in env.Keys)
+        {
+            foreach (string v in s_proxyVariables)
+            {
+                if (string.Equals(key, v, StringComparison.OrdinalIgnoreCase)) return true;
+            }
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// The variables that point programs at the explicit proxy (<see cref="HttpInterceptionOptions.ExplicitProxy"/>),
+    /// in both cases, as clients read one or the other; the stack's own addresses and loopback go direct.
+    /// </summary>
+    internal static Dictionary<string, string> ProxyEnvironment(int port)
+    {
+        string url = "http://10.0.2.3:" + port.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        const string noProxy = "localhost,127.0.0.1,::1,10.0.2.2,10.0.2.3";
+        return new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["http_proxy"] = url,
+            ["https_proxy"] = url,
+            ["HTTP_PROXY"] = url,
+            ["HTTPS_PROXY"] = url,
+            ["no_proxy"] = noProxy,
+            ["NO_PROXY"] = noProxy,
+        };
     }
 
     GuestExecOptions Options(ReadOnlyMemory<byte> input, string? cwd = null) => new()
@@ -379,6 +425,7 @@ public sealed class LinuxSandboxBuilder
 {
     KernelModule? _module;
     int _memoryMiB = 256;
+    int _cpus;
     string? _appendCmdline;
     readonly List<IBlockDevice> _disks = [];
     ExecutionLimits _limits = ExecutionLimits.Default;
@@ -389,6 +436,8 @@ public sealed class LinuxSandboxBuilder
     Action<ReadOnlyMemory<byte>>? _console;
     bool _compile = true;
     NetworkOptions? _network;
+    Devices.DisplayOptions? _display;
+    Devices.InputOptions? _input;
     readonly List<(IFileSystem, VPath, string)> _imports = [];
     readonly List<MountSpec> _mounts = [];
     readonly Dictionary<string, IBuiltin> _builtins = new(StringComparer.Ordinal);
@@ -419,11 +468,25 @@ public sealed class LinuxSandboxBuilder
         return this;
     }
 
-    /// <summary>Guest RAM in MiB (16 to 2047). Default 256.</summary>
+    /// <summary>
+    /// CPUs (<see cref="KernelOptions.Cpus"/>): more than one runs the SMP kernel the bundle
+    /// carries, a host thread per CPU. Default 1; with <see cref="FromSnapshot"/>, the snapshot's.
+    /// </summary>
+    public LinuxSandboxBuilder WithCpus(int cpus)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(cpus, 1);
+        _cpus = cpus;
+        return this;
+    }
+
+    /// <summary>
+    /// Guest RAM in MiB: 16 to 16384 with the bundled kernel, the wasm64 one (guest memory is
+    /// mapped, not a managed array); at most 4096 with a 32-bit kernel. Default 256.
+    /// </summary>
     public LinuxSandboxBuilder WithMemory(int mebibytes)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(mebibytes, 16);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(mebibytes, 2047);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(mebibytes, Kernel.MaxMemoryMiB64);
         _memoryMiB = mebibytes;
         return this;
     }
@@ -616,6 +679,28 @@ public sealed class LinuxSandboxBuilder
     public LinuxSandboxBuilder WithNetwork(params string[] allowedHosts) =>
         WithNetwork(new NetworkOptions { AllowedHosts = [.. allowedHosts] });
 
+    /// <summary>
+    /// Gives the guest a framebuffer (/dev/fb0, the size <paramref name="options"/> wants, 640x480 by
+    /// default) and, with it, a keyboard, a mouse and a tablet (/dev/input/event0..2). The host reads
+    /// frames and sends input through <see cref="Kernel.Display"/> and <see cref="Kernel.Input"/>.
+    /// Without this the guest has neither.
+    /// </summary>
+    public LinuxSandboxBuilder WithDisplay(Devices.DisplayOptions? options = null)
+    {
+        _display = options ?? new Devices.DisplayOptions();
+        return this;
+    }
+
+    /// <summary>
+    /// Gives the guest a keyboard, a mouse and a tablet (/dev/input/event0..2) without a display, or
+    /// a callback for their open state (<see cref="Devices.InputOptions"/>).
+    /// </summary>
+    public LinuxSandboxBuilder WithInput(Devices.InputOptions? options = null)
+    {
+        _input = options ?? new Devices.InputOptions();
+        return this;
+    }
+
     /// <summary>Interpret every kernel function rather than compile them to IL (slow; for diagnosis).</summary>
     public LinuxSandboxBuilder WithoutCompilation()
     {
@@ -652,6 +737,7 @@ public sealed class LinuxSandboxBuilder
         {
             Module = _module,
             MemoryMiB = _memoryMiB,
+            Cpus = _cpus > 0 ? _cpus : _restore is null ? 1 : 0,
             AppendCmdline = _appendCmdline,
             Disks = _restore is not null && _disks.Count == 0 ? _restore.ForkDisks() : [.. _disks],
             Restore = _restore,
@@ -659,6 +745,8 @@ public sealed class LinuxSandboxBuilder
             Compile = _compile,
             ConsoleOutput = console,
             Network = _network,
+            Display = _display,
+            Input = _input,
             Mounts = [.. _mounts],
             Commands = commands,
             RootFileSystem = root,

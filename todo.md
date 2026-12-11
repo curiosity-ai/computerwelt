@@ -634,9 +634,8 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
       `ImportAsync`/`ExportAsync` over `IFileSystem`, `BashBuilder.WithLinux`.
 - [x] The kernel in the package: `build/build-kernel.sh` (upstream's `kernel/build.sh`:
       toolchain, kernel, datadisk, base; UP only), and the MSBuild embedding (built kernel,
-      else the pinned npm release, SHA-256 checked). The release pipeline embeds the npm
-      release; the from-source build is its own manual pipeline, `.devops/build-kernel.yml`,
-      publishing `Computerwelt.Unkernel.Kernel` (build/Computerwelt.Unkernel.Kernel).
+      else the committed kernel/unkernel.wasm, SHA-256 checked). The from-source build runs on
+      a developer machine and its bundle is committed; no pipeline builds the kernel.
 
 ### kwtty: left
 
@@ -698,14 +697,17 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
 
 ### Snapshots: left
 
-- [ ] Other devices (display, sound, ...): `KernelSnapshot.Devices` keeps what a
-      snapshot of another host had, and the device check refuses a mismatch; vsock and
-      the network (its MAC, as upstream) save and restore state here.
-- [ ] SMP and wasm64 snapshots: refused (this host runs the UP, 32-bit kernel).
+- [ ] Other devices (sound, camera, ...): `KernelSnapshot.Devices` keeps what a
+      snapshot of another host had, and the device check refuses a mismatch; vsock, the
+      network (its MAC, as upstream), the display and input save and restore state here.
+- [x] SMP snapshots (the CPU count recorded, a restore needs as many, forks take the
+      snapshot's) and wasm64 ones (the memory type recorded and checked).
 - [ ] A writable `FileDisk` in a snapshot (upstream keeps its generation in a
       `<image>.kwsnap` sidecar file); refused here. A read-only one's stamp has the mtime
       in 100 ns units, so it does not match a stamp the Node host made for the same file.
-- [ ] Memory pages are not shared between forks (each restore copies the used chunks).
+- [x] Memory pages shared between forks: a restore maps the snapshot's memory copy-on-write
+      (written once into a template region), and copies again only what instantiation
+      wrote below the kernel image's end.
 - [ ] With `Stop`, the kernel stack unwinds at the snapshot point instead of answering 0
       and ending at the next suspension point: nothing at all runs after the copy.
 
@@ -946,7 +948,95 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       WIDE_MUL either.
 - [ ] The persisted compiled assembly (above).
 - [x] Lazy decode (above).
-- [ ] SMP, the distro images (9p mounts, the network, pty sessions, snapshots: done).
+- [ ] The distro images (9p mounts, the network, pty sessions, snapshots, SMP: done).
+
+### SMP, mapped guest memory, wasm64  (cpu.ts, kpatch.ts, kremap.ts, kernel.ts)
+
+- [x] `KernelPatch` (kpatch.ts, kremap.ts): `KernelModule.Smp` derives the SMP kernel from
+      the bundle's patch, byte for byte upstream's (SHA-256 pinned in a test).
+- [x] Engine: atomics compiled to `Interlocked`/`Volatile` (no generic fallback), unaligned
+      atomics trap, memory64 effective addresses trap on 64-bit overflow (the interpreter
+      wrapped), table64; `RuntimeAttributes.ShareInstanceStateWithSharedMemory` (off for a
+      kernel: an instance's globals are its CPU's).
+- [x] `MappedMemory`: guest memory in an anonymous mapped region at its full size (the
+      engine's `MemoryInstance` takes either backing; the IL tier loads the base through
+      `MemoryInstance.BaseOf`; a fixed-size shared memory keeps base and size in locals).
+      Up to 16384 MiB for the bundled (wasm64) kernel, 4096 MiB for a 32-bit one. One unsafe block.
+      Copy-on-write forks. Host threads hold a use of the region while they touch it, so
+      the exit unmaps it only when the last one is done.
+- [x] `KernelOptions.Cpus` / `WithCpus`: an instance and a runtime per CPU on the one memory,
+      the secondaries' imports as cpu.ts's (anything else ends the session), IPIs and idle
+      through `KernelWaits` (CPU 0's `poll_oneoff` ends on an IPI: watchIrqWord),
+      `wasm_stack_drop`, `wasm_init_flag`, `kw_secondary_entry` / `kw_secondary_resume`,
+      the exit unwinding every CPU's threads (waits throw, running code is interrupted at
+      loop headers), the JIT per CPU (`CapShared`; `Kernel.Jit` sums, `JitPerCpu`),
+      `Stats.Cpus`, `Stats.CpuLimit` (`max`, `kernel-not-smp`, `unsupported`).
+- [x] wasm64 host: the memory type from the module (`IsMemory64`), more than 4 GiB, JIT caps
+      without `CapMem32`, snapshots record it. `TheWasm64Kernel_Boots_WithMoreThan4GiB` boots
+      the bundled kernel with 4608 MiB on two CPUs, runs a loop with the JIT and snapshots
+      (`COMPUTERWELT_UNKERNEL_WASM64` names another: a bundle, or a bare vmlinux with
+      `_INITRD` and `_CMDLINE`). A 32-bit kernel still runs when given
+      (`KernelOptions.Module`); `A32BitKernel_RunsWhenGiven` runs upstream's 32-bit bundle
+      when `COMPUTERWELT_UNKERNEL_WASM32` names it (build-kernel.sh leaves it in
+      artifacts/kernel/unkernel32.wasm).
+- [x] The bundled kernel is the wasm64 one (it was upstream's 32-bit vmlinux32.wasm, lowered
+      from the same vmlinux by wasm-opt): bundled by upstream's bundle.mjs as upstream bundles
+      the 32-bit one (base initramfs, command line, data disk template, the UP->SMP patch made
+      against vmlinux64-smp.wasm; kpatch.ts and `KernelPatch` both derive vmlinux64-smp.wasm
+      from it, hash pinned in SmpModuleTests). 15.8 MiB against 12.5 MiB. First, two fixes in
+      the engine that the switch needed: every memory64 access called
+      `RuntimeWasm.EffectiveAddress64` and no memory64 check was elided (the wasm64 kernel ran
+      the benchmark 2 - 4.3x slower); the check is now inline with one branch (the count of
+      in-bounds indices, saturated at 0, against the index: no 64-bit overflow), and runs from
+      an unwritten local are checked once, as for a 32-bit memory. With two branches, kwemu's
+      blocks took RyuJIT twice as long to compile (gzip 12% slower). And a module without a
+      data count section (vmlinux has none; wasm-opt adds one) decoded every lazy body at load
+      to look for memory.init (0.5 s): only bodies whose bytes may hold one are decoded now.
+      Measured after (bench lock, 1 CPU, JIT on, code images, median of three processes, last
+      of three rounds, ms, 32-bit / 64-bit): first boot 482 / 466, later boot 166 / 166
+      (median of 22 boots), exec 2.1 / 2.0, shell loop 20k 2051 / 2074, fork+exec 50x 42 / 40,
+      seq|sort|md5sum 3560 / 3623, gzip 4 MB 330 / 347, stdout 16 MB 715 / 698, stdin 16 MB
+      512 / 538, sha256 20 MB 976 / 1045 (an earlier set: 954 / 946). Two CPUs, 4x sha256 in
+      parallel: 2183 / 2168. vmlinux through `wasm-opt -O2` (as the lowering does) was no
+      faster here, so the kernel is upstream's vmlinux as linked.
+- [x] A code image for the SMP kernel: `Computerwelt.Unkernel.Image.Smp.dll`, trained on two
+      CPUs (the SMP kernel is another module, so another image); build-image.sh makes both,
+      now for the wasm64 kernel (40.5 MB and 48.3 MB, against 44.3 and 51.8 for the 32-bit one).
+- [ ] Console from every CPU goes out directly under a lock (upstream: a console ring CPU 0
+      empties); kwblk requests all go to CPU 0 (upstream: F_ANY_CPU disks read on any CPU).
+- [ ] Several CPUs need the IL tier: the interpreter has no interrupt check to stop a
+      running CPU at the exit (`CpuLimit` `unsupported`).
+- [ ] The SMP kernel boots slower (a later boot about 1 s on 2 or 4 CPUs against 160 ms on
+      one; upstream 345 against 145) and single-threaded work on it costs up to a quarter
+      more; four parallel jobs on four CPUs run 2.7x faster than on one (upstream 3.1x).
+      Table in the Unkernel README ("Several CPUs").
+- [ ] A guard region (4 GiB + offset reserved, no bounds checks) is not possible: an access
+      beyond the memory would fault in the process instead of trapping, and .NET cannot
+      turn that fault into an exception.
+
+### Display and input  (`Devices/`: display.ts, input.ts)
+
+- [x] kwfb (`Display`): `KernelOptions.Display` / `LinuxSandboxBuilder.WithDisplay` (off by
+      default: no /dev/fb0), the size offered (or a provider, `SetSize`), the physical size
+      from a DPI, mode changes (`OnChange`, `ModeChanged`), `ReadFrame` (a copy, or into a
+      span), `ReadRgba`, `FramesAsync` (a pull on a timer), `DisplayFrame.ToRgba`/`ToPpm`,
+      stats. The host reads the pixels from any thread while the kernel runs (upstream reads
+      while it is suspended): a frame may be torn either way.
+- [x] kwinput (`InputDevices`): keyboard, relative mouse, tablet, with upstream's open-state
+      rules (presses only while open, held keys released at a close, no repeats), the queue
+      bound, `LinuxKeys` (upstream's DOM code table plus aliases). A display implies it, as
+      upstream; `KernelOptions.Input` / `WithInput` also give it alone (then a restore checks
+      its presence, which upstream's device check does not cover).
+- [x] Snapshots: `devices.display` and `devices.input` in upstream's shape; restore replays
+      the attachment and the open state. 11 tests (`DisplayInputTests`): the devices present
+      and absent, a pattern drawn in the guest read on the host (and EBUSY on a second
+      open, the detach at close), keys, a key held at close, mouse, tablet, conversions and
+      key names, snapshot and restore with a picture up, refusals.
+- [ ] Not ported: sound (kwsnd: playback, capture, the PCM rings) and the camera (kwcam:
+      raw formats, the test pattern, H.264 chunks): the bundled kernel has both drivers
+      (its imports include wasm_driver_sound_* and wasm_driver_camera_*), and their probes
+      answer -ENODEV here. The virtio-gpu scanout (`setScanout`), GL, Vulkan and VA are
+      browser renderers, not ported. A display in `Computerwelt.Cli`: none.
 
 ### Network  (`Network/`: net.ts, net-policy.ts, net-fetch.ts, js/node/net.ts)
 
@@ -984,12 +1074,41 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       and variables installed, no secret or key in the guest, snapshot/restore and another
       CA refused). Measured: 32 MiB over HTTPS 7.2 s against 7.15 s direct (TLS in the
       guest dominates); plain HTTP 0.18 s against 0.08 s.
-- [ ] HTTP interception, not done: an explicit proxy (`HTTP_PROXY`, `CONNECT`) for clients
-      that ignore the system bundle but honour a proxy; HTTP/2 to the guest; interception on
-      ports other than 443/80 (the sniffer's ports); a validating HTTPS client in the base
-      image (busybox `wget` has none, so in-guest HTTPS tests use `--no-check-certificate`
-      and the leaf is validated host-side); response header rules; two threads per
-      connection rather than the event loop.
+- [x] A sniffed Host or SNI that is an address literal (`127.0.0.1`, `127.1`, `2130706433`,
+      `0x7f000001`) is held to the stack's address rules before connect-by-name: with
+      `AllowedHosts = ["*"]` it reached the host's loopback. 11 cases.
+- [x] Explicit proxy (`HttpInterceptionOptions.ExplicitProxy`, off by default) on
+      `10.0.2.3:3128`: absolute form decided per request with an upstream per authority
+      (`https://` absolute form, as busybox `wget` sends it, gets a validated upstream TLS
+      connection); `CONNECT` first-request-only, its target put to the policy before the
+      tunnel opens (`403` at once, unroutable addresses included), TLS inside intercepted
+      with SNI required to equal the CONNECT host, plain HTTP inside parsed for that host;
+      `Proxy-Connection`/`Proxy-Authorization` dropped; `NetPolicyInfo.ViaProxy`. Programs
+      get `http_proxy`/`https_proxy`/`no_proxy` (both cases) unless the host sets a proxy
+      variable. 19 host tests, 5 in a booted guest (busybox `wget` through it, HTTP and
+      HTTPS with the secret, refusals, deny, a direct connection still intercepted).
+- [x] HTTP/2 to the guest (`Http2`, off by default): `Http2Session` and `Hpack` (RFC 9113,
+      7541, no dependency), rules per stream on decoded fields, `421` per stream, limits
+      against rapid reset, ping/settings/empty-frame/priority floods, CONTINUATION floods,
+      HPACK bombs, unread-response buffering. Upstream through `SocketsHttpHandler` whose
+      connections go through the inner backend: HTTP/2 when the origin offers it, else
+      HTTP/1.1. 46 host tests (HttpClient forced to HTTP/2 directly and through CONNECT,
+      a Kestrel HTTP/2 origin, raw-frame violations and attacks, RFC 7541's examples); no
+      guest test, as the base image has no HTTP/2 client. Measured host-side (HttpClient as
+      the guest, loopback HTTP/1.1 origin): small HTTPS p50 143 µs over HTTP/1.1, 172 µs
+      over HTTP/2 (59 µs direct); 16 at a time 20.0k against 21.1k req/s; 32 MiB 842
+      against 832 MiB/s. The explicit proxy adds nothing measurable over transparent
+      interception (plain HTTP p50 142 against 139 µs).
+- [ ] HTTP interception, not done: interception on ports other than 443/80 (the sniffer's
+      ports) and the explicit proxy for other ports than the CONNECT target's; a validating
+      HTTPS client in the base image (busybox `wget` has none, so in-guest HTTPS tests use
+      `--no-check-certificate` or the proxy's `https://` absolute form); response header
+      rules; two threads per HTTP/1.1 connection rather than the event loop. HTTP/2: no
+      request trailers (the stream is reset), no extended CONNECT (WebSocket over HTTP/2;
+      clients fall back to HTTP/1.1), no server push; secrets on the HTTP/2 path pass
+      through `HttpRequestMessage` strings, which cannot be zeroed (HTTP/1.1 zeroes its
+      bytes); with an HTTP/1.1 origin one guest connection can open up to
+      `Http2MaxConcurrentStreams` upstream connections, outside `MaxConnections`.
 - [ ] Not ported: the Tailscale tunnel, Wisp, the remote tunnel; the backend's `ping`
       hook (no built-in backend upstream has one: other pings are "administratively
       prohibited"); prefetching of pipelined route requests. Inbound connections, IPv6 and
@@ -1006,10 +1125,20 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       the pinned kernel once released, or by building the fork with them through the pipeline;
       then rebuild the code image and rerun compare.sh. #297, #303 and #304 cut the block-entry
       cost that dominates this host's JIT profile.
-- [ ] `.devops/build-kernel.yml` has not run yet (this environment cannot reach apt.llvm.org
-      for clang 22): run it, check the kernel boots and passes the Unkernel suite (build with
-      /p:UnkernelWasm=<its unkernel.wasm>, rebuild the code image), then switch the release
-      to the package. The package was test-packed here with the npm kernel.
+- [x] `build/build-kernel.sh` ran end to end here (clang 22, Zig 0.16, Node 24; about 41 min
+      on 4 cores at nice 19, from a clean tree: 32 min of it LLVM's lld): unkernel.wasm 12.5 MiB with the SMP patch, plus
+      vmlinux64.wasm and vmlinux64-smp.wasm. Embedded in place of the npm kernel (code image
+      rebuilt) it passes the Unkernel suite, 247/247. Two fixes it needed: upstream's pinned
+      busybox-static (Alpine 3.24 r31) is gone from Alpine's CDN, so the script pins r32 in the
+      work copy (BUSYBOX_STATIC_APK/SHA256 override it); and the base layer is built with
+      KW_VK=0 KW_VA=0, the browser SDK's Vulkan and VA-API guest drivers, which this host does
+      not offer (gl/bridge/vtest-bridge.c is vendored, since kwbox links it).
+- [x] That build is committed as kernel/unkernel.wasm and is what the release embeds, in
+      place of the npm release (the Azure kernel pipeline and the Computerwelt.Unkernel.Kernel
+      package are gone). A checkout with artifacts/kernel/unkernel.wasm embeds that instead.
+- [ ] compare.sh still runs Node on the npm release 0.3.0-261208-e33fa0c, a different kernel
+      from the one this host embeds: the 32-bit vmlinux32.wasm (this host embeds the wasm64
+      one), with the Vulkan/VA drivers and busybox r31.
 
 ## Containers and agent CLIs  (`src/Computerwelt.Containers/`, `src/Computerwelt.Agents/`)
 

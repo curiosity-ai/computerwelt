@@ -467,6 +467,18 @@ internal sealed partial class LiftoffCompiler
     };
 
     // ---- Atomics ---------------------------------------------------------------------
+    //
+    // LiftoffCompiler::AtomicLoadMem, AtomicStoreMem, AtomicBinop,
+    // AtomicCompareExchange, AtomicWait, AtomicNotify and AtomicFence: the
+    // bounds check, then the alignment check (an atomic access must be
+    // naturally aligned), then the access through RuntimeWasm's atomic
+    // helpers (RuntimeWasm.Atomics.cs), or a volatile load inline.
+
+    /// <summary>Per position in a group of seven: the access width and whether the value is an i64.</summary>
+    static readonly (int Size, bool Wide)[] s_atomicShapes =
+        [(4, false), (8, true), (1, false), (2, false), (1, true), (2, true), (4, true)];
+
+    static readonly string[] s_atomicRmwNames = ["Add", "Sub", "And", "Or", "Xor", "Xchg", "Cmpxchg"];
 
     void AtomicOp(uint index)
     {
@@ -474,15 +486,120 @@ internal sealed partial class LiftoffCompiler
         if (index == 0x03)
         {
             ReadU8();
-            GenericInstruction([], []);
+            if (!_reachable) return;
+            _il.Emit(OpCodes.Call, RuntimeWasm.Method(nameof(RuntimeWasm.AtomicFence)));
             return;
         }
-        if (index > 0x4e) Unsupported("atomic opcode " + WasmOpcodes.OpcodeName(opcode));
-        int memory = ReadMemArg().Memory;
+        if (index > 0x4e || (index > 0x02 && index < 0x10)) Unsupported("atomic opcode " + WasmOpcodes.OpcodeName(opcode));
+        var (memory, offset) = ReadMemArg();
         if (!_reachable) return;
-        string? sig = WasmOpcodes.Signature(opcode, IsMemory64(memory));
-        if (sig is null) Unsupported("atomic opcode " + WasmOpcodes.OpcodeName(opcode));
-        var (operands, results) = ParseSignature(sig!);
-        GenericInstruction(operands, results);
+        const WasmKind I = WasmKind.I32, L = WasmKind.I64;
+        LocalBuilder address = _asm.Temp(L);
+        switch (index)
+        {
+            case 0x00: // memory.atomic.notify (address, count) -> woken
+            {
+                _asm.PopToStack(2);
+                LocalBuilder count = _asm.Temp(I);
+                _il.Emit(OpCodes.Stloc, count);
+                AtomicAddress(memory, offset, 4, address);
+                _il.Emit(OpCodes.Ldloc, address);
+                _il.Emit(OpCodes.Ldloc, count);
+                _il.Emit(OpCodes.Ldc_I4, memory);
+                EmitRuntimeCall(nameof(RuntimeWasm.AtomicNotify));
+                _asm.PushStack(I);
+                return;
+            }
+            case 0x01: // memory.atomic.wait32 (address, expected, timeout) -> 0 ok, 1 timed out, 2 not equal
+            case 0x02: // memory.atomic.wait64
+            {
+                bool wide = index == 0x02;
+                _asm.PopToStack(3);
+                LocalBuilder timeout = _asm.Temp(L);
+                LocalBuilder expected = _asm.Temp(wide ? L : I);
+                _il.Emit(OpCodes.Stloc, timeout);
+                _il.Emit(OpCodes.Stloc, expected);
+                AtomicAddress(memory, offset, wide ? 8 : 4, address);
+                _il.Emit(OpCodes.Ldloc, address);
+                _il.Emit(OpCodes.Ldloc, expected);
+                _il.Emit(OpCodes.Ldloc, timeout);
+                _il.Emit(OpCodes.Ldc_I4, memory);
+                EmitRuntimeCall(wide ? nameof(RuntimeWasm.AtomicWait64) : nameof(RuntimeWasm.AtomicWait32));
+                // Another thread may have grown a shared memory meanwhile.
+                ReloadMemories();
+                _asm.PushStack(I);
+                return;
+            }
+        }
+        if (index <= 0x16)
+        {
+            // Loads: a volatile load (acquire; with stores that are exchanges, sequentially consistent).
+            (int size, bool wide) = s_atomicShapes[index - 0x10];
+            _asm.PopToStack(1);
+            AtomicAddress(memory, offset, size, address);
+            EmitMemoryPointer(memory, address);
+            _il.Emit(OpCodes.Volatile);
+            _il.Emit(size switch { 1 => OpCodes.Ldind_U1, 2 => OpCodes.Ldind_U2, 4 => wide ? OpCodes.Ldind_U4 : OpCodes.Ldind_I4, _ => OpCodes.Ldind_I8 });
+            if (wide && size < 8) _il.Emit(OpCodes.Conv_U8);
+            _asm.PushStack(wide ? L : I);
+            return;
+        }
+        if (index <= 0x1d)
+        {
+            (int size, bool wide) = s_atomicShapes[index - 0x17];
+            _asm.PopToStack(2);
+            LocalBuilder value = _asm.Temp(wide ? L : I);
+            _il.Emit(OpCodes.Stloc, value);
+            AtomicAddress(memory, offset, size, address);
+            EmitMemoryPointer(memory, address);
+            _il.Emit(OpCodes.Ldloc, value);
+            if (wide && size < 8) _il.Emit(OpCodes.Conv_I4);
+            _il.Emit(OpCodes.Call, RuntimeWasm.Method("AtomicStore" + (size * 8).ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            return;
+        }
+        {
+            int group = (int)(index - 0x1e) / 7;
+            (int size, bool wide) = s_atomicShapes[(index - 0x1e) % 7];
+            bool cmpxchg = group == 6;
+            WasmKind kind = wide ? L : I;
+            bool narrow = wide && size < 8;
+            _asm.PopToStack(cmpxchg ? 3 : 2);
+            LocalBuilder value = _asm.Temp(kind);
+            _il.Emit(OpCodes.Stloc, value);
+            LocalBuilder? expected = null;
+            if (cmpxchg)
+            {
+                expected = _asm.Temp(kind);
+                _il.Emit(OpCodes.Stloc, expected);
+            }
+            AtomicAddress(memory, offset, size, address);
+            EmitMemoryPointer(memory, address);
+            if (expected is not null)
+            {
+                _il.Emit(OpCodes.Ldloc, expected);
+                if (narrow) _il.Emit(OpCodes.Conv_I4);
+            }
+            _il.Emit(OpCodes.Ldloc, value);
+            if (narrow) _il.Emit(OpCodes.Conv_I4);
+            _il.Emit(OpCodes.Call, RuntimeWasm.Method("Atomic" + s_atomicRmwNames[group] + (size * 8).ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            // The old value, zero-extended (the helpers of narrow cells return it so).
+            if (narrow) _il.Emit(OpCodes.Conv_U8);
+            _asm.PushStack(kind);
+        }
+    }
+
+    /// <summary>The address on the IL stack, checked in bounds and aligned to <paramref name="size"/>, into <paramref name="address"/>.</summary>
+    void AtomicAddress(int memory, ulong offset, int size, LocalBuilder address)
+    {
+        BoundsCheck(memory, offset, size, address);
+        if (size == 1) return;
+        Label aligned = _il.DefineLabel();
+        _il.Emit(OpCodes.Ldloc, address);
+        _il.Emit(OpCodes.Ldc_I8, (long)(size - 1));
+        _il.Emit(OpCodes.And);
+        _il.Emit(OpCodes.Ldc_I8, 0L);
+        _il.Emit(OpCodes.Beq, aligned);
+        EmitTrap(MessageTemplate.WasmTrapUnalignedAccess);
+        _il.MarkLabel(aligned);
     }
 }

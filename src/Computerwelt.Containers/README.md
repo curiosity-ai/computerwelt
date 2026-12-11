@@ -37,7 +37,7 @@ image says so (`ImagePullException`); there is no emulation of other architectur
 | `WithLayer(fs)` | an `IFileSystem` stacked read-only over the image (how `Computerwelt.Agents` installs) |
 | `WithNetwork(options)` | none by default; with one, only the hosts it allows (`NetworkOptions`), optionally through an HTTP proxy |
 | `WithTrustedCertificates(pem)` | added to the image's CA bundle, and `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS` / `REQUESTS_CA_BUNDLE` pointed at it |
-| `WithMemory`, `WithWritableLayerSize`, `WithLimits` | guest RAM (at most 2047 MiB), the tmpfs upper, the run's `ExecutionLimits` |
+| `WithMemory`, `WithWritableLayerSize`, `WithLimits` | guest RAM (up to 16 GiB with the bundled wasm64 kernel; mapped, so untouched pages cost nothing), the tmpfs upper, the run's `ExecutionLimits` |
 | `WithLog`, `ConfigureSandbox` | where host diagnostics go (default standard error); anything else for the `LinuxSandboxBuilder` underneath |
 | `ExecAsync(script)`, `RunAsync(argv)`, `RunDefaultAsync()` | `/bin/sh -c`, an argv, or the image's `Entrypoint` + `Cmd` |
 | `SpawnAsync`, `OpenTerminalAsync` | a streaming process, a pty |

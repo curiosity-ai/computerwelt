@@ -73,6 +73,18 @@ namespace Wacs.Core.Runtime
         /// </summary>
         public bool EnableSharedEverythingThreads { get; set; } = false;
 
+        /// <summary>
+        /// Computerwelt: whether the globals and tables an instance defines
+        /// are made safe for concurrent access when its module has a shared
+        /// memory (the threads-1.0 approximation of Layer 2b), which sends
+        /// compiled code's global.get and global.set through the interpreter.
+        /// A host that runs each instance on one thread at a time, and shares
+        /// only the memory between instances (one instance per thread, as
+        /// the threads proposal's own model has it), sets this to false.
+        /// Declared shared globals and tables are shared either way.
+        /// </summary>
+        public bool ShareInstanceStateWithSharedMemory { get; set; } = true;
+
         // Cache the Unity detection result to avoid reflecting on every
         // new RuntimeAttributes().
         private static readonly bool _isUnity = ProbeUnity();

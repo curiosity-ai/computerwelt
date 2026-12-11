@@ -85,6 +85,8 @@ internal sealed class CompiledHttpRule
     public byte[][] Remove = [];
     public byte[] DenyKeepAlive = [];
     public byte[] DenyClose = [];
+    /// <summary>A deny rule's body (HTTP/2 answers carry it in a DATA frame).</summary>
+    public byte[] DenyBody = [];
     public int Status;
 
     public bool Edits => Set.Length != 0 || Add.Length != 0 || Remove.Length != 0;
@@ -183,6 +185,9 @@ internal sealed class CompiledHttpRules
         if (l.MaxRequestLine > l.MaxHeaderBytes) Fail("Limits", "MaxRequestLine must not exceed MaxHeaderBytes");
         Range(o.MaxConnections, 1, 65536, "MaxConnections");
         if (o.UpstreamTimeout <= TimeSpan.Zero) Fail("UpstreamTimeout", "must be positive");
+        Range(o.ExplicitProxyPort, 1, 65535, "ExplicitProxyPort");
+        if (o.ExplicitProxyPort == 53) Fail("ExplicitProxyPort", "53 is the stack's DNS");
+        Range(o.Http2MaxConcurrentStreams, 1, 1000, "Http2MaxConcurrentStreams");
         p.Limits = new HttpLimits(l.MaxRequestLine, l.MaxHeaderBytes, l.MaxHeaders, (int)Math.Ceiling(l.HeaderTimeout.TotalSeconds));
         if (o.Rules.Count > MaxRules) Fail("Rules", $"more than {MaxRules} rules");
         var list = new CompiledHttpRule[o.Rules.Count];
@@ -269,6 +274,7 @@ internal sealed class CompiledHttpRules
             if (r.Body is { } body && Encoding.UTF8.GetByteCount(body) > MaxBodyBytes) Fail(path + ".Body", $"longer than {MaxBodyBytes} bytes");
             rule.Status = r.Status ?? 403;
             (rule.DenyKeepAlive, rule.DenyClose) = DenyResponses(rule.Status, r.Body ?? DefaultBody);
+            rule.DenyBody = Encoding.UTF8.GetBytes(r.Body ?? DefaultBody);
         }
         else if (r.Status is not null || r.Body is not null)
         {

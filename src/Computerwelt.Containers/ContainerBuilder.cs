@@ -121,7 +121,7 @@ public sealed class ContainerBuilder
         return this;
     }
 
-    /// <summary>Guest memory in MiB; default 1024 (at most 2047: the guest is 32-bit wasm).</summary>
+    /// <summary>Guest memory in MiB; default 1024 (see <see cref="LinuxSandboxBuilder.WithMemory(int)"/> for the range).</summary>
     public ContainerBuilder WithMemory(int mebibytes)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(mebibytes, 64);

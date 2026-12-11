@@ -109,7 +109,7 @@ public sealed class AgentEnvironmentBuilder
     Uri? _proxy;
     IFileSystem? _workspace;
     string _workspacePath = "/workspace";
-    int _memory = 2047;
+    int _memory = 2048;
     ExecutionLimits _limits = new() { Timeout = TimeSpan.FromMinutes(30), MaxOutputBytes = 64_000_000 };
     Action<string>? _log;
 
@@ -248,7 +248,7 @@ public sealed class AgentEnvironmentBuilder
         return this;
     }
 
-    /// <summary>Guest memory in MiB; default 2047, the most a guest has.</summary>
+    /// <summary>Guest memory in MiB; default 2048 (Node and the native CLIs are large).</summary>
     public AgentEnvironmentBuilder WithMemory(int mebibytes)
     {
         _memory = mebibytes;

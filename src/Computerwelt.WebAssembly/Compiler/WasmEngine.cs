@@ -80,6 +80,7 @@ public enum MessageTemplate
     WasmTrapTableOutOfBounds,
     WasmTrapNullDereference,
     WasmTrapRethrowNull,
+    WasmTrapUnalignedAccess,
 }
 
 public static class MessageFormatter
@@ -98,6 +99,7 @@ public static class MessageFormatter
         MessageTemplate.WasmTrapTableOutOfBounds => "table index is out of bounds",
         MessageTemplate.WasmTrapNullDereference => "dereferencing a null pointer",
         MessageTemplate.WasmTrapRethrowNull => "rethrowing null value",
+        MessageTemplate.WasmTrapUnalignedAccess => "operation does not support unaligned accesses",
         _ => "wasm trap",
     };
 }
