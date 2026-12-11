@@ -701,11 +701,14 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
 - [ ] Other devices (sound, camera, ...): `KernelSnapshot.Devices` keeps what a
       snapshot of another host had, and the device check refuses a mismatch; vsock, the
       network (its MAC, as upstream), the display and input save and restore state here.
-- [ ] SMP and wasm64 snapshots: refused (this host runs the UP, 32-bit kernel).
+- [x] SMP snapshots (the CPU count recorded, a restore needs as many, forks take the
+      snapshot's) and wasm64 ones (the memory type recorded and checked).
 - [ ] A writable `FileDisk` in a snapshot (upstream keeps its generation in a
       `<image>.kwsnap` sidecar file); refused here. A read-only one's stamp has the mtime
       in 100 ns units, so it does not match a stamp the Node host made for the same file.
-- [ ] Memory pages are not shared between forks (each restore copies the used chunks).
+- [x] Memory pages shared between forks: a restore maps the snapshot's memory copy-on-write
+      (written once into a template region), and copies again only what instantiation
+      wrote below the kernel image's end.
 - [ ] With `Stop`, the kernel stack unwinds at the snapshot point instead of answering 0
       and ending at the next suspension point: nothing at all runs after the copy.
 
@@ -946,7 +949,50 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       WIDE_MUL either.
 - [ ] The persisted compiled assembly (above).
 - [x] Lazy decode (above).
-- [ ] SMP, the distro images (9p mounts, the network, pty sessions, snapshots: done).
+- [ ] The distro images (9p mounts, the network, pty sessions, snapshots, SMP: done).
+
+### SMP, mapped guest memory, wasm64  (cpu.ts, kpatch.ts, kremap.ts, kernel.ts)
+
+- [x] `KernelPatch` (kpatch.ts, kremap.ts): `KernelModule.Smp` derives the SMP kernel from
+      the bundle's patch, byte for byte upstream's (SHA-256 pinned in a test).
+- [x] Engine: atomics compiled to `Interlocked`/`Volatile` (no generic fallback), unaligned
+      atomics trap, memory64 effective addresses trap on 64-bit overflow (the interpreter
+      wrapped), table64; `RuntimeAttributes.ShareInstanceStateWithSharedMemory` (off for a
+      kernel: an instance's globals are its CPU's).
+- [x] `MappedMemory`: guest memory in an anonymous mapped region at its full size (the
+      engine's `MemoryInstance` takes either backing; the IL tier loads the base through
+      `MemoryInstance.BaseOf`; a fixed-size shared memory keeps base and size in locals).
+      Up to 4096 MiB for the 32-bit kernel, 16384 MiB for wasm64. One unsafe block.
+      Copy-on-write forks. Host threads hold a use of the region while they touch it, so
+      the exit unmaps it only when the last one is done.
+- [x] `KernelOptions.Cpus` / `WithCpus`: an instance and a runtime per CPU on the one memory,
+      the secondaries' imports as cpu.ts's (anything else ends the session), IPIs and idle
+      through `KernelWaits` (CPU 0's `poll_oneoff` ends on an IPI: watchIrqWord),
+      `wasm_stack_drop`, `wasm_init_flag`, `kw_secondary_entry` / `kw_secondary_resume`,
+      the exit unwinding every CPU's threads (waits throw, running code is interrupted at
+      loop headers), the JIT per CPU (`CapShared`; `Kernel.Jit` sums, `JitPerCpu`),
+      `Stats.Cpus`, `Stats.CpuLimit` (`max`, `kernel-not-smp`, `unsupported`).
+- [x] wasm64 host: the memory type from the module (`IsMemory64`), more than 4 GiB, JIT caps
+      without `CapMem32`, snapshots record it. Run against the from-source `vmlinux64.wasm`
+      and `vmlinux64-smp.wasm` (build/build-kernel.sh; not in the npm release) with their
+      `base.cpio`: both boot with 4608 MiB, the SMP one on two CPUs, run a loop with the JIT
+      and snapshot. The test runs when `COMPUTERWELT_UNKERNEL_WASM64` names a kernel
+      (`_INITRD`, `_CMDLINE` for a bare vmlinux). The npm bundle's initramfs does not boot
+      the from-source vmlinux (no root fs): a bare vmlinux needs its own.
+- [x] A code image for the SMP kernel: `Computerwelt.Unkernel.Image.Smp.dll`, trained on two
+      CPUs (the SMP kernel is another module, so another image); build-image.sh makes both.
+      No image for a wasm64 kernel (not the bundled one).
+- [ ] Console from every CPU goes out directly under a lock (upstream: a console ring CPU 0
+      empties); kwblk requests all go to CPU 0 (upstream: F_ANY_CPU disks read on any CPU).
+- [ ] Several CPUs need the IL tier: the interpreter has no interrupt check to stop a
+      running CPU at the exit (`CpuLimit` `unsupported`).
+- [ ] The SMP kernel boots slower (a later boot about 1 s on 2 or 4 CPUs against 160 ms on
+      one; upstream 345 against 145) and single-threaded work on it costs up to a quarter
+      more; four parallel jobs on four CPUs run 2.7x faster than on one (upstream 3.1x).
+      Table in the Unkernel README ("Several CPUs").
+- [ ] A guard region (4 GiB + offset reserved, no bounds checks) is not possible: an access
+      beyond the memory would fault in the process instead of trapping, and .NET cannot
+      turn that fault into an exception.
 
 ### Display and input  (`Devices/`: display.ts, input.ts)
 

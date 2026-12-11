@@ -13,6 +13,7 @@
 // The other devices keep their host side's state (Devices); connections do
 // not survive (the kernel resets its vsock connections after a restore).
 using System.Buffers.Binary;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Text.Encodings.Web;
 using System.Text.Json;
@@ -159,6 +160,28 @@ public sealed class KernelSnapshot
 
     /// <summary>The size of the kernel's memory.</summary>
     public long MemoryBytes => Memory.Length;
+
+    Wacs.Core.Runtime.Types.MappedMemory? _template;
+    readonly object _templateLock = new();
+
+    /// <summary>
+    /// A copy-on-write view of the snapshot's memory: a mapped region written once, on the
+    /// first restore, and never again (the template); every restore after maps it privately
+    /// and copies a page only when the guest writes it. Forks share the pages they read.
+    /// </summary>
+    internal Wacs.Core.Runtime.Types.MappedMemory CopyOnWriteMemory()
+    {
+        lock (_templateLock)
+        {
+            if (_template is null)
+            {
+                var t = Wacs.Core.Runtime.Types.MappedMemory.Create(Memory.Length);
+                Memory.WriteTo(t);
+                _template = t;
+            }
+            return _template.CopyOnWrite();
+        }
+    }
 
     /// <summary>Bytes of memory the snapshot holds: the 64 KiB chunks that are not zero.</summary>
     public long StoredBytes => Memory.StoredBytes;
@@ -466,10 +489,10 @@ internal sealed class SnapshotMemory
     /// first, for the first <paramref name="bits"/> pages): they read as zero,
     /// which is what a restore gives them (copySnapshotMemory).
     /// </summary>
-    public static SnapshotMemory Capture(byte[] mem, ReadOnlySpan<byte> free, long bits, out long freeBytes)
+    public static SnapshotMemory Capture(GuestMemory mem, ReadOnlySpan<byte> free, long bits, out long freeBytes)
     {
-        var s = new SnapshotMemory(mem.LongLength);
-        long pages = Math.Min(Math.Min(bits, mem.LongLength / Page), (long)free.Length * 8);
+        var s = new SnapshotMemory(mem.Length);
+        long pages = Math.Min(Math.Min(bits, mem.Length / Page), (long)free.Length * 8);
         long skipped = 0;
         for (int c = 0; c < s.Chunks.Length; c++)
         {
@@ -483,7 +506,7 @@ internal sealed class SnapshotMemory
             }
             skipped += System.Numerics.BitOperations.PopCount((uint)mask);
             if (mask == 0xffff) continue;
-            ReadOnlySpan<byte> src = mem.AsSpan(c * Chunk, Chunk);
+            ReadOnlySpan<byte> src = mem.Span((long)c * Chunk, Chunk);
             if (mask == 0)
             {
                 if (src.IndexOfAnyExcept((byte)0) < 0) continue;
@@ -504,6 +527,17 @@ internal sealed class SnapshotMemory
         return s;
     }
 
+    /// <summary>Writes the snapshot's chunks into a fresh (zeroed) region of its size.</summary>
+    public void WriteTo(Wacs.Core.Runtime.Types.MappedMemory dst)
+    {
+        if (dst.Capacity != Length) throw new SnapshotException($"snapshot: the memory is {Length} bytes, the region's {dst.Capacity}");
+        for (int c = 0; c < Chunks.Length; c++)
+        {
+            if (Chunks[c] is { } data)
+                data.CopyTo(System.Runtime.InteropServices.MemoryMarshal.CreateSpan(ref Unsafe.Add(ref dst.Base, (nint)((long)c * Chunk)), Chunk));
+        }
+    }
+
     /// <summary>
     /// Copies the snapshot over a fresh instance's memory of the same size
     /// (restoreSnapshotMemory): a chunk that is zero in the snapshot is
@@ -511,13 +545,18 @@ internal sealed class SnapshotMemory
     /// <paramref name="dstUsedEnd"/>, the kernel image's end; everything above
     /// it is zero in a fresh instance).
     /// </summary>
-    public void RestoreInto(byte[] dst, long dstUsedEnd)
+    public void RestoreInto(GuestMemory dst, long dstUsedEnd, bool onTemplate = false)
     {
-        if (dst.LongLength != Length) throw new SnapshotException($"snapshot: the memory is {Length} bytes, the instance's {dst.LongLength}");
+        if (dst.Length != Length) throw new SnapshotException($"snapshot: the memory is {Length} bytes, the instance's {dst.Length}");
         for (int c = 0; c < Chunks.Length; c++)
         {
-            Span<byte> to = dst.AsSpan(c * Chunk, Chunk);
-            if (Chunks[c] is { } data) data.CopyTo(to);
+            Span<byte> to = dst.Span((long)c * Chunk, Chunk);
+            if (Chunks[c] is { } data)
+            {
+                // A copy-on-write view of the snapshot holds it already: only what
+                // instantiation wrote (below dstUsedEnd) is copied again.
+                if (!onTemplate || (long)c * Chunk < dstUsedEnd) data.CopyTo(to);
+            }
             else if ((long)c * Chunk < dstUsedEnd) to.Clear();
         }
     }

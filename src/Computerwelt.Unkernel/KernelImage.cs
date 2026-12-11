@@ -21,6 +21,19 @@ public static class KernelImage
     /// <summary>The assembly a code image is saved as, and loaded by.</summary>
     public const string AssemblyName = "Computerwelt.Unkernel.Image";
 
+    /// <summary>
+    /// The SMP kernel's code image. The SMP kernel is another module (the bundle's patch
+    /// applied: KernelModule.Smp), so it has an image of its own, and its own assembly.
+    /// </summary>
+    public const string SmpAssemblyName = "Computerwelt.Unkernel.Image.Smp";
+
+    /// <summary>The assembly the code image of <paramref name="module"/> is saved as, and loaded by.</summary>
+    public static string AssemblyNameFor(KernelModule module)
+    {
+        ArgumentNullException.ThrowIfNull(module);
+        return module.IsSmp ? SmpAssemblyName : AssemblyName;
+    }
+
     /// <summary>What <see cref="BuildAsync"/> made.</summary>
     /// <param name="Functions">Functions in the image.</param>
     /// <param name="Trained">Functions the training compiled.</param>
@@ -52,7 +65,7 @@ public static class KernelImage
     /// without, which run different paths), runs <paramref name="training"/>
     /// (default <see cref="DefaultTraining"/>) in each, and writes the
     /// functions they compiled to <paramref name="output"/> as the assembly
-    /// <see cref="AssemblyName"/>. Its machine code is compiled from it by
+    /// <see cref="AssemblyNameFor"/>. An SMP kernel trains on two CPUs. Its machine code is compiled from it by
     /// crossgen (ReadyToRun); without that, the image still saves the IL
     /// compiler's work and RyuJIT compiles its methods on first call.
     /// </summary>
@@ -67,9 +80,10 @@ public static class KernelImage
         var clock = Stopwatch.StartNew();
         var trainingModule = KernelModule.FromBytes(module.WireBytes);
         trainingModule.UseSharedCode(new WasmSharedCode { TieredJit = true });
+        int cpus = trainingModule.IsSmp ? 2 : 1;
         foreach (bool jit in (bool[])[true, false])
         {
-            using var kernel = new Kernel(new KernelOptions { Module = trainingModule, Jit = jit });
+            using var kernel = new Kernel(new KernelOptions { Module = trainingModule, Jit = jit, Cpus = cpus });
             Task<ExitResult> exited = kernel.BootAsync();
             foreach (string script in training)
             {
@@ -88,7 +102,7 @@ public static class KernelImage
         // instance is made but never run; the compiler reads its module and types.
         clock.Restart();
         var imageModule = KernelModule.FromBytes(module.WireBytes);
-        WasmSharedCode builder = WasmCodeImage.CreateBuilder(AssemblyName);
+        WasmSharedCode builder = WasmCodeImage.CreateBuilder(AssemblyNameFor(module));
         imageModule.UseSharedCode(builder);
         using (var kernel = new Kernel(new KernelOptions { Module = imageModule, Jit = false }))
         {
@@ -104,7 +118,7 @@ public static class KernelImage
     /// The shared code for a module's kernels: with the functions of the code
     /// image, if there is one and it was made for this module by this build of
     /// the engine. COMPUTERWELT_UNKERNEL_IMAGE=0 turns the image off;
-    /// =path loads it from there.
+    /// =path loads it from there (and the SMP kernel's from its name in the same folder).
     /// </summary>
     internal static WasmSharedCode SharedCodeFor(KernelModule module, out string status)
     {
@@ -118,7 +132,7 @@ public static class KernelImage
         Assembly? image;
         try
         {
-            image = Find(setting);
+            image = Find(setting, AssemblyNameFor(module));
         }
         catch (Exception e) when (e is IOException or BadImageFormatException or UnauthorizedAccessException)
         {
@@ -138,19 +152,25 @@ public static class KernelImage
     // The image is an assembly of the package, next to this one: an application
     // that took the package lists it among its own (deps.json); one that took the
     // project (this repository's tests) finds it in its output folder.
-    static Assembly? Find(string? path)
+    static Assembly? Find(string? path, string name)
     {
-        if (!string.IsNullOrEmpty(path)) return Assembly.LoadFrom(Path.GetFullPath(path));
+        if (!string.IsNullOrEmpty(path))
+        {
+            string full = Path.GetFullPath(path);
+            if (name == AssemblyName) return Assembly.LoadFrom(full);
+            string sibling = Path.Combine(Path.GetDirectoryName(full) ?? "", name + ".dll");
+            return File.Exists(sibling) ? Assembly.LoadFrom(sibling) : null;
+        }
         try
         {
-            return Assembly.Load(new AssemblyName(AssemblyName));
+            return Assembly.Load(new AssemblyName(name));
         }
         catch (FileNotFoundException)
         {
         }
         string? dir = Path.GetDirectoryName(typeof(KernelImage).Assembly.Location);
         if (string.IsNullOrEmpty(dir)) dir = AppContext.BaseDirectory;
-        string candidate = Path.Combine(dir, AssemblyName + ".dll");
+        string candidate = Path.Combine(dir, name + ".dll");
         return File.Exists(candidate) ? Assembly.LoadFrom(candidate) : null;
     }
 }

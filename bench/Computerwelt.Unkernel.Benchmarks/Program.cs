@@ -2,14 +2,20 @@
 // measurement, in the same shape node/bench.mjs prints for the original
 // unkernel SDK, so the two can be put side by side (compare.sh).
 //
-//   dotnet run -c Release -- [--kernel path.wasm] [--rounds N] [--interpret] [--no-jit] [--only substring]
+//   dotnet run -c Release -- [--kernel path.wasm] [--rounds N] [--interpret] [--no-jit] [--only substring] [--cpus N] [--fork]
+//
+// --cpus N boots the SMP kernel on N CPUs. --fork adds a row per round: a snapshot of the
+// machine, then three kernels restored from it, to their first exec (guest memory as a
+// copy-on-write view of the snapshot's). COMPUTERWELT_UNKERNEL_MEMORY=array compares the
+// managed-array backing of guest memory.
 using System.Diagnostics;
 using System.Text.Json;
 using Computerwelt.Unkernel;
 
 string? kernelPath = null;
 int rounds = 3;
-bool interpret = false, jit = true;
+bool interpret = false, jit = true, fork = false;
+int cpus = 1;
 string? only = null;
 bool stats = Environment.GetEnvironmentVariable("UNKERNEL_BENCH_STATS") == "1";
 for (int i = 0; i < args.Length; i++)
@@ -21,12 +27,15 @@ for (int i = 0; i < args.Length; i++)
         case "--interpret": interpret = true; break;
         case "--no-jit": jit = false; break;
         case "--only": only = args[++i]; break;
+        case "--cpus": cpus = int.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
+        case "--fork": fork = true; break;
         default: Console.Error.WriteLine($"unknown argument {args[i]}"); return 2;
     }
 }
 
 var workloads = JsonSerializer.Deserialize<Workload[]>(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "workloads.json")), new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
-string engine = (interpret ? "c#-interpreter" : "c#") + (jit ? "" : "-nojit");
+string engine = (interpret ? "c#-interpreter" : "c#") + (jit ? "" : "-nojit") + (cpus > 1 ? $"-{cpus}cpu" : "")
+    + (Environment.GetEnvironmentVariable("COMPUTERWELT_UNKERNEL_MEMORY") == "array" ? "-array" : "");
 void Emit(string name, int round, double ms, string? note = null) =>
     Console.WriteLine(JsonSerializer.Serialize(new { engine, name, round, ms = Math.Round(ms, 1), note }));
 
@@ -39,7 +48,8 @@ Emit("load module", 0, sw.Elapsed.TotalMilliseconds);
 for (int round = 1; round <= rounds; round++)
 {
     sw.Restart();
-    using var k = new Kernel(new KernelOptions { Module = module, Compile = !interpret, Jit = jit, Log = m => { if (m.StartsWith("[jit]", StringComparison.Ordinal)) Console.Error.WriteLine(m); } });
+    var options = new KernelOptions { Module = module, Cpus = cpus, Compile = !interpret, Jit = jit, Log = m => { if (m.StartsWith("[jit]", StringComparison.Ordinal)) Console.Error.WriteLine(m); } };
+    using var k = new Kernel(options);
     Task<ExitResult> exited = k.BootAsync();
     await k.ExecAsync("true", options: new GuestExecOptions { ConnectTimeout = TimeSpan.FromMinutes(10) });
     Emit("boot to first exec", round, sw.Elapsed.TotalMilliseconds, $"decode {k.DecodeTime.TotalMilliseconds:0} ms, instantiate {k.InstantiateOnlyTime.TotalMilliseconds:0} ms, to entry {k.InstantiateTime.TotalMilliseconds:0} ms");
@@ -68,6 +78,29 @@ for (int round = 1; round <= rounds; round++)
         if (stats)
             gc += $", switches {(k.Stats.Switches - sw0) / (double)repeat:0.#}, idles {(k.Stats.Idles - id0) / (double)repeat:0.#} ({Stopwatch.GetElapsedTime(0, k.Stats.IdleTicks - it0).TotalMilliseconds / repeat:0.#} ms), yields {(k.Stats.Yields - y0) / (double)repeat:0.#}, handoff {Stopwatch.GetElapsedTime(0, k.Stats.HandoffTicks - h0).TotalMilliseconds / repeat:0.#} ms, cpu {(Process.GetCurrentProcess().TotalProcessorTime - cpu0).TotalMilliseconds / repeat:0} ms";
         Emit(w.Name, round, ms, bad ?? (jit ? gc + "; jit: " + k.Jit : gc));
+    }
+    if (fork && only is null)
+    {
+        sw.Restart();
+        KernelSnapshot snap = await k.SnapshotAsync();
+        double snapMs = sw.Elapsed.TotalMilliseconds;
+        sw.Restart();
+        var forks = new Kernel[3];
+        var ready = new Task[3];
+        for (int i = 0; i < forks.Length; i++)
+        {
+            forks[i] = new Kernel(options with { Restore = snap, Cpus = 0, Disks = snap.ForkDisks() });
+            _ = forks[i].BootAsync();
+            ready[i] = forks[i].ExecAsync("true", options: new GuestExecOptions { ConnectTimeout = TimeSpan.FromMinutes(10) });
+        }
+        await Task.WhenAll(ready);
+        Emit("fork 3 from snapshot", round, sw.Elapsed.TotalMilliseconds, $"snapshot {snapMs:0} ms, {snap.StoredBytes >> 20} MiB stored, rss {Process.GetCurrentProcess().WorkingSet64 >> 20} MiB");
+        foreach (Kernel f in forks)
+        {
+            f.Stop();
+            await f.Exited;
+            f.Dispose();
+        }
     }
     k.Stop();
     await exited;

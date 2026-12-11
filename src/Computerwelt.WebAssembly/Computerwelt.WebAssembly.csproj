@@ -14,7 +14,10 @@
     <Description>A managed WebAssembly engine (interpreter and IL compiler) for the Computerwelt sandbox, from WACS and V8Sharp.</Description>
     <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
     <ImplicitUsings>disable</ImplicitUsings>
-    <AllowUnsafeBlocks>false</AllowUnsafeBlocks>
+    <!-- One unsafe block: MappedMemory.Base, the ref to a memory-mapped linear
+         memory's first byte (a region outside the managed heap has no route to
+         a ref or a span but its address). Everything else stays safe code. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <Nullable>enable</Nullable>
     <EnableNETAnalyzers>false</EnableNETAnalyzers>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>

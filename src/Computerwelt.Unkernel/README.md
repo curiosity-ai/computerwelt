@@ -41,6 +41,7 @@ code 124, a missing program 127).
 | `LinuxSandboxBuilder.WithNetwork(NetworkOptions)` | eth0 for the guest, reaching only the hosts it allows |
 | `LinuxSandboxBuilder.WithMount(path, IFileSystem, readOnly)`, `MountAsync(...)` | a Computerwelt file system mounted in the guest, live: `Mount` |
 | `LinuxSandboxBuilder.WithDisplay(DisplayOptions)`, `WithInput()` | `/dev/fb0` read by the host, and `/dev/input/event0..2` fed by it: `Kernel.Display`, `Kernel.Input` |
+| `LinuxSandboxBuilder.WithCpus(n)` | several CPUs: the SMP kernel, a host thread per CPU (below) |
 | `Kernel` | the low level: console, vsock (`Kernel.Vsock`: connect, listen), exit status, stats |
 
 ## Terminals and streaming programs
@@ -131,8 +132,10 @@ copied first), so `ForkDisks()` gives each fork a `CowDisk` of its own over the
 snapshot's disks, and a fork's disk becomes a disk of its own at its first write.
 A decoded snapshot has none: restore it with its machine's own disks. A read-only
 `FileDisk` takes part (identified by its size and mtime); a writable one is refused.
-Each restore and each fork copies the saved memory into a managed array of its own
-(no page sharing).
+Guest memory is a mapped region (below), and a restore maps it copy-on-write over the
+snapshot's: the first restore writes the snapshot into a region that is never written
+again, and every restore and fork of that snapshot is a private view of it, which copies a
+page only when its guest writes it. Forks share the pages they only read.
 
 Decoding the 17 MiB and restoring to the first exec takes 125 – 170 ms, against
 320 – 475 ms for a boot to the first exec in the same process (with the code image,
@@ -660,7 +663,7 @@ answer that there is no device.
 
 ## What the guest can reach
 
-Only what the kernel imports: its own memory (a managed array), the disks it
+Only what the kernel imports: its own memory (a mapped region of this process), the disks it
 was given, the console, and vsock to this host, where the only servers are the
 host's own kwtty client, the 9p server of the file systems it was given
 (`WithMount`, and the root when it is a host file system), each confined to its
@@ -678,7 +681,10 @@ between kernels of one module, and holds no state of either.
 | unkernel (JavaScript) | here |
 |---|---|
 | `js/core/kernel.ts` | `Kernel` |
-| JSPI: a wasm stack per kernel task, suspended on `wasm_switch_to` | a thread per kernel task, exactly one running (`KernelStack`) |
+| JSPI: a wasm stack per kernel task, suspended on `wasm_switch_to` | a thread per kernel task, exactly one running per CPU (`KernelStack`) |
+| `js/core/cpu.ts`: a worker per CPU, each another instance of the module | a runtime and instance per CPU on the one memory (`KernelCpu`, `Kernel.Smp.cs`) |
+| `js/core/kpatch.ts`, `kremap.ts`: the SMP kernel as a patch in the bundle | `KernelPatch`, `KernelModule.Smp` |
+| a `WebAssembly.Memory` (an `ArrayBuffer` or `SharedArrayBuffer`) | `MappedMemory`: a mapped region (below) |
 | `js/core/wasi.ts` | `WasiHost` |
 | `js/core/vsock.ts` | `VsockDevice`, `VsockHost`, `VsockConnection` |
 | `js/core/tty.ts` | `Kwtty` (exec), `GuestPty`, `GuestSubprocess` |
@@ -696,8 +702,84 @@ thread; kwemu interprets the block until its code is installed) and installs in
 the kernel's function table. `KernelOptions.Jit` turns it off; `Kernel.Jit`
 counts what it did.
 
-Not ported (yet): SMP, the network's Tailscale tunnel and Wisp backend, CONNECT (`connectGuest`),
+Not ported (yet): the network's Tailscale tunnel and Wisp backend, CONNECT (`connectGuest`),
 sound, the camera and the other devices but the display and input.
+
+## Several CPUs
+
+`WithCpus(n)` (`KernelOptions.Cpus`) boots the SMP kernel, which the bundle carries as a
+patch to its UP kernel (upstream's `loadKernelModule(source, { smp: true })`):
+`KernelModule.Smp` applies it once and keeps the result, byte for byte what upstream
+derives. Each CPU is another instance of the module on the same shared memory, as
+upstream, in a `WasmRuntime` of its own (its globals, such as the kernel stack pointer,
+are its own); its tasks are threads, exactly one of them running per CPU, so up to n
+kernel threads run at once. CPU 0 serves every device; another CPU serves only what
+upstream's `cpu.ts` does (switches, clocks, randomness, the console, panic text, exit, and
+kwemu's JIT into its own instance's table) and ends the session on anything else.
+
+- The kernel brings its other CPUs up after it boots (`wasm_cpu_start`); the first one
+  it asks for is instantiated at once, the later ones in the background meanwhile.
+- A secondary CPU idles in `memory.atomic.wait32` on its word of pending interrupts;
+  an IPI sets bits there and notifies (`KernelWaits`, one per kernel). CPU 0 idles in
+  `poll_oneoff`, which an IPI to it ends.
+- Upstream ends a session by terminating the CPU threads. Here the exit drops every
+  parked stack, wakes every wait, and interrupts running code at its next loop header
+  (the IL tier's stack check), so every thread unwinds; for that reason several CPUs
+  need the IL tier (`KernelOptions.Compile`).
+- `Kernel.Stats.Cpus` is the count the kernel got, and `Stats.CpuLimit` why it is fewer
+  than asked for, as upstream: `max` (more than 16 asked: 16), `kernel-not-smp` (no SMP
+  kernel: one CPU), `unsupported` (the interpreter: one CPU). `module-not-smp`,
+  `not-isolated` and `not-worker` cannot happen here.
+- A snapshot records the CPUs, and a restore needs as many (`the snapshot has 4 CPUs, this
+  machine has 2`); `ForkAsync` and `FromSnapshot` take the snapshot's count.
+- `Kernel.Jit` sums every CPU's JIT; `Kernel.JitPerCpu` has each.
+- Differences from upstream: console output from every CPU goes out directly under a
+  lock, where upstream's CPUs share a console ring that CPU 0 empties; and every kwblk
+  request goes to CPU 0, where upstream's other CPUs read some disks themselves.
+- The SMP kernel is another module, so it has a code image of its own
+  (`Computerwelt.Unkernel.Image.Smp.dll`, below).
+
+Measured with `bench/Computerwelt.Unkernel.Benchmarks` (`--cpus N`; `node/bench.mjs --cpus N`
+for upstream), last of three rounds, ms, on a 4-core machine shared with other work (load
+about 2), so the 4-CPU rows had fewer than four free cores:
+
+| | 1 CPU | 2 CPUs | 4 CPUs | Node 1 | Node 2 | Node 4 |
+|---|---|---|---|---|---|---|
+| first boot to first exec | 505 | 1304 | 841 | 195 | 620 | 408 |
+| later boot | 161 | 985 | 978 | 145 | 343 | 346 |
+| sha256 20 MB | 963 | 584 | 639 | 764 | 509 | 544 |
+| 4x sha256 20 MB, in parallel | 3839 | 2107 | 1439 | 2946 | 2508 | 964 |
+| shell loop 20k | 2177 | 2338 | 2765 | 874 | – | – |
+| fork+exec 50x | 47 | 41 | 50 | 16 | 24 | 27 |
+
+Four jobs on four CPUs run 2.7x faster than on one (upstream 3.1x). Single-threaded work
+on the SMP kernel costs up to a quarter more (the shell loop on four CPUs), and bringing
+the other CPUs up makes a boot slower. Upstream's SDK with several CPUs stalled on
+the `stdout 16 MB` workload here, so its other rows were not taken.
+
+## Guest memory
+
+Guest memory is a mapped region (`MappedMemory`): anonymous shared memory
+(`MemoryMappedFile.CreateNew` with no name: an unlinked shm object on Linux and macOS, a
+section of the paging file on Windows; no file on disk), mapped once at the memory's size.
+It never moves, so the CPUs of an SMP kernel share it and atomics on it are the
+processor's; pages are committed as the guest touches them; and it may be larger than a
+managed array: up to 4096 MiB for the 32-bit kernel, 16384 MiB for the wasm64 one
+(`WithMemory`). Every wasm access is still bounds-checked against the memory's length,
+so a trap stays a trap. The one piece of unsafe code is the ref to the region's first
+byte (`MappedMemory.Base`). `COMPUTERWELT_UNKERNEL_MEMORY=array` keeps the managed array
+(2047 MiB at most, no copy-on-write forks), for comparison. Against it, the mapped memory
+costs nothing measurable (the same benchmark, one CPU: boot 161 / 221 ms, shell loop
+2177 / 2274, seq|sort|md5sum 3730 / 3773, stdin 16 MB 514 / 506, mapped / array), and
+three forks of a snapshot run to their first exec in 108 ms against 143, the process at
+867 MiB against 1444 (the forks share the snapshot's pages until they write them).
+
+The wasm64 kernel (`vmlinux`, memory64 and table64) runs as the 32-bit one does, with a
+64-bit memory; the pinned npm release carries only the 32-bit kernel, so a wasm64 kernel
+comes from `build/build-kernel.sh`. Its `vmlinux64.wasm` and `vmlinux64-smp.wasm` boot
+here with more than 4 GiB, the SMP one on several CPUs (`KernelOptions.Module`, with the
+build's own initramfs as `Initrd`: the npm bundle's does not boot them). It has no code
+image.
 
 ## Speed
 
@@ -734,6 +816,9 @@ an image is in use.
   function that loops for long from one call stays in that slower code (gzip 4 MB settled
   at 1.55 s against 0.9 s).
 - It is 44 MB of the package (24 MB compressed, with the kernel).
+- The SMP kernel (`WithCpus`) is another module, so it has its own image,
+  `Computerwelt.Unkernel.Image.Smp.dll`, trained on two CPUs; `build/build-image.sh` makes
+  both and the package carries both (52 MB more).
 
 ## The kernel in the package
 

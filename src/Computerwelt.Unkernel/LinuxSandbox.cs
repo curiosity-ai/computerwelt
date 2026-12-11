@@ -425,6 +425,7 @@ public sealed class LinuxSandboxBuilder
 {
     KernelModule? _module;
     int _memoryMiB = 256;
+    int _cpus;
     string? _appendCmdline;
     readonly List<IBlockDevice> _disks = [];
     ExecutionLimits _limits = ExecutionLimits.Default;
@@ -467,11 +468,25 @@ public sealed class LinuxSandboxBuilder
         return this;
     }
 
-    /// <summary>Guest RAM in MiB (16 to 2047). Default 256.</summary>
+    /// <summary>
+    /// CPUs (<see cref="KernelOptions.Cpus"/>): more than one runs the SMP kernel the bundle
+    /// carries, a host thread per CPU. Default 1; with <see cref="FromSnapshot"/>, the snapshot's.
+    /// </summary>
+    public LinuxSandboxBuilder WithCpus(int cpus)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(cpus, 1);
+        _cpus = cpus;
+        return this;
+    }
+
+    /// <summary>
+    /// Guest RAM in MiB: 16 to 4096 (guest memory is mapped, not a managed array), up to
+    /// 16384 with the wasm64 kernel. Default 256.
+    /// </summary>
     public LinuxSandboxBuilder WithMemory(int mebibytes)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(mebibytes, 16);
-        ArgumentOutOfRangeException.ThrowIfGreaterThan(mebibytes, 2047);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(mebibytes, Kernel.MaxMemoryMiB64);
         _memoryMiB = mebibytes;
         return this;
     }
@@ -722,6 +737,7 @@ public sealed class LinuxSandboxBuilder
         {
             Module = _module,
             MemoryMiB = _memoryMiB,
+            Cpus = _cpus > 0 ? _cpus : _restore is null ? 1 : 0,
             AppendCmdline = _appendCmdline,
             Disks = _restore is not null && _disks.Count == 0 ? _restore.ForkDisks() : [.. _disks],
             Restore = _restore,

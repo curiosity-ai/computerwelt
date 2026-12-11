@@ -73,6 +73,32 @@ public sealed class JitStats
     /// <summary>Total compile time.</summary>
     public TimeSpan CompileTime => Stopwatch.GetElapsedTime(0, CompileTicks);
 
+    /// <summary>Every CPU's counters together (jitStatsAll); maxima are the largest of them.</summary>
+    internal static JitStats Sum(IReadOnlyList<JitStats> all)
+    {
+        var t = new JitStats();
+        foreach (JitStats s in all)
+        {
+            t.Enabled |= s.Enabled;
+            t.Requested |= s.Requested;
+            t.Compiled += s.Compiled;
+            t.Live += s.Live;
+            t.MaxLive = Math.Max(t.MaxLive, s.MaxLive);
+            t.Freed += s.Freed;
+            t.Failed += s.Failed;
+            t.CacheHits += s.CacheHits;
+            t.Bytes += s.Bytes;
+            t.CompileTicks += s.CompileTicks;
+            t.MaxCompileTicks = Math.Max(t.MaxCompileTicks, s.MaxCompileTicks);
+            t.DecodeTicks += s.DecodeTicks;
+            t.InstantiateTicks += s.InstantiateTicks;
+            t.CodegenTicks += s.CodegenTicks;
+            t.Background += s.Background;
+            t.BackgroundTicks += s.BackgroundTicks;
+        }
+        return t;
+    }
+
     /// <inheritdoc />
     public override string ToString() =>
         $"compiled {Compiled} (cache {CacheHits}), live {Live} (max {MaxLive}), freed {Freed}, failed {Failed}, " +
@@ -87,6 +113,7 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
 {
     const int CapAvailable = 1;
     const int CapMem32 = 2;
+    const int CapShared = 8;
     const int CapTable = 16;
     const int CapSimd = 32;
     const int CapTail = 128;
@@ -167,7 +194,12 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
             Warn("the kernel exports no __indirect_function_table; JIT off");
             return 0;
         }
-        int caps = CapAvailable | CapMem32 | CapTable;
+        // jit.ts: a 32-bit memory (not the wasm64 kernel's), and whether it is shared (an
+        // SMP kernel's, which kwemu's modules then import as shared, even on one CPU).
+        MemoryInstance mem = _runtime!.RuntimeStore[_memory];
+        int caps = CapAvailable | CapTable
+            | (mem.Type.Limits.AddressType == AddrType.I64 ? 0 : CapMem32)
+            | (mem.Type.Limits.Shared ? CapShared : 0);
         // The IL compiler takes fixed-width SIMD (jit.ts offers it wherever
         // the engine validates its probe). Without it kwemu emits a call to
         // its interpreter for every NEON instruction: gzip -1 of 4 MB ran
@@ -193,12 +225,12 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
         {
             if (!Stats.Enabled || _table is null || _runtime is null) throw new InvalidOperationException("JIT not enabled");
             if (!ValidSlot(slot)) throw new InvalidOperationException($"bad slot {slot}");
-            byte[] mem = kernel.Memory.Data;
+            GuestMemory mem = kernel.Memory;
             if (!(len > 0 && len <= MaxModule && ptr >= 0 && ptr + len <= mem.Length))
                 throw new InvalidOperationException($"bad module range {ptr}+{len}");
             // The guest's bytes are copied before they are decoded: kwemu
             // reuses its emit buffer for the next block.
-            byte[] bytes = mem.AsSpan((int)ptr, (int)len).ToArray();
+            byte[] bytes = mem.Span(ptr, (int)len).ToArray();
             bool seen = false;
             // Lazy bodies: the IL compiler reads the wire bytes, so the
             // interpreter's form of the function is never built unless a
