@@ -21,7 +21,7 @@ public sealed class KernelModule
     /// <summary>The bundle's custom section holding the gzipped kwsparse data disk template.</summary>
     public const string DataDiskSection = "unkernel.datadisk";
     /// <summary>The bundle's patch from the UP kernel to the SMP one (js/core/kpatch.ts).</summary>
-    public const string SmpPatchSection = "unkernel.kernel.smp.kwpatch";
+    public const string SmpPatchSection = KernelPatch.SmpPatchSection;
 
     readonly Dictionary<string, ReadOnlyMemory<byte>> _custom;
 
@@ -110,6 +110,45 @@ public sealed class KernelModule
 
     /// <summary>moduleIsSharedMemory: a guess from wasm atomics (an SMP or KW_SHARED_MEMORY kernel).</summary>
     public bool IsSharedMemory => Feature("atomics") ?? false;
+
+    /// <summary>The bundle carries the SMP kernel as a patch (<see cref="Smp"/>).</summary>
+    public bool HasSmpPatch => _custom.ContainsKey(SmpPatchSection);
+
+    /// <summary>
+    /// An SMP kernel (CONFIG_SMP): it imports wasm_cpu_start, and boots on as many CPUs as
+    /// <see cref="KernelOptions.Cpus"/> asks for, one instance of the module per CPU on one shared memory.
+    /// </summary>
+    public bool IsSmp
+    {
+        get
+        {
+            foreach (Module.Import i in Decode().Imports)
+            {
+                if (i.ModuleName == "unkernel" && i.Name == "wasm_cpu_start") return true;
+            }
+            return false;
+        }
+    }
+
+    KernelModule? _smp;
+    readonly object _smpLock = new();
+
+    /// <summary>
+    /// The SMP kernel this bundle carries as a patch (loadKernelModule(source, { smp: true })):
+    /// derived once and kept, with its own compiled code; this module itself if it is SMP already;
+    /// null if it is neither. Throws <see cref="InvalidDataException"/> if the patch does not apply.
+    /// </summary>
+    public KernelModule? Smp
+    {
+        get
+        {
+            if (!HasSmpPatch) return IsSmp ? this : null;
+            lock (_smpLock)
+            {
+                return _smp ??= new KernelModule(KernelPatch.SmpKernelFromBundle(WireBytes)!);
+            }
+        }
+    }
 
     Module? _decoded;
     readonly object _decodeLock = new();

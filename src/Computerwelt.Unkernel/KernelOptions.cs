@@ -96,4 +96,13 @@ public sealed record KernelOptions
 
     /// <summary>Skip validating the module when it is instantiated (a trusted, bundled kernel).</summary>
     public bool SkipValidation { get; init; } = true;
+
+    /// <summary>
+    /// CPUs (cpu.ts, createKernel({ cpus })): more than one runs the SMP kernel the bundle carries
+    /// as a patch (<see cref="KernelModule.Smp"/>), one instance of it per CPU on one shared
+    /// memory, each on its own host thread. Default 1. Capped at <see cref="Kernel.MaxCpus"/>; a
+    /// kernel that cannot run several gets one, and <see cref="KernelStats.CpuLimit"/> says why.
+    /// With <see cref="Restore"/>: 0 (the snapshot's count) or the snapshot's count.
+    /// </summary>
+    public int Cpus { get; init; } = 1;
 }

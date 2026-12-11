@@ -53,6 +53,10 @@ public sealed class KernelStats
     public long HandoffTicks;
     /// <summary>Time spent waking parked stacks.</summary>
     public TimeSpan HandoffTime => System.Diagnostics.Stopwatch.GetElapsedTime(0, Interlocked.Read(ref HandoffTicks));
+    /// <summary>The CPUs the kernel runs on (stats().cpus).</summary>
+    public int Cpus { get; internal set; } = 1;
+    /// <summary>Why <see cref="Cpus"/> is fewer than asked for (stats().cpuLimit); null when it is not.</summary>
+    public CpuLimit? CpuLimit { get; internal set; }
 }
 
 /// <summary>
