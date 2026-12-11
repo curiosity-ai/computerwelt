@@ -1,7 +1,7 @@
 // Runs ../workloads.json on the original unkernel SDK (the npm package) and
 // prints JSON lines in the shape Program.cs prints.
 //
-//   UNKERNEL_PKG=/path/to/node_modules/unkernel node bench.mjs [--rounds N] [--no-jit]
+//   UNKERNEL_PKG=/path/to/node_modules/unkernel node bench.mjs [--rounds N] [--no-jit] [--cpus N]
 import { readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
@@ -16,17 +16,18 @@ const sdk = await import(pathToFileURL(path.join(pkg, "dist/node.mjs")).href);
 const argv = process.argv.slice(2);
 const rounds = argv.includes("--rounds") ? Number(argv[argv.indexOf("--rounds") + 1]) : 3;
 const jit = !argv.includes("--no-jit");
-const engine = jit ? "node" : "node-nojit";
+const cpus = argv.includes("--cpus") ? Number(argv[argv.indexOf("--cpus") + 1]) : 1;
+const engine = (jit ? "node" : "node-nojit") + (cpus > 1 ? `-${cpus}cpu` : "");
 const workloads = JSON.parse(readFileSync(path.join(here, "../workloads.json"), "utf8"));
 const emit = (name, round, ms, note) => console.log(JSON.stringify({ engine, name, round, ms: Math.round(ms * 10) / 10, note: note ?? null }));
 
 let t = performance.now();
-const module = await sdk.loadKernelModule(sdk.bundledKernelUrl);
+const module = await sdk.loadKernelModule(sdk.bundledKernelUrl, { smp: cpus > 1 });
 emit("load module", 0, performance.now() - t);
 
 for (let round = 1; round <= rounds; round++) {
 	t = performance.now();
-	const k = await sdk.createKernel({ kernel: module, jit, log: () => {} });
+	const k = await sdk.createKernel({ kernel: module, cpus, jit, log: () => {} });
 	await k.exec("true", [], { timeout: 600000 });
 	emit("boot to first exec", round, performance.now() - t);
 	for (const w of workloads) {
