@@ -107,6 +107,22 @@ jobs:
       PathtoPublish: '$(Build.ArtifactStagingDirectory)'
       ArtifactName: 'packages'
 
+  # NuGetCommand@2 runs nuget.exe under mono, and the ubuntu-24.04 image no longer ships it
+  # (https://aka.ms/nuget-task-mono). It is installed here, for this step alone, rather than
+  # moving the push to `dotnet nuget push`: that cannot read the API key held by the
+  # nuget-curiosity-org service connection, and would need the key as a pipeline secret.
+  # mono-devel, not mono-runtime: nuget.exe needs the class libraries (System.ComponentModel.Composition)
+  # and Mono's certificate store (ca-certificates-mono) that come with it.
+  - task: Bash@3
+    displayName: 'Install mono for the NuGet task'
+    inputs:
+      targetType: 'inline'
+      script: |
+        set -euo pipefail
+        sudo apt-get update -qq
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends mono-devel
+        mono --version | head -1
+
   - task: NuGetCommand@2
     displayName: 'push nuget'
     inputs:
