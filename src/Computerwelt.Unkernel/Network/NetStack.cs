@@ -206,11 +206,14 @@ public sealed class NetStack
     }
 
     /// <summary>Where a guest's packet to <paramref name="ip"/> goes on the backend, or null when it stays here.</summary>
-    internal string? BackendHost(uint ip)
+    internal string? BackendHost(uint ip) => BackendHostOf(ip, HostLoopback);
+
+    /// <summary>Where an address goes on the backend, or null when it stays in the stack (or nowhere).</summary>
+    internal static string? BackendHostOf(uint ip, bool hostLoopback)
     {
-        if (ip == Gateway) return HostLoopback ? "127.0.0.1" : null;
+        if (ip == Gateway) return hostLoopback ? "127.0.0.1" : null;
         if ((ip & Mask) == Subnet) return null;
-        if (ip == 0xffffffff || ip >> 28 == 14 || ip >> 24 == 0 || ip >> 24 == 127) return null;
+        if (ip == 0xffffffff || ip >> 28 >= 14 || ip >> 24 == 0 || ip >> 24 == 127) return null;
         return Ip4Str(ip);
     }
 

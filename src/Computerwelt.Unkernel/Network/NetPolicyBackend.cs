@@ -46,6 +46,7 @@ internal sealed partial class NetPolicyBackend : INetBackend
     readonly int _maxBytes;
     readonly TimeSpan _timeout;
     readonly bool _byName;
+    readonly bool _hostLoopback;
     // address -> the name last looked up for it, in insertion order (oldest first)
     readonly Dictionary<string, string> _names = new(StringComparer.Ordinal);
     readonly LinkedList<string> _nameOrder = new();
@@ -64,6 +65,7 @@ internal sealed partial class NetPolicyBackend : INetBackend
         _maxBytes = o.SniffMaxBytes;
         _timeout = o.SniffTimeout;
         _byName = o.ConnectByName;
+        _hostLoopback = o.HostLoopback;
         if (o.HttpInterception is { } http) _intercept = new HttpInterceptor(http, loop, log, stats);
     }
 
@@ -114,7 +116,39 @@ internal sealed partial class NetPolicyBackend : INetBackend
             return null;
         }
         string host = _byName && info.Name is { } n ? n : info.Host;
+        if (v.Host is null && host == info.Name && GuestAddress(host, out string? why) is { } literal)
+        {
+            // A name the guest wrote that is an address ("127.0.0.1", "127.1", "2130706433"):
+            // the backend would connect it as a literal, so it gets the stack's address rules,
+            // as if the guest had dialled it (loopback, the guest's subnet and the like are refused).
+            if (literal.Length == 0)
+            {
+                Interlocked.Increment(ref _stats.Refused);
+                _log($"[net] refused {Describe(info)}: {why}");
+                return null;
+            }
+            host = literal;
+        }
         return new NetEndpoint(v.Host ?? host, v.Port ?? info.Port);
+    }
+
+    /// <summary>
+    /// Null when <paramref name="name"/> is not an IP address in any form .NET parses; else where
+    /// the stack sends that address ("" with <paramref name="why"/> when nowhere).
+    /// </summary>
+    internal string? GuestAddress(string name, out string? why)
+    {
+        why = null;
+        if (!System.Net.IPAddress.TryParse(name, out System.Net.IPAddress? a)) return null;
+        if (a.AddressFamily != AddressFamily.InterNetwork)
+        {
+            why = "IPv6 is not routed";
+            return "";
+        }
+        uint ip = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(a.GetAddressBytes());
+        string? h = NetStack.BackendHostOf(ip, _hostLoopback);
+        if (h is null) why = $"{NetStack.Ip4Str(ip)} is not routed from the guest";
+        return h ?? "";
     }
 
     internal static Exception RefusedError() => new SocketException((int)SocketError.ConnectionRefused);
