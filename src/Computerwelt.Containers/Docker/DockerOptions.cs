@@ -1,0 +1,54 @@
+using Computerwelt.Unkernel.Network;
+
+namespace Computerwelt.Containers.Docker;
+
+/// <summary>
+/// What the host allows a shell's <c>docker</c> command: which images, which network, how many
+/// containers and how large. A script can narrow any of it (<c>--network none</c>, <c>-m</c>) and
+/// widen none of it.
+/// </summary>
+public sealed record DockerOptions
+{
+    /// <summary>Where images are pulled to and run from; default the shared cache (<see cref="ImageStore.DefaultDirectory"/>).</summary>
+    public ImageStore? ImageStore { get; init; }
+
+    /// <summary>
+    /// The images a script may run or pull, as patterns matched against the reference as typed and
+    /// in its short and canonical forms (<c>python:3.14-slim</c>, <c>docker.io/library/python:3.14-slim</c>);
+    /// <c>*</c> matches any run of characters. Empty by default: no image at all, until the host names some.
+    /// </summary>
+    public IReadOnlyList<string> AllowedImages { get; init; } = [];
+
+    /// <summary>
+    /// The most the host lets an image be pulled: <see cref="PullPolicy.IfNotPresent"/> (default; and
+    /// <c>--pull always</c> is honoured), or <see cref="PullPolicy.Never"/>: only images already in the store.
+    /// </summary>
+    public PullPolicy PullPolicy { get; init; } = PullPolicy.IfNotPresent;
+
+    /// <summary>The network a container gets (only the hosts it allows); null, the default: none.</summary>
+    public NetworkOptions? Network { get; init; }
+
+    /// <summary>A PEM bundle the containers trust as well (an intercepting proxy's CA).</summary>
+    public string? TrustedCertificates { get; init; }
+
+    /// <summary>The most containers with a machine at once (running, or starting). Default 2.</summary>
+    public int MaxContainers { get; init; } = 2;
+
+    /// <summary>Guest memory of a container in MiB, and the most <c>-m</c> may ask for. Default 1024.</summary>
+    public int MemoryMiB { get; init; } = 1024;
+
+    /// <summary>
+    /// The longest a detached container (<c>docker run -d</c>) runs before it is stopped; a container
+    /// run in the foreground is bound by the shell's own timeout. Default 30 minutes.
+    /// </summary>
+    public TimeSpan MaxLifetime { get; init; } = TimeSpan.FromMinutes(30);
+
+    /// <summary>The most output kept for <c>docker logs</c>, per stream and container. Default 1 MiB.</summary>
+    public int MaxLogBytes { get; init; } = 1 << 20;
+
+    /// <summary>Where the sandbox's host diagnostics go; default nowhere.</summary>
+    public Action<string>? Log { get; init; }
+
+    /// <summary>Anything else for each container, applied after what the command sets.</summary>
+    public Action<ContainerBuilder>? ConfigureContainer { get; init; }
+}

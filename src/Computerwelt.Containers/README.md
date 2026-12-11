@@ -42,6 +42,63 @@ image says so (`ImagePullException`); there is no emulation of other architectur
 | `ExecAsync(script)`, `RunAsync(argv)`, `RunDefaultAsync()` | `/bin/sh -c`, an argv, or the image's `Entrypoint` + `Cmd` |
 | `SpawnAsync`, `OpenTerminalAsync` | a streaming process, a pty |
 | `CopyToAsync`, `CopyFromAsync`, `WriteFileAsync`, `ReadFileAsync` | files in and out of the container's root |
+| `SignalAllAsync(signal)` | a signal to every process in the container, from inside its pid namespace (`docker stop`) |
+
+## `docker` in the shell
+
+`BashBuilder.WithDocker(host)` adds a `docker` command to a `Bash`. It runs over a `DockerHost`
+that the host owns and configures with `DockerOptions`; disposing the host stops its containers:
+
+```csharp
+await using var docker = new DockerHost(new DockerOptions
+{
+    AllowedImages = ["alpine:*", "python:3.*"],    // glob on the name as typed, short or canonical; empty = none
+    MaxContainers = 2,                             // machines at once; more is exit 125
+    MemoryMiB = 1024,                              // per container; -m may lower it
+    Network = null,                                // none; NetworkOptions to allow hosts (--network none narrows)
+});
+var bash = Bash.CreateBuilder().WithDocker(docker).Build();
+await bash.ExecAsync("""
+    mkdir -p /work && echo 'print(sum(range(10)))' > /work/main.py
+    docker run --rm -v /work:/src -w /src python:3.13-alpine python3 main.py > /work/out.txt
+    """);
+```
+
+| Command | |
+|---|---|
+| `run [-d] [--rm] [-i] [--name] [-e] [--env-file] [-w] [-u] [-v DIR:PATH[:ro]] [-h] [-m] [--network none\|default] [--pull] [--entrypoint] IMAGE [CMD…]` | foreground: the output and exit code are the command's; detached: prints the id |
+| `exec [-d] [-i] [-e] [-w] [-u] CONTAINER CMD…` | in a running container |
+| `ps [-a] [-q] [-l] [--no-trunc]`, `logs [-n N]`, `wait` | the session's containers; logs kept up to `MaxLogBytes` a stream |
+| `stop [-t N]`, `kill [-s SIG]`, `rm [-f]` | signals reach the container's processes (`SignalAllAsync`), not a wrapper |
+| `cp CONTAINER:PATH DIR`, `cp PATH CONTAINER:PATH` | between the shell's file system and a running container |
+| `pull`, `images [-q]` | the host's store, filtered to the images this host allows |
+
+`container ls/run/…` and `image ls/pull` are accepted as the same commands. Exit codes are
+Docker's: 125 for its own failure on `run` and for usage errors, 1 for the other commands'
+errors, and the program's own otherwise (126/127 when it cannot run).
+
+What stays the host's:
+
+- **A volume is a directory of the shell's own file system** (`SubtreeFileSystem`). The path is
+  resolved from the shell's working directory and created when missing. `..` and every symlink
+  resolve inside it, so a container reaches that directory and nothing beside it. Host paths,
+  named volumes, `--mount` and file binds are refused.
+- **Refused by name**, each because it would widen what a container reaches:
+  - the options `--privileged`, `-p`/`--publish`, `--cap-add`, `--device`, `--pid`/`--ipc`/`--userns`
+    and the other namespace options, `--add-host`/`--dns`, and `-H`/`--host` (there is no socket);
+  - the commands `build`, `push`, `login`, `network`, `volume`, and `rmi`/`tag`/`load`/`save`
+    (the image cache is the host's).
+- **Limits raise.**
+  - A foreground container lives within what is left of the shell's timeout. When that runs
+    out, it raises the shell's own timeout, as any command does. Its output counts against the
+    shell's output limit.
+  - A detached container lives up to `MaxLifetime`; it is then killed, with a note in its logs.
+    It is also stopped when the host is disposed.
+- **One session per host.** The first shell file system that runs `docker` binds the host, and
+  any other session is refused, so tenants never see or stop each other's containers.
+
+An exited container keeps its record and output, not its machine, so `docker start` and
+`docker cp` from it are not offered.
 
 ## What the sandbox rules become
 
@@ -52,6 +109,7 @@ to a registry; the guest never sees registry credentials.
 
 ## Not here
 
-Building images (`docker build`), a daemon or its socket, port publishing, cgroup resource
+Building images (`docker build`), a daemon or its socket, port publishing, `docker start` of an
+exited container, `logs -f`, `inspect`, cgroup resource
 controls beyond the kernel's own memory, and seccomp profiles. One container is one kernel; a
 compose file is several `Container`s.

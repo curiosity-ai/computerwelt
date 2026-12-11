@@ -1191,8 +1191,13 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
 - [ ] The settings each CLI reads from a file were taken from its documentation, not from
       its source where none is published: Grok's `[cli] auto_update`, Vibe's
       `VIBE_ENABLE_*` variables. They are harmless if ignored, but unverified.
-- [ ] No `docker` command in the Bash sandbox yet: a builtin over `Container` would be the
-      natural next step.
+- [x] `docker` in the Bash sandbox (`BashBuilder.WithDocker(DockerHost)`): run, exec, ps, logs,
+      stop, kill, rm, wait, cp, pull, images; volumes are directories of the shell's file system
+      (`SubtreeFileSystem`); images by allowlist; cap on machines at once; foreground containers
+      inside the shell's timeout. Unit tests for parsing, refusals and the subtree view; opt-in
+      scenarios on real containers.
+- [ ] `docker` has no `start` (an exited container keeps its output, not its machine), no
+      `logs -f`, no `inspect`, and `-t` is accepted but output is collected, not a terminal.
 - [ ] Only `linux/arm64` images: there is no emulation of another architecture.
 
 ## Known divergences

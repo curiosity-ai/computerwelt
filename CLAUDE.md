@@ -160,6 +160,7 @@ the specification for the first, and each CLI's own installer script for the sec
 | `Containers/ImageReference`, `RegistryClient` | an image name, and the distribution API: auth from the challenge, `linux/arm64` picked from an index, every blob checked against its digest |
 | `Containers/ImageStore`, `LayerArchive`, `TarHeaderStream` | the content-addressed cache; the layers flattened (whiteouts, opaque directories) into one read-only `IFileSystem` |
 | `Containers/Container`, `ContainerBuilder` | `docker run`: the image as a 9p lower under an overlayfs, a tmpfs upper, pid/mount/uts/ipc namespaces, `nsenter` + `chroot` per exec; volumes are `IFileSystem`s |
+| `Containers/Docker/` | the `docker` command for a `Bash` (`WithDocker`): `DockerHost` holds one session's containers under `DockerOptions` (image allowlist, machines at once, memory, network); a volume is a `SubtreeFileSystem`, a directory of the shell's own files |
 | `Agents/AgentPackageCache`, `PackageArchive` | the publishers' files fetched once, verified while written, and the layers built from them |
 | `Agents/AgentCli`, `Clis/` | one class per CLI: where its installer gets it, its fluent configuration (variables and files), its prompt command |
 | `Agents/AgentEnvironment` | the fluent setup: an image, the CLIs as layers over it, a workspace, a network reaching only their API hosts |
@@ -422,6 +423,7 @@ not already have.
 | `PythonRunner.ExternalFunctions` | `Func<PyObject[], PyObject>` | the same, for host code that needs no environment |
 | `PythonRunner.Modules` | a `PyObject` | one object shared by every run — for a module with no state |
 | `BashBuilder.WithPlaywright` / `PythonOptions.WithPlaywright` | a `PlaywrightSession` | the optional browser package: registers `playwright` and `playwright.sync_api` over a host-launched browser |
+| `BashBuilder.WithDocker` | a `DockerHost` | the optional containers package: `docker run/exec/ps/…` over containers on the Linux sandbox; images by allowlist, volumes only from the shell's own files, a cap on machines, foreground runs inside the shell's timeout; one host per session, disposed by the host |
 | `VirtualMachine.WhenRunCompleted` | an `Action` | work for the end of the run, however it ends — for a library holding something that has to be handed back |
 
 Host code written in C# is handed the environment rather than reaching for one:

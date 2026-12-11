@@ -222,6 +222,24 @@ public sealed class Container : IAsyncDisposable
     public ValueTask<byte[]> ReadFileAsync(string containerPath, CancellationToken cancellationToken = default) =>
         Sandbox.ReadFileAsync(RootPath + CheckPath(containerPath, nameof(containerPath)), cancellationToken);
 
+    /// <summary>
+    /// Sends <paramref name="signal"/> ("TERM", "SIGINT", "9") to every process in the container,
+    /// as <c>docker stop</c> and <c>docker kill</c> do. A process started with <see cref="SpawnAsync"/>
+    /// runs under the <c>nsenter</c> that put it in the container's pid namespace, so signalling the
+    /// spawned process would reach that wrapper and not the program: this signals from inside.
+    /// The guest's own <c>kill</c> does it, so an image need not have one.
+    /// </summary>
+    public async ValueTask<bool> SignalAllAsync(string signal = "TERM", CancellationToken cancellationToken = default)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(signal);
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        string name = signal.StartsWith("SIG", StringComparison.OrdinalIgnoreCase) ? signal[3..] : signal;
+        if (!name.All(char.IsAsciiLetterOrDigit)) throw new ArgumentException($"not a signal: {signal}", nameof(signal));
+        // kill(-1) in the namespace: every process there but its init (the holder) and the kill itself.
+        ExecResult r = await Sandbox.RunAsync("/bin/nsenter", ["-t", _holder, "-p", "/bin/kill", "-" + name.ToUpperInvariant(), "-1"], default, "/", cancellationToken).ConfigureAwait(false);
+        return r.ExitCode == 0;
+    }
+
     async Task<List<string>> ArgvAsync(IReadOnlyList<string> command, ContainerExecOptions? options, string? terminal, CancellationToken ct)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
