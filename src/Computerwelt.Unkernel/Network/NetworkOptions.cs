@@ -150,6 +150,14 @@ public sealed record NetworkOptions
     /// <summary>The transport; default the host's sockets and resolver (<see cref="DirectBackend"/>). The policy is in front of it either way.</summary>
     public INetBackend? Backend { get; init; }
 
+    /// <summary>
+    /// An HTTP proxy the default backend carries every TCP connection through (<c>CONNECT host:port</c>),
+    /// for a host whose own traffic must go through one; <see cref="DirectBackend.SystemProxy"/> reads
+    /// <c>HTTPS_PROXY</c>. A connection to a literal loopback address (<see cref="HostLoopback"/>) is
+    /// made directly. UDP is not proxied. Null (the default): no proxy. Ignored with <see cref="Backend"/>.
+    /// </summary>
+    public Uri? HttpProxy { get; init; }
+
     /// <summary>Connect to the sniffed name rather than the address the guest chose (net-policy.ts connectByName). Default true.</summary>
     public bool ConnectByName { get; init; } = true;
 

@@ -1140,6 +1140,66 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       from the one this host embeds: the 32-bit vmlinux32.wasm (this host embeds the wasm64
       one), with the Vulkan/VA drivers and busybox r31.
 
+## Containers and agent CLIs  (`src/Computerwelt.Containers/`, `src/Computerwelt.Agents/`)
+
+### Done
+
+- [x] `Container.Create(image)`: an OCI image pulled for `linux/arm64` (auth from the
+      registry's challenge, digests checked), cached content-addressed, flattened into one
+      read-only `IFileSystem`, and run as an overlayfs root (9p lowers, tmpfs upper) in fresh
+      pid/mount/uts/ipc namespaces. Exec is `nsenter` twice (namespaces, then root and cwd):
+      one `nsenter -r` leaves `/proc` empty. The image's `Env`, `User`, `WorkingDir`,
+      `Entrypoint`/`Cmd`; volumes as `IFileSystem`s; a CA bundle for an intercepting proxy.
+- [x] `NetworkOptions.HttpProxy`: the direct backend tunnels each guest connection through
+      HTTP `CONNECT`, behind the same allowlist; how a sandbox behind a corporate proxy reaches
+      anything.
+- [x] Eight CLIs as layers, each from its publisher's own channel and hash: Claude Code,
+      Codex, Copilot, OpenCode, Grok Build, Devin (native binaries); pi (its release lockfile,
+      on Node 22); Mistral Vibe (pip resolves in the image, the host fetches the wheels).
+      All eight install into `python:3.14-slim` and answer `--version`
+      (`Computerwelt.Agents.Tests`, `COMPUTERWELT_AGENT_TESTS=1`).
+- [x] Two defects the installs found elsewhere: `InMemoryFileSystem` resolved a relative
+      link part-way through a path against the whole path's parent (a stack overflow on
+      Debian's `/lib -> usr/lib`); `TarReader` overflows on GNU base-256 owner ids, which npm
+      tarballs carry (`TarHeaderStream` rewrites them).
+- [x] A disposed kernel was never collected: the module's process-wide JIT code cache kept
+      the compiling instance's own call sites, whose inline caches reach its code, engine,
+      host functions and kernel, guest memory included. Every machine a process ran stayed
+      allocated, and the fourth 2 GB container in one process failed with
+      `OutOfMemoryException`. Shared code now carries fresh call sites (`WasmCodeManager`),
+      and the background compiler no longer keeps its last job on its stack
+      (`LifetimeTests`).
+
+### Measured  (4 vCPU, cached image)
+
+| | first time | from the cache |
+|---|---|---|
+| `python:3.14-slim` pulled and flattened | 3.7 s | 0.6 s |
+| container started | ~5 s | |
+| six native CLIs | ~55 s (downloads) | ~10 s, then 0.1–1 s for each `--version` |
+| pi (122 npm packages + Node) | ~5 s | `pi --version` 19 s (Node starting a large bundle under emulation) |
+| Mistral Vibe | ~6 min, nearly all pip's resolver in the guest (19 min when pip also installed there) | `vibe --version` 7 s |
+| Copilot's first run | | 15 s: it unpacks its own bundle into `~/.copilot` |
+
+### Left
+
+- [ ] Copilot unpacks its bundle on the first run of every container; pre-unpacking it at
+      install time would save that, if its layout under `COPILOT_HOME` is stable.
+- [ ] Vibe's resolution is the slow part (pip fetching metadata through the emulated TLS
+      stack); resolving on the host from PyPI's JSON API and the image's tags would avoid the
+      guest, at the cost of reimplementing pip's resolver.
+- [ ] The settings each CLI reads from a file were taken from its documentation, not from
+      its source where none is published: Grok's `[cli] auto_update`, Vibe's
+      `VIBE_ENABLE_*` variables. They are harmless if ignored, but unverified.
+- [x] `docker` in the Bash sandbox (`BashBuilder.WithDocker(DockerHost)`): run, exec, ps, logs,
+      stop, kill, rm, wait, cp, pull, images; volumes are directories of the shell's file system
+      (`SubtreeFileSystem`); images by allowlist; cap on machines at once; foreground containers
+      inside the shell's timeout. Unit tests for parsing, refusals and the subtree view; opt-in
+      scenarios on real containers.
+- [ ] `docker` has no `start` (an exited container keeps its output, not its machine), no
+      `logs -f`, no `inspect`, and `-t` is accepted but output is collected, not a terminal.
+- [ ] Only `linux/arm64` images: there is no emulation of another architecture.
+
 ## Known divergences
 
 | Fixture | Why |

@@ -87,7 +87,8 @@ jobs:
   # No test step: the suites run locally (dotnet test) before a merge to main, not here.
   #
   # Packs the solution: the library projects pack (Computerwelt.Unkernel with the kernel
-  # and its code images, and Computerwelt.WebAssembly, the engine it runs on); the two CLIs,
+  # and its code images, Computerwelt.WebAssembly, the engine it runs on, and
+  # Computerwelt.Containers and Computerwelt.Agents on top of it); the two CLIs,
   # the image builder and the test projects opt out with IsPackable.
   - task: DotNetCoreCLI@2
     displayName: 'pack'

@@ -634,7 +634,10 @@ public sealed class WasmCode : ICompiledFunctionCode
             State = WasmCodeState.Compiled;
             SetEntry(compiled);
             function.Compiled = this;
-            if (Shareable) Instance.SharedCode.Add(FunctionIndex, new WasmSharedCode.Entry(Method!, Constants, DirectCallees, FeedbackSites));
+            // Shared with fresh call sites, not this instance's: a site's inline cache holds the
+            // code it last called, and through it the instance, which the shared code (kept for
+            // the module's lifetime) would then keep alive, memory and all.
+            if (Shareable) Instance.SharedCode.Add(FunctionIndex, new WasmSharedCode.Entry(Method!, InstanceConstants(Constants), DirectCallees, FeedbackSites));
         }
     }
 

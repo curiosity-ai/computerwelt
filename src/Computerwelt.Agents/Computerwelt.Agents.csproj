@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>Computerwelt.Agents</RootNamespace>
+    <AssemblyName>Computerwelt.Agents</AssemblyName>
+    <PackageId>Computerwelt.Agents</PackageId>
+    <Description>Coding-agent CLIs (Claude Code, Codex, Copilot, Mistral Vibe, pi, OpenCode, Grok, Devin) set up fluently in a Computerwelt Linux container, from a local package cache.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Computerwelt.Containers/Computerwelt.Containers.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Computerwelt.Agents.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" Condition="Exists('README.md')" />
+  </ItemGroup>
+
+</Project>

@@ -213,7 +213,15 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
         cancellationToken.ThrowIfCancellationRequested();
         lock (_gate)
         {
-            return ValueTask.FromResult(TryResolve(path, followFinalLink: true, out _));
+            try
+            {
+                return ValueTask.FromResult(TryResolve(path, followFinalLink: true, out _));
+            }
+            catch (FileSystemException)
+            {
+                // A dangling link or a loop along the way: nothing there, as `test -e` says.
+                return ValueTask.FromResult(false);
+            }
         }
     }
 
@@ -439,7 +447,7 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
 
                 if (current.Children.TryGetValue(name, out var child))
                 {
-                    child = Dereference(child, path);
+                    child = Dereference(child, Prefix(segments, i));
                     if (child is not DirectoryNode existingDir)
                     {
                         throw last && !recursive ? FsErrors.AlreadyExists(path) : FsErrors.NotADirectory(path);
@@ -615,7 +623,7 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
                 throw FsErrors.NotFound(path);
             }
 
-            child = Dereference(child, path);
+            child = Dereference(child, Prefix(segments, i));
             current = child as DirectoryNode ?? throw FsErrors.NotADirectory(path);
         }
 
@@ -627,37 +635,58 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
 
     private bool TryResolve(VPath path, bool followFinalLink, [NotNullWhen(true)] out Node? result)
     {
+        var hops = 0;
+        return TryResolve(path, followFinalLink, ref hops, out result);
+    }
+
+    // One hop budget for the whole resolution, however deep the links nest: a link whose
+    // target runs through itself is "too many links", never a stack overflow.
+    private bool TryResolve(VPath path, bool followFinalLink, ref int hops, [NotNullWhen(true)] out Node? result)
+    {
         result = null;
         var segments = path.Segments;
         Node current = _root;
 
-        foreach (var segment in segments)
+        for (var i = 0; i < segments.Length; i++)
         {
             if (current is not DirectoryNode dir)
             {
                 return false;
             }
 
-            if (!dir.Children.TryGetValue(segment, out var child))
+            if (!dir.Children.TryGetValue(segments[i], out var child))
             {
                 return false;
             }
 
-            current = child is SymlinkNode ? Dereference(child, path) : child;
-        }
+            if (child is SymlinkNode && (i < segments.Length - 1 || followFinalLink))
+            {
+                child = Dereference(child, Prefix(segments, i), ref hops);
+            }
 
-        if (followFinalLink && current is SymlinkNode)
-        {
-            current = Dereference(current, path);
+            current = child;
         }
 
         result = current;
         return true;
     }
 
-    private Node Dereference(Node node, VPath origin)
+    /// <summary>The path of <paramref name="segments"/>' first <paramref name="last"/> + 1 components: where a link met along the way lives.</summary>
+    private static VPath Prefix(string[] segments, int last) => VPath.Parse("/" + string.Join('/', segments, 0, last + 1));
+
+    private Node Dereference(Node node, VPath linkPath)
     {
         var hops = 0;
+        return Dereference(node, linkPath, ref hops);
+    }
+
+    /// <summary>
+    /// Follows <paramref name="node"/>, the link at <paramref name="linkPath"/>, to what it names: a
+    /// relative target resolves against the link's own directory.
+    /// </summary>
+    private Node Dereference(Node node, VPath linkPath, ref int hops)
+    {
+        var origin = linkPath;
         while (node is SymlinkNode link)
         {
             if (++hops > Limits.MaxSymlinkHops)
@@ -668,17 +697,16 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
             var target = VPath.Parse(link.Target);
             if (!target.IsAbsolute)
             {
-                // Relative link targets resolve against the link's own directory. Without
-                // the origin's parent this cannot be answered, so treat it as dangling.
-                target = origin.Parent?.Join(link.Target) ?? target;
+                target = (linkPath.Parent ?? VPath.Root).Join(link.Target);
             }
 
-            if (!TryResolve(target, followFinalLink: false, out var resolved))
+            if (!TryResolve(target, followFinalLink: false, ref hops, out var resolved))
             {
                 throw FsErrors.NotFound(target);
             }
 
             node = resolved;
+            linkPath = target;
         }
 
         return node;

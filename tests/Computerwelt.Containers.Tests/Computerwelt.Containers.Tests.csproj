@@ -1,0 +1,27 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- What the engine's package sets for an application (a project reference does not import it). -->
+  <Import Project="../../src/Computerwelt.WebAssembly/buildTransitive/Computerwelt.WebAssembly.props" />
+  <Import Project="../../src/Computerwelt.Unkernel/buildTransitive/Computerwelt.Unkernel.props" />
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>Computerwelt.Containers.Tests</RootNamespace>
+    <IsPackable>false</IsPackable>
+    <IsTestProject>true</IsTestProject>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591;CA1707;CA2007;CA1515;CA1861</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Microsoft.NET.Test.Sdk" />
+    <PackageReference Include="xunit" />
+    <PackageReference Include="xunit.runner.visualstudio" />
+    <Using Include="Xunit" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/Computerwelt.Containers/Computerwelt.Containers.csproj" />
+  </ItemGroup>
+
+</Project>

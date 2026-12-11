@@ -1,0 +1,249 @@
+using Computerwelt.Emulation.Bash;
+using Computerwelt.Unkernel;
+using Computerwelt.Unkernel.Network;
+
+namespace Computerwelt.Containers;
+
+/// <summary>A host file system mounted into a container (<c>docker run -v</c>).</summary>
+public sealed record ContainerVolume(string ContainerPath, IFileSystem FileSystem, bool ReadOnly);
+
+/// <summary>
+/// Builds a <see cref="Container"/>: an image, what to add over it, and the Linux sandbox
+/// it runs in. Nothing is pulled or booted until <see cref="StartAsync"/>.
+/// </summary>
+public sealed class ContainerBuilder
+{
+    readonly string? _reference;
+    ContainerImage? _image;
+    ImageStore? _store;
+    PullPolicy _pull = PullPolicy.IfNotPresent;
+    IProgress<PullProgress>? _progress;
+    readonly Dictionary<string, string> _env = new(StringComparer.Ordinal);
+    readonly List<IFileSystem> _layers = [];
+    readonly List<ContainerVolume> _volumes = [];
+    Action<string>? _log;
+    readonly List<Action<LinuxSandboxBuilder>> _configure = [];
+    string? _workdir;
+    string? _user;
+    string? _hostname;
+    int _memory = 1024;
+    int? _writableMiB;
+    ExecutionLimits _limits = new() { Timeout = TimeSpan.FromMinutes(10), MaxOutputBytes = 64_000_000 };
+    NetworkOptions? _network;
+    readonly List<string> _trusted = [];
+
+    internal ContainerBuilder(string reference) => _reference = reference;
+
+    internal ContainerBuilder(ContainerImage image) => _image = image;
+
+    /// <summary>The image cache to pull through; default a store in <see cref="ImageStore.DefaultDirectory"/>.</summary>
+    public ContainerBuilder WithImageStore(ImageStore store)
+    {
+        _store = store ?? throw new ArgumentNullException(nameof(store));
+        return this;
+    }
+
+    /// <summary>When the registry is asked; default <see cref="PullPolicy.IfNotPresent"/>.</summary>
+    public ContainerBuilder WithPullPolicy(PullPolicy policy)
+    {
+        _pull = policy;
+        return this;
+    }
+
+    /// <summary>Receives the pull's progress.</summary>
+    public ContainerBuilder WithPullProgress(IProgress<PullProgress> progress)
+    {
+        _progress = progress;
+        return this;
+    }
+
+    /// <summary>An environment variable for every process of the container (over the image's).</summary>
+    public ContainerBuilder WithEnvironmentVariable(string name, string value)
+    {
+        ArgumentException.ThrowIfNullOrEmpty(name);
+        if (name.Contains('=', StringComparison.Ordinal)) throw new ArgumentException("a variable name cannot contain '='", nameof(name));
+        _env[name] = value ?? throw new ArgumentNullException(nameof(value));
+        return this;
+    }
+
+    /// <summary>Environment variables for every process of the container.</summary>
+    public ContainerBuilder WithEnvironment(IEnumerable<KeyValuePair<string, string>> variables)
+    {
+        ArgumentNullException.ThrowIfNull(variables);
+        foreach ((string k, string v) in variables) WithEnvironmentVariable(k, v);
+        return this;
+    }
+
+    /// <summary>The working directory (over the image's), created when missing.</summary>
+    public ContainerBuilder WithWorkingDirectory(string path)
+    {
+        _workdir = Container.CheckPath(path, nameof(path));
+        return this;
+    }
+
+    /// <summary>The user processes run as (over the image's): a name, a uid, <c>uid:gid</c> or <c>name:group</c>.</summary>
+    public ContainerBuilder WithUser(string user)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(user);
+        _user = user;
+        return this;
+    }
+
+    /// <summary>The container's host name; default the first 12 digits of its id.</summary>
+    public ContainerBuilder WithHostname(string hostname)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(hostname);
+        if (!hostname.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.') || hostname.Length > 63)
+            throw new ArgumentException($"'{hostname}' is not a host name", nameof(hostname));
+        _hostname = hostname;
+        return this;
+    }
+
+    /// <summary>Mounts <paramref name="fileSystem"/> at <paramref name="containerPath"/> (<c>-v</c>), live over 9p.</summary>
+    public ContainerBuilder WithVolume(string containerPath, IFileSystem fileSystem, bool readOnly = false)
+    {
+        ArgumentNullException.ThrowIfNull(fileSystem);
+        string p = Container.CheckPath(containerPath, nameof(containerPath));
+        if (p == "/") throw new ArgumentException("a volume cannot be mounted at /", nameof(containerPath));
+        if (_volumes.Any(v => v.ContainerPath == p)) throw new ArgumentException($"{p} already has a volume", nameof(containerPath));
+        _volumes.Add(new ContainerVolume(p, fileSystem, readOnly));
+        return this;
+    }
+
+    /// <summary>
+    /// A layer of files over the image: <paramref name="layer"/>'s tree, rooted at the
+    /// container's <c>/</c>, read-only and shared (a later layer wins over an earlier one and
+    /// the image). How tools get into a container without copying them into its image.
+    /// </summary>
+    public ContainerBuilder WithLayer(IFileSystem layer)
+    {
+        _layers.Add(layer ?? throw new ArgumentNullException(nameof(layer)));
+        return this;
+    }
+
+    /// <summary>Guest memory in MiB; default 1024 (see <see cref="LinuxSandboxBuilder.WithMemory(int)"/> for the range).</summary>
+    public ContainerBuilder WithMemory(int mebibytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(mebibytes, 64);
+        _memory = mebibytes;
+        return this;
+    }
+
+    /// <summary>The size of the writable layer (a tmpfs in guest memory) in MiB; default half the memory.</summary>
+    public ContainerBuilder WithWritableLayerSize(int mebibytes)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(mebibytes, 1);
+        _writableMiB = mebibytes;
+        return this;
+    }
+
+    /// <summary>The limits each exec runs under; default a 10-minute timeout and 64 MB of output.</summary>
+    public ContainerBuilder WithLimits(ExecutionLimits limits)
+    {
+        _limits = limits ?? throw new ArgumentNullException(nameof(limits));
+        return this;
+    }
+
+    /// <summary>A network reaching only what <paramref name="options"/> allows (<see cref="LinuxSandboxBuilder.WithNetwork(NetworkOptions)"/>). None by default.</summary>
+    public ContainerBuilder WithNetwork(NetworkOptions options)
+    {
+        _network = options ?? throw new ArgumentNullException(nameof(options));
+        return this;
+    }
+
+    /// <summary>A network reaching <paramref name="allowedHosts"/> and nothing else.</summary>
+    public ContainerBuilder WithNetwork(params string[] allowedHosts) =>
+        WithNetwork(new NetworkOptions { AllowedHosts = [.. allowedHosts] });
+
+    /// <summary>
+    /// Root certificates (PEM) the container's programs trust beside the image's own: for a proxy
+    /// that inspects TLS, or a private registry. They are appended to the image's bundle
+    /// (<c>/etc/ssl/certs/ca-certificates.crt</c>, created when the image has none) in a layer
+    /// of their own, kept alone at <c>/etc/computerwelt/trusted.pem</c>, and named by
+    /// <c>SSL_CERT_FILE</c>, <c>REQUESTS_CA_BUNDLE</c>, <c>CURL_CA_BUNDLE</c>, <c>PIP_CERT</c> and
+    /// <c>NODE_EXTRA_CA_CERTS</c> where the builder sets none of them.
+    /// </summary>
+    public ContainerBuilder WithTrustedCertificates(string pem)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(pem);
+        if (!pem.Contains("-----BEGIN CERTIFICATE-----", StringComparison.Ordinal)) throw new ArgumentException("not a PEM certificate", nameof(pem));
+        _trusted.Add(pem.ReplaceLineEndings("\n").TrimEnd() + "\n");
+        return this;
+    }
+
+    /// <summary>Where the sandbox's host diagnostics go (mounts, the network); default standard error.</summary>
+    public ContainerBuilder WithLog(Action<string> log)
+    {
+        _log = log ?? throw new ArgumentNullException(nameof(log));
+        return this;
+    }
+
+    /// <summary>Anything else for the Linux sandbox the container runs in (host commands, disks), applied after what this builder sets.</summary>
+    public ContainerBuilder ConfigureSandbox(Action<LinuxSandboxBuilder> configure)
+    {
+        _configure.Add(configure ?? throw new ArgumentNullException(nameof(configure)));
+        return this;
+    }
+
+    /// <summary>Pulls the image when needed, boots the sandbox, and starts the container.</summary>
+    public async Task<Container> StartAsync(CancellationToken cancellationToken = default)
+    {
+        ImageStore? owned = null;
+        ContainerImage image;
+        if (_image is not null) image = _image;
+        else
+        {
+            ImageStore store = _store ?? (owned = new ImageStore());
+            image = await store.PullAsync(_reference!, _pull, _progress, cancellationToken).ConfigureAwait(false);
+        }
+        IFileSystem root = await image.GetRootFileSystemAsync(cancellationToken).ConfigureAwait(false);
+        var env = new Dictionary<string, string>(_env, StringComparer.Ordinal);
+        List<IFileSystem> extra = [.. _layers];
+        if (_trusted.Count > 0) extra.Add(await TrustLayerAsync(root, env, cancellationToken).ConfigureAwait(false));
+        IReadOnlyList<IFileSystem> lowers = [root, .. extra];
+        foreach (ContainerVolume v in _volumes) await Container.CheckNoSymlinkAsync(lowers, v.ContainerPath, cancellationToken).ConfigureAwait(false);
+
+        var b = LinuxSandbox.CreateBuilder().WithMemory(_memory).WithLimits(_limits).WithUsername("root");
+        if (_log is not null) b.WithLog(_log);
+        for (int i = 0; i < lowers.Count; i++) b.WithMount($"{Container.LayersPath}/{i}", lowers[i], readOnly: true);
+        for (int i = 0; i < _volumes.Count; i++) b.WithMount($"{Container.VolumesPath}/{i}", _volumes[i].FileSystem, _volumes[i].ReadOnly);
+        if (_network is not null) b.WithNetwork(_network);
+        foreach (Action<LinuxSandboxBuilder> c in _configure) c(b);
+        LinuxSandbox sandbox = b.Build();
+        var container = new Container(image, sandbox, lowers, [.. _volumes], env,
+            _workdir ?? image.Config.WorkingDir ?? "/", _user ?? image.Config.User, _hostname, _writableMiB ?? Math.Max(64, _memory / 2), owned);
+        try
+        {
+            await container.InitializeAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch
+        {
+            await container.DisposeAsync().ConfigureAwait(false);
+            throw;
+        }
+        return container;
+    }
+
+    async Task<IFileSystem> TrustLayerAsync(IFileSystem root, Dictionary<string, string> env, CancellationToken ct)
+    {
+        const string bundle = "/etc/ssl/certs/ca-certificates.crt", own = "/etc/computerwelt/trusted.pem";
+        string ours = string.Concat(_trusted);
+        string existing = "";
+        try
+        {
+            existing = System.Text.Encoding.UTF8.GetString(await root.ReadFileAsync(bundle, ct).ConfigureAwait(false));
+            if (existing.Length > 0 && !existing.EndsWith('\n')) existing += "\n";
+        }
+        catch (FileSystemException)
+        {
+        }
+        var layer = new InMemoryFileSystem(new FsLimits { MaxTotalBytes = 64 << 20, MaxFileBytes = 32 << 20 });
+        await layer.CreateDirectoryAsync("/etc/ssl/certs", recursive: true, ct).ConfigureAwait(false);
+        await layer.CreateDirectoryAsync("/etc/computerwelt", recursive: true, ct).ConfigureAwait(false);
+        await layer.WriteFileAsync(bundle, System.Text.Encoding.UTF8.GetBytes(existing + ours), ct).ConfigureAwait(false);
+        await layer.WriteFileAsync(own, System.Text.Encoding.UTF8.GetBytes(ours), ct).ConfigureAwait(false);
+        foreach (string v in new[] { "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE", "CURL_CA_BUNDLE", "PIP_CERT" }) env.TryAdd(v, bundle);
+        env.TryAdd("NODE_EXTRA_CA_CERTS", own);
+        return layer;
+    }
+}
