@@ -50,7 +50,7 @@ namespace Wacs.Core.Instructions.SIMD
             context.Assert( context.Store.Contains(a),
                 $"Instruction {Op.GetMnemonic()} failed. Address for Memory {M.M.Value} was not in the Store.");
             var mem = context.Store[a];
-            long ea = offset + M.Offset;
+            long ea = MemoryInstance.EffectiveAddress(offset, M.Offset);
             if ((ulong)ea > (ulong)mem.ByteLength || (ulong)mem.ByteLength - (ulong)ea < (ulong)WidthTByteSize)
                 throw new TrapException($"Instruction {Op.GetMnemonic()} failed. Memory pointer {ea}+{WidthTByteSize} out of bounds ({(long)mem.ByteLength}).");
             var bs = mem.AsSpan((int)ea, WidthTByteSize);
@@ -93,7 +93,7 @@ namespace Wacs.Core.Instructions.SIMD
                 $"Instruction {Op.GetMnemonic()} failed. Address for Memory {M.M.Value} was not in the Store.");
             var mem = context.Store[a];
 
-            long ea = offset + M.Offset;
+            long ea = MemoryInstance.EffectiveAddress(offset, M.Offset);
             if ((ulong)ea > (ulong)mem.ByteLength || (ulong)mem.ByteLength - (ulong)ea < (ulong)WidthTByteSize)
                 throw new TrapException($"Instruction {Op.GetMnemonic()} failed. Memory pointer out of bounds.");
             //13,14,15
@@ -180,7 +180,7 @@ namespace Wacs.Core.Instructions.SIMD
             //7.
             long i = context.OpStack.PopAddr();
             //8.
-            long ea = i + M.Offset;
+            long ea = MemoryInstance.EffectiveAddress(i, M.Offset);
             //9.
             int mn = WidthTByteSize * CountN;
             if ((ulong)ea > (ulong)mem.ByteLength || (ulong)mem.ByteLength - (ulong)ea < (ulong)mn)
@@ -289,7 +289,7 @@ namespace Wacs.Core.Instructions.SIMD
             //7.
             long i = context.OpStack.PopAddr();
             //8.
-            long ea = i + M.Offset;
+            long ea = MemoryInstance.EffectiveAddress(i, M.Offset);
             //9.
             if (ea + WidthN.ByteSize() > (long)mem.ByteLength)
                 throw new TrapException($"Instruction {Op.GetMnemonic()} failed. Memory pointer {ea}+{WidthN.ByteSize()} out of bounds ({(long)mem.ByteLength}).");
@@ -399,7 +399,7 @@ namespace Wacs.Core.Instructions.SIMD
             //7.
             long i = context.OpStack.PopAddr();
             //8.
-            long ea = i + M.Offset;
+            long ea = MemoryInstance.EffectiveAddress(i, M.Offset);
             //9.
             if (ea + WidthN.ByteSize() > (long)mem.ByteLength)
                 throw new TrapException($"Instruction {Op.GetMnemonic()} failed. Memory pointer {ea}+{WidthN.ByteSize()} out of bounds ({(long)mem.ByteLength}).");
@@ -512,7 +512,7 @@ namespace Wacs.Core.Instructions.SIMD
             //9.
             long i = context.OpStack.PopAddr();
             //10.
-            long ea = i + M.Offset;
+            long ea = MemoryInstance.EffectiveAddress(i, M.Offset);
             //11.
             if (ea + WidthN.ByteSize() > (long)mem.ByteLength)
                 throw new TrapException($"Instruction {Op.GetMnemonic()} failed. Memory pointer {ea}+{WidthN.ByteSize()} out of bounds ({(long)mem.ByteLength}).");
@@ -631,7 +631,7 @@ namespace Wacs.Core.Instructions.SIMD
             //9.
             long i = context.OpStack.PopAddr();
             //10.
-            long ea = i + M.Offset;
+            long ea = MemoryInstance.EffectiveAddress(i, M.Offset);
             //11.
             if (ea + WidthN.ByteSize() > (long)mem.ByteLength)
                 throw new TrapException($"Instruction {Op.GetMnemonic()} failed. Memory pointer out of bounds.");

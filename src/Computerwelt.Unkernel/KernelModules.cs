@@ -9,8 +9,9 @@ public static class KernelModules
     static readonly Lazy<KernelModule> s_bundled = new(LoadBundled);
 
     /// <summary>
-    /// The bundled kernel: unkernel.wasm (the lowered UP kernel with the base
-    /// initramfs and its command line), embedded in this assembly at build time.
+    /// The bundled kernel: unkernel.wasm (the wasm64 UP kernel with the base
+    /// initramfs, its command line, the data disk template and the patch to the
+    /// SMP kernel), embedded in this assembly at build time.
     /// </summary>
     public static KernelModule Bundled => s_bundled.Value;
 

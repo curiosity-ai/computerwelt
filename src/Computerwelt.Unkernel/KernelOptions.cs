@@ -1,3 +1,4 @@
+using Computerwelt.Unkernel.Devices;
 using Computerwelt.Unkernel.Network;
 
 namespace Computerwelt.Unkernel;
@@ -8,7 +9,7 @@ public sealed record KernelOptions
     /// <summary>The kernel; default: the bundled one (<see cref="KernelModules.Bundled"/>).</summary>
     public KernelModule? Module { get; init; }
 
-    /// <summary>Guest RAM in MiB (a managed array: at most 2047). Default 256.</summary>
+    /// <summary>Guest RAM in MiB: at most 16384 for the wasm64 kernel (the bundled one), 4096 for a 32-bit one (a mapped region). Default 256.</summary>
     public int MemoryMiB { get; init; } = 256;
 
     /// <summary>The command line; default: the module's bundled one.</summary>
@@ -57,6 +58,18 @@ public sealed record KernelOptions
     /// </summary>
     public IReadOnlyDictionary<string, HostCommand> Commands { get; init; } = new Dictionary<string, HostCommand>();
 
+    /// <summary>
+    /// A display (kwfb: /dev/fb0) of the size wanted; null (the default) gives the guest no
+    /// framebuffer. With one the guest also gets a keyboard, a mouse and a tablet (kwinput), as upstream.
+    /// </summary>
+    public DisplayOptions? Display { get; init; }
+
+    /// <summary>
+    /// A keyboard, a relative mouse and a tablet (kwinput: /dev/input/event0..2), with or without a
+    /// display; null (the default) gives none unless <see cref="Display"/> is set.
+    /// </summary>
+    public InputOptions? Input { get; init; }
+
     /// <summary>The console's columns (0: unknown).</summary>
     public int ConsoleColumns { get; init; }
 
@@ -96,4 +109,13 @@ public sealed record KernelOptions
 
     /// <summary>Skip validating the module when it is instantiated (a trusted, bundled kernel).</summary>
     public bool SkipValidation { get; init; } = true;
+
+    /// <summary>
+    /// CPUs (cpu.ts, createKernel({ cpus })): more than one runs the SMP kernel the bundle carries
+    /// as a patch (<see cref="KernelModule.Smp"/>), one instance of it per CPU on one shared
+    /// memory, each on its own host thread. Default 1. Capped at <see cref="Kernel.MaxCpus"/>; a
+    /// kernel that cannot run several gets one, and <see cref="KernelStats.CpuLimit"/> says why.
+    /// With <see cref="Restore"/>: 0 (the snapshot's count) or the snapshot's count.
+    /// </summary>
+    public int Cpus { get; init; } = 1;
 }

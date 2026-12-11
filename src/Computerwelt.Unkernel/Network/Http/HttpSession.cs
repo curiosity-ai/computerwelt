@@ -9,12 +9,13 @@
 // keep their order. Bytes the proxy does not change are relayed unchanged,
 // so header order, case and spacing survive.
 //
-// Differences from gvx: every connection here has one host, the name the
-// network's policy allowed it for (the SNI, or the first request's Host on
-// plain HTTP), so a request naming another host is answered 421 for HTTP as
-// for HTTPS, where gvx dials a new upstream per Host on plain HTTP. There is
-// no explicit proxy (absolute-form requests are still accepted when their
-// authority is the connection's host). Secrets are resolved per request on
+// Differences from gvx: a transparent connection here has one host, the name
+// the network's policy allowed it for (the SNI, or the first request's Host
+// on plain HTTP), so a request naming another host is answered 421 for HTTP
+// as for HTTPS, where gvx dials a new upstream per Host on plain HTTP. The
+// explicit proxy's absolute-form mode (SessionOptions.Explicit) is gvx's:
+// each request names its authority, which the network's policy decides when
+// the session opens an upstream for it. Secrets are resolved per request on
 // the host, and their bytes are cleared once written.
 using System.Buffers;
 using System.Security.Cryptography;
@@ -27,6 +28,11 @@ internal sealed class Upstream : IDisposable
 {
     public required Stream Stream;
     public required HttpReader Reader;
+
+    /// <summary>The authority this upstream was opened for (the explicit proxy switches upstreams on it).</summary>
+    public string Host = "";
+    public int Port;
+    public bool Tls;
     public Action? CloseWrite;
     public volatile bool Dead;
 
@@ -43,8 +49,12 @@ internal sealed class Upstream : IDisposable
     }
 }
 
-/// <summary>Opens the session's upstream; returns null and a reason on failure.</summary>
-internal delegate Upstream? UpstreamConnector(out string reason);
+/// <summary>
+/// Opens an upstream for <paramref name="host"/>:<paramref name="port"/>, over TLS when
+/// <paramref name="tls"/> (the connection's own unless the session is explicit); returns null,
+/// a status (403: the policy refused, 502: the connect failed) and a reason on failure.
+/// </summary>
+internal delegate Upstream? UpstreamConnector(string host, int port, bool tls, out int status, out string reason);
 
 /// <summary>The fixed parameters of one session.</summary>
 internal sealed class SessionOptions
@@ -52,11 +62,23 @@ internal sealed class SessionOptions
     public required CompiledHttpRules Rules;
     public required HttpScheme Scheme;
 
-    /// <summary>The host every request must name (lower case).</summary>
+    /// <summary>The host every request must name (lower case); ignored when <see cref="Explicit"/>.</summary>
     public required byte[] Host;
 
-    /// <summary>The port the guest connected to.</summary>
+    /// <summary>The port the guest connected to; ignored when <see cref="Explicit"/>.</summary>
     public required int Port;
+
+    /// <summary>
+    /// The explicit proxy's absolute-form mode: every request is <c>http://authority/path</c> or
+    /// <c>https://authority/path</c> (busybox wget's way to a proxy: the proxy then speaks TLS
+    /// upstream, validated, and rules see scheme https), its authority is the host and port it is
+    /// decided and sent for, and
+    /// <c>Proxy-Connection</c> and <c>Proxy-Authorization</c> are dropped.
+    /// </summary>
+    public bool Explicit;
+
+    /// <summary>A reader of the guest's stream that already holds bytes of it, or null.</summary>
+    public HttpReader? Reader;
 
     public required UpstreamConnector Connect;
 
@@ -101,6 +123,8 @@ internal sealed class HttpSession
     bool _requestsDone;
     bool _aborted;
     int _inFlight;
+    int _port;      // the current request's port
+    HttpScheme _scheme;  // and scheme
     Upstream? _up;
     readonly List<Upstream> _ups = [];
 
@@ -108,8 +132,10 @@ internal sealed class HttpSession
     {
         _guest = guest;
         _o = o;
-        _reader = new HttpReader(guest, o.Rules.Limits.MaxHeaderBytes + o.Rules.Limits.MaxRequestLine + 16);
+        _reader = o.Reader ?? new HttpReader(guest, o.Rules.Limits.MaxHeaderBytes + o.Rules.Limits.MaxRequestLine + 16);
         _head = new RequestHead(o.Rules.Limits.MaxHeaders);
+        _port = o.Port;
+        _scheme = o.Scheme;
     }
 
     /// <summary>Serves the connection until it ends; closes nothing it does not own.</summary>
@@ -194,17 +220,24 @@ internal sealed class HttpSession
 
     void EnqueueError(int status, string reason)
     {
+        if (status == 403)
+        {
+            // The network's policy refused the request's endpoint (explicit proxy).
+            Audit("deny", status, reason, null, "network");
+            Enqueue(new Pending { Synthetic = ErrorResponse(status, reason, "deny"), CloseAfter = true });
+            return;
+        }
         Audit("error", status, reason, null);
         Enqueue(new Pending { Synthetic = ErrorResponse(status, reason), CloseAfter = true });
     }
 
-    internal static byte[] ErrorResponse(int status, string reason)
+    internal static byte[] ErrorResponse(int status, string reason, string policy = "error")
     {
         string body = reason + "\n";
-        return Encoding.ASCII.GetBytes($"HTTP/1.1 {status} {HttpSyntax.Reason(status)}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {body.Length}\r\nConnection: close\r\nX-Sandbox-Policy: error\r\n\r\n{body}");
+        return Encoding.ASCII.GetBytes($"HTTP/1.1 {status} {HttpSyntax.Reason(status)}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {body.Length}\r\nConnection: close\r\nX-Sandbox-Policy: {policy}\r\n\r\n{body}");
     }
 
-    void Audit(string action, int status, string reason, CompiledHttpRule? rule)
+    void Audit(string action, int status, string reason, CompiledHttpRule? rule, string? ruleName = null)
     {
         byte[] buf = _reader.Buffer;
         RequestHead h = _head;
@@ -212,12 +245,12 @@ internal sealed class HttpSession
         string path = parsed ? Encoding.Latin1.GetString(h.Path(buf)[..Math.Min(h.PathLength == 0 && h.Form == TargetForm.Asterisk ? 1 : h.PathLength, 256)]) : "";
         _o.Record(new HttpAuditRecord(
             action,
-            _o.Scheme == HttpScheme.Https ? "https" : "http",
+            _scheme == HttpScheme.Https ? "https" : "http",
             parsed ? Encoding.Latin1.GetString(h.Method(buf)) : "",
             parsed ? Encoding.Latin1.GetString(h.HostSpan) : Encoding.Latin1.GetString(_o.Host),
-            _o.Port,
+            _port,
             path,
-            rule?.Name ?? (action == "error" ? "" : "none"),
+            ruleName ?? rule?.Name ?? (action == "error" ? "" : "none"),
             status,
             reason));
     }
@@ -259,27 +292,41 @@ internal sealed class HttpSession
     {
         RequestHead h = _head;
         byte[] buf = _reader.Buffer;
-        if (h.Form == TargetForm.Authority)
+        if (_o.Explicit)
         {
-            EnqueueError(405, "CONNECT is not accepted on an intercepted connection");
-            return false;
+            if (h.Form != TargetForm.Absolute)
+            {
+                EnqueueError(h.Form == TargetForm.Authority ? 405 : 400, h.Form == TargetForm.Authority
+                    ? "CONNECT is accepted only as the first request of a proxy connection" : "a proxy request needs an absolute target");
+                return false;
+            }
+            _scheme = h.HttpsAbsolute ? HttpScheme.Https : HttpScheme.Http;
+            _port = h.Port >= 0 ? h.Port : h.HttpsAbsolute ? 443 : 80;
         }
-        if (h.Form == TargetForm.Absolute && h.HttpsAbsolute != (_o.Scheme == HttpScheme.Https))
+        else
         {
-            EnqueueError(400, "the target scheme differs from the connection");
-            return false;
+            if (h.Form == TargetForm.Authority)
+            {
+                EnqueueError(405, "CONNECT is not accepted on an intercepted connection");
+                return false;
+            }
+            if (h.Form == TargetForm.Absolute && h.HttpsAbsolute != (_o.Scheme == HttpScheme.Https))
+            {
+                EnqueueError(400, "the target scheme differs from the connection");
+                return false;
+            }
+            if (h.Port >= 0 && h.Port != _o.Port)
+            {
+                EnqueueError(421, "the Host port differs from the connection");
+                return false;
+            }
+            if (!h.HostSpan.SequenceEqual(_o.Host))
+            {
+                EnqueueError(421, _o.Scheme == HttpScheme.Https ? "the Host differs from the TLS server name" : "the Host differs from the host this connection was allowed for");
+                return false;
+            }
         }
-        if (h.Port >= 0 && h.Port != _o.Port)
-        {
-            EnqueueError(421, "the Host port differs from the connection");
-            return false;
-        }
-        if (!h.HostSpan.SequenceEqual(_o.Host))
-        {
-            EnqueueError(421, _o.Scheme == HttpScheme.Https ? "the Host differs from the TLS server name" : "the Host differs from the host this connection was allowed for");
-            return false;
-        }
-        var view = new HttpRequestView(_o.Scheme, h.Method(buf), h.HostSpan, _o.Port, h.Path(buf), new HttpHeaderView(buf, h.Headers.AsSpan(0, h.HeaderCount)));
+        var view = new HttpRequestView(_scheme, h.Method(buf), h.HostSpan, _port, h.Path(buf), new HttpHeaderView(buf, h.Headers.AsSpan(0, h.HeaderCount)));
         CompiledHttpRule? rule = _o.Rules.Decide(view);
         if (rule is { Action: HttpRuleAction.Deny })
         {
@@ -382,19 +429,27 @@ internal sealed class HttpSession
     Upstream? UpstreamFor()
     {
         Upstream? cur = _up;
-        if (cur is not null && !cur.Dead) return cur;
+        string host = _o.Explicit ? Encoding.ASCII.GetString(_head.HostSpan) : "";
+        bool tls = _scheme == HttpScheme.Https;
+        if (cur is not null && !cur.Dead && cur.Host == host && cur.Port == _port && cur.Tls == tls) return cur;
         if (cur is not null)
         {
-            // The upstream said it closes: a new one once its responses are relayed.
+            // The upstream said it closes, or the proxy request names another authority:
+            // a new one once the old one's responses are relayed.
             if (!WaitDrained()) return null;
             _up = null;
+            lock (_mu) _ups.Remove(cur);
+            cur.Dispose();
         }
-        Upstream? up = _o.Connect(out string reason);
+        Upstream? up = _o.Connect(host, _port, tls, out int status, out string reason);
         if (up is null)
         {
-            EnqueueError(502, reason);
+            EnqueueError(status, reason);
             return null;
         }
+        up.Host = host;
+        up.Port = _port;
+        up.Tls = tls;
         lock (_mu)
         {
             if (_aborted)
@@ -414,6 +469,7 @@ internal sealed class HttpSession
         RequestHead h = _head;
         byte[] buf = _reader.Buffer;
         bool edits = rule is not null && rule.Edits;
+        bool proxyFields = _o.Explicit;
         if (!edits && !h.StripH2c && h.Form == TargetForm.Origin)
         {
             dst.Write(buf, 0, h.HeadLength);
@@ -448,6 +504,7 @@ internal sealed class HttpSession
             {
                 ref HeaderRange f = ref h.Headers[i];
                 ReadOnlySpan<byte> name = buf.AsSpan(f.NameStart, f.NameLength);
+                if (proxyFields && (Ascii.EqualsIgnoreCase(name, "proxy-connection"u8) || Ascii.EqualsIgnoreCase(name, "proxy-authorization"u8))) continue;
                 if (h.StripH2c)
                 {
                     if (Ascii.EqualsIgnoreCase(name, "upgrade"u8) || Ascii.EqualsIgnoreCase(name, "http2-settings"u8)) continue;

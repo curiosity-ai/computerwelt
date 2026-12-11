@@ -40,6 +40,8 @@ code 124, a missing program 127).
 | `LinuxSandboxBuilder.FromSnapshot(snapshot)`, `Fork(snapshot, n)`, `ForkAsync(n)` | resume a saved machine, or several |
 | `LinuxSandboxBuilder.WithNetwork(NetworkOptions)` | eth0 for the guest, reaching only the hosts it allows |
 | `LinuxSandboxBuilder.WithMount(path, IFileSystem, readOnly)`, `MountAsync(...)` | a Computerwelt file system mounted in the guest, live: `Mount` |
+| `LinuxSandboxBuilder.WithDisplay(DisplayOptions)`, `WithInput()` | `/dev/fb0` read by the host, and `/dev/input/event0..2` fed by it: `Kernel.Display`, `Kernel.Input` |
+| `LinuxSandboxBuilder.WithCpus(n)` | several CPUs: the SMP kernel, a host thread per CPU (below) |
 | `Kernel` | the low level: console, vsock (`Kernel.Vsock`: connect, listen), exit status, stats |
 
 ## Terminals and streaming programs
@@ -130,8 +132,10 @@ copied first), so `ForkDisks()` gives each fork a `CowDisk` of its own over the
 snapshot's disks, and a fork's disk becomes a disk of its own at its first write.
 A decoded snapshot has none: restore it with its machine's own disks. A read-only
 `FileDisk` takes part (identified by its size and mtime); a writable one is refused.
-Each restore and each fork copies the saved memory into a managed array of its own
-(no page sharing).
+Guest memory is a mapped region (below), and a restore maps it copy-on-write over the
+snapshot's: the first restore writes the snapshot into a region that is never written
+again, and every restore and fork of that snapshot is a private view of it, which copies a
+page only when its guest writes it. Forks share the pages they only read.
 
 Decoding the 17 MiB and restoring to the first exec takes 125 – 170 ms, against
 320 – 475 ms for a boot to the first exec in the same process (with the code image,
@@ -247,8 +251,10 @@ and forwarded on a new upstream connection. Without it (the default) nothing cha
   request the proxy did not see can never be smuggled behind one it did. `Limits` bounds
   the request line (`414`), the header block and field count (`431`) and the time to a head
   (`408`). Responses are relayed with their framing checked. ALPN offers `http/1.1` only
-  (no HTTP/2 to the guest); a WebSocket upgrade is decided like any request, then relayed
-  raw. Errors carry `X-Sandbox-Policy: error`, are logged (method, host, path and reason,
+  unless `Http2` is set (below); a WebSocket upgrade is decided like any request, then
+  relayed raw. A sniffed `Host` or SNI that is itself an address (`127.0.0.1`, `127.1`,
+  `2130706433`) is held to the stack's address rules, so a name never reaches what the
+  address could not. Errors carry `X-Sandbox-Policy: error`, are logged (method, host, path and reason,
   never a header value), counted (`Kernel.Network.Stats`: `HttpConnections`,
   `HttpRequests`, `HttpDenied`, `HttpErrors`) and reported to `Audit`.
 - **Trust.** At boot (and after a restore) the CA certificate, never its key, is installed
@@ -273,10 +279,76 @@ and forwarded on a new upstream connection. Without it (the default) nothing cha
   interception uses another CA is refused ("the snapshot's guest trusts another HTTP
   interception CA ..."); a restore without interception is allowed.
 
+### An explicit proxy
+
+`ExplicitProxy = true` adds a proxy for programs that are told to use one, alongside the
+transparent interception (which keeps working for the rest). It listens on the DNS
+server's address, `10.0.2.3:3128` (`ExplicitProxyPort`), because nothing else answers TCP
+there: the gateway `10.0.2.2` is the host's loopback when `HostLoopback` is on, and a
+proxy port there would shadow a host service. Programs the sandbox starts get
+`http_proxy`, `https_proxy`, `HTTP_PROXY`, `HTTPS_PROXY` (`http://10.0.2.3:3128`) and
+`no_proxy` / `NO_PROXY` (`localhost,127.0.0.1,::1,10.0.2.2,10.0.2.3`), unless the host's
+environment sets any proxy variable itself.
+
+- **Absolute form** (`GET http://host/path`) is decided per request, as gvx does: each
+  request asks `AllowedHosts` / `Policy` (`NetPolicyInfo.ViaProxy`, `Protocol` Http) for
+  its own authority, then the rules, and gets an upstream per authority. `https://`
+  absolute form, which busybox `wget` sends for HTTPS through a proxy, is answered with an
+  upstream TLS connection validated as above, so the guest does no TLS at all.
+  `Proxy-Connection` and `Proxy-Authorization` are dropped; an origin-form target is `400`.
+- **`CONNECT host:port`** is the first request of its connection or nothing (`405`). The
+  target is put to the policy *before* the tunnel opens, and one it refuses, an address
+  the stack would not route (loopback, the subnet, IPv6) included, is `403` at once with
+  an audit record; nothing reaches the network. Inside the tunnel, TLS is intercepted as
+  for a transparent connection, with one more check: the SNI must be the CONNECT host,
+  else the handshake is refused (a tunnel opened for one name cannot carry another);
+  plain HTTP inside is parsed with the CONNECT host as the connection's host.
+- Every request through it still meets `MaxConnections`, the rules, `421` for another
+  host, and the parser's limits; a refused one is `403` with `X-Sandbox-Policy: deny`.
+
+### HTTP/2
+
+`Http2 = true` offers `h2` in ALPN on intercepted TLS (transparent or in a CONNECT
+tunnel); off by default, as HTTP/1.1 alone is the smaller attack surface. The server is
+this package's own (`Http2Session`, `Hpack`; RFC 9113 and 7541, no new dependency), and
+applies the same rules per stream to the HPACK-decoded fields: a deny is answered on its
+stream, a secret is set on the upstream request, and an `:authority` (or `host`) other
+than the SNI, or another port, is `421` on that stream while the connection goes on.
+Upstream, each guest connection gets a `SocketsHttpHandler` whose every connection is
+opened through the same backends to the policy's target and validated against the same
+roots: HTTP/2 when the origin offers it in ALPN, HTTP/1.1 when it does not (then up to
+`Http2MaxConcurrentStreams` upstream connections for one guest connection). `h2c`
+(cleartext upgrade) is still stripped, and server push, extended CONNECT (WebSocket over
+HTTP/2) and request trailers are not served (a client falls back, or the stream is reset).
+
+Its limits, and the attacks they answer: `Http2MaxConcurrentStreams` (100) counts a stream
+until its upstream request has ended, even after the guest reset it, and a stream past it
+is refused (rapid reset, CVE-2023-44487); PING, SETTINGS, PRIORITY, RST_STREAM, empty
+DATA and CONTINUATION frames, unknown frame types and refused streams spend a token
+bucket (1000, refilled at 200 a second), and an empty bucket is `GOAWAY
+ENHANCE_YOUR_CALM` (CVE-2019-9512, 9515, 9518); a header block is at most 256 frames and
+twice `Limits.MaxHeaderBytes` compressed (CONTINUATION flood, CVE-2024-27316); the HPACK
+table is 4096 bytes and the decoded list is held to `MaxHeaderBytes` and `MaxHeaders`
+(`431`; the HPACK bomb); receive windows are 256 KiB a stream and 1 MiB the connection,
+given back as the upstream reads; response data waits for the guest's windows and for at
+most 1 MiB queued (CVE-2019-9517); frames over 16 KiB, rising-id and frame-order
+violations, and windows past 2^31-1 are connection errors.
+
 The caveat that no proxy can remove: an upstream that reflects request headers (an echo
 service, a debug endpoint, an error page quoting the request) hands the secret to the
 guest. Scope secret rules to the paths that need them, and to hosts that do not echo.
-Interception adds two host threads per open connection (bounded by `MaxConnections`, 128).
+Interception adds two host threads per open connection (bounded by `MaxConnections`, 128);
+an HTTP/2 connection's streams run as tasks on the thread pool.
+
+Measured host-side (bench lock, 2026-12-11, second of two rounds; a .NET `HttpClient` as
+the guest against loopback HTTP/1.1 echo servers through the policy backend, so no guest
+cost is in it): a small HTTPS request p50 59 µs direct, 143 µs intercepted over HTTP/1.1
+and 172 µs over HTTP/2; 16 requests at a time 57k req/s direct, 20.0k intercepted over
+HTTP/1.1 (16 connections) and 21.1k over HTTP/2 (one connection); a 32 MiB HTTPS download
+842 MiB/s over HTTP/1.1 and 832 MiB/s over HTTP/2. The explicit proxy costs nothing
+measurable over transparent interception: plain HTTP p50 142 µs through it against
+139 µs, 23.2k req/s against 20.4k; HTTPS through `CONNECT` 156 µs (HTTP/1.1) and
+176 µs (HTTP/2).
 
 Measured (bench lock, 2026-12-10, a loopback upstream, busybox `wget` in the guest, each
 in the warm second position): a 32 MiB HTTPS download takes 7.2 s intercepted and 7.15 s
@@ -538,9 +610,60 @@ system holds, and opens the open files again by path (one that is gone answers
 Reading a 16 MB file through the mount runs at 130 – 210 MB/s, writing one at
 75 – 180 MB/s (an `InMemoryFileSystem`, two runs under the bench lock, 2026-12-10).
 
+## Display and input
+
+```csharp
+using Computerwelt.Unkernel.Devices;
+
+await using var linux = LinuxSandbox.CreateBuilder()
+    .WithDisplay(new DisplayOptions
+    {
+        Size = new DisplaySize(800, 600, Dpi: 96),          // offered at each first open of /dev/fb0
+        OnChange = mode => Console.WriteLine(mode),         // a program opened it (its mode) or closed it (null)
+    })
+    .Build();
+await linux.StartAsync();
+
+Display display = linux.Kernel!.Display!;
+DisplayFrame? frame = display.ReadFrame();                  // the guest's pixels, or null while nothing draws
+byte[]? ppm = frame?.ToPpm();                               // or ToRgba(), frame[x, y], ReadRgba(out mode, reuse)
+await foreach (DisplayFrame f in display.FramesAsync(TimeSpan.FromMilliseconds(33), ct)) Show(f);
+
+InputDevices input = linux.Kernel!.Input!;
+if (input.KeyboardOpen) input.Tap(LinuxKeys.FromName("a")!.Value);   // else send keys to the console
+input.Move(5, -3); input.Button(InputCodes.BtnLeft, true);           // the relative mouse
+input.MoveTo(0.5, 0.25);                                              // the tablet: 0..1 across the picture
+```
+
+`js/core/display.ts` and `input.ts` (`Devices/`). Both are off by default: without
+`WithDisplay` the guest has no `/dev/fb0`, and without a display or `WithInput` no
+`/dev/input`. kwfb's pixels exist only while a program has `/dev/fb0` open, and one
+program at a time (a second open is `EBUSY`); the kernel picks the mode at the first
+open from the size offered (64 to 4096 a side, at most 1M pixels; XRGB8888, or
+ARGB8888 with `kwfb.alpha=1`) and the host reads the pixels in place, from any thread.
+There is no flush or vsync, so a frame read while a program draws is torn, as
+upstream's. A display brings the keyboard, the relative mouse and the tablet
+(kwinput, Linux key codes; `LinuxKeys` maps DOM `KeyboardEvent.code` names, as
+upstream's `domCodeToLinux`, and short aliases like `"enter"` or `"up"`). Presses and
+motion reach the guest only while a program has the device open (`KeyboardOpen`,
+`StateChanged`); keys still held when it closes are released.
+
+A snapshot keeps both as upstream's `devices.display` and `devices.input` (the
+attachment, the size offered, the open mask, held keys and unread events), so a
+restored program keeps its picture and its open devices; a restore needs a display,
+or none, as the snapshot had (and here input alone too, which upstream cannot give).
+
+Copying a 1280x720 frame takes 0.26 ms, converting it to RGBA 0.9 ms; a key reaches the
+kernel's buffer in 0.04 ms (median; the bench lock, 2026-12-11).
+
+The virtio-gpu scanout, GL, Vulkan and video (`virtio-gpu.ts`, `gl*.ts`, `vk*.ts`,
+`va*.ts`) are browser renderers and are not ported. Sound (kwsnd) and the camera
+(kwcam) are not ported yet: the bundled kernel has both drivers, and their probes
+answer that there is no device.
+
 ## What the guest can reach
 
-Only what the kernel imports: its own memory (a managed array), the disks it
+Only what the kernel imports: its own memory (a mapped region of this process), the disks it
 was given, the console, and vsock to this host, where the only servers are the
 host's own kwtty client, the 9p server of the file systems it was given
 (`WithMount`, and the root when it is a host file system), each confined to its
@@ -548,7 +671,8 @@ host's own kwtty client, the 9p server of the file systems it was given
 names the host registered, and the kwwasi file servers the host starts for them, which
 the guest runs and the host only sends requests to; and the network only when the host
 adds one (above), and then only the hosts it allows; HTTP interception changes what an
-allowed request carries, never what is allowed. No other host file system and no
+allowed request carries, never what is allowed. A display and input add nothing the guest
+reaches: the host reads the guest's pixels and queues events for it. No other host file system and no
 host process. Two sandboxes share nothing mutable; compiled code is shared
 between kernels of one module, and holds no state of either.
 
@@ -557,7 +681,10 @@ between kernels of one module, and holds no state of either.
 | unkernel (JavaScript) | here |
 |---|---|
 | `js/core/kernel.ts` | `Kernel` |
-| JSPI: a wasm stack per kernel task, suspended on `wasm_switch_to` | a thread per kernel task, exactly one running (`KernelStack`) |
+| JSPI: a wasm stack per kernel task, suspended on `wasm_switch_to` | a thread per kernel task, exactly one running per CPU (`KernelStack`) |
+| `js/core/cpu.ts`: a worker per CPU, each another instance of the module | a runtime and instance per CPU on the one memory (`KernelCpu`, `Kernel.Smp.cs`) |
+| `js/core/kpatch.ts`, `kremap.ts`: the SMP kernel as a patch in the bundle | `KernelPatch`, `KernelModule.Smp` |
+| a `WebAssembly.Memory` (an `ArrayBuffer` or `SharedArrayBuffer`) | `MappedMemory`: a mapped region (below) |
 | `js/core/wasi.ts` | `WasiHost` |
 | `js/core/vsock.ts` | `VsockDevice`, `VsockHost`, `VsockConnection` |
 | `js/core/tty.ts` | `Kwtty` (exec), `GuestPty`, `GuestSubprocess` |
@@ -566,6 +693,7 @@ between kernels of one module, and holds no state of either.
 | the event loop under net.ts | `NetLoop`: a serial executor drained by whichever thread posts first |
 | `js/core/9p.ts`, `mounts.ts` | `P9Server` (`NineP/`), `MountTable`, `Mount` |
 | `js/core/commands.ts` | `HostCommandTable`, `HostCommand`, `HostCommandContext`; `HostCommands.FromBuiltin` for the Bash half's `IBuiltin` |
+| `js/core/display.ts`, `input.ts` | `Display`, `InputDevices`, `LinuxKeys` (`Devices/`) |
 | V8 (Liftoff, TurboFan) | the WACS interpreter and the Liftoff IL compiler |
 
 kwemu's JIT tier is the host's (`JitHost`, js/core/jit.ts): kwemu hands over a
@@ -574,8 +702,82 @@ thread; kwemu interprets the block until its code is installed) and installs in
 the kernel's function table. `KernelOptions.Jit` turns it off; `Kernel.Jit`
 counts what it did.
 
-Not ported (yet): SMP, the network's Tailscale tunnel and Wisp backend, CONNECT (`connectGuest`),
-display, sound and the other devices.
+Not ported (yet): the network's Tailscale tunnel and Wisp backend, CONNECT (`connectGuest`),
+sound, the camera and the other devices but the display and input.
+
+## Several CPUs
+
+`WithCpus(n)` (`KernelOptions.Cpus`) boots the SMP kernel, which the bundle carries as a
+patch to its UP kernel (upstream's `loadKernelModule(source, { smp: true })`):
+`KernelModule.Smp` applies it once and keeps the result, byte for byte what upstream
+derives. Each CPU is another instance of the module on the same shared memory, as
+upstream, in a `WasmRuntime` of its own (its globals, such as the kernel stack pointer,
+are its own); its tasks are threads, exactly one of them running per CPU, so up to n
+kernel threads run at once. CPU 0 serves every device; another CPU serves only what
+upstream's `cpu.ts` does (switches, clocks, randomness, the console, panic text, exit, and
+kwemu's JIT into its own instance's table) and ends the session on anything else.
+
+- The kernel brings its other CPUs up after it boots (`wasm_cpu_start`); the first one
+  it asks for is instantiated at once, the later ones in the background meanwhile.
+- A secondary CPU idles in `memory.atomic.wait32` on its word of pending interrupts;
+  an IPI sets bits there and notifies (`KernelWaits`, one per kernel). CPU 0 idles in
+  `poll_oneoff`, which an IPI to it ends.
+- Upstream ends a session by terminating the CPU threads. Here the exit drops every
+  parked stack, wakes every wait, and interrupts running code at its next loop header
+  (the IL tier's stack check), so every thread unwinds; for that reason several CPUs
+  need the IL tier (`KernelOptions.Compile`).
+- `Kernel.Stats.Cpus` is the count the kernel got, and `Stats.CpuLimit` why it is fewer
+  than asked for, as upstream: `max` (more than 16 asked: 16), `kernel-not-smp` (no SMP
+  kernel: one CPU), `unsupported` (the interpreter: one CPU). `module-not-smp`,
+  `not-isolated` and `not-worker` cannot happen here.
+- A snapshot records the CPUs, and a restore needs as many (`the snapshot has 4 CPUs, this
+  machine has 2`); `ForkAsync` and `FromSnapshot` take the snapshot's count.
+- `Kernel.Jit` sums every CPU's JIT; `Kernel.JitPerCpu` has each.
+- Differences from upstream: console output from every CPU goes out directly under a
+  lock, where upstream's CPUs share a console ring that CPU 0 empties; and every kwblk
+  request goes to CPU 0, where upstream's other CPUs read some disks themselves.
+- The SMP kernel is another module, so it has a code image of its own
+  (`Computerwelt.Unkernel.Image.Smp.dll`, below).
+
+Measured with `bench/Computerwelt.Unkernel.Benchmarks` (`--cpus N`; `node/bench.mjs --cpus N`
+for upstream), last of three rounds, ms, on a 4-core machine shared with other work (load
+about 2), so the 4-CPU rows had fewer than four free cores:
+
+| | 1 CPU | 2 CPUs | 4 CPUs | Node 1 | Node 2 | Node 4 |
+|---|---|---|---|---|---|---|
+| first boot to first exec | 505 | 1304 | 841 | 195 | 620 | 408 |
+| later boot | 161 | 985 | 978 | 145 | 343 | 346 |
+| sha256 20 MB | 963 | 584 | 639 | 764 | 509 | 544 |
+| 4x sha256 20 MB, in parallel | 3839 | 2107 | 1439 | 2946 | 2508 | 964 |
+| shell loop 20k | 2177 | 2338 | 2765 | 874 | – | – |
+| fork+exec 50x | 47 | 41 | 50 | 16 | 24 | 27 |
+
+Four jobs on four CPUs run 2.7x faster than on one (upstream 3.1x). Single-threaded work
+on the SMP kernel costs up to a quarter more (the shell loop on four CPUs), and bringing
+the other CPUs up makes a boot slower. Upstream's SDK with several CPUs stalled on
+the `stdout 16 MB` workload here, so its other rows were not taken.
+
+## Guest memory
+
+Guest memory is a mapped region (`MappedMemory`): anonymous shared memory
+(`MemoryMappedFile.CreateNew` with no name: an unlinked shm object on Linux and macOS, a
+section of the paging file on Windows; no file on disk), mapped once at the memory's size.
+It never moves, so the CPUs of an SMP kernel share it and atomics on it are the
+processor's; pages are committed as the guest touches them; and it may be larger than a
+managed array: up to 16384 MiB with the bundled kernel, the wasm64 one, and 4096 MiB with a
+32-bit one (`WithMemory`; the default stays 256). Every wasm access is still bounds-checked against the memory's length,
+so a trap stays a trap. The one piece of unsafe code is the ref to the region's first
+byte (`MappedMemory.Base`). `COMPUTERWELT_UNKERNEL_MEMORY=array` keeps the managed array
+(2047 MiB at most, no copy-on-write forks), for comparison. Against it, the mapped memory
+costs nothing measurable (the same benchmark, one CPU: boot 161 / 221 ms, shell loop
+2177 / 2274, seq|sort|md5sum 3730 / 3773, stdin 16 MB 514 / 506, mapped / array), and
+three forks of a snapshot run to their first exec in 108 ms against 143, the process at
+867 MiB against 1444 (the forks share the snapshot's pages until they write them).
+
+The bundled kernel is the wasm64 one (`vmlinux`, memory64 and table64), so a guest may have
+more than 4 GiB, on one CPU or several. A 32-bit kernel (upstream's `vmlinux32.wasm`, the same
+kernel lowered to a 32-bit memory) still runs when given as `KernelOptions.Module`, up to
+4 GiB; a snapshot of one restores only on a kernel of the same kind.
 
 ## Speed
 
@@ -584,7 +786,9 @@ Against unkernel's own Node SDK on the same machine
 than on V8, with kwemu's JIT and without. The first kernel in a process boots in about
 0.75 s with the code image (below) against V8's 0.2 s, and later kernels in about 0.4 s;
 starting a process in the guest (exec, fork) is still 7 – 10× V8's. `todo.md` has the
-table and where the rest of the gap is.
+table and where the rest of the gap is. Those were taken with the 32-bit kernel on both
+sides; Node still runs the npm release's 32-bit kernel, and this host now embeds the wasm64
+one, which runs as fast here (below, "The kernel in the package").
 
 ## The code image
 
@@ -611,18 +815,47 @@ an image is in use.
   With it, a hot ReadyToRun method is recompiled first with instrumentation, and a kernel
   function that loops for long from one call stays in that slower code (gzip 4 MB settled
   at 1.55 s against 0.9 s).
-- It is 44 MB of the package (24 MB compressed, with the kernel).
+- It is 40 MB of the package.
+- The SMP kernel (`WithCpus`) is another module, so it has its own image,
+  `Computerwelt.Unkernel.Image.Smp.dll`, trained on two CPUs; `build/build-image.sh` makes
+  both and the package carries both (48 MB more).
 
 ## The kernel in the package
 
 `build/build-kernel.sh` builds `unkernel.wasm` from `.reference/unkernel`
-with upstream's own `kernel/build.sh`, and a local build embeds what it built.
-The release embeds the pinned prebuilt release from npm, checked against its
-SHA-256. A separate, manual pipeline (`.devops/build-kernel.yml`) builds the
-kernel from source and publishes it as the package `Computerwelt.Unkernel.Kernel`,
-whose props points `UnkernelWasm` at it; the release does not use it yet. `KernelModules.Bundled`
+with upstream's own `kernel/build.sh` (about 45 minutes on 4 cores, most of it
+building LLVM's linker), and a local build embeds what it built. What the release
+embeds is that build committed to the repository, `kernel/unkernel.wasm`, checked
+against the SHA-256 the csproj pins; `kernel/README.md` records its sources and how
+to replace it. `KernelModules.Bundled`
 is the embedded kernel; `KernelOptions.Module` (or
 `LinuxSandboxBuilder.WithKernel`) takes another.
+
+The kernel is the wasm64 build, not the 32-bit one upstream's release bundles (the same
+kernel, lowered by `wasm-opt`): here it runs as fast, and it takes more than 4 GiB of guest
+memory. Measured with `bench/Computerwelt.Unkernel.Benchmarks` before the switch, bench lock,
+one CPU, kwemu's JIT, code images, the median of three processes of the last of three rounds,
+ms:
+
+| | 32-bit | wasm64 | wasm64, no code image |
+|---|---|---|---|
+| first boot to first exec | 482 | 466 | 3955 |
+| later boot (median of 22) | 166 | 166 | |
+| exec true | 2.1 | 2.0 | |
+| shell loop 20k | 2051 | 2074 | |
+| fork+exec 50x | 42 | 40 | |
+| seq\|sort\|md5sum 100k | 3560 | 3623 | |
+| gzip 4 MB | 330 | 347 | |
+| stdout 16 MB | 715 | 698 | |
+| stdin 16 MB | 512 | 538 | |
+| sha256 20 MB | 976 | 1045 | |
+| 4x sha256, 2 CPUs | 2183 | 2168 | |
+
+It took two changes to the engine: memory64 accesses were checked by a runtime call and none
+was elided (the wasm64 kernel ran 2 to 4.3 times slower), and a module without a data count
+section had every function body decoded when loaded. The bundle is 15.8 MiB against 12.5
+(`kernel/README.md` lists its sections); its code images are smaller (40 and 48 MB against 44
+and 52).
 
 Licences: this package is MIT; the kernel it carries is GPL-2.0 (Linux and
 its patches), with kwemu and the tools MIT.

@@ -16,10 +16,10 @@ public class KernelImageTests
         return (result, output.ToArray());
     }
 
-    static async Task<string> Run(KernelModule module)
+    static async Task<string> Run(KernelModule module, int cpus = 1)
     {
         var log = new System.Collections.Concurrent.ConcurrentQueue<string>();
-        using var k = new Kernel(new KernelOptions { Module = module, Log = log.Enqueue });
+        using var k = new Kernel(new KernelOptions { Module = module, Cpus = cpus, Log = log.Enqueue });
         Task<ExitResult> exited = k.BootAsync();
         GuestExecResult r;
         try
@@ -83,5 +83,20 @@ public class KernelImageTests
         var module = KernelModule.FromBytes(KernelModules.Bundled.Bytes.ToArray());
         Assert.Equal(Expected, await Run(module));
         Assert.Matches("^[0-9]+ functions", module.CodeImage ?? "");
+    }
+
+    [Fact]
+    public async Task TheSmpKernel_RunsTheImageBuiltForIt()
+    {
+        // The SMP kernel is another module (the bundle's patch applied), with an image of its own.
+        string? setting = Environment.GetEnvironmentVariable("COMPUTERWELT_UNKERNEL_IMAGE");
+        if (setting == "0") return;
+        string dir = string.IsNullOrEmpty(setting) ? AppContext.BaseDirectory : Path.GetDirectoryName(Path.GetFullPath(setting))!;
+        if (!File.Exists(Path.Combine(dir, KernelImage.SmpAssemblyName + ".dll"))) return;
+        var bundle = KernelModule.FromBytes(KernelModules.Bundled.Bytes.ToArray());
+        KernelModule smp = bundle.Smp!;
+        Assert.Equal(KernelImage.SmpAssemblyName, KernelImage.AssemblyNameFor(smp));
+        Assert.Equal(Expected, await Run(bundle, cpus: 2));
+        Assert.Matches("^[0-9]+ functions", smp.CodeImage ?? "");
     }
 }

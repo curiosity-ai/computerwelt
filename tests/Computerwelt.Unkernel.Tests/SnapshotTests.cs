@@ -164,7 +164,7 @@ public class SnapshotTests(SnapshotMachine machine, ITestOutputHelper output) : 
         int hlen = (int)BinaryPrimitives.ReadUInt32LittleEndian(a.AsSpan(8));
         string header = Encoding.UTF8.GetString(a, 12, hlen);
         Assert.StartsWith("{\"version\":1,\"fingerprint\":\"Linux version ", header, StringComparison.Ordinal);
-        Assert.Contains("\"cpus\":1,\"memory64\":false,\"memoryBytes\":268435456,", header, StringComparison.Ordinal);
+        Assert.Contains("\"cpus\":1,\"memory64\":true,\"memoryBytes\":268435456,", header, StringComparison.Ordinal);
         Assert.Contains("\"disks\":[{\"name\":\"a memory disk\",\"identity\":\"memory ", header, StringComparison.Ordinal);
         Assert.Contains("\"devices\":{\"vsock\":{\"guestCid\":3,\"rxMax\":", header, StringComparison.Ordinal);
         Assert.Equal(snap.Fingerprint, machine.Linux.Kernel!.Fingerprint);
@@ -392,7 +392,10 @@ public class SnapshotPartsTests
     [Fact]
     public void Capture_LeavesOutFreePages_AndZeroChunks()
     {
-        byte[] mem = new byte[4 * 65536];
+        static GuestMemory NewMemory() => new(new Wacs.Core.Runtime.Types.MemoryInstance(
+            new Wacs.Core.Types.MemoryType(new Wacs.Core.Types.Limits(Wacs.Core.Types.Defs.AddrType.I32, 4, 4))));
+        GuestMemory guest = NewMemory();
+        Span<byte> mem = guest.Span(0, 4 * 65536);
         mem[10] = 1;                    // chunk 0, page 0: used
         mem[65536 + 4096 * 3] = 2;      // chunk 1, page 3: free
         mem[2 * 65536 + 4096 * 5] = 3;  // chunk 2, page 5: used, page 6 free
@@ -400,7 +403,7 @@ public class SnapshotPartsTests
         byte[] free = new byte[8];      // 64 pages
         free[2] = 0xff; free[3] = 0xff; // chunk 1 wholly free
         free[4] = 1 << 6;               // page 38 = chunk 2, page 6
-        SnapshotMemory s = SnapshotMemory.Capture(mem, free, 64, out long freeBytes);
+        SnapshotMemory s = SnapshotMemory.Capture(guest, free, 64, out long freeBytes);
         Assert.Equal(17 * 4096, freeBytes);
         Assert.Equal(2, s.UsedChunks);
         Assert.NotNull(s.Chunks[0]);
@@ -408,13 +411,38 @@ public class SnapshotPartsTests
         Assert.Equal(3, s.Chunks[2]![4096 * 5]);
         Assert.Equal(0, s.Chunks[2]![4096 * 6]);
 
-        byte[] dst = new byte[mem.Length];
-        dst.AsSpan().Fill(9);
-        s.RestoreInto(dst, 3 * 65536);
+        GuestMemory restored = NewMemory();
+        Span<byte> dst = restored.Span(0, 4 * 65536);
+        dst.Fill(9);
+        s.RestoreInto(restored, 3 * 65536);
         Assert.Equal(1, dst[10]);
         Assert.Equal(0, dst[65536 + 4096 * 3]);
         Assert.Equal(0, dst[2 * 65536 + 4096 * 6]);
         Assert.Equal(9, dst[3 * 65536]); // above the instance's used end: left as it is
+    }
+
+    [Fact]
+    public void ATemplate_ForksCopyOnWrite()
+    {
+        var mem = new SnapshotMemory(4 * 65536);
+        byte[] chunk = new byte[65536];
+        chunk[7] = 7;
+        mem.Set(1, chunk);
+        using var template = Wacs.Core.Runtime.Types.MappedMemory.Create(4 * 65536);
+        mem.WriteTo(template);
+        using var a = template.CopyOnWrite();
+        using var b = template.CopyOnWrite();
+        var type = new Wacs.Core.Types.MemoryType(new Wacs.Core.Types.Limits(Wacs.Core.Types.Defs.AddrType.I32, 4, 4));
+        var ga = new GuestMemory(new Wacs.Core.Runtime.Types.MemoryInstance(type, a));
+        var gb = new GuestMemory(new Wacs.Core.Runtime.Types.MemoryInstance(type, b));
+        Assert.Equal(7, ga.Span(65536 + 7, 1)[0]);
+        ga.Span(65536 + 7, 1)[0] = 8;
+        gb.SetU32(0, 0xdeadbeef);
+        Assert.Equal(8, ga.Span(65536 + 7, 1)[0]);
+        Assert.Equal(7, gb.Span(65536 + 7, 1)[0]);
+        Assert.Equal(0u, ga.U32(0));
+        Assert.Equal(7, System.Runtime.InteropServices.MemoryMarshal.CreateSpan(ref template.Base, 4 * 65536)[65536 + 7]);
+        Assert.Throws<ArgumentOutOfRangeException>(() => ga.Span(4 * 65536 - 2, 4));
     }
 
     [Fact]

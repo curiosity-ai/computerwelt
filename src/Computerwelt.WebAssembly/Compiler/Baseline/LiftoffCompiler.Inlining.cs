@@ -73,7 +73,6 @@ internal sealed partial class LiftoffCompiler
         _spLocal = caller._spLocal;
         _pcsLocal = caller._pcsLocal;
         _callSites = caller._callSites;
-        _memArray = caller._memArray;
         _memSize = caller._memSize;
         _memBase = caller._memBase;
         _memoriesFixed = caller._memoriesFixed;

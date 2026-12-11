@@ -352,6 +352,78 @@ public class NetworkPolicyUnitTests
         Assert.True(list.Allows(fronted with { Name = null }, byName: true));
     }
 
+    /// <summary>Records where the policy sends connections, and refuses each.</summary>
+    sealed class Recorder : INetBackend
+    {
+        public readonly List<NetEndpoint> Connects = [];
+
+        public INetConnection Connect(NetEndpoint remote, INetConnectionEvents events)
+        {
+            lock (Connects) Connects.Add(remote);
+            events.OnClose(NetPolicyBackend.RefusedError());
+            return new Nothing();
+        }
+
+        public INetDatagramSocket? Udp(NetEndpoint remote, INetDatagramEvents events) => null;
+        public Task<IReadOnlyList<string>> LookupAsync(string name, CancellationToken cancellationToken) => Task.FromResult<IReadOnlyList<string>>([]);
+        public void Close() { }
+
+        sealed class Nothing : INetConnection
+        {
+            public void Write(ReadOnlyMemory<byte> data) { }
+            public void End() { }
+            public void Destroy() { }
+            public void Pause() { }
+            public void Resume() { }
+            public long Buffered => 0;
+        }
+    }
+
+    sealed class Events : INetConnectionEvents
+    {
+        public readonly TaskCompletionSource<Exception?> Closed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public void OnConnect() { }
+        public void OnData(ReadOnlyMemory<byte> data) { }
+        public void OnEnd() { }
+        public void OnDrain() { }
+        public void OnClose(Exception? error) => Closed.TrySetResult(error);
+    }
+
+    [Theory]
+    [InlineData("127.0.0.1", false, null)]
+    [InlineData("127.1", false, null)]
+    [InlineData("2130706433", false, null)]
+    [InlineData("0x7f000001", false, null)]
+    [InlineData("10.0.2.2", false, null)]
+    [InlineData("10.0.2.2", true, "127.0.0.1")]
+    [InlineData("10.0.2.15", false, null)]
+    [InlineData("0.0.0.0", false, null)]
+    [InlineData("224.0.0.1", false, null)]
+    [InlineData("93.184.215.14", false, "93.184.215.14")]
+    [InlineData("example.org", false, "example.org")]
+    public async Task ASniffedNameThatIsAnAddress_GetsTheStacksAddressRules(string name, bool hostLoopback, string? expected)
+    {
+        // With everything allowed, a Host header that is an address must not reach this host's loopback.
+        var log = new List<string>();
+        var loop = new NetLoop(m => { lock (log) log.Add(m); });
+        var inner = new Recorder();
+        var o = new NetworkOptions { AllowedHosts = ["*"], HostLoopback = hostLoopback };
+        var b = new NetPolicyBackend(inner, o, loop, m => { lock (log) log.Add(m); }, new NetStats());
+        var ev = new Events();
+        loop.Post(() =>
+        {
+            INetConnection c = b.Connect(new NetEndpoint("203.0.113.9", 80), ev);
+            c.Write(System.Text.Encoding.ASCII.GetBytes($"GET / HTTP/1.1\r\nHost: {name}\r\n\r\n"));
+        });
+        Exception? closed = await ev.Closed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.IsType<SocketException>(closed);
+        lock (inner.Connects)
+        {
+            if (expected is null) Assert.Empty(inner.Connects);
+            else Assert.Equal([new NetEndpoint(expected, 80)], inner.Connects);
+        }
+    }
+
     [Fact]
     public void SniffHttp_FindsTheHost()
     {

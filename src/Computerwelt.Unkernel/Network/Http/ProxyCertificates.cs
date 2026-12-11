@@ -169,7 +169,7 @@ internal sealed class UpstreamTrust
         RemoteCertificateValidationCallback = Validate,
     };
 
-    bool Validate(object sender, X509Certificate? cert, X509Chain? chain, SslPolicyErrors errors)
+    internal bool Validate(object sender, X509Certificate? cert, X509Chain? chain, SslPolicyErrors errors)
     {
         if (cert is null || (errors & (SslPolicyErrors.RemoteCertificateNotAvailable | SslPolicyErrors.RemoteCertificateNameMismatch)) != 0) return false;
         if (errors == SslPolicyErrors.None && _system) return true;

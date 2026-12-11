@@ -18,6 +18,9 @@ internal sealed class HostImports
 
     public bool Contains(string module, string name) => _funcs.ContainsKey((module, name));
 
+    /// <summary>The function registered as <paramref name="module"/>.<paramref name="name"/>.</summary>
+    public HostFunc Get(string module, string name) => _funcs[(module, name)];
+
     /// <summary>
     /// Resolves every import of <paramref name="module"/>: functions from this
     /// table, memories from <paramref name="memory"/>. An import the host

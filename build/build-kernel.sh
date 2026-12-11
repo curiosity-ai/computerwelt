@@ -11,13 +11,23 @@
 # as .github/workflows/release.yml runs them) for the UP kernel only:
 #
 #   toolchain   LLVM 22.1.8's wasm-ld with kernel/patches/llvm (about an hour, once)
-#   kernel      Linux v7.3.8 + kernel/patches/linux, kwemu, lowered to a 32-bit memory
+#   kernel      Linux v7.3.8 + kernel/patches/linux, kwemu: vmlinux (wasm64), and
+#               vmlinux32.wasm, the same lowered to a 32-bit memory
 #   datadisk    the empty ext4 data disk template the bundle carries
-#   base        the base initramfs, and the bundle vendor/build/bundle/unkernel.wasm
+#   base        the base initramfs, and upstream's bundle of vmlinux32.wasm
+#               (vendor/build/bundle/unkernel.wasm)
 #
-# The result is copied to artifacts/kernel/unkernel.wasm, where the
-# Computerwelt.Unkernel build looks first. KW_SMP=0: no SMP kernel and no
-# UP->SMP patch, which this host does not use (it runs one CPU).
+# Computerwelt embeds the wasm64 kernel, not upstream's 32-bit one: here it runs
+# as fast (src/Computerwelt.Unkernel/README.md, "The kernel in the package") and
+# takes more than 4 GiB of guest memory. So the last step bundles vmlinux with
+# upstream's own bundler, exactly as `base` bundles vmlinux32.wasm (the base
+# initramfs, its command line, the data disk template, and the UP->SMP patch made
+# against the wasm64 SMP kernel), as vendor/build/bundle/unkernel64.wasm. That is
+# copied to artifacts/kernel/unkernel.wasm, where the Computerwelt.Unkernel build
+# looks first; upstream's 32-bit bundle to artifacts/kernel/unkernel32.wasm, for
+# comparison (KernelOptions.Module). The SMP kernel is built too, as upstream's
+# release does (KW_SMP=0 leaves it and the patch out); the bare wasm64 kernels are
+# copied to artifacts/kernel/vmlinux64.wasm and vmlinux64-smp.wasm.
 #
 # Prerequisites (setup.sh --check lists them): clang-22, lld-22, llvm-22,
 # cmake, ninja, flex, bison, bc, m4, e2fsprogs, patch, meson, pkg-config,
@@ -34,17 +44,49 @@ mkdir -p "$work" "$out"
 find "$work" -mindepth 1 -maxdepth 1 ! -name vendor ! -name zig-out ! -name .zig-cache -exec rm -rf {} +
 cp -a "$src/." "$work/"
 
+# Upstream pins busybox-static 1.37.0-r31 from Alpine 3.24, which Alpine's CDN no
+# longer serves (it keeps only the latest revision of a branch). Pin the revision
+# it serves now, in the work copy only; .reference stays as upstream wrote it.
+# Override with BUSYBOX_STATIC_APK / BUSYBOX_STATIC_SHA256 when that moves again.
+bb_apk="${BUSYBOX_STATIC_APK:-busybox-static-1.37.0-r32.apk}"
+bb_sha="${BUSYBOX_STATIC_SHA256:-677be92640c267bb276d96701dbda9c771fcfea7a08a8b7b43d3b2c67e520834}"
+sed -i -e "s/^BUSYBOX_STATIC_APK=.*/BUSYBOX_STATIC_APK=\"$bb_apk\"/" \
+	-e "s/^BUSYBOX_STATIC_SHA256=.*/BUSYBOX_STATIC_SHA256=$bb_sha/" "$work/guest/base/pins.sh"
+
 cd "$work"
 if [ "${1:-}" = "--check" ]; then
 	exec ./setup.sh --check
 fi
 
-export KW_SMP=0 KW_RELEASE=1
+# KW_VK/KW_VA: the guest Vulkan ICD and VA-API driver serve the browser SDK's
+# vk and va options, which this host does not offer (and whose vk/, va/ trees
+# are not vendored), so the base layer leaves them out.
+export KW_SMP="${KW_SMP:-1}" KW_RELEASE=1 KW_VK="${KW_VK:-0}" KW_VA="${KW_VA:-0}"
 kernel/build.sh toolchain
 kernel/build.sh kernel
+if [ "$KW_SMP" != 0 ]; then
+	kernel/build.sh smp
+fi
 kernel/build.sh datadisk
 kernel/build.sh base
 
-cp vendor/build/bundle/unkernel.wasm "$out/unkernel.wasm"
+# The wasm64 bundle: bundle_base's command (kernel/build.sh) on vmlinux instead of
+# vmlinux32.wasm. bundle.mjs refuses an SMP kernel that is not the SMP build of the
+# same tree with the same memory type; the patch is cached in up64.kwpatch.
+smp=()
+if [ "$KW_SMP" != 0 ]; then
+	[ -f vendor/build/kernel-smp/vmlinux ] || { echo "build-kernel: no vendor/build/kernel-smp/vmlinux" >&2; exit 1; }
+	smp=(--smp vendor/build/kernel-smp/vmlinux --smp-patch vendor/build/kernel-smp/up64.kwpatch)
+fi
+node kernel/tools/bundle.mjs vendor/build/kernel/vmlinux vendor/build/initramfs/base.cpio \
+	-o vendor/build/bundle/unkernel64.wasm --cmdline "console=hvc0 rdinit=/init" --no-gzip \
+	--datadisk vendor/build/disk/kwdata.kwsparse.gz "${smp[@]}"
+
+cp vendor/build/bundle/unkernel64.wasm "$out/unkernel.wasm"
+cp vendor/build/bundle/unkernel.wasm "$out/unkernel32.wasm"
+cp vendor/build/kernel/vmlinux "$out/vmlinux64.wasm"
+if [ "$KW_SMP" != 0 ]; then
+	cp vendor/build/kernel-smp/vmlinux "$out/vmlinux64-smp.wasm"
+fi
 ls -l "$out/unkernel.wasm"
 sha256sum "$out/unkernel.wasm"
