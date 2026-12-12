@@ -58,8 +58,19 @@ internal sealed class WasmBackgroundCompiler(string threadName, int threads = 1)
         }
     }
 
+    // Experiment knob: a nice value for compile threads (Linux), so a guest's kernel
+    // thread is not queued behind them on a busy machine.
+    static readonly int s_nice = int.TryParse(Environment.GetEnvironmentVariable("COMPUTERWELT_JIT_NICE"), out int v) ? v : 0;
+
+    [System.Runtime.InteropServices.DllImport("libc", EntryPoint = "setpriority")]
+    static extern int SetPriority(int which, int who, int prio);
+
     void Loop()
     {
+        if (s_nice != 0 && OperatingSystem.IsLinux())
+        {
+            try { SetPriority(0, 0, s_nice); } catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException) { }
+        }
         while (true)
         {
             _signal.Wait();

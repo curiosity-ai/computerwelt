@@ -197,7 +197,7 @@ async Task Measure(Container c, int round, string name, string script)
     TimeSpan pause0 = GC.GetTotalPauseDuration();
     Kernel k = c.Sandbox.Kernel!;
     JitStats j0 = Copy(k.Jit);
-    long switches0 = k.Stats.Switches, idles0 = k.Stats.Idles, idleTicks0 = k.Stats.IdleTicks;
+    long switches0 = k.Stats.Switches, idles0 = k.Stats.Idles, idleTicks0 = k.Stats.IdleTicks, handoff0 = Interlocked.Read(ref k.Stats.HandoffTicks);
     Dictionary<string, double> threads0 = ThreadCpu();
     Profile? profile = profileDir is null ? null : await Profile.StartAsync(profileDir, $"r{round}-{Safe(name)}");
     var sw = Stopwatch.StartNew();
@@ -237,11 +237,13 @@ async Task Measure(Container c, int round, string name, string script)
         jit = new { compiled = k.Jit.Compiled - j0.Compiled, cache_hits = k.Jit.CacheHits - j0.CacheHits, freed = k.Jit.Freed - j0.Freed, failed = k.Jit.Failed - j0.Failed, live = k.Jit.Live, kib = (k.Jit.Bytes - j0.Bytes) >> 10,
             compile_s = Math.Round(Stopwatch.GetElapsedTime(0, k.Jit.CompileTicks - j0.CompileTicks).TotalSeconds, 2), background = k.Jit.Background - j0.Background,
             background_s = Math.Round(Stopwatch.GetElapsedTime(0, k.Jit.BackgroundTicks - j0.BackgroundTicks).TotalSeconds, 2) },
-        kernel = new { switches = k.Stats.Switches - switches0, idles = k.Stats.Idles - idles0, idle_s = Math.Round(Stopwatch.GetElapsedTime(0, k.Stats.IdleTicks - idleTicks0).TotalSeconds, 2) },
+        kernel = new { switches = k.Stats.Switches - switches0, idles = k.Stats.Idles - idles0, idle_s = Math.Round(Stopwatch.GetElapsedTime(0, k.Stats.IdleTicks - idleTicks0).TotalSeconds, 2), handoff_s = Math.Round(Stopwatch.GetElapsedTime(0, Interlocked.Read(ref k.Stats.HandoffTicks) - handoff0).TotalSeconds, 2) },
         host = new { cpu = Math.Round(hostCpu, 2), alloc_mb = (GC.GetTotalAllocatedBytes() - alloc0) >> 20, gc0 = GC.CollectionCount(0) - gc0, gc2 = GC.CollectionCount(2) - gc2,
             gc_pause_s = Math.Round((GC.GetTotalPauseDuration() - pause0).TotalSeconds, 2) },
         // This process's CPU by thread name (/proc/self/task), seconds: the kernel's thread,
-        // the background compilers, the 9p server, the GC, the thread pool.
+        // the background compilers, the 9p server, the GC, the thread pool; "wait:" names
+        // the time those threads were runnable but waited for a CPU (another load, or too
+        // many of this process's own threads at once).
         threads = threads1.Select(t => (t.Key, Cpu: t.Value - threads0.GetValueOrDefault(t.Key))).Where(t => t.Cpu >= 0.05)
             .OrderByDescending(t => t.Cpu).ToDictionary(t => t.Key, t => Math.Round(t.Cpu, 2)),
         ninep,
@@ -268,6 +270,16 @@ static Dictionary<string, double> ThreadCpu()
             // f[0] is field 3 (state): utime is field 14, stime 15.
             double t = (long.Parse(f[11], CultureInfo.InvariantCulture) + long.Parse(f[12], CultureInfo.InvariantCulture)) / 100.0;
             cpu[comm] = cpu.GetValueOrDefault(comm) + t;
+            // schedstat: ns on a CPU, ns waiting for one on the run queue, timeslices.
+            try
+            {
+                string[] ss = File.ReadAllText(Path.Combine(task, "schedstat")).Split(' ');
+                cpu["wait:" + comm] = cpu.GetValueOrDefault("wait:" + comm) + long.Parse(ss[1], CultureInfo.InvariantCulture) / 1e9;
+            }
+            catch (IOException)
+            {
+                // No schedstat (kernel without CONFIG_SCHED_INFO).
+            }
         }
     }
     catch (DirectoryNotFoundException)
