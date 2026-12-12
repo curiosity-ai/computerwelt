@@ -1477,8 +1477,8 @@ saves); `DOTNET_TC_CallCountThreshold=100000 DOTNET_TieredPGO=0` within noise.
 
 Left:
 
-- [ ] Whether containers (and agent environments) should default to two CPUs where the
-      host has four or more cores.
+- [x] Containers (and agent environments, and `docker run`) default to two CPUs where the
+      host has four or more cores (`ContainerBuilder.DefaultCpus`); two boot in 96 MiB.
 - [x] With four CPUs a restore was slower (13 s, and its first build 40-47 s): the snapshot's
       compiled blocks, put back at once, compete with the CPUs for the host's cores. Without
       them (`COMPUTERWELT_JIT_RESTORE=0` then): 4 CPUs resume 14 -> 6 s, first no-op 42-45 ->

@@ -27,7 +27,13 @@ public sealed class ContainerBuilder
     string? _user;
     string? _hostname;
     int _memory = 1024;
-    int _cpus = 1;
+    int _cpus = DefaultCpus;
+
+    /// <summary>
+    /// A container's CPUs when not given: two where the host has four or more cores (a build's
+    /// processes, the CLI and its servers, run side by side; todo.md), else one.
+    /// </summary>
+    public static int DefaultCpus => Environment.ProcessorCount >= 4 ? 2 : 1;
     int? _writableMiB;
     ExecutionLimits _limits = new() { Timeout = TimeSpan.FromMinutes(10), MaxOutputBytes = 64_000_000 };
     NetworkOptions? _network;
@@ -136,7 +142,7 @@ public sealed class ContainerBuilder
 
     /// <summary>
     /// Guest CPUs (<see cref="LinuxSandboxBuilder.WithCpus(int)"/>), 1 to
-    /// <see cref="Kernel.MaxCpus"/>; default 1. A build of several processes (the .NET SDK's
+    /// <see cref="Kernel.MaxCpus"/>; default <see cref="DefaultCpus"/>. A build of several processes (the .NET SDK's
     /// CLI, its MSBuild and compiler servers) runs much faster on two: a `dotnet build` of a
     /// console project, 35-43 s on one, 21-31 s on two (todo.md). A container restored from
     /// a snapshot has the snapshot's.

@@ -110,7 +110,7 @@ public sealed class AgentEnvironmentBuilder
     IFileSystem? _workspace;
     string _workspacePath = "/workspace";
     int _memory = 2048;
-    int _cpus = 1;
+    int _cpus = ContainerBuilder.DefaultCpus;
     ExecutionLimits _limits = new() { Timeout = TimeSpan.FromMinutes(30), MaxOutputBytes = 64_000_000 };
     Action<string>? _log;
 
@@ -256,7 +256,7 @@ public sealed class AgentEnvironmentBuilder
         return this;
     }
 
-    /// <summary>Guest CPUs (<see cref="ContainerBuilder.WithCpus(int)"/>); default 1.</summary>
+    /// <summary>Guest CPUs (<see cref="ContainerBuilder.WithCpus(int)"/>); default <see cref="ContainerBuilder.DefaultCpus"/>.</summary>
     public AgentEnvironmentBuilder WithCpus(int cpus)
     {
         ArgumentOutOfRangeException.ThrowIfLessThan(cpus, 1);
