@@ -422,20 +422,26 @@ public class SnapshotPartsTests
     }
 
     [Fact]
-    public void Memory_IsAFileThatHasNoName_OnLinux()
+    public void SnapshotMemory_IsAnEphemeralFileWithNoName_GoneWithTheSnapshot()
     {
-        if (!OperatingSystem.IsLinux() || Wacs.Core.Runtime.Types.MappedMemory.BackingDirectory is not { } dir) return;
-        using var region = Wacs.Core.Runtime.Types.MappedMemory.Create(4 * 65536);
-        string maps = File.ReadAllText("/proc/self/maps");
-        Assert.Contains(Path.GetFullPath(dir), maps);
-        Assert.Contains(".mem (deleted)", maps);
-        Assert.Empty(Directory.GetFiles(dir, "*.mem"));
+        if (OperatingSystem.IsWindows()) return;
+        string dir = Wacs.Core.Runtime.Types.MappedMemory.ScratchDirectory;
+        string file = MakeAndDropSnapshot(dir);
+        Assert.Empty(Directory.GetFiles(dir, "*.snapshot"));
+        SmpModuleTests.AssertReleased(file);
+    }
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    static string MakeAndDropSnapshot(string dir)
+    {
         var snapshot = new SnapshotMemory(4 * 65536);
         snapshot.Set(2, Enumerable.Repeat((byte)5, 65536).ToArray());
+        Assert.Empty(Directory.GetFiles(dir, "*.snapshot"));
         Assert.Equal(5, snapshot.ChunkSpan(2)[100]);
-        Assert.Contains(".snapshot (deleted)", File.ReadAllText("/proc/self/maps"));
         Assert.Equal(0, snapshot.ChunkSpan(1)[100]);
+        using var fork = snapshot.Region.CopyOnWrite();
+        string line = File.ReadLines("/proc/self/maps").First(l => l.Contains(Path.GetFullPath(dir)) && l.EndsWith(".snapshot (deleted)"));
+        return line[line.IndexOf('/')..^" (deleted)".Length];
     }
 
     [Fact]

@@ -110,6 +110,40 @@ public class ImageContentOnDiskTests
 
     static bool Same(byte[] read, long offset, int length) => BigFile.AsSpan((int)offset, length).SequenceEqual(read.AsSpan(0, length));
 
+    /// <summary>
+    /// The content file is the host's, never the guest's: it has no name from the moment it is open, so nothing can open
+    /// it, and once the image is no longer used neither a mapping nor a handle of this process refers to it.
+    /// </summary>
+    [Fact]
+    public async Task The_content_file_has_no_name_and_is_gone_with_the_image()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        using ImageStore store = Store();
+        string file = await BuildAndDropAsync(store);
+        Assert.Empty(Directory.GetFiles(store.RootsDirectory));
+        for (int i = 0; i < 3; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        Assert.DoesNotContain(file, System.IO.File.ReadAllText("/proc/self/maps"));
+        foreach (string fd in Directory.GetFiles("/proc/self/fd"))
+        {
+            string? target = null;
+            try { target = new FileInfo(fd).LinkTarget; } catch (IOException) { }
+            Assert.False(target is not null && target.StartsWith(file, StringComparison.Ordinal), $"{fd} still holds {file}");
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static async Task<string> BuildAndDropAsync(ImageStore store)
+    {
+        IFileSystem root = await Image(store, big: false).GetRootFileSystemAsync();
+        Assert.Equal("upper", Encoding.UTF8.GetString(await root.ReadFileAsync("/etc/name")));
+        string line = System.IO.File.ReadLines("/proc/self/maps").First(l => l.Contains(Path.GetFullPath(store.RootsDirectory)) && l.EndsWith(".content (deleted)"));
+        return line[line.IndexOf('/')..^" (deleted)".Length];
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     static async Task<long> ManagedBytesHeldByAsync(ImageStore store)
     {
