@@ -8,6 +8,7 @@
     <Project Path="src/Computerwelt.Playwright/Computerwelt.Playwright.csproj" />
     <Project Path="src/Computerwelt.WebAssembly/Computerwelt.WebAssembly.csproj" />
     <Project Path="src/Computerwelt.Unkernel/Computerwelt.Unkernel.csproj" />
+    <Project Path="src/Computerwelt.Unkernel.Gpu/Computerwelt.Unkernel.Gpu.csproj" />
     <Project Path="src/Computerwelt.Containers/Computerwelt.Containers.csproj" />
     <Project Path="src/Computerwelt.Agents/Computerwelt.Agents.csproj" />
   </Folder>

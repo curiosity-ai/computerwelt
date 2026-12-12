@@ -91,6 +91,20 @@ internal sealed class GuestMemory(MemoryInstance memory)
         }
     }
 
+    /// <summary>Reads the aligned 16-bit word at <paramref name="a"/> with acquire semantics (a virtqueue index the guest publishes).</summary>
+    public ushort LoadU16(long a) => Volatile.Read(ref Half(a));
+
+    /// <summary>Writes the aligned 16-bit word at <paramref name="a"/> with release semantics (a virtqueue index the host publishes).</summary>
+    public void StoreU16(long a, ushort value) => Volatile.Write(ref Half(a), value);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    ref ushort Half(long a)
+    {
+        if ((ulong)a > (ulong)(Length - 2) || (a & 1) != 0)
+            throw new ArgumentOutOfRangeException(nameof(a), $"guest half-word {a} is outside memory or unaligned");
+        return ref Unsafe.As<byte, ushort>(ref Unsafe.Add(ref Instance.Base, (nint)a));
+    }
+
     /// <summary>Atomically swaps the aligned 32-bit word at <paramref name="a"/>; the old value.</summary>
     public int ExchangeU32(long a, int value) => Interlocked.Exchange(ref Word(a), value);
 

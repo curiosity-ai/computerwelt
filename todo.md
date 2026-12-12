@@ -1075,8 +1075,60 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
 - [ ] Not ported: sound (kwsnd: playback, capture, the PCM rings) and the camera (kwcam:
       raw formats, the test pattern, H.264 chunks): the bundled kernel has both drivers
       (its imports include wasm_driver_sound_* and wasm_driver_camera_*), and their probes
-      answer -ENODEV here. The virtio-gpu scanout (`setScanout`), GL, Vulkan and VA are
-      browser renderers, not ported. A display in `Computerwelt.Cli`: none.
+      answer -ENODEV here. VA (kw VA-API on WebCodecs) is a browser codec path, not ported.
+      A display in `Computerwelt.Cli`: none.
+
+### GPU  (`Devices/`: virtio.ts, virtio-gpu.ts, gl.ts, gl-stream.ts, vk.ts; `src/Computerwelt.Unkernel.Gpu/`)
+
+- [x] kwvirtio (`VirtioHost`, `Virtqueue`): the nine `wasm_driver_virtio_*` imports, IRQ 10,
+      split rings read and written in guest memory (indices with acquire/release), malformed
+      chains break the device until a reset, late answers serialized by one lock and dropped
+      after a reset or the exit. The bundled kernel has kwvirtio and `virtio_gpu` built in.
+- [x] virtio-gpu 2D (`VirtioGpu`, `WithGpu`): display info, EDID (`FitSize`, `MakeEdid`, as
+      upstream's), 2D resources with scattered backing, scanout into a host copy (format
+      conversion), transfers, flushes (`OnFlush`), cursor queue; the scanout takes
+      `Kernel.Display` over (`Display.SetScanout`; a display with kwfb off when the gpu comes
+      alone); `Display.SetSize` is a hotplug (config interrupt); `devices.gpu` in snapshots,
+      refused while resources are held; `DisplayChanged(force)` after a restore.
+      `IGpuBackend` for 3D: features, capsets, commands with `GpuBackendContext` (guest
+      memory checked, refused after the exit), late answers (fenced in order, unfenced
+      holding the queue), `ReadScanout` for a backend's picture.
+- [x] Guest GL link (`GlHost`, `VtestStreamHost`, `IVtestRenderer`, `WithGl`): vsock 1019,
+      upstream's mux framing and back pressure, the forwarder started after boot
+      (`kwbox vtest bridge --link vsock:2:1019 --daemon`), `kw.gl=1`.
+- [x] Guest Vulkan link (`VulkanHost`, `IVulkanRenderer`, `WithVulkan`): vsock 1018, a renderer
+      connection per stream, a renderer-side close after its last replies.
+- [x] 16 tests: `GpuDeviceTests` (a driver written in the test drives the rings: probe, EDID,
+      a dumb buffer on the scanout read by the display, conversion, errors and fences, a
+      malformed chain, late fenced/unfenced answers and a reset, transport save/restore),
+      `VtestStreamTests` (framing, back pressure, a broken frame), `GpuGuestTests` on a booted
+      kernel (card0 + renderD128, connector "connected 800x600" and its EDID byte for byte,
+      the forwarder linked with /tmp/.virgl_test, a Vulkan stream through `kwbox vsock connect
+      1018`, a snapshot's `devices.gpu` and the restore check).
+- [x] `Computerwelt.Unkernel.Gpu` (optional package, Silk.NET.OpenGLES / Silk.NET.WebGPU):
+      `HeadlessGles` (EGL surfaceless, GLES 3.2 on llvmpipe here, its own thread),
+      `WebGpuProbe` (wgpu-native: llvmpipe through lavapipe here), `VirglImports`
+      (virgl.wasm's 166 GL imports: 158 core in Silk.NET.OpenGLES, 4 EXT/OES, 4 not in GLES).
+      3 tests (`HostGpuTests`), each passing with a reason when the native library is absent.
+      The evaluation is in its README.
+- [ ] A renderer. Upstream's are browser ones, none ported: (1) virgl.wasm in
+      `Computerwelt.WebAssembly` with its GL imports on `HeadlessGles` + Silk.NET, plus
+      virgl.mjs's `Renderer` (vtest) and gl-gpu.ts's `VirglGpuBackend` (virtio-gpu 3D) — needs
+      the module vendored or built (gl/wasm and its virglrenderer are not in `.reference`);
+      (2) vk-host.ts/vk-exec.ts (~4,100 lines) on Silk.NET.WebGPU with kwvk-naga.wasm in the
+      engine (it has no imports) — needs vk/PROTOCOL.md and only matters with the guest ICD.
+      A native libvirglrenderer by P/Invoke is the shortcut, but parses guest command streams
+      in native host code.
+- [ ] Guest side, needs a kernel/initramfs rebuild (not done: the committed kernel is pinned):
+      `KW_VK=1` puts `/usr/lib/kw/libvulkan_kw.so` and `/usr/share/vulkan/icd.d/kw_icd.json`
+      into the base's kw layer (built by upstream's vk/icd/build.sh, which needs the Vulkan
+      headers on the build host; vk/ is not vendored either), `KW_VA=1` puts
+      `usr/lib/aarch64-linux-gnu/dri/kw_drv_video.so` (and the `virtio_gpu_drv_video.so` link)
+      there. No kernel config change: kw_defconfig already has `CONFIG_KWVIRTIO`,
+      `CONFIG_DRM_VIRTIO_GPU(_KMS)`, and kwbox links vtest-bridge. Mesa itself is in no image
+      (a distro's `apt-get install mesa-utils`).
+- [ ] A KMS scenario on a booted kernel that draws (a dumb buffer through the DRM ioctls): the
+      base has no such program; the device path is covered by `GpuDeviceTests` instead.
 
 ### Network  (`Network/`: net.ts, net-policy.ts, net-fetch.ts, js/node/net.ts)
 

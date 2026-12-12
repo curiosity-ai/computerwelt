@@ -105,6 +105,8 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
         if (first == exited)
             throw new InvalidOperationException($"the kernel exited while booting: {exited.Result.Reason} (code {exited.Result.Code})", exited.Result.Error);
         await ready.ConfigureAwait(false);
+        // Guest GL: the guest's vtest forwarder (gl.ts GlHost: right after the boot, and after a restore, where it exits at once if one runs).
+        if (_kernelOptions.Gl is { Forwarder: true } && k.Gl is { } gl) await gl.StartForwarderAsync().ConfigureAwait(false);
         if (_kernelOptions.Network?.HttpInterception is { } http)
         {
             var env = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -438,6 +440,9 @@ public sealed class LinuxSandboxBuilder
     NetworkOptions? _network;
     Devices.DisplayOptions? _display;
     Devices.InputOptions? _input;
+    Devices.GpuOptions? _gpu;
+    Devices.GlOptions? _gl;
+    Devices.VulkanOptions? _vulkan;
     readonly List<(IFileSystem, VPath, string)> _imports = [];
     readonly List<MountSpec> _mounts = [];
     readonly Dictionary<string, IBuiltin> _builtins = new(StringComparer.Ordinal);
@@ -711,6 +716,43 @@ public sealed class LinuxSandboxBuilder
         return this;
     }
 
+    /// <summary>
+    /// Gives the guest a virtio-gpu (/dev/dri/card0: KMS on one scanout), whose picture the host
+    /// reads through <see cref="Kernel.Display"/> while a KMS client shows a framebuffer; 2D unless
+    /// <paramref name="options"/> gives a 3D backend (<see cref="Devices.IGpuBackend"/>). Without
+    /// <see cref="WithDisplay"/> the display has no /dev/fb0.
+    /// </summary>
+    public LinuxSandboxBuilder WithGpu(Devices.GpuOptions? options = null)
+    {
+        _gpu = options ?? new Devices.GpuOptions();
+        return this;
+    }
+
+    /// <summary>
+    /// Guest GL through the host's vtest renderer (vsock port 1019): the guest's forwarder is started
+    /// after the boot, and <c>kw.gl=1</c> on the command line makes the guest's profile point Mesa at
+    /// it (GALLIUM_DRIVER=virpipe when there is no render node), as upstream's page does.
+    /// </summary>
+    public LinuxSandboxBuilder WithGl(Devices.GlOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(options.Renderer);
+        _gl = options;
+        return this;
+    }
+
+    /// <summary>
+    /// Guest Vulkan through the host's renderer (vsock port 1018). The guest needs the kw ICD
+    /// (libvulkan_kw.so), which the embedded kernel's base does not carry (built with KW_VK=0).
+    /// </summary>
+    public LinuxSandboxBuilder WithVulkan(Devices.VulkanOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(options.Renderer);
+        _vulkan = options;
+        return this;
+    }
+
     /// <summary>Interpret every kernel function rather than compile them to IL (slow; for diagnosis).</summary>
     public LinuxSandboxBuilder WithoutCompilation()
     {
@@ -748,7 +790,7 @@ public sealed class LinuxSandboxBuilder
             Module = _module,
             MemoryMiB = _memoryMiB,
             Cpus = _cpus > 0 ? _cpus : _restore is null ? 1 : 0,
-            AppendCmdline = _appendCmdline,
+            AppendCmdline = _gl is null ? _appendCmdline : string.IsNullOrEmpty(_appendCmdline) ? "kw.gl=1" : _appendCmdline + " kw.gl=1",
             Disks = _restore is not null && _disks.Count == 0 ? _restore.ForkDisks() : [.. _disks],
             Restore = _restore,
             Log = _log,
@@ -757,6 +799,9 @@ public sealed class LinuxSandboxBuilder
             Network = _network,
             Display = _display,
             Input = _input,
+            Gpu = _gpu,
+            Gl = _gl,
+            Vulkan = _vulkan,
             Mounts = [.. _mounts],
             Commands = commands,
             RootFileSystem = root,

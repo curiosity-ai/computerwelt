@@ -81,6 +81,10 @@ public sealed partial class Kernel
         if (_irqAddr < 0 || _result is not null) return Task.FromException<KernelSnapshot>(new SnapshotException("snapshot: the kernel is not running"));
         if (options.Hold is not null && options.Commit is null) return Task.FromException<KernelSnapshot>(new ArgumentException("snapshot: hold needs commit", nameof(options)));
         if (!_canResume) return Task.FromException<KernelSnapshot>(new SnapshotException("snapshot: this kernel cannot resume one (no kw_resume)"));
+        // State only a device's host holds (virtio-gpu resources and 3D contexts) while a guest program
+        // runs: refused at once, as the snapshot point would, instead of after parking the guest.
+        if (Virtio?.Held() is { Length: > 0 } held)
+            return Task.FromException<KernelSnapshot>(new SnapshotException($"snapshot: {held} in flight (a program holds them)"));
         for (int i = 0; i < Block.Disks.Count; i++)
         {
             string why = "";
@@ -169,7 +173,7 @@ public sealed partial class Kernel
             w.Done.TrySetException(new SnapshotException($"snapshot: errno {-result}{(who.Length > 0 && who != "-" ? $", {who} did not park" : "")}"));
             return 0;
         }
-        string busy = NetDev.Blocker() is { Length: > 0 } frames ? frames : VsockDev.Blocker();
+        string busy = string.Join(", ", new[] { NetDev.Blocker(), VsockDev.Blocker(), Virtio?.Blocker() ?? "" }.Where(s => s.Length > 0));
         if (busy.Length > 0)
         {
             w.Done.TrySetException(new SnapshotException($"snapshot: {busy} in flight") { InFlight = true });
@@ -327,7 +331,8 @@ public sealed partial class Kernel
     {
         "vsock" => VsockDev.Enabled,
         "network" => NetDev.Enabled,
-        "display" => Display is not null,
+        "display" => Display is { FramebufferEnabled: true },
+        "gpu" => Gpu is not null,
         _ => false,
     };
 
@@ -337,7 +342,8 @@ public sealed partial class Kernel
         var d = new JsonObject();
         if (VsockDev.Enabled) d["vsock"] = VsockDev.SaveState();
         if (NetDev.Enabled) d["network"] = NetDev.SaveState();
-        if (Display is not null) d["display"] = Display.SaveState();
+        if (Display is { FramebufferEnabled: true }) d["display"] = Display.SaveState();
+        if (Gpu is not null) d["gpu"] = Virtio!.Probed ? Devices.VirtioGpu.SaveState(Virtio) : null;
         if (Input is not null) d["input"] = Input.SaveState();
         return d;
     }
@@ -349,6 +355,7 @@ public sealed partial class Kernel
         if (d["network"] is JsonObject n) NetDev.RestoreState(n);
         if (d["display"] is JsonObject disp) Display?.RestoreState(disp);
         if (d["input"] is JsonObject inp) Input?.RestoreState(inp);
+        if (d["gpu"] is JsonObject gpu && gpu["transport"] is JsonArray transport) Virtio?.RestoreState(transport);
     }
 
     /// <summary>Takes over a detachable pty session as a snapshot recorded it (<see cref="KernelSnapshot.Ttys"/>).</summary>

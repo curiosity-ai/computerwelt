@@ -41,6 +41,7 @@ code 124, a missing program 127).
 | `LinuxSandboxBuilder.WithNetwork(NetworkOptions)` | eth0 for the guest, reaching only the hosts it allows |
 | `LinuxSandboxBuilder.WithMount(path, IFileSystem, readOnly)`, `MountAsync(...)` | a Computerwelt file system mounted in the guest, live: `Mount` |
 | `LinuxSandboxBuilder.WithDisplay(DisplayOptions)`, `WithInput()` | `/dev/fb0` read by the host, and `/dev/input/event0..2` fed by it: `Kernel.Display`, `Kernel.Input` |
+| `LinuxSandboxBuilder.WithGpu(GpuOptions)`, `WithGl(GlOptions)`, `WithVulkan(VulkanOptions)` | a virtio-gpu (`/dev/dri/card0`, KMS, shown on `Kernel.Display`), and guest GL / Vulkan links to renderers the host supplies: `Kernel.Gpu`, `Kernel.Gl`, `Kernel.Vulkan` |
 | `LinuxSandboxBuilder.WithCpus(n)` | several CPUs: the SMP kernel, a host thread per CPU (below) |
 | `Kernel` | the low level: console, vsock (`Kernel.Vsock`: connect, listen), exit status, stats |
 
@@ -675,10 +676,59 @@ or none, as the snapshot had (and here input alone too, which upstream cannot gi
 Copying a 1280x720 frame takes 0.26 ms, converting it to RGBA 0.9 ms; a key reaches the
 kernel's buffer in 0.04 ms (median; the bench lock, 2026-12-11).
 
-The virtio-gpu scanout, GL, Vulkan and video (`virtio-gpu.ts`, `gl*.ts`, `vk*.ts`,
-`va*.ts`) are browser renderers and are not ported. Sound (kwsnd) and the camera
+Sound (kwsnd) and the camera
 (kwcam) are not ported yet: the bundled kernel has both drivers, and their probes
 answer that there is no device.
+
+## GPU: virtio-gpu, guest GL, guest Vulkan
+
+```csharp
+LinuxSandbox linux = LinuxSandbox.CreateBuilder()
+    .WithDisplay(new DisplayOptions { Size = new DisplaySize(1280, 720, 96) })
+    .WithGpu()                                                // /dev/dri/card0 + renderD128, 2D KMS
+    .WithGl(new GlOptions { Renderer = myVtestRenderer })    // vsock 1019: Mesa virpipe over vtest
+    .WithVulkan(new VulkanOptions { Renderer = myVkRenderer })// vsock 1018: the kw ICD's streams
+    .Build();
+DisplayFrame? f = linux.Kernel!.Display!.ReadFrame();        // the KMS scanout while a client shows one
+```
+
+Three upstream pieces, each off by default:
+
+- **virtio-gpu** (`js/core/virtio.ts`, `virtio-gpu.ts`: `Devices/Virtio.cs`, `VirtioGpu.cs`). kwvirtio
+  is a virtio transport whose registers are host imports (`wasm_driver_virtio_*`, IRQ 10), with
+  split rings the host reads in guest memory; the bundled kernel has it and the stock
+  `virtio_gpu` DRM driver (`CONFIG_DRM_VIRTIO_GPU=y`), so `WithGpu` gives the guest
+  `/dev/dri/card0` and `renderD128`. The device is upstream's 2D model: display info and an
+  EDID of the display's size (`VirtioGpu.FitSize`, `MakeEdid`; `Display.SetSize` is a
+  hotplug), 2D resources with scattered backing, `SET_SCANOUT`, `TRANSFER_TO_HOST_2D` into a host
+  copy (converted to XRGB8888), `RESOURCE_FLUSH` (`GpuOptions.OnFlush`), and the cursor queue.
+  While a KMS client (Xorg's modesetting, Weston, SDL kmsdrm, Mesa's llvmpipe on dumb buffers)
+  shows a framebuffer, `Kernel.Display` shows that picture instead of kwfb's; without
+  `WithDisplay` the display has no `/dev/fb0`. Everything 3D goes to an `IGpuBackend` if the host
+  gives one (`GpuOptions.Backend`: features, capsets, commands with the guest memory they may
+  touch, answered now or later; fenced answers in order, an unfenced one holds the queue), else
+  `ERR_UNSPEC`, and Mesa renders in software. A snapshot keeps the transport (`devices.gpu`, the
+  rings and status), and is refused while a program holds resources (`virtio-gpu resources`),
+  as upstream's.
+- **Guest GL** (`js/core/gl.ts`, `gl-stream.ts`: `Devices/Gl.cs`). The guest's forwarder
+  (`kwbox vtest`, vtest-bridge.c, in the base) carries Mesa's virpipe clients
+  (`/tmp/.virgl_test`) over one vsock stream to port 1019; `VtestStreamHost` demultiplexes it
+  (u32 length, u32 client, u8 OPEN/DATA/CLOSE/READY/LOG) to an `IVtestRenderer`, with upstream's
+  back pressure (a busy renderer stops the reads). `LinuxSandbox` starts the forwarder after the
+  boot and adds `kw.gl=1` (the guest's profile then points Mesa at virpipe when there is no render
+  node). Renderer state is not in a snapshot; the forwarder relinks by itself after a restore.
+- **Guest Vulkan** (`js/core/vk.ts`: `Devices/Vulkan.cs`). Port 1018, a renderer connection per
+  guest stream (`IVulkanRenderer`). The guest side is the ICD `libvulkan_kw.so`, which the
+  embedded kernel's base does not carry (built with `KW_VK=0`).
+
+Upstream's renderers are browser ones: virglrenderer compiled to wasm on WebGL2 (`virgl.wasm`,
+`gl-gpu.ts`), and a WebGPU replay of the Vulkan subset with a SPIR-V to WGSL translator
+(`vk-host.ts`, `vk-exec.ts`, `kwvk-naga.wasm`). None of them is ported: this host has no WebGL2
+or WebGPU, so the renderer is the host's to supply, behind the interfaces above. The optional
+package `Computerwelt.Unkernel.Gpu` (Silk.NET) gives a host the native ground for one: a headless
+OpenGL ES 3.2 context (EGL surfaceless, Mesa llvmpipe with no GPU) and a WebGPU adapter
+(wgpu-native over Vulkan/lavapipe); its README has the evaluation. Video (`va*.ts`, kw VA-API
+on WebCodecs) is not ported either.
 
 ## What the guest can reach
 
@@ -691,7 +741,10 @@ names the host registered, and the kwwasi file servers the host starts for them,
 the guest runs and the host only sends requests to; and the network only when the host
 adds one (above), and then only the hosts it allows; HTTP interception changes what an
 allowed request carries, never what is allowed. A display and input add nothing the guest
-reaches: the host reads the guest's pixels and queues events for it. No other host file system and no
+reaches: the host reads the guest's pixels and queues events for it. A virtio-gpu adds the
+device's queues, which the host reads in guest memory; its 3D commands, and the guest GL and
+Vulkan links, reach exactly the renderer the host registered, which sees the guest memory a
+command names and nothing else. No other host file system and no
 host process. Two sandboxes share nothing mutable; compiled code is shared
 between kernels of one module, and holds no state of either.
 
@@ -713,6 +766,8 @@ between kernels of one module, and holds no state of either.
 | `js/core/9p.ts`, `mounts.ts` | `P9Server` (`NineP/`), `MountTable`, `Mount` |
 | `js/core/commands.ts` | `HostCommandTable`, `HostCommand`, `HostCommandContext`; `HostCommands.FromBuiltin` for the Bash half's `IBuiltin` |
 | `js/core/display.ts`, `input.ts` | `Display`, `InputDevices`, `LinuxKeys` (`Devices/`) |
+| `js/core/virtio.ts`, `virtio-gpu.ts` | `VirtioHost`, `Virtqueue`, `VirtioGpu`, `IGpuBackend` (`Devices/`) |
+| `js/core/gl.ts`, `gl-stream.ts`, `vk.ts` | `GlHost`, `VtestStreamHost`, `IVtestRenderer`; `VulkanHost`, `IVulkanRenderer` (`Devices/`) |
 | V8 (Liftoff, TurboFan) | the WACS interpreter and the Liftoff IL compiler |
 
 kwemu's JIT tier is the host's (`JitHost`, js/core/jit.ts): kwemu hands over a
