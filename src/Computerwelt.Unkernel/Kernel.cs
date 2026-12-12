@@ -108,7 +108,7 @@ public sealed partial class Kernel : IDisposable
         InitMounts();
         HostCommandTable.Check(options.Commands, options.Vsock);
         JitHost = new JitHost(this, options.Jit);
-        if (options.Restore?.JitSlots is { Length: > 0 } js && js[0] is { } slots0) JitHost.Restore(slots0);
+        if (options.RestoreCompiledCode && options.Restore?.JitSlots is { Length: > 0 } js && js[0] is { } slots0) JitHost.Restore(slots0);
         _cpu0 = new KernelCpu(0, JitHost);
         _cpus = [_cpu0];
         NetDev = new NetDevice(this, options.Network);

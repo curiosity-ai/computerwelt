@@ -459,12 +459,16 @@ public sealed class LinuxSandboxBuilder
     /// disks of its own over the snapshot's (<see cref="KernelSnapshot.ForkDisks"/>),
     /// so one builder makes any number of forks; with it, the disks given must
     /// be the snapshot's, unchanged. The kernel must be the one it was saved by.
+    /// <paramref name="restoreCompiledCode"/>: <see cref="KernelOptions.RestoreCompiledCode"/>.
     /// </summary>
-    public LinuxSandboxBuilder FromSnapshot(KernelSnapshot snapshot)
+    public LinuxSandboxBuilder FromSnapshot(KernelSnapshot snapshot, bool restoreCompiledCode = false)
     {
         _restore = snapshot ?? throw new ArgumentNullException(nameof(snapshot));
+        _restoreCompiledCode = restoreCompiledCode;
         return this;
     }
+
+    bool _restoreCompiledCode;
 
     /// <summary>The kernel to run; default the bundled one.</summary>
     public LinuxSandboxBuilder WithKernel(KernelModule module)
@@ -794,6 +798,7 @@ public sealed class LinuxSandboxBuilder
             AppendCmdline = _gl is null ? _appendCmdline : string.IsNullOrEmpty(_appendCmdline) ? "kw.gl=1" : _appendCmdline + " kw.gl=1",
             Disks = _restore is not null && _disks.Count == 0 ? _restore.ForkDisks() : [.. _disks],
             Restore = _restore,
+            RestoreCompiledCode = _restoreCompiledCode,
             Log = _log,
             Compile = _compile,
             ConsoleOutput = console,

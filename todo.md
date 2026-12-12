@@ -1479,8 +1479,13 @@ Left:
 
 - [ ] Whether containers (and agent environments) should default to two CPUs where the
       host has four or more cores.
-- [ ] With four CPUs a restore is slower (13 s, and its first build 40-47 s): put back each
-      CPU's compiled blocks as that CPU asks for them, not all at once.
+- [x] With four CPUs a restore was slower (13 s, and its first build 40-47 s): the snapshot's
+      compiled blocks, put back at once, compete with the CPUs for the host's cores. Without
+      them (`COMPUTERWELT_JIT_RESTORE=0` then): 4 CPUs resume 14 -> 6 s, first no-op 42-45 ->
+      24-27 s; 2 CPUs resume 10.4 -> 6.1 s, builds equal or a little faster; 1 CPU resume
+      9.5 -> 5.6 s, builds a few seconds faster. So it is now opt-in
+      (`FromSnapshot(snapshot, restoreCompiledCode: true)`, `KernelOptions.RestoreCompiledCode`);
+      snapshots still carry the blocks.
 - [ ] The rest of the bounds checks (6.8 against 5.6 s): what is left per access is a
       subtraction, a compare and a branch. Guard pages are not available for a memory64
       (any 64-bit index), and masking would replace the trap with a wrap.

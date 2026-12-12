@@ -69,8 +69,8 @@ public class SnapshotTests(SnapshotMachine machine, ITestOutputHelper output) : 
         await restored.StartAsync();
         output.WriteLine($"decode and restore to the first exec: {restore.ElapsedMilliseconds} ms");
         Assert.True(restored.Kernel!.Restored);
-        // The snapshot's compiled blocks are back in their slots.
-        Assert.Equal(decoded.JitModules, restored.Kernel.Jit.Restored);
+        // The compiled blocks are not put back unless asked (restoreCompiledCode).
+        Assert.Equal(0, restored.Kernel.Jit.Restored);
         Assert.Equal("saved\n", await Sh(restored, "cat /tmp/file"));
         string pid = (await Sh(restored, "cat /tmp/pid")).Trim();
         Assert.Equal($"{pid}-alive\n", await Sh(restored, $"kill -USR1 {pid}; for i in $(seq 25); do [ -s /tmp/answer ] && break; sleep 0.2; done; cat /tmp/answer"));
@@ -164,7 +164,7 @@ public class SnapshotTests(SnapshotMachine machine, ITestOutputHelper output) : 
             snap = await linux.SnapshotAsync(new SnapshotOptions { Stop = true });
         }
         Assert.True(snap.JitModules > 0);
-        await using LinuxSandbox restored = Builder().FromSnapshot(snap).Build();
+        await using LinuxSandbox restored = Builder().FromSnapshot(snap, restoreCompiledCode: true).Build();
         await restored.StartAsync();
         Assert.Equal(snap.JitModules, restored.Kernel!.Jit.Restored);
         long installed = restored.Kernel!.Jit.Compiled;

@@ -126,11 +126,14 @@ that the guest keeps detachable terminals for an attach.
 host saved restores here, and one saved here restores there, with the same kernel.
 One addition, which upstream's decoder skips: the modules kwemu's JIT had compiled into
 each table slot, after the memory (`jitBytes` in the header; `KernelSnapshot.JitModules`).
-A restore installs them again (compiled on background threads, all cores but one) and
-tells kwemu so (caps bit 11, `build/kernel-patches/kwemu-keep-jit-across-restore.patch`),
-which then keeps its compiled and decoded code instead of starting over: a hot loop
-compiled 21 blocks after a restore instead of 97. A kernel without the patch ignores the
-bit and starts over, as upstream; `COMPUTERWELT_JIT_RESTORE=0` turns the restore off.
+A restore asked to (`FromSnapshot(snapshot, restoreCompiledCode: true)`,
+`KernelOptions.RestoreCompiledCode`) installs them again (compiled on background threads,
+all cores but one) and tells kwemu so (caps bit 11,
+`build/kernel-patches/kwemu-keep-jit-across-restore.patch`), which then keeps its compiled
+and decoded code instead of starting over: a hot loop compiled 21 blocks after a restore
+instead of 97. It is off by default: for a `dotnet build` the compiles it does at once
+made a resume slower (more so with more CPUs) and the builds after it no faster. A kernel
+without the patch ignores the bit and starts over, as upstream.
 
 Disks are not in the encoding, as upstream: the snapshot records each disk's identity
 and write generation (`ISnapshotDisk`). In this process it also keeps a read-only view

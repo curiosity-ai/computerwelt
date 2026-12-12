@@ -256,14 +256,7 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
     /// A restored kernel's slots (<see cref="Slots"/> of the snapshot's host), installed at
     /// the restored kwemu's first question (kw_host_reset). Before the kernel starts.
     /// </summary>
-    public void Restore(IReadOnlyList<KeyValuePair<int, byte[]>> slots)
-    {
-        // COMPUTERWELT_JIT_RESTORE=0: start from empty slots, as upstream's host does.
-        if (!s_restore) return;
-        _restore = slots;
-    }
-
-    static readonly bool s_restore = Environment.GetEnvironmentVariable("COMPUTERWELT_JIT_RESTORE") != "0";
+    public void Restore(IReadOnlyList<KeyValuePair<int, byte[]>> slots) => _restore = slots;
 
     int Compile(long ptr, long len, int slot, int flags)
     {

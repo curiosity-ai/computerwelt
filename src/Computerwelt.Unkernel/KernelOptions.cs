@@ -130,6 +130,15 @@ public sealed record KernelOptions
     /// </summary>
     public KernelSnapshot? Restore { get; init; }
 
+    /// <summary>
+    /// With <see cref="Restore"/>: install the compiled blocks the snapshot carries
+    /// (<see cref="KernelSnapshot.JitModules"/>) and have kwemu keep its decoded and compiled
+    /// code, instead of starting over as upstream does. Off by default: the compiles a
+    /// restore then does at once made a resume slower (6 to 10 s on two CPUs, 6 to 14 s on
+    /// four) and the builds after it no faster (todo.md, "Compiling C# in a container").
+    /// </summary>
+    public bool RestoreCompiledCode { get; init; }
+
     /// <summary>Skip validating the module when it is instantiated (a trusted, bundled kernel).</summary>
     public bool SkipValidation { get; init; } = true;
 
