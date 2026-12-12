@@ -54,3 +54,23 @@ diff -ru a/src/emu/kwemu.zig b/src/emu/kwemu.zig
  /// Tenured ops are numbered on from Priv.nursery for good (Block.op; the
  /// ring position is that number modulo the ring's size, `opIndex`), so a
  /// number names one copy and a module's member check (jitcore.zig,
+
+--- a/src/a64/tier_tests.zig
++++ b/src/a64/tier_tests.zig
+@@ -884,11 +884,13 @@
+ }
+ 
+ test "a64 tier: arena resets keep running the right code" {
+-    var m = try Machine.initSize(t.allocator, 64 << 20);
++    // Computerwelt (kwemu-larger-op-arena.patch): 60000 pages, not 12000, now that the
++    // arena holds 2304K ops; 12000 blocks of 41 ops no longer fill it, so nothing reset.
++    var m = try Machine.initSize(t.allocator, 256 << 20);
+     defer m.deinit();
+-    // 12000 pages, each a block of 40 adds and a branch to the next page:
++    // 60000 pages, each a block of 40 adds and a branch to the next page:
+     // more ops than the arena holds.
+-    const n = 12000;
++    const n = 60000;
+     var words: [41]u32 = undefined;
+     for (0..40) |i| words[i] = A.addi(0, 0, 1);
+     words[40] = A.b(@intCast((4096 - 160) / 4));

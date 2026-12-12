@@ -43,6 +43,7 @@ code 124, a missing program 127).
 | `LinuxSandboxBuilder.WithDisplay(DisplayOptions)`, `WithInput()` | `/dev/fb0` read by the host, and `/dev/input/event0..2` fed by it: `Kernel.Display`, `Kernel.Input` |
 | `LinuxSandboxBuilder.WithGpu(GpuOptions)`, `WithGl(GlOptions)`, `WithVulkan(VulkanOptions)` | a virtio-gpu (`/dev/dri/card0`, KMS, shown on `Kernel.Display`), and guest GL / Vulkan links to renderers the host supplies: `Kernel.Gpu`, `Kernel.Gl`, `Kernel.Vulkan` |
 | `LinuxSandboxBuilder.WithCpus(n)` | several CPUs: the SMP kernel, a host thread per CPU (below) |
+| `LinuxSandboxBuilder.WithMemoryAccess(GuestMemoryAccess.Wrapped)` | opt-in: the guest's compiled code reaches its memory without bounds checks, wrapping inside its own reservation (below, "Guest memory") |
 | `Kernel` | the low level: console, vsock (`Kernel.Vsock`: connect, listen), exit status, stats |
 
 ## Terminals and streaming programs
@@ -855,6 +856,22 @@ The bundled kernel is the wasm64 one (`vmlinux`, memory64 and table64), so a gue
 more than 4 GiB, on one CPU or several. A 32-bit kernel (upstream's `vmlinux32.wasm`, the same
 kernel lowered to a 32-bit memory) still runs when given as `KernelOptions.Module`, up to
 4 GiB; a snapshot of one restores only on a kernel of the same kind.
+
+`WithMemoryAccess(GuestMemoryAccess.Wrapped)` (`KernelOptions.MemoryAccess`; `ContainerBuilder`
+has it too) is an opt-in for speed. kwemu's compiled blocks then reach the guest's memory with
+no bounds check and no branch: an address is masked into the next power of two of the memory's
+size, and an offset of up to 1 MiB added (`WasmSharedCode.WrapMask`). The mapping is reserved
+that large (the power of two plus 1 MiB, address space only, committed where touched), and the
+engine refuses the code for a memory whose mapping is smaller, so every address the masking can
+make is inside this guest's own region: the sandbox is exactly as contained. What changes is
+the answer to an access past the end of the memory, which only a bug in the kernel or kwemu
+makes: another byte of the guest's own memory, or of the unused reservation beyond it, instead
+of a trap that stops the machine. The kernel's memory never grows, so nothing written beyond its
+end ever becomes part of it. The kernel's own code (the image) stays checked either way, and
+code compiled to wrap is cached apart from code compiled checked. kwemu's guest accesses go
+through its software TLB, three wasm accesses each, and those checks were all of its memory
+benchmark's gap to V8, which checks none (its guard regions): kbench mem in the kernel
+1041-1081 ms checked, 868-971 wrapped, V8 815-838 (`todo.md`).
 
 ## Speed
 

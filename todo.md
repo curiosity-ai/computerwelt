@@ -1551,11 +1551,42 @@ Left:
 - [ ] Every compiled function's entry looks up its thread's frames through a thread-static
   (a helper call, not inlined, in every kwemu block's prologue); outlined regions take them as
   a parameter already. Passing them to every function needs a parameter in every signature.
-- [ ] Bounds checks inside the kernel (the mem gap): branches merged per run of accesses would
-  need trapping early (before an earlier side effect) or kwemu's TLB accesses in another shape;
-  or masking (wrapping inside the reservation) instead of trapping, for the kernel's memory only.
-- [ ] kwemu keeps scalar FP registers in i64 locals: every FP op is a splat, the op and a lane
-  extract (GPR<->XMM moves), which kwemu could avoid by keeping them in v128 or f64 locals.
+- [x] Bounds checks inside the kernel: `GuestMemoryAccess.Wrapped` (eighth round).
+- [x] kwemu's FMA through i64s: `kwemu-fma-in-vector-registers.patch` (eighth round). The other
+  scalar FP operations still read their operands through i64 locals (their fast-path checks
+  work on the bits); setScalar's write is now one register move here (below).
+
+Eighth round: the FP patch, opt-in wrapping memory, and strings and reflection.
+
+- **kwemu's FMA on the vector registers** (`build/kernel-patches/kwemu-fma-in-vector-registers.patch`,
+  the kernel rebuilt): fmaFused extracted lane 0 of each operand into an i64 and splatted it
+  back before relaxed_madd, and did the same with the result: four moves between the vector and
+  integer register files per FMADD. The registers now go in whole (only lane 0 of the result is
+  used; lanes do not trap) and the destination is written from the result vector, masked.
+  Bit-exact (kwemu's unit tests pass in every configuration: FMA, no FMA, no SIMD, chaining, v2).
+  kbench fp 200 in the kernel 2218-2235 -> 2060-2120 ms; V8 under kwemu's harness 1.75-2.5 ->
+  1.57-2.04 s. The arena patch's tier test of arena resets now fills the larger arena (it failed
+  since that patch: 12000 blocks no longer reset it).
+- **setScalar's write** (i64x2.splat, then replace_lane 1 with 0, for every scalar FP result):
+  the engine compiles replace_lane 1 with a constant 0 as CreateScalar of lane 0 as a double, one
+  register move (vmovq xmm, xmm) where it was an integer zero and an insert.
+  `ReplaceLaneWithZeroTests` (a signalling NaN's bits survive).
+- **`GuestMemoryAccess.Wrapped`** (opt-in; `LinuxSandboxBuilder`/`ContainerBuilder.WithMemoryAccess`,
+  `KernelOptions.MemoryAccess`): kwemu's blocks mask an address into the next power of two of
+  the memory's size and add the offset (`WasmSharedCode.WrapMask`), with no check and no branch.
+  The mapping is reserved to the power of two plus 1 MiB and Attach refuses a smaller one, so
+  every address stays in the guest's own region; an access past the end, a kernel or kwemu bug,
+  reads or writes the guest's own bytes or the unused reservation instead of trapping. The
+  kernel's memory never grows; its image stays checked; wrapped code has its own JIT cache; a
+  restore maps the snapshot's template at the larger size. kbench in the kernel (new kernel):
+  mem 150 1041-1081 -> 868-971 ms (V8 815-838), fp 200 2060-2120 -> 1944-1982 (V8 ~1680).
+  `WrappedMemoryTests`, `WrappedGuestMemoryTests`.
+- **Strings and reflection**: the IL compiler's runtime helpers were looked up by name in a
+  dictionary built by reflection (the atomics built the name by concatenation); they are method
+  groups the C# compiler binds now. Lane intrinsics came from MakeGenericMethod at every lane
+  instruction; the background compiler invoked a private runtime method through MethodInfo.Invoke
+  (an UnsafeAccessor now). What reflection remains is one-time MethodInfo lookups by nameof for
+  IL emission, and WACS's general host-binding API (arbitrary user delegates), off our paths.
 
 - [x] Containers (and agent environments, and `docker run`) default to two CPUs where the
       host has four or more cores (`ContainerBuilder.DefaultCpus`); two boot in 96 MiB.

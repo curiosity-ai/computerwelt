@@ -1,0 +1,64 @@
+Computerwelt: FMADD and friends on the V registers as they are, not on their lanes.
+
+fmaFused extracted lane 0 of each operand into an i64 and splatted it back into
+a vector before relaxed_madd, then extracted the result and splatted it back
+again for the destination: on an engine whose vector and integer registers are
+separate (x64, and RyuJIT here) four moves between the two files per FMADD,
+the largest part of the hottest block of kbench's fp. relaxed_madd works lane by
+lane and lanes do not trap, so the operands go in whole (only lane 0 of the
+result is used) and the hot path writes the destination from the result vector
+with everything but lane 0 masked off, as setScalar leaves it. Bit-exact: lane 0
+is the same fused operation on the same values. V8 is faster with it too
+(kbench fp 200 under kwemu's harness: 1.75-2.5 s to 1.57-2.04 s).
+
+--- a/src/a64/jit/generic.zig
++++ b/src/a64/jit/generic.zig
+@@ -1462,22 +1462,21 @@
+     const t0 = cm.l_t;
+     const t1 = cm.l_t + 1;
+     const t7 = cm.l_t + 7;
++    const vres = cm.l_q;
+     const neg_a = (f.op & 2) != 0;
+     const neg_p = ((f.op >> 1) ^ (f.op & 1)) != 0;
+-    for ([_]u8{ f.n, f.m, f.a }) |r| {
+-        cm.getV(e, r);
+-        if (dbl) {
+-            e.vlane(cm.S.i64x2_extract_lane, 0);
+-            e.vop(cm.S.i64x2_splat);
+-        } else {
+-            e.vlane(cm.S.i32x4_extract_lane, 0);
+-            e.vop(cm.S.i32x4_splat);
+-        }
+-    }
++    // Computerwelt: the V registers go in as they are. Only lane 0 of the result is used, and
++    // lanes do not trap, so the other lanes (the registers' upper bits) need no clearing: each
++    // operand was a lane extracted into an i64 and splatted back, a move out of the vector
++    // registers and one back in per operand, the most of a hot FMADD's time on an engine whose
++    // lanes and integers live in different register files.
++    for ([_]u8{ f.n, f.m, f.a }) |r| cm.getV(e, r);
+     if (neg_a) e.vop(if (dbl) cm.S.f64x2_neg else cm.S.f32x4_neg);
+     e.vop(if (dbl)
+         (if (neg_p) cm.S.f64x2_relaxed_nmadd else cm.S.f64x2_relaxed_madd)
+     else if (neg_p) cm.S.f32x4_relaxed_nmadd else cm.S.f32x4_relaxed_madd);
++    // The result vector, for the hot path's write (lane 0 kept, the rest zeroed).
++    e.tee(vres);
+     if (dbl) e.vlane(cm.S.i64x2_extract_lane, 0) else {
+         e.vlane(cm.S.i32x4_extract_lane, 0);
+         e.op(W.i64_ext_u);
+@@ -1489,8 +1488,14 @@
+     fzOk(e, &.{ f.n, f.m, f.a }, dbl, t7, .registers);
+     e.op(W.i32_and);
+     e.open(W.@"if", W.void_t);
+-    e.get(t0);
+-    cm.setScalar(e, vlo(f.d));
++    // Computerwelt: Dd/Sd from the result vector, not from t0 splatted back.
++    e.get(vres);
++    e.vop(cm.S.v128_const);
++    const keep: u64 = if (dbl) ~@as(u64, 0) else 0xffff_ffff;
++    for (0..8) |i| e.op(@truncate(keep >> @intCast(8 * i)));
++    for (0..8) |_| e.op(0);
++    e.vop(cm.S.v128_and);
++    cm.setV(e, f.d);
+     e.op(W.@"else");
+     // t1 = "an exact zero", the operands looked at only for a zero result
+     e.k64(0);

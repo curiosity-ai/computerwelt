@@ -962,6 +962,28 @@ public sealed class WasmSharedCode
     /// </summary>
     public long MinimumMemoryBytes { get; init; }
 
+    /// <summary>
+    /// Computerwelt, opt-in: memory 0's accesses wrap instead of trapping. Nonzero, a mask
+    /// (2^k - 1): an access whose offset and size fit in <see cref="WrapTailBytes"/> goes to
+    /// (index &amp; mask) + offset, with no bounds check and no branch. Every such address is
+    /// inside memory 0's mapping, which Attach requires to cover mask + 1 + WrapTailBytes
+    /// bytes: an access never leaves the region this memory owns, but one past the memory's
+    /// end reads or writes another of its bytes (or the unused reservation beyond its end)
+    /// instead of trapping. For a memory that never grows (the kernel's: its minimum is its
+    /// maximum), so that nothing written beyond its end ever becomes part of it. Other
+    /// accesses (larger offsets, bulk operations, other memories) are checked as always.
+    /// </summary>
+    public long WrapMask { get; init; }
+
+    /// <summary>The reservation a wrapping memory needs beyond mask + 1: the largest offset plus size that wraps.</summary>
+    public const long WrapTailBytes = 1 << 20;
+
+    /// <summary>The mapping a memory of <paramref name="bytes"/> needs to wrap: the next power of two, plus the tail.</summary>
+    public static long WrapCapacity(long bytes) => (long)System.Numerics.BitOperations.RoundUpToPowerOf2((ulong)bytes) + WrapTailBytes;
+
+    /// <summary>The mask for a memory of <paramref name="bytes"/> (see <see cref="WrapMask"/>).</summary>
+    public static long WrapMaskFor(long bytes) => (long)System.Numerics.BitOperations.RoundUpToPowerOf2((ulong)bytes) - 1;
+
     /// <summary>Where tiered functions are emitted (a persisted space: WasmCodeImage).</summary>
     internal WasmCodeSpace Space { get; init; } = WasmCodeSpace.Runtime;
 

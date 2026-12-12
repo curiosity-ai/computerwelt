@@ -111,6 +111,23 @@ internal sealed partial class LiftoffCompiler
 
     void BoundsCheck(int memory, ulong offset, int size, LocalBuilder address)
     {
+        if (memory == 0 && _data.SharedCode.WrapMask is not 0 and long mask && IsMemory64(0) &&
+            offset + (ulong)size <= WasmSharedCode.WrapTailBytes)
+        {
+            // Computerwelt, opt-in (WasmSharedCode.WrapMask): (index & mask) + offset, inside the
+            // memory's mapping whatever the index (Attach checked the mapping covers it), so no
+            // check and no branch: the bounds checks were all of kwemu's mem gap to V8, which
+            // checks none (its guard regions).
+            _il.Emit(OpCodes.Ldc_I8, mask);
+            _il.Emit(OpCodes.And);
+            if (offset != 0)
+            {
+                _il.Emit(OpCodes.Ldc_I8, (long)offset);
+                _il.Emit(OpCodes.Add);
+            }
+            _il.Emit(OpCodes.Stloc, address);
+            return;
+        }
         if (IsMemory64(memory) && offset < 1UL << 32 && (long)offset + size - 1 < DeclaredMinimumBytes(memory))
         {
             // Computerwelt: the memory is never smaller than offset + size (its declared

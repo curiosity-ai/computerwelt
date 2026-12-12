@@ -155,6 +155,19 @@ public sealed class ContainerBuilder
         return this;
     }
 
+    /// <summary>
+    /// How the guest's compiled code reaches its memory
+    /// (<see cref="LinuxSandboxBuilder.WithMemoryAccess(GuestMemoryAccess)"/>); default checked.
+    /// Applies to a container restored from a snapshot too.
+    /// </summary>
+    public ContainerBuilder WithMemoryAccess(GuestMemoryAccess access)
+    {
+        _memoryAccess = access;
+        return this;
+    }
+
+    GuestMemoryAccess _memoryAccess;
+
     /// <summary>The size of the writable layer (a tmpfs in guest memory) in MiB; default half the memory.</summary>
     public ContainerBuilder WithWritableLayerSize(int mebibytes)
     {
@@ -254,6 +267,7 @@ public sealed class ContainerBuilder
 
         var b = LinuxSandbox.CreateBuilder().WithMemory(_memory).WithLimits(_limits).WithUsername("root");
         if (_cpus > 1 && _restore is null) b.WithCpus(_cpus);
+        b.WithMemoryAccess(_memoryAccess);
         if (_log is not null) b.WithLog(_log);
         // The layers' files show as the container's user's (an IFileSystem keeps no owners): root
         // for most images, as Docker shows them. Programs that trust a directory only when it is

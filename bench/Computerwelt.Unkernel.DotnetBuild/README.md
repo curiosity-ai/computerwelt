@@ -18,7 +18,7 @@ dotnet $B prepare [--memory 8192] [--cpus N] [--no-aslr] [--cmd NAME=SCRIPT]...
 #    background compilers, the runtime's tiering). A NAME starting raw: runs the script
 #    alone, as prepare's steps do. --profile DIR: each command's allocations, by type and
 #    call stack (Memory.Introspect), as DIR/rROUND-NAME.txt and .nettrace.
-dotnet $B run [--rounds N] [--9p] [--profile DIR] [--cmd NAME=SCRIPT]...
+dotnet $B run [--rounds N] [--9p] [--profile DIR] [--wrap] [--cmd NAME=SCRIPT]...  # --wrap: GuestMemoryAccess.Wrapped
 
 # 3. The same steps on a bare LinuxSandbox and on upstream's SDK, over one host directory
 #    holding the image's files (steps.json is what both run).

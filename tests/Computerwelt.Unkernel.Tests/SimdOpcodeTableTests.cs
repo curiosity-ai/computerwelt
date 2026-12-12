@@ -1,3 +1,4 @@
+using Wacs.Core.Runtime;
 using Computerwelt.WebAssembly.Compiler;
 using Computerwelt.WebAssembly.Compiler.Baseline;
 
@@ -71,5 +72,37 @@ public class PrepareDynamicMethodTests
         WasmBackgroundCompiler.Prepare(m);
         Assert.Equal(0, WasmBackgroundCompiler.s_noDescriptor);
         Assert.Equal(7, ((Func<int>)m.CreateDelegate(typeof(Func<int>)))());
+    }
+}
+
+/// <summary>i64x2.replace_lane 1 with a constant 0 (compiled as lane 0 kept, the rest zeroed): lane 0's bits exactly, lane 1 zero.</summary>
+public class ReplaceLaneWithZeroTests
+{
+    static byte[] Module(long lo, long hi, bool constZero)
+    {
+        var b = new WasmBuilder();
+        byte[] none = [], one = [WasmBuilder.I64];
+        byte[] k = [0xfd, 0x0c, .. BitConverter.GetBytes(lo), .. BitConverter.GetBytes(hi)];
+        // With a constant 0, and with the 0 from a parameter (not a constant: the general path).
+        byte[] zero = constZero ? [0x42, 0x00] : [0x20, 0x00];
+        byte[] ps = constZero ? none : one;
+        for (int lane = 0; lane < 2; lane++)
+            b.Func("lane" + lane, ps, one, [.. k, .. zero, 0xfd, 0x1e, 0x01, 0xfd, 0x1d, (byte)lane]);
+        return b.Build();
+    }
+
+    [Theory]
+    [InlineData(0x7ff0_0000_0000_0001L, 0x1234_5678_9abc_def0L)] // a signalling NaN's bits in lane 0
+    [InlineData(-1L, -1L)]
+    [InlineData(42L, 0L)]
+    public void Lane_zero_is_kept_bit_for_bit_and_lane_one_is_zero(long lo, long hi)
+    {
+        foreach (bool constZero in new[] { true, false })
+        {
+            var m = new CompiledModule(Module(lo, hi, constZero));
+            Value[] args = constZero ? [] : [new Value(0L)];
+            Assert.Equal(lo, m.Call("lane0", args));
+            Assert.Equal(0L, m.Call("lane1", args));
+        }
     }
 }

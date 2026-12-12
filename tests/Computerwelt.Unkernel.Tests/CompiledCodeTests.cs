@@ -577,3 +577,70 @@ public class WideArithmeticTests
         }
     }
 }
+
+/// <summary>Opt-in wrapping accesses (WasmSharedCode.WrapMask): masked into the memory's own mapping, never trapping, never outside it.</summary>
+public class WrappedMemoryTests
+{
+    const long Size = 3 * 65536; // not a power of two: the mask reaches past the end
+    static readonly long Mask = WasmSharedCode.WrapMaskFor(Size);
+
+    // load(p) = i64.load offset=8 (p); store(p, v) = i64.store offset=8 (p, v); far(p) = i64.load offset=2 MiB (p)
+    static byte[] Module()
+    {
+        var b = new WasmBuilder().ImportMemory(0x05, 1, 64);
+        byte[] i64 = [WasmBuilder.I64], two = [WasmBuilder.I64, WasmBuilder.I64];
+        b.Func("load", i64, i64, [0x20, 0x00, 0x29, 0x03, .. WasmBuilder.Uleb(8)]);
+        b.Func("store", two, i64, [0x20, 0x00, 0x20, 0x01, 0x37, 0x03, .. WasmBuilder.Uleb(8), 0x42, 0x00]);
+        b.Func("far", i64, i64, [0x20, 0x00, 0x29, 0x03, .. WasmBuilder.Uleb(2 << 20)]);
+        return b.Build();
+    }
+
+    static (WasmRuntime, Dictionary<string, FuncAddr>, MemoryInstance) Instantiate(long capacity, long mask)
+    {
+        byte[] wasm = Module();
+        var runtime = new WasmRuntime();
+        var type = new Wacs.Core.Types.MemoryType(new Wacs.Core.Types.Limits(Wacs.Core.Types.Defs.AddrType.I64, Size / 65536, Size / 65536));
+        var mem = new MemoryInstance(type, MappedMemory.Create(capacity));
+        MemAddr memAddr = runtime.AddMemory(mem);
+        ModuleInstance instance = runtime.InstantiateModule(BinaryModuleParser.ParseWasm(wasm, lazyFunctionBodies: true), [memAddr], new RuntimeOptions());
+        WasmEngine engine = WasmEngine.Get(runtime);
+        engine.Attach(instance, wasm, new WasmSharedCode { WrapMask = mask });
+        var fns = new Dictionary<string, FuncAddr>();
+        foreach (ExportInstance e in instance.Exports)
+        {
+            if (e.Value is not ExternalValue.Function f) continue;
+            fns[e.Name] = f.Address;
+            Assert.True(engine.CompileNow(f.Address), e.Name);
+        }
+        return (runtime, fns, mem);
+    }
+
+    [Fact]
+    public void Accesses_are_masked_into_the_mapping_and_do_not_trap()
+    {
+        (WasmRuntime rt, Dictionary<string, FuncAddr> f, MemoryInstance mem) = Instantiate(WasmSharedCode.WrapCapacity(Size), Mask);
+        rt.Invoke(f["store"], [new Value(100L), new Value(0x1122334455667788L)]);
+        Assert.Equal(0x1122334455667788L, rt.Invoke(f["load"], [new Value(100L)])[0].Data.Int64);
+        // An index past the end wraps onto the same bytes as index & mask: no trap.
+        Assert.Equal(0x1122334455667788L, rt.Invoke(f["load"], [new Value(100L + Mask + 1)])[0].Data.Int64);
+        Assert.Equal(0x1122334455667788L, rt.Invoke(f["load"], [new Value(unchecked(100L + (long)0x8000_0000_0000_0000UL))])[0].Data.Int64);
+        // Between the memory's end and the mask: the reservation, not trapped, not part of the memory.
+        rt.Invoke(f["store"], [new Value(Size + 16), new Value(7L)]);
+        Assert.Equal(7L, rt.Invoke(f["load"], [new Value(Size + 16)])[0].Data.Int64);
+        Assert.Equal(Size, (long)mem.ByteLength);
+    }
+
+    [Fact]
+    public void An_offset_past_the_tail_is_checked_as_always()
+    {
+        (WasmRuntime rt, Dictionary<string, FuncAddr> f, _) = Instantiate(WasmSharedCode.WrapCapacity(Size), Mask);
+        Assert.ThrowsAny<TrapException>(() => rt.Invoke(f["far"], [new Value(0L)]));
+    }
+
+    [Fact]
+    public void A_mapping_that_does_not_cover_the_mask_and_tail_is_refused()
+    {
+        Assert.Throws<ArgumentException>(() => Instantiate(Mask + 1, Mask));
+        Assert.Throws<ArgumentException>(() => Instantiate(WasmSharedCode.WrapCapacity(Size), Mask - 1));
+    }
+}

@@ -83,16 +83,20 @@ public sealed class KernelModule
     /// kwemu's compiled blocks, shared by every kernel of this module. Every such kernel's
     /// memory has at least the module's declared minimum (instantiation refuses a smaller
     /// one), which the blocks' code may then take for granted (WasmSharedCode.MinimumMemoryBytes).
+    /// Code compiled for wrapping accesses (<paramref name="wrapMask"/>, WasmSharedCode.WrapMask)
+    /// is only ever shared with kernels whose memory wraps with the same mask: a cache per mask.
     /// </summary>
-    internal JitCodeCache JitCache
+    internal JitCodeCache JitCacheFor(long wrapMask)
     {
-        get
+        lock (_decodeLock)
         {
-            lock (_decodeLock) return _jitCache ??= new JitCodeCache { MinimumMemoryBytes = MemoryMinimumBytes() };
+            if (!_jitCaches.TryGetValue(wrapMask, out JitCodeCache? cache))
+                _jitCaches[wrapMask] = cache = new JitCodeCache { MinimumMemoryBytes = MemoryMinimumBytes(), WrapMask = wrapMask };
+            return cache;
         }
     }
 
-    JitCodeCache? _jitCache;
+    readonly Dictionary<long, JitCodeCache> _jitCaches = [];
 
     /// <summary>The kernel's memory import's declared minimum, in bytes (0 if it imports none).</summary>
     long MemoryMinimumBytes()

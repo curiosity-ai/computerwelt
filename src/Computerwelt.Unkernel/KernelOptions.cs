@@ -139,6 +139,13 @@ public sealed record KernelOptions
     /// </summary>
     public bool RestoreCompiledCode { get; init; }
 
+    /// <summary>
+    /// How the guest code kwemu compiles reaches the guest's memory (default
+    /// <see cref="GuestMemoryAccess.Checked"/>). <see cref="GuestMemoryAccess.Wrapped"/> is an
+    /// opt-in for speed; see there for what it changes.
+    /// </summary>
+    public GuestMemoryAccess MemoryAccess { get; init; }
+
     /// <summary>Skip validating the module when it is instantiated (a trusted, bundled kernel).</summary>
     public bool SkipValidation { get; init; } = true;
 
@@ -150,4 +157,27 @@ public sealed record KernelOptions
     /// With <see cref="Restore"/>: 0 (the snapshot's count) or the snapshot's count.
     /// </summary>
     public int Cpus { get; init; } = 1;
+}
+
+/// <summary>How kwemu's compiled blocks (the guest's code) access the kernel's memory.</summary>
+public enum GuestMemoryAccess
+{
+    /// <summary>
+    /// Every access is bounds-checked, and one past the end of the memory traps, as
+    /// WebAssembly specifies.
+    /// </summary>
+    Checked,
+
+    /// <summary>
+    /// Accesses wrap instead: an address is masked into the next power of two of the memory's
+    /// size (WasmSharedCode.WrapMask), with no check and no branch. Every address stays inside
+    /// the memory's own reservation, so the sandbox is exactly as contained; what changes is
+    /// that an access past the end of the memory, which only a bug in the kernel or kwemu
+    /// makes, reads or writes another byte of this guest's memory (or the unused reservation
+    /// beyond it) instead of stopping the machine with a trap. The kernel's memory never grows,
+    /// so nothing written past its end ever becomes part of it. The kernel's own code (its
+    /// image) is checked either way. Needs the wasm64 kernel; the reservation is the next power
+    /// of two plus 1 MiB of address space, committed only where touched.
+    /// </summary>
+    Wrapped,
 }

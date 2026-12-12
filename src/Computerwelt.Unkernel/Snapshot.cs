@@ -161,7 +161,7 @@ public sealed class KernelSnapshot
     /// <summary>The size of the kernel's memory.</summary>
     public long MemoryBytes => Memory.Length;
 
-    Wacs.Core.Runtime.Types.MappedMemory? _template;
+    Dictionary<long, Wacs.Core.Runtime.Types.MappedMemory>? _templates;
     readonly object _templateLock = new();
 
     /// <summary>
@@ -169,17 +169,20 @@ public sealed class KernelSnapshot
     /// first restore, and never again (the template); every restore after maps it privately
     /// and copies a page only when the guest writes it. Forks share the pages they read.
     /// </summary>
-    internal Wacs.Core.Runtime.Types.MappedMemory CopyOnWriteMemory()
+    internal Wacs.Core.Runtime.Types.MappedMemory CopyOnWriteMemory(long capacity)
     {
         lock (_templateLock)
         {
-            if (_template is null)
+            // One template per capacity: a wrapping memory (GuestMemoryAccess.Wrapped) maps more
+            // than the memory holds.
+            _templates ??= [];
+            if (!_templates.TryGetValue(capacity, out Wacs.Core.Runtime.Types.MappedMemory? t))
             {
-                var t = Wacs.Core.Runtime.Types.MappedMemory.Create(Memory.Length);
+                t = Wacs.Core.Runtime.Types.MappedMemory.Create(Math.Max(capacity, Memory.Length));
                 Memory.WriteTo(t);
-                _template = t;
+                _templates[capacity] = t;
             }
-            return _template.CopyOnWrite();
+            return t.CopyOnWrite();
         }
     }
 
@@ -605,7 +608,7 @@ internal sealed class SnapshotMemory
     /// <summary>Writes the snapshot's chunks into a fresh (zeroed) region of its size.</summary>
     public void WriteTo(Wacs.Core.Runtime.Types.MappedMemory dst)
     {
-        if (dst.Capacity != Length) throw new SnapshotException($"snapshot: the memory is {Length} bytes, the region's {dst.Capacity}");
+        if (dst.Capacity < Length) throw new SnapshotException($"snapshot: the memory is {Length} bytes, the region's {dst.Capacity}");
         for (int c = 0; c < Chunks.Length; c++)
         {
             if (Chunks[c] is { } data)

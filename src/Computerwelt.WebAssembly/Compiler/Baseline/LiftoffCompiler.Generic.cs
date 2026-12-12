@@ -279,8 +279,27 @@ internal sealed partial class LiftoffCompiler
 
     Dictionary<Type, LocalBuilder>? _laneTemps;
 
+    // i64x2.replace_lane 1 with a constant 0 (kwemu's setScalar: a scalar FP result into its V
+    // register, the upper half zeroed) is "lane 0 kept, the rest zeroed": CreateScalar of lane 0
+    // as a double, a register move (vmovq xmm, xmm) that never leaves the vector registers and
+    // moves bits exactly, where WithElement is an integer zero and an insert (xor, vpinsrq).
+    static readonly MethodInfo s_toScalarF64 = ((Func<Vector128<double>, double>)Vector128.ToScalar).Method;
+    static readonly MethodInfo s_createScalarF64 = ((Func<double, Vector128<double>>)Vector128.CreateScalar).Method;
+
     bool LaneIntrinsic(WasmOpcode opcode, int lane)
     {
+        if (opcode == WasmOpcode.kExprI64x2ReplaceLane && lane == 1 &&
+            _asm.Stack[^1] is { Location: VarState.Loc.Const, Kind: WasmKind.I64, Value: 0 })
+        {
+            _asm.Drop(1);
+            _asm.PopToStack(1);
+            _il.Emit(OpCodes.Call, s_lanesF64.FromBytes);
+            _il.Emit(OpCodes.Call, s_toScalarF64);
+            _il.Emit(OpCodes.Call, s_createScalarF64);
+            _il.Emit(OpCodes.Call, s_lanesF64.ToBytes);
+            _asm.PushStack(WasmKind.S128);
+            return true;
+        }
         (LaneMethods? m, Type element, bool replace, WasmKind kind) = opcode switch
         {
             WasmOpcode.kExprI32x4ExtractLane => (s_lanesI32, typeof(int), false, WasmKind.I32),

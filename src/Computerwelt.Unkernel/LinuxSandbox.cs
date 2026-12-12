@@ -489,6 +489,20 @@ public sealed class LinuxSandboxBuilder
     }
 
     /// <summary>
+    /// How the guest's compiled code reaches its memory (<see cref="KernelOptions.MemoryAccess"/>):
+    /// <see cref="GuestMemoryAccess.Wrapped"/> drops the bounds checks of kwemu's blocks for
+    /// accesses that wrap inside the guest's own memory. A host choice, not the machine's: it
+    /// applies to a restore as to a boot.
+    /// </summary>
+    public LinuxSandboxBuilder WithMemoryAccess(GuestMemoryAccess access)
+    {
+        _memoryAccess = access;
+        return this;
+    }
+
+    GuestMemoryAccess _memoryAccess;
+
+    /// <summary>
     /// Guest RAM in MiB: 16 to 16384 with the bundled kernel, the wasm64 one (guest memory is
     /// mapped, not a managed array); at most 4096 with a 32-bit kernel. Default 256. The bundled
     /// kernel boots in 88 MiB or more: each guest CPU's emulator takes 48 MiB of it for its
@@ -799,6 +813,7 @@ public sealed class LinuxSandboxBuilder
             Disks = _restore is not null && _disks.Count == 0 ? _restore.ForkDisks() : [.. _disks],
             Restore = _restore,
             RestoreCompiledCode = _restoreCompiledCode,
+            MemoryAccess = _memoryAccess,
             Log = _log,
             Compile = _compile,
             ConsoleOutput = console,
