@@ -154,24 +154,86 @@ public sealed record SystemSample
     public IReadOnlyList<ProcessSample> Processes { get; init; } = [];
 }
 
+/// <summary>What a <see cref="SystemMonitor"/> looks at: the whole machine (the default), or one container on it.</summary>
+public sealed record SystemMonitorOptions
+{
+    /// <summary>
+    /// A guest directory that is the root of what is monitored (a container's root). File systems
+    /// mounted at it or below are reported as seen from it (<c>/</c>, <c>/repo</c>), and the rest are dropped.
+    /// Null: every file system of the machine, as the guest's root namespace sees it.
+    /// </summary>
+    public string? Root { get; init; }
+
+    /// <summary>
+    /// A guest process (by its pid in the guest's root namespace) whose mount namespace holds
+    /// <see cref="Root"/> and whose pid namespace's <c>/proc</c> is mounted at <c>Root/proc</c>: a
+    /// container's holder. File systems and processes are then read inside that mount namespace,
+    /// so the processes listed are the container's, numbered as the container numbers them.
+    /// Null: the guest's root namespace (every process of the machine).
+    /// </summary>
+    public int? NamespaceHolderPid { get; init; }
+}
+
 /// <summary>
 /// Samples a running <see cref="LinuxSandbox"/> for a system monitor. Each sample runs one
 /// shell in the guest's root namespace (it reads /proc and runs df, and is the only thing the
 /// guest does for it) and reads the host's counters; rates are against the previous sample, so
 /// keep one monitor per machine and sample it every few seconds. Samples are taken one at a time.
 /// </summary>
-public sealed class SystemMonitor(LinuxSandbox sandbox)
+/// <remarks>
+/// With <see cref="SystemMonitorOptions"/> naming a container's root and holder, the file systems
+/// and processes are the container's (read through <c>nsenter -m</c> into its mount namespace, in
+/// the same shell); CPU, memory, load and the host counters (disk and network bytes, the emulator)
+/// stay the machine's, which is the container's alone.
+/// </remarks>
+public sealed class SystemMonitor
 {
     /// <summary>The most processes a sample lists.</summary>
     public const int MaxProcesses = 25;
 
-    const string Script =
+    const string MachineScript =
         "cat /proc/stat; echo @@mem; cat /proc/meminfo; echo @@load; cat /proc/loadavg; " +
         "echo @@df; df -kP 2>/dev/null; echo @@ps; cat /proc/[0-9]*/stat 2>/dev/null; true";
 
-    readonly LinuxSandbox _sandbox = sandbox ?? throw new ArgumentNullException(nameof(sandbox));
+    readonly LinuxSandbox _sandbox;
+    readonly string _script;
+    readonly string? _root;
     readonly SemaphoreSlim _one = new(1, 1);
     Previous? _previous;
+
+    /// <summary>A monitor of the whole machine.</summary>
+    public SystemMonitor(LinuxSandbox sandbox) : this(sandbox, new SystemMonitorOptions())
+    {
+    }
+
+    /// <summary>A monitor of what <paramref name="options"/> name.</summary>
+    public SystemMonitor(LinuxSandbox sandbox, SystemMonitorOptions options)
+    {
+        _sandbox = sandbox ?? throw new ArgumentNullException(nameof(sandbox));
+        ArgumentNullException.ThrowIfNull(options);
+        _root = options.Root is null ? null : CheckRoot(options.Root);
+        if (options.NamespaceHolderPid is int holder)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(holder, 1, nameof(options));
+            if (_root is null) throw new ArgumentException("a namespace holder needs the Root its /proc is mounted under", nameof(options));
+            string enter = $"/bin/nsenter -t {holder} -m";
+            string proc = _root == "/" ? "/proc" : _root + "/proc";
+            _script = "cat /proc/stat; echo @@mem; cat /proc/meminfo; echo @@load; cat /proc/loadavg; " +
+                $"echo @@df; {enter} df -kP 2>/dev/null; echo @@ps; {enter} /bin/sh -c 'cat \"$0\"/[0-9]*/stat 2>/dev/null' '{proc}'; true";
+        }
+        else
+        {
+            _script = MachineScript;
+        }
+    }
+
+    static string CheckRoot(string root)
+    {
+        if (!root.StartsWith('/') || root.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '/' or '.' or '_' or '-')))
+            throw new ArgumentException($"'{root}' is not an absolute guest path of letters, digits, '/', '.', '_' and '-'", nameof(root));
+        string trimmed = root.TrimEnd('/');
+        return trimmed.Length == 0 ? "/" : trimmed;
+    }
 
     sealed record Previous(long Ticks, GuestReading Guest, long DiskRead, long DiskWritten, long NetIn, long NetOut, long Switches, long IdleTicks);
 
@@ -182,9 +244,9 @@ public sealed class SystemMonitor(LinuxSandbox sandbox)
         try
         {
             Kernel k = _sandbox.Kernel ?? throw new InvalidOperationException("linux: the machine is not running");
-            ExecResult r = await _sandbox.RunAsync("/bin/sh", ["-c", Script], default, "/", cancellationToken).ConfigureAwait(false);
+            ExecResult r = await _sandbox.RunAsync("/bin/sh", ["-c", _script], default, "/", cancellationToken).ConfigureAwait(false);
             if (r.ExitCode != 0) throw new InvalidOperationException($"linux: reading the guest's /proc: {r.Stderr.ToString().TrimEnd()}");
-            GuestReading guest = GuestReading.Parse(r.Stdout.ToString());
+            GuestReading guest = GuestReading.Parse(r.Stdout.ToString(), _root);
 
             long now = Stopwatch.GetTimestamp();
             BlockStats block = k.BlockStats;
@@ -264,9 +326,12 @@ internal sealed class GuestReading
 
     const long PageSize = 4096;
 
-    public static GuestReading Parse(string text)
+    /// <summary>The root file systems are reported from (null: all, as they are).</summary>
+    string? _root;
+
+    public static GuestReading Parse(string text, string? root = null)
     {
-        var g = new GuestReading();
+        var g = new GuestReading { _root = root is null or "/" ? null : root };
         string section = "stat";
         foreach (string raw in text.Split('\n'))
         {
@@ -334,6 +399,13 @@ internal sealed class GuestReading
         string[] f = line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
         if (f.Length < 6 || !long.TryParse(f[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out long size)) return;
         string mount = string.Join(' ', f[5..]);
+        if (_root is not null)
+        {
+            // Seen from the root: the root itself is "/", what is below it keeps its rest, the rest is dropped.
+            if (mount == _root) mount = "/";
+            else if (mount.StartsWith(_root + "/", StringComparison.Ordinal)) mount = mount[_root.Length..];
+            else return;
+        }
         if (size == 0 || mount.StartsWith("/proc", StringComparison.Ordinal) || mount.StartsWith("/sys", StringComparison.Ordinal) || mount.StartsWith("/dev", StringComparison.Ordinal)) return;
         if (FileSystems.Exists(x => x.MountPoint == mount)) return;
         FileSystems.Add(new FileSystemUsage(mount, f[0], size * 1024, Long(f[2]) * 1024));

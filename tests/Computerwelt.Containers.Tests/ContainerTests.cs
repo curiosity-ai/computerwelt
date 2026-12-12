@@ -1,5 +1,6 @@
 using System.Text;
 using Computerwelt.Emulation.Bash;
+using Computerwelt.Unkernel;
 
 namespace Computerwelt.Containers.Tests;
 
@@ -53,5 +54,17 @@ public class ContainerTests
         await using Container c = await Alpine().WithUser("nobody").StartAsync();
         Assert.Equal("65534\n", (await c.ExecAsync("id -u")).Stdout.ToString());
         Assert.Equal("0\n", (await c.ExecAsync("id -u", new ContainerExecOptions { User = "root" })).Stdout.ToString());
+    }
+
+    [Fact]
+    public async Task Its_system_monitor_sees_the_containers_file_systems_and_processes()
+    {
+        if (!Enabled) return;
+        await using Container c = await Alpine().WithVolume("/repo", new InMemoryFileSystem()).StartAsync();
+        SystemSample s = await c.CreateSystemMonitor().SampleAsync();
+        Assert.Contains(s.Disk.FileSystems, f => f.MountPoint == "/");
+        Assert.Contains(s.Disk.FileSystems, f => f.MountPoint == "/repo");
+        Assert.DoesNotContain(s.Disk.FileSystems, f => f.MountPoint.StartsWith("/cw/", StringComparison.Ordinal));
+        Assert.Contains(s.Processes, p => p.Pid == 1);
     }
 }

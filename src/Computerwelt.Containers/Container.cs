@@ -161,6 +161,22 @@ public sealed class Container : IAsyncDisposable
         _holder = holder;
     }
 
+    /// <summary>
+    /// A system monitor of this container: its file systems as it sees them (<c>/</c>, its
+    /// volumes), its processes numbered as its pid namespace numbers them, read inside its
+    /// mount namespace; CPU, memory and the host counters are the machine's, which is this
+    /// container's alone. Keep one per container and sample it every few seconds.
+    /// </summary>
+    public SystemMonitor CreateSystemMonitor()
+    {
+        if (_holder.Length == 0) throw new InvalidOperationException("the container is not running");
+        return new SystemMonitor(Sandbox, new SystemMonitorOptions
+        {
+            Root = RootPath,
+            NamespaceHolderPid = int.Parse(_holder, System.Globalization.CultureInfo.InvariantCulture),
+        });
+    }
+
     /// <summary>Runs <paramref name="script"/> with the image's <c>/bin/sh -c</c>.</summary>
     public ValueTask<ExecResult> ExecAsync(string script, ContainerExecOptions? options = null, CancellationToken cancellationToken = default)
     {

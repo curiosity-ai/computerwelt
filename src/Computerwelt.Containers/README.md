@@ -44,6 +44,7 @@ image says so (`ImagePullException`); there is no emulation of other architectur
 | `ExecAsync(script)`, `RunAsync(argv)`, `RunDefaultAsync()` | `/bin/sh -c`, an argv, or the image's `Entrypoint` + `Cmd` |
 | `SpawnAsync`, `OpenTerminalAsync` | a streaming process, a pty |
 | `CopyToAsync`, `CopyFromAsync`, `WriteFileAsync`, `ReadFileAsync` | files in and out of the container's root |
+| `CreateSystemMonitor()` | a `SystemMonitor` of the container: its file systems as it sees them (`/`, its volumes), its processes (its pid namespace, its numbering); CPU, memory, disk and network bytes and the emulator are the machine's, which is the container's alone |
 | `SignalAllAsync(signal)` | a signal to every process in the container, from inside its pid namespace (`docker stop`) |
 
 ## Registries

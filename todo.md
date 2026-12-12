@@ -959,6 +959,13 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       `NetStats.RxBytes`/`TxBytes`, new), task switches, idle time and the JIT. Rates against the
       previous sample. `SystemMonitorParseTests`, `SystemMonitorTests` (booted), and on Debian in
       `Debian_Boots`.
+- [x] A container-scoped monitor (`SystemMonitorOptions { Root, NamespaceHolderPid }`,
+      `Container.CreateSystemMonitor()`): df and the `/proc` read run through `nsenter -m` into the
+      holder's mount namespace in the same shell, so file systems are those under the root as the
+      container sees them and processes are its pid namespace's (from the `/proc` mounted at
+      `Root/proc`, its own numbering) rather than Computerwelt's plumbing and every machine process.
+      CPU, memory and host counters stay machine-wide. `SystemMonitorContainerParseTests`, a booted
+      namespace holder in `SystemMonitorTests`, and opt-in in `ContainerTests`.
 - [x] The distro images: `DistroDisk` (distro.ts: erofs/ext4 probe, the KWDISTRO header, the
       identity the Node host records, read-only, stamped `sha256=` in snapshots), `WithDistro` (the
       first disk, whatever the call order), `DistroImages` (the pinned release's Debian 13.7 and
