@@ -241,6 +241,7 @@ src/
   Computerwelt.Emulation.Python.Cli/    a Python-only runner, for isolating that half
   Computerwelt.WebAssembly/             a managed WebAssembly engine (interpreter + IL compiler)
   Computerwelt.Unkernel/                optional: a Linux kernel (unkernel) on that engine
+  Computerwelt.Unkernel.Gpu/            optional: host GPU pieces for its guest GL/Vulkan links (Silk.NET; native libraries the host installs)
   Computerwelt.Containers/              optional: Docker images run as containers on it
   Computerwelt.Agents/                  optional: coding-agent CLIs installed in a container, fluently
 tests/
@@ -391,7 +392,7 @@ publishes the libraries, and it is the only build definition: the kernel is comm
 built there. It restores, builds, packs and pushes the three library
 packages (`Computerwelt`, `Computerwelt.Emulation.Bash`, `Computerwelt.Emulation.Python`)
 plus the optional `Computerwelt.Playwright`, `Computerwelt.WebAssembly`, `Computerwelt.Unkernel`
-(the kernel and its code image inside), `Computerwelt.Containers` and `Computerwelt.Agents`; the two CLIs, the image builder and the ten test
+(the kernel and its code image inside), `Computerwelt.Unkernel.Gpu`, `Computerwelt.Containers` and `Computerwelt.Agents`; the two CLIs, the image builder and the ten test
 projects opt out with `IsPackable`.
 
 The version is CalVer computed in the pipeline — `yy.M.<build id mod 65536>`, the scheme the

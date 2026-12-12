@@ -70,9 +70,17 @@ fi
 # are not vendored), so the base layer leaves them out.
 export KW_SMP="${KW_SMP:-1}" KW_RELEASE=1 KW_VK="${KW_VK:-0}" KW_VA="${KW_VA:-0}"
 kernel/build.sh toolchain
-kernel/build.sh kernel
 if [ "$KW_SMP" != 0 ]; then
+	# The SMP kernel is relinked every time, after the UP one: the kernels' banners carry a
+	# stamp of the source tree (kwemu and the patches included), and bundle --smp refuses
+	# two kernels with different stamps, which the UP build's own bundle step would meet
+	# if the last SMP kernel were still there. Its make does not see a changed kwemu
+	# library either. KW_SMP=2: the UP build's bundle step goes without the SMP patch.
+	rm -f vendor/build/kernel-smp/vmlinux vendor/build/kernel-smp/up.kwpatch vendor/build/kernel-smp/up64.kwpatch vendor/build/kernel-smp/vmlinux32.wasm
+	KW_SMP=2 kernel/build.sh kernel
 	kernel/build.sh smp
+else
+	kernel/build.sh kernel
 fi
 kernel/build.sh datadisk
 kernel/build.sh base
