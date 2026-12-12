@@ -704,6 +704,17 @@ internal sealed partial class LiftoffCompiler
         il.Emit(OpCodes.Ldarg_0);
         il.Emit(OpCodes.Ldfld, s_codeInstance);
         il.Emit(OpCodes.Stloc, _dataLocal);
+        // Computerwelt: the stack guard in a local of its own, for the interrupt check at every
+        // loop's back edge (EmitInterruptCheck): one load there instead of two through the
+        // instance data (which in kwemu's interpreter, runOps, is spilled: three loads per guest
+        // instruction). Only a function with a loop pays for the load here.
+        if (Array.Exists(_offsets, o => _bytes[o] == 0x03))
+        {
+            _guardLocal = il.DeclareLocal(typeof(StackGuard));
+            il.Emit(OpCodes.Ldloc, _dataLocal);
+            il.Emit(OpCodes.Ldfld, s_dataStackGuard);
+            il.Emit(OpCodes.Stloc, _guardLocal);
+        }
         il.Emit(OpCodes.Ldloc, _dataLocal);
         il.Emit(OpCodes.Call, s_dataFrames);
         il.Emit(OpCodes.Stloc, _framesLocal);
@@ -1052,11 +1063,20 @@ internal sealed partial class LiftoffCompiler
         _il.Emit(OpCodes.Call, helper.Method);
     }
 
+    LocalBuilder? _guardLocal;
+
     void EmitInterruptCheck()
     {
         Label skip = _il.DefineLabel();
-        _il.Emit(OpCodes.Ldloc, _dataLocal);
-        _il.Emit(OpCodes.Ldfld, s_dataStackGuard);
+        if (_guardLocal is { } guard)
+        {
+            _il.Emit(OpCodes.Ldloc, guard);
+        }
+        else
+        {
+            _il.Emit(OpCodes.Ldloc, _dataLocal);
+            _il.Emit(OpCodes.Ldfld, s_dataStackGuard);
+        }
         // StackGuard.HasPendingInterrupts, inline.
         _il.Emit(OpCodes.Volatile);
         _il.Emit(OpCodes.Ldfld, s_stackGuardPending);
