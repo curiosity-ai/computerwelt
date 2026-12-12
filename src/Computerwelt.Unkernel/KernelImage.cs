@@ -141,6 +141,11 @@ public static class KernelImage
             status = "not loaded: " + e.Message;
             return shared;
         }
+        catch (ImageMismatchException e)
+        {
+            status = "not used: " + e.Message;
+            return shared;
+        }
         if (image is null)
         {
             status = "none";
@@ -154,25 +159,39 @@ public static class KernelImage
     // The image is an assembly of the package, next to this one: an application
     // that took the package lists it among its own (deps.json); one that took the
     // project (this repository's tests) finds it in its output folder.
+    //
+    // Every file is checked against this build of the engine before it is loaded
+    // (WasmCodeImage.MatchesEngine): the image's machine code has the engine in its
+    // version bubble, and loading it against another build ends the process.
     static Assembly? Find(string? path, string name)
     {
         if (!string.IsNullOrEmpty(path))
         {
             string full = Path.GetFullPath(path);
-            if (name == AssemblyName) return Assembly.LoadFrom(full);
+            if (name == AssemblyName) return LoadChecked(full);
             string sibling = Path.Combine(Path.GetDirectoryName(full) ?? "", name + ".dll");
-            return File.Exists(sibling) ? Assembly.LoadFrom(sibling) : null;
+            return File.Exists(sibling) ? LoadChecked(sibling) : null;
         }
+        foreach (string? dir in (string?[])[Path.GetDirectoryName(typeof(KernelImage).Assembly.Location), AppContext.BaseDirectory])
+        {
+            if (string.IsNullOrEmpty(dir)) continue;
+            string candidate = Path.Combine(dir, name + ".dll");
+            if (File.Exists(candidate)) return LoadChecked(candidate);
+        }
+        // No file to check (a single-file application, say): only an image the application
+        // lists among its own assemblies, which it was published with.
         try
         {
             return Assembly.Load(new AssemblyName(name));
         }
         catch (FileNotFoundException)
         {
+            return null;
         }
-        string? dir = Path.GetDirectoryName(typeof(KernelImage).Assembly.Location);
-        if (string.IsNullOrEmpty(dir)) dir = AppContext.BaseDirectory;
-        string candidate = Path.Combine(dir, name + ".dll");
-        return File.Exists(candidate) ? Assembly.LoadFrom(candidate) : null;
     }
+
+    static Assembly LoadChecked(string file) =>
+        WasmCodeImage.MatchesEngine(file, out string? reason) ? Assembly.LoadFrom(file) : throw new ImageMismatchException(reason!);
+
+    sealed class ImageMismatchException(string message) : Exception(message);
 }

@@ -217,6 +217,55 @@ public static class WasmCodeImage
         return count;
     }
 
+    /// <summary>
+    /// Whether the image file at <paramref name="path"/> was compiled by this build of the
+    /// engine, read from the file without loading it. Check before loading an image: one
+    /// compiled ahead of time with the engine in its version bubble (crossgen2 --inputbubble)
+    /// is bound to that build's exact engine, and the runtime ends the process when it loads
+    /// one against another (an MVID mismatch is a fail-fast, not an exception).
+    /// </summary>
+    public static bool MatchesEngine(string path, out string? reason)
+    {
+        try
+        {
+            using var file = File.OpenRead(path);
+            using var pe = new PEReader(file);
+            if (!pe.HasMetadata || pe.PEHeaders.CorHeader is not { } cor)
+            {
+                reason = $"{Path.GetFileName(path)} is not a managed assembly";
+                return false;
+            }
+            MetadataReader md = pe.GetMetadataReader();
+            foreach (ManifestResourceHandle h in md.ManifestResources)
+            {
+                ManifestResource res = md.GetManifestResource(h);
+                if (!md.StringComparer.Equals(res.Name, ManifestResource) || !res.Implementation.IsNil) continue;
+                PEMemoryBlock block = pe.GetSectionData(cor.ResourcesDirectory.RelativeVirtualAddress);
+                BlobReader r = block.GetReader((int)res.Offset, block.Length - (int)res.Offset);
+                r.ReadInt32(); // the resource's length
+                if (r.ReadUInt32() != Magic || r.ReadInt32() != FormatVersion)
+                {
+                    reason = "the image's format is not this engine's";
+                    return false;
+                }
+                if (new Guid(r.ReadBytes(16)) != EngineVersion)
+                {
+                    reason = "the image was compiled by another build of Computerwelt.WebAssembly";
+                    return false;
+                }
+                reason = null;
+                return true;
+            }
+            reason = $"{Path.GetFileName(path)} has no code image manifest";
+            return false;
+        }
+        catch (Exception e) when (e is IOException or BadImageFormatException or UnauthorizedAccessException or ArgumentOutOfRangeException)
+        {
+            reason = "not readable: " + e.Message;
+            return false;
+        }
+    }
+
     /// <summary>A function of a loaded image, resolved to its method on first use.</summary>
     internal sealed record ImageFunction(string Type, string Method, object[] Constants, int[] DirectCallees, (int Instruction, int Constant)[]? FeedbackSites)
     {
