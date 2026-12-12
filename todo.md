@@ -1587,6 +1587,12 @@ Eighth round: the FP patch, opt-in wrapping memory, and strings and reflection.
   instruction; the background compiler invoked a private runtime method through MethodInfo.Invoke
   (an UnsafeAccessor now). What reflection remains is one-time MethodInfo lookups by nameof for
   IL emission, and WACS's general host-binding API (arbitrary user delegates), off our paths.
+- On the `dotnet build` workloads neither change shows (medians of four, 2 CPUs; old kernel on
+  its own snapshot, new kernel on a fresh one): cold csc 44.0 / 46.8 / 47.5 s (old, new,
+  new wrapped; ranges 42-48, 45-51, 44-48), no-op build 20.1 / 21.9 / 22.1 s, the built program
+  2.4 / 2.7 / 2.6 s. The guest code a build runs is integer and branch code, most of it
+  interpreted by kwemu, not kwemu's compiled memory or FP code; the differences are inside the
+  spread, and the two kernels ran from different snapshots.
 
 - [x] Containers (and agent environments, and `docker run`) default to two CPUs where the
       host has four or more cores (`ContainerBuilder.DefaultCpus`); two boot in 96 MiB.
