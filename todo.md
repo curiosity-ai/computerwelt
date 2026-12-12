@@ -2410,8 +2410,38 @@ Eleventh round: where a build's guest time goes, and the kernel image.
 
 Left:
 
-- [ ] runOps against V8's code for it (bench/codegen-compare, kernel workload with kwemu's JIT off).
-- [ ] The Tier1 rejits of image methods take a core during a run; with the bubble image they may
+- [x] runOps against V8's code for it (bench/codegen-compare, kernel workload with kwemu's JIT off).
+- [x] The Tier1 rejits of image methods take a core during a run; with the bubble image they may
   matter less: measure a build with DOTNET_TieredCompilation settings for the host.
-- [ ] A block's entry looks up its thread's frames through a thread-static (a helper call).
+- [x] A block's entry looks up its thread's frames through a thread-static (a helper call).
+
+Twelfth round: the interpreter against V8, and memory 0 after a call.
+
+- bench/codegen-compare `--no-jit` (kwemu's JIT off on both sides), kbench sha and interp in the
+  kernel: runOps is at V8's speed (765 ms against 775 for sha 5; hot path 846 instructions against
+  835). What is left is kw_run (1.3-1.5x V8), and in it the reload of memory 0's base and size
+  after each call to runOps: five dependent loads (the memories array, its bounds, the instance,
+  its mapping, the length).
+- WasmSharedCode.FixedMemory0: memory 0 never changes size or moves (mapped, maximum = size;
+  Attach refuses anything else). Its base and size are re-read after a call from two fields of
+  WasmInstanceData. Keeping them from entry instead, live across calls, measured 1-5 % slower:
+  RyuJIT spills such a value at its definition, and runOps' hot loop then reloads it from the
+  stack. The kernel, its image and kwemu's block cache set it (an image compiled with it loads
+  only into shared code with it). Interpreted kbench in the kernel: interp 20 1392-1481 ->
+  1328-1378 ms, sha 30 4867-4965 -> 4694-4924; with kwemu's JIT, neutral to a few % better.
+  dotnet build workloads (2 CPUs, six each): csc median 48.4 -> 46.3 s, no-op 20.4 -> 19.2 s.
+- Loading a bubble image against another build of the engine is a fail-fast (MVID mismatch), not
+  the refusal it was: the test host died on a stale image. KernelImage now reads the image's
+  engine id from the file before loading it (WasmCodeImage.MatchesEngine).
+- Host tiering, same tree, six runs each (csc / no-op medians): default 43.9 / 18.4 s;
+  DOTNET_TieredCompilation=0 48.0 / 21.0 s; DOTNET_TieredPGO=0 44.4 / 18.9 s. The Tier1 rejits pay
+  for the core they take: the default stays.
+- The thread-static frames lookup at a function's entry is under 0.1 % of a build's profile: left.
+
+Left:
+
+- [ ] kw_run's remaining excess over V8 (1.3x): spills around the call to runOps.
+- [ ] The interpreter now matches V8; what separates a build from Node is kwemu itself running
+  77 % of guest instructions interpreted: any further large gain is in kwemu (its decoder, its
+  promotion of hot code), a kernel patch and rebuild.
 
