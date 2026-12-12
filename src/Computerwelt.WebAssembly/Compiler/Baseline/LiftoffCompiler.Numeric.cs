@@ -107,18 +107,18 @@ internal sealed partial class LiftoffCompiler
         _asm.PushStack(is64 ? WasmKind.I64 : WasmKind.I32);
     }
 
-    /// <summary>An operation implemented by a RuntimeWasm helper of the same name.</summary>
-    void Helper(int operands, string name, WasmKind result, bool withPc = false)
+    /// <summary>An operation implemented by a RuntimeWasm helper.</summary>
+    void Helper(int operands, Delegate helper, WasmKind result, bool withPc = false)
     {
-        CompileCensus.CountCall("helper", RuntimeWasm.Method(name));
+        CompileCensus.CountCall("helper", helper.Method);
         _asm.PopToStack(operands);
         if (withPc)
         {
-            EmitRuntimeCall(name);
+            EmitRuntimeCall(helper);
         }
         else
         {
-            _il.Emit(OpCodes.Call, RuntimeWasm.Method(name));
+            _il.Emit(OpCodes.Call, helper.Method);
         }
         _asm.PushStack(result);
     }
@@ -227,10 +227,10 @@ internal sealed partial class LiftoffCompiler
             case 0x6c:
                 if (!TryFoldI32(opcode)) Binary(OpCodes.Mul, I);
                 return;
-            case 0x6d: Helper(2, nameof(RuntimeWasm.I32DivS), I, withPc: true); return;
-            case 0x6e: Helper(2, nameof(RuntimeWasm.I32DivU), I, withPc: true); return;
-            case 0x6f: Helper(2, nameof(RuntimeWasm.I32RemS), I, withPc: true); return;
-            case 0x70: Helper(2, nameof(RuntimeWasm.I32RemU), I, withPc: true); return;
+            case 0x6d: Helper(2, RuntimeWasm.I32DivS, I, withPc: true); return;
+            case 0x6e: Helper(2, RuntimeWasm.I32DivU, I, withPc: true); return;
+            case 0x6f: Helper(2, RuntimeWasm.I32RemS, I, withPc: true); return;
+            case 0x70: Helper(2, RuntimeWasm.I32RemU, I, withPc: true); return;
             case 0x71:
                 if (!TryFoldI32(opcode)) Binary(OpCodes.And, I);
                 return;
@@ -258,10 +258,10 @@ internal sealed partial class LiftoffCompiler
             case 0x7c: Binary(OpCodes.Add, L); return;
             case 0x7d: Binary(OpCodes.Sub, L); return;
             case 0x7e: Binary(OpCodes.Mul, L); return;
-            case 0x7f: Helper(2, nameof(RuntimeWasm.I64DivS), L, withPc: true); return;
-            case 0x80: Helper(2, nameof(RuntimeWasm.I64DivU), L, withPc: true); return;
-            case 0x81: Helper(2, nameof(RuntimeWasm.I64RemS), L, withPc: true); return;
-            case 0x82: Helper(2, nameof(RuntimeWasm.I64RemU), L, withPc: true); return;
+            case 0x7f: Helper(2, RuntimeWasm.I64DivS, L, withPc: true); return;
+            case 0x80: Helper(2, RuntimeWasm.I64DivU, L, withPc: true); return;
+            case 0x81: Helper(2, RuntimeWasm.I64RemS, L, withPc: true); return;
+            case 0x82: Helper(2, RuntimeWasm.I64RemU, L, withPc: true); return;
             case 0x83: Binary(OpCodes.And, L); return;
             case 0x84: Binary(OpCodes.Or, L); return;
             case 0x85: Binary(OpCodes.Xor, L); return;
@@ -271,35 +271,35 @@ internal sealed partial class LiftoffCompiler
             case 0x89: Rotate(s_rotl64, true); return;
             case 0x8a: Rotate(s_rotr64, true); return;
             // f32 arithmetic
-            case 0x8b: Helper(1, nameof(RuntimeWasm.F32Abs), F); return;
-            case 0x8c: Helper(1, nameof(RuntimeWasm.F32Neg), F); return;
+            case 0x8b: Helper(1, RuntimeWasm.F32Abs, F); return;
+            case 0x8c: Helper(1, RuntimeWasm.F32Neg, F); return;
             case 0x8d: Unary(s_ceil32, F); return;
             case 0x8e: Unary(s_floor32, F); return;
             case 0x8f: Unary(s_trunc32, F); return;
-            case 0x90: Helper(1, nameof(RuntimeWasm.F32Nearest), F); return;
+            case 0x90: Helper(1, RuntimeWasm.F32Nearest, F); return;
             case 0x91: Unary(s_sqrt32, F); return;
             case 0x92: Binary(OpCodes.Add, F); return;
             case 0x93: Binary(OpCodes.Sub, F); return;
             case 0x94: Binary(OpCodes.Mul, F); return;
             case 0x95: Binary(OpCodes.Div, F); return;
-            case 0x96: Helper(2, nameof(RuntimeWasm.F32Min), F); return;
-            case 0x97: Helper(2, nameof(RuntimeWasm.F32Max), F); return;
-            case 0x98: Helper(2, nameof(RuntimeWasm.F32CopySign), F); return;
+            case 0x96: Helper(2, RuntimeWasm.F32Min, F); return;
+            case 0x97: Helper(2, RuntimeWasm.F32Max, F); return;
+            case 0x98: Helper(2, RuntimeWasm.F32CopySign, F); return;
             // f64 arithmetic
-            case 0x99: Helper(1, nameof(RuntimeWasm.F64Abs), D); return;
-            case 0x9a: Helper(1, nameof(RuntimeWasm.F64Neg), D); return;
+            case 0x99: Helper(1, RuntimeWasm.F64Abs, D); return;
+            case 0x9a: Helper(1, RuntimeWasm.F64Neg, D); return;
             case 0x9b: Unary(s_ceil64, D); return;
             case 0x9c: Unary(s_floor64, D); return;
             case 0x9d: Unary(s_trunc64, D); return;
-            case 0x9e: Helper(1, nameof(RuntimeWasm.F64Nearest), D); return;
+            case 0x9e: Helper(1, RuntimeWasm.F64Nearest, D); return;
             case 0x9f: Unary(s_sqrt64, D); return;
             case 0xa0: Binary(OpCodes.Add, D); return;
             case 0xa1: Binary(OpCodes.Sub, D); return;
             case 0xa2: Binary(OpCodes.Mul, D); return;
             case 0xa3: Binary(OpCodes.Div, D); return;
-            case 0xa4: Helper(2, nameof(RuntimeWasm.F64Min), D); return;
-            case 0xa5: Helper(2, nameof(RuntimeWasm.F64Max), D); return;
-            case 0xa6: Helper(2, nameof(RuntimeWasm.F64CopySign), D); return;
+            case 0xa4: Helper(2, RuntimeWasm.F64Min, D); return;
+            case 0xa5: Helper(2, RuntimeWasm.F64Max, D); return;
+            case 0xa6: Helper(2, RuntimeWasm.F64CopySign, D); return;
             // conversions
             case 0xa7:
                 // Of a local: stays a reference to the local (an address
@@ -311,25 +311,25 @@ internal sealed partial class LiftoffCompiler
                 }
                 Convert(OpCodes.Conv_I4, I);
                 return;
-            case 0xa8: Helper(1, nameof(RuntimeWasm.I32TruncF32S), I, withPc: true); return;
-            case 0xa9: Helper(1, nameof(RuntimeWasm.I32TruncF32U), I, withPc: true); return;
-            case 0xaa: Helper(1, nameof(RuntimeWasm.I32TruncF64S), I, withPc: true); return;
-            case 0xab: Helper(1, nameof(RuntimeWasm.I32TruncF64U), I, withPc: true); return;
+            case 0xa8: Helper(1, RuntimeWasm.I32TruncF32S, I, withPc: true); return;
+            case 0xa9: Helper(1, RuntimeWasm.I32TruncF32U, I, withPc: true); return;
+            case 0xaa: Helper(1, RuntimeWasm.I32TruncF64S, I, withPc: true); return;
+            case 0xab: Helper(1, RuntimeWasm.I32TruncF64U, I, withPc: true); return;
             case 0xac: Convert(OpCodes.Conv_I8, L); return;
             case 0xad: Convert(OpCodes.Conv_U8, L); return;
-            case 0xae: Helper(1, nameof(RuntimeWasm.I64TruncF32S), L, withPc: true); return;
-            case 0xaf: Helper(1, nameof(RuntimeWasm.I64TruncF32U), L, withPc: true); return;
-            case 0xb0: Helper(1, nameof(RuntimeWasm.I64TruncF64S), L, withPc: true); return;
-            case 0xb1: Helper(1, nameof(RuntimeWasm.I64TruncF64U), L, withPc: true); return;
+            case 0xae: Helper(1, RuntimeWasm.I64TruncF32S, L, withPc: true); return;
+            case 0xaf: Helper(1, RuntimeWasm.I64TruncF32U, L, withPc: true); return;
+            case 0xb0: Helper(1, RuntimeWasm.I64TruncF64S, L, withPc: true); return;
+            case 0xb1: Helper(1, RuntimeWasm.I64TruncF64U, L, withPc: true); return;
             case 0xb2: Convert(OpCodes.Conv_R4, F); return;
             case 0xb3: Convert(OpCodes.Conv_U8, OpCodes.Conv_R4, F); return;
             case 0xb4: Convert(OpCodes.Conv_R4, F); return;
-            case 0xb5: Helper(1, nameof(RuntimeWasm.F32ConvertI64U), F); return;
+            case 0xb5: Helper(1, RuntimeWasm.F32ConvertI64U, F); return;
             case 0xb6: Convert(OpCodes.Conv_R4, F); return;
             case 0xb7: Convert(OpCodes.Conv_R8, D); return;
             case 0xb8: Convert(OpCodes.Conv_U8, OpCodes.Conv_R8, D); return;
             case 0xb9: Convert(OpCodes.Conv_R8, D); return;
-            case 0xba: Helper(1, nameof(RuntimeWasm.F64ConvertI64U), D); return;
+            case 0xba: Helper(1, RuntimeWasm.F64ConvertI64U, D); return;
             case 0xbb: Convert(OpCodes.Conv_R8, D); return;
             case 0xbc: Unary(s_singleToInt32Bits, I); return;
             case 0xbd: Unary(s_doubleToInt64Bits, L); return;
@@ -364,7 +364,7 @@ internal sealed partial class LiftoffCompiler
     static readonly MethodInfo BigMulUnsigned = typeof(Math).GetMethod(nameof(Math.BigMul), [typeof(ulong), typeof(ulong), typeof(ulong).MakeByRefType()])!;
 
     /// <summary>i64.add128/sub128: a helper returning the high half, the low half through a slot as in <see cref="MulWide"/>.</summary>
-    void Wide(string helper, int operands)
+    void Wide(Delegate helper, int operands)
     {
         _asm.PopToStack(operands);
         LocalBuilder low = _asm.Slot(_asm.Height, WasmKind.I64);
@@ -380,14 +380,14 @@ internal sealed partial class LiftoffCompiler
         const WasmKind I = WasmKind.I32, L = WasmKind.I64, F = WasmKind.F32, D = WasmKind.F64;
         switch (index)
         {
-            case 0: if (_reachable) Helper(1, nameof(RuntimeWasm.I32TruncSatF32S), I); return;
-            case 1: if (_reachable) Helper(1, nameof(RuntimeWasm.I32TruncSatF32U), I); return;
-            case 2: if (_reachable) Helper(1, nameof(RuntimeWasm.I32TruncSatF64S), I); return;
-            case 3: if (_reachable) Helper(1, nameof(RuntimeWasm.I32TruncSatF64U), I); return;
-            case 4: if (_reachable) Helper(1, nameof(RuntimeWasm.I64TruncSatF32S), L); return;
-            case 5: if (_reachable) Helper(1, nameof(RuntimeWasm.I64TruncSatF32U), L); return;
-            case 6: if (_reachable) Helper(1, nameof(RuntimeWasm.I64TruncSatF64S), L); return;
-            case 7: if (_reachable) Helper(1, nameof(RuntimeWasm.I64TruncSatF64U), L); return;
+            case 0: if (_reachable) Helper(1, RuntimeWasm.I32TruncSatF32S, I); return;
+            case 1: if (_reachable) Helper(1, RuntimeWasm.I32TruncSatF32U, I); return;
+            case 2: if (_reachable) Helper(1, RuntimeWasm.I32TruncSatF64S, I); return;
+            case 3: if (_reachable) Helper(1, RuntimeWasm.I32TruncSatF64U, I); return;
+            case 4: if (_reachable) Helper(1, RuntimeWasm.I64TruncSatF32S, L); return;
+            case 5: if (_reachable) Helper(1, RuntimeWasm.I64TruncSatF32U, L); return;
+            case 6: if (_reachable) Helper(1, RuntimeWasm.I64TruncSatF64S, L); return;
+            case 7: if (_reachable) Helper(1, RuntimeWasm.I64TruncSatF64U, L); return;
             case 8: // memory.init data mem: (d, s, n)
             {
                 ReadU32();
@@ -451,7 +451,7 @@ internal sealed partial class LiftoffCompiler
             }
             case 0x13: // i64.add128
             case 0x14: // i64.sub128
-                if (_reachable) Wide(index == 0x13 ? nameof(RuntimeWasm.I64Add128) : nameof(RuntimeWasm.I64Sub128), 4);
+                if (_reachable) Wide(index == 0x13 ? (Delegate)RuntimeWasm.I64Add128 : RuntimeWasm.I64Sub128, 4);
                 return;
             case 0x15: // i64.mul_wide_s
             case 0x16: // i64.mul_wide_u

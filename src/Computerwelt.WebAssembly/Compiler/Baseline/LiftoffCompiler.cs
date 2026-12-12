@@ -682,7 +682,7 @@ internal sealed partial class LiftoffCompiler
     static readonly FieldInfo s_framesSp = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Sp))!;
     static readonly FieldInfo s_framesLimit = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Limit))!;
     static readonly FieldInfo s_framesStackLimit = typeof(CompiledFrames).GetField(nameof(CompiledFrames.StackLimit))!;
-    static readonly MethodInfo s_stackCheck = typeof(RuntimeWasm).GetMethod(nameof(RuntimeWasm.StackCheck), [typeof(WasmCode), typeof(int), typeof(nuint)])!;
+    static readonly MethodInfo s_stackCheck = RuntimeWasm.Method(RuntimeWasm.StackCheck);
     static readonly FieldInfo s_framesFunc = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Func))!;
     static readonly FieldInfo s_framesPc = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Pc))!;
     static readonly FieldInfo s_framesReturns = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Returns))!;
@@ -1011,7 +1011,7 @@ internal sealed partial class LiftoffCompiler
     }
 
     /// <summary>Emits a call to a runtime function that takes (code, pc) last and never returns.</summary>
-    void EmitTrapCall(string runtimeFunction)
+    void EmitTrapCall(Delegate runtimeFunction)
     {
         _il.Emit(OpCodes.Ldarg_0);
         _il.Emit(OpCodes.Ldc_I4, _pc);
@@ -1035,18 +1035,18 @@ internal sealed partial class LiftoffCompiler
         _il.Emit(OpCodes.Ldc_I4, (int)template);
         _il.Emit(OpCodes.Ldarg_0);
         _il.Emit(OpCodes.Ldc_I4, _pc);
-        _il.Emit(OpCodes.Call, RuntimeWasm.Method(nameof(RuntimeWasm.ThrowTrap)));
+        _il.Emit(OpCodes.Call, RuntimeWasm.Method(RuntimeWasm.ThrowTrap));
         _il.Emit(OpCodes.Ldnull);
         _il.Emit(OpCodes.Throw);
     }
 
     /// <summary>Calls a runtime helper whose last two parameters are (code, pc).</summary>
-    void EmitRuntimeCall(string name)
+    void EmitRuntimeCall(Delegate helper)
     {
-        CompileCensus.Count("runtime:" + name);
+        CompileCensus.Count("runtime:" + helper.Method.Name);
         _il.Emit(OpCodes.Ldarg_0);
         _il.Emit(OpCodes.Ldc_I4, _pc);
-        _il.Emit(OpCodes.Call, RuntimeWasm.Method(name));
+        _il.Emit(OpCodes.Call, helper.Method);
     }
 
     void EmitInterruptCheck()
@@ -1058,7 +1058,7 @@ internal sealed partial class LiftoffCompiler
         _il.Emit(OpCodes.Volatile);
         _il.Emit(OpCodes.Ldfld, s_stackGuardPending);
         _il.Emit(OpCodes.Brfalse, skip);
-        EmitRuntimeCall(nameof(RuntimeWasm.HandleInterrupts));
+        EmitRuntimeCall(RuntimeWasm.HandleInterrupts);
         ReloadMemories();
         _il.MarkLabel(skip);
     }
@@ -1570,7 +1570,7 @@ internal sealed partial class LiftoffCompiler
             case 0xd1:
                 if (!_reachable) return;
                 _asm.PopToStack(1);
-                _il.Emit(OpCodes.Call, RuntimeWasm.Method(nameof(RuntimeWasm.RefIsNull)));
+                _il.Emit(OpCodes.Call, RuntimeWasm.Method(RuntimeWasm.RefIsNull));
                 _asm.PushStack(WasmKind.I32);
                 return;
             case 0xd2:
@@ -1583,7 +1583,7 @@ internal sealed partial class LiftoffCompiler
             case 0xd4:
                 if (!_reachable) return;
                 _asm.PopToStack(1);
-                EmitRuntimeCall(nameof(RuntimeWasm.RefAsNonNull));
+                EmitRuntimeCall(RuntimeWasm.RefAsNonNull);
                 _asm.PushStack(WasmKind.Ref);
                 return;
             case 0xd5:
@@ -1679,7 +1679,7 @@ internal sealed partial class LiftoffCompiler
         _asm.SpillAll(_asm.Height - 1);
         // The reference is in its slot now; test it.
         _asm.LoadSettled(_asm.Height - 1);
-        _il.Emit(OpCodes.Call, RuntimeWasm.Method(nameof(RuntimeWasm.RefIsNullBool)));
+        _il.Emit(OpCodes.Call, RuntimeWasm.Method(RuntimeWasm.RefIsNullBool));
         Label fallThrough = _il.DefineLabel();
         _il.Emit(onNull ? OpCodes.Brfalse : OpCodes.Brtrue, fallThrough);
         if (onNull)

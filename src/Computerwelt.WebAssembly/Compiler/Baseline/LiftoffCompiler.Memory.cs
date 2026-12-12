@@ -175,7 +175,7 @@ internal sealed partial class LiftoffCompiler
             _il.Emit(OpCodes.Ldc_I8, (long)offset);
             _il.Emit(OpCodes.Ldc_I4, size);
             LoadMemorySize(memory);
-            EmitRuntimeCall(nameof(RuntimeWasm.EffectiveAddress64));
+            EmitRuntimeCall(RuntimeWasm.EffectiveAddress64);
             _il.Emit(OpCodes.Stloc, address);
             return;
         }
@@ -456,7 +456,7 @@ internal sealed partial class LiftoffCompiler
         _asm.PopToStack(1);
         if (!is64) _il.Emit(OpCodes.Conv_U8);
         _il.Emit(OpCodes.Ldc_I4, memory);
-        EmitRuntimeCall(nameof(RuntimeWasm.MemoryGrow));
+        EmitRuntimeCall(RuntimeWasm.MemoryGrow);
         if (!is64) _il.Emit(OpCodes.Conv_I4);
         ReloadMemories();
         _asm.PushStack(is64 ? WasmKind.I64 : WasmKind.I32);
@@ -480,7 +480,7 @@ internal sealed partial class LiftoffCompiler
         _il.Emit(OpCodes.Ldloc, n);
         _il.Emit(OpCodes.Ldc_I4, dst);
         _il.Emit(OpCodes.Ldc_I4, src);
-        EmitRuntimeCall(nameof(RuntimeWasm.MemoryCopy));
+        EmitRuntimeCall(RuntimeWasm.MemoryCopy);
     }
 
     void MemoryFill(int memory)
@@ -497,7 +497,7 @@ internal sealed partial class LiftoffCompiler
         _il.Emit(OpCodes.Ldloc, v);
         _il.Emit(OpCodes.Ldloc, n);
         _il.Emit(OpCodes.Ldc_I4, memory);
-        EmitRuntimeCall(nameof(RuntimeWasm.MemoryFill));
+        EmitRuntimeCall(RuntimeWasm.MemoryFill);
     }
 
     // ---- Globals -------------------------------------------------------------

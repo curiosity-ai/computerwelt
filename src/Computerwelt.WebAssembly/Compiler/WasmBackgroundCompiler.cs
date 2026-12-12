@@ -89,25 +89,31 @@ internal sealed class WasmBackgroundCompiler(string threadName, int threads = 1)
     }
 
     /// <summary>
-    /// DynamicMethod.GetMethodDescriptor: the runtime handle of a dynamic
-    /// method, which <see cref="RuntimeHelpers.PrepareMethod(RuntimeMethodHandle)"/>
-    /// takes. A DynamicMethod has no public handle (its MethodHandle throws),
-    /// so RyuJIT would compile it at its first call, on the thread that makes
-    /// it; null if this runtime has no such method (the code is then compiled
-    /// there, as before).
+    /// DynamicMethod.GetMethodDescriptor: the runtime handle of a dynamic method, which
+    /// <see cref="RuntimeHelpers.PrepareMethod(RuntimeMethodHandle)"/> takes. A DynamicMethod
+    /// has no public handle (its MethodHandle throws), so RyuJIT would compile it at its first
+    /// call, on the thread that makes it. An UnsafeAccessor: a direct call the runtime binds,
+    /// not a MethodInfo invoked by reflection at every compile.
     /// </summary>
-    static readonly MethodInfo? s_getMethodDescriptor =
-        typeof(DynamicMethod).GetMethod("GetMethodDescriptor", BindingFlags.NonPublic | BindingFlags.Instance, Type.EmptyTypes);
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "GetMethodDescriptor")]
+    static extern RuntimeMethodHandle GetMethodDescriptor(DynamicMethod method);
+
+    internal static int s_noDescriptor;
 
     /// <summary>Has RyuJIT compile <paramref name="method"/> now, on this thread (best effort).</summary>
     public static void Prepare(DynamicMethod method)
     {
-        if (s_getMethodDescriptor is null) return;
+        if (Volatile.Read(ref s_noDescriptor) != 0) return;
         try
         {
-            if (s_getMethodDescriptor.Invoke(method, null) is RuntimeMethodHandle handle) RuntimeHelpers.PrepareMethod(handle);
+            RuntimeHelpers.PrepareMethod(GetMethodDescriptor(method));
         }
-        catch (Exception e) when (e is TargetInvocationException or InvalidOperationException or ArgumentException or NotSupportedException)
+        catch (MissingMethodException)
+        {
+            // A runtime without the method: the code is compiled at its first call, as before.
+            Volatile.Write(ref s_noDescriptor, 1);
+        }
+        catch (Exception e) when (e is InvalidOperationException or ArgumentException or NotSupportedException)
         {
             // Not prepared: RyuJIT compiles it at its first call instead.
         }

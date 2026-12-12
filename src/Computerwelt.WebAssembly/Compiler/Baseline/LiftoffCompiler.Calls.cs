@@ -186,7 +186,7 @@ internal sealed partial class LiftoffCompiler
             LoadIndex();
             _il.Emit(OpCodes.Ldloc, elements);
             EmitLoadCallSite(site);
-            EmitRuntimeCall(nameof(RuntimeWasm.CallIndirectTarget));
+            EmitRuntimeCall(RuntimeWasm.CallIndirectTarget);
             _il.Emit(OpCodes.Castclass, sig.DelegateType);
             for (int i = 0; i < n; i++) _asm.LoadSettled(first + i);
             _asm.Drop(n + 1);
@@ -199,7 +199,7 @@ internal sealed partial class LiftoffCompiler
             {
                 LoadIndex();
                 _il.Emit(OpCodes.Ldloc, elements);
-                _il.Emit(OpCodes.Call, RuntimeWasm.Method(nameof(RuntimeWasm.CallIndirectTargetAddress)));
+                _il.Emit(OpCodes.Call, RuntimeWasm.Method(RuntimeWasm.CallIndirectTargetAddress));
             }, EmitGenericCall);
             return;
         }
@@ -221,7 +221,7 @@ internal sealed partial class LiftoffCompiler
             EmitStorePc();
             _asm.LoadSettled(first + n);
             EmitLoadCallSite(site);
-            EmitRuntimeCall(nameof(RuntimeWasm.CallRefTarget));
+            EmitRuntimeCall(RuntimeWasm.CallRefTarget);
             _il.Emit(OpCodes.Castclass, sig.DelegateType);
             for (int i = 0; i < n; i++) _asm.LoadSettled(first + i);
             _asm.Drop(n + 1);
@@ -233,7 +233,7 @@ internal sealed partial class LiftoffCompiler
             EmitSpeculativeCall(cases, tail ? "return_call_ref" : "call_ref", callIndex, sig, first, tail, () =>
             {
                 _asm.LoadSettled(first + n);
-                _il.Emit(OpCodes.Call, RuntimeWasm.Method(nameof(RuntimeWasm.FunctionAddressOf)));
+                _il.Emit(OpCodes.Call, RuntimeWasm.Method(RuntimeWasm.FunctionAddressOf));
             }, EmitGenericCall);
             return;
         }

@@ -57,3 +57,19 @@ public class SimdOpcodeTableTests
         Assert.Equal([WasmKind.S128, WasmKind.S128, WasmKind.S128], SimdOpcodes.Get(WasmOpcode.kExprF64x2Qfma)!.Operands);
     }
 }
+
+/// <summary>The background compiler's route to a dynamic method's handle (an UnsafeAccessor into the runtime) binds.</summary>
+public class PrepareDynamicMethodTests
+{
+    [Fact]
+    public void A_dynamic_method_is_prepared_through_its_descriptor()
+    {
+        var m = new System.Reflection.Emit.DynamicMethod("probe", typeof(int), Type.EmptyTypes);
+        var il = m.GetILGenerator();
+        il.Emit(System.Reflection.Emit.OpCodes.Ldc_I4_7);
+        il.Emit(System.Reflection.Emit.OpCodes.Ret);
+        WasmBackgroundCompiler.Prepare(m);
+        Assert.Equal(0, WasmBackgroundCompiler.s_noDescriptor);
+        Assert.Equal(7, ((Func<int>)m.CreateDelegate(typeof(Func<int>)))());
+    }
+}

@@ -25,19 +25,11 @@ namespace Computerwelt.WebAssembly.Compiler;
 
 public static partial class RuntimeWasm
 {
-    static readonly Dictionary<string, MethodInfo> s_methods = BuildMethods();
-
-    static Dictionary<string, MethodInfo> BuildMethods()
-    {
-        var methods = new Dictionary<string, MethodInfo>(StringComparer.Ordinal);
-        foreach (MethodInfo m in typeof(RuntimeWasm).GetMethods(BindingFlags.Public | BindingFlags.Static))
-        {
-            methods.TryAdd(m.Name, m);
-        }
-        return methods;
-    }
-
-    internal static MethodInfo Method(string name) => s_methods[name];
+    /// <summary>
+    /// The method a helper's method group names, for compiled code to call: bound by the C#
+    /// compiler (a typo or an overload is a build error), not looked up by name.
+    /// </summary>
+    internal static MethodInfo Method(Delegate helper) => helper.Method;
 
     // ---- Frames, stack and interrupts --------------------------------------------------
 

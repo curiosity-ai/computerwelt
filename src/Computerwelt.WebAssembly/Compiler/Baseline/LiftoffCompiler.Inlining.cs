@@ -304,7 +304,7 @@ internal sealed partial class LiftoffCompiler
         _il.Emit(OpCodes.Ldfld, s_codeTieringBudget);
         _il.Emit(OpCodes.Ldc_I4_0);
         _il.Emit(OpCodes.Bge, skip);
-        EmitRuntimeCall(nameof(RuntimeWasm.TriggerTierUp));
+        EmitRuntimeCall(RuntimeWasm.TriggerTierUp);
         _il.MarkLabel(skip);
     }
 
