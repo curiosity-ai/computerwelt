@@ -16,6 +16,12 @@ public static class KwemuCounters
     internal const int OpHistogram = 11;
     /// <summary>Instructions retired by compiled code, and its hand-backs.</summary>
     internal const int CompiledInsns = 11 + MaxOps, Handbacks = 12 + MaxOps;
+    /// <summary>
+    /// The first of A64's reasons ops ran outside compiled code (tier.zig Ax): never, countdown,
+    /// tail_static, tail_dyn, hb_static, hb_dyn, lost_drop, lost_reset, blocks_lost_drop,
+    /// blocks_lost_reset, then the core's compiles, skips, fails, shortened, evictions, frees.
+    /// </summary>
+    internal const int Reasons = 11 + 2 * MaxOps + 2;
     /// <summary>The first exit counter (jitcore.zig Jx): entries 0, handbacks 1, side 2, direct 3, jalr 4.</summary>
     internal const int Exits = 11 + 2 * MaxOps + 2 + 40;
 
@@ -37,6 +43,18 @@ public static class KwemuCounters
             ["generic_ops"] = D(Generic),
             ["compiled_entries"] = D(Exits),
             ["handbacks"] = D(Handbacks),
+            ["ops_never_compiled"] = D(Reasons + 0),
+            ["ops_counting_down"] = D(Reasons + 1),
+            ["ops_after_handback"] = D(Reasons + 2) + D(Reasons + 3),
+            ["ops_lost_to_drop"] = D(Reasons + 6),
+            ["ops_lost_to_reset"] = D(Reasons + 7),
+            ["blocks_lost_to_drop"] = D(Reasons + 8),
+            ["blocks_lost_to_reset"] = D(Reasons + 9),
+            ["compiles"] = D(Reasons + 10),
+            ["compile_skips"] = D(Reasons + 11),
+            ["compile_fails"] = D(Reasons + 12),
+            ["evictions"] = D(Reasons + 14),
+            ["frees"] = D(Reasons + 15),
         };
     }
 }
