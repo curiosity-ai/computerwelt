@@ -2387,3 +2387,31 @@ inside a script: host code is registered by the host, before the session is buil
 | `Computerwelt.Playwright.Tests` | 57 — the navigation policy on its own, 22 browser scenarios written as Python, 5 on what happens to a context when the script that opened it stops caring, 11 on scopes, resolvers, captures and the installer, and 6 on the Landlock sandbox |
 
 `samples/Computerwelt.Sample.Extensibility/` is every point in one runnable program.
+
+Eleventh round: where a build's guest time goes, and the kernel image.
+
+- A no-op build's guest threads (2 CPUs, by kernel function, names from the module's name
+  section): kwemu's interpreter runOps ~30 %, compiled blocks 23 %, kw_run 14 %, decoding
+  (Blocks.validate, decode, markChunks, lookupSlow) ~13 %, the kernel's task switch 6 %. The
+  background compilers used as much CPU as a guest CPU (1300 blocks in the first build).
+- runOps' dispatch per guest instruction, as compiled: the op load's bounds check, the kind byte,
+  a jump table, the op pointer spilled, and the interrupt check at the loop's back edge (~5.5 %
+  of runOps: the spilled instance pointer reloaded, then two dependent loads). A function with a
+  loop now keeps its stack guard in a local (one load).
+- The image is compiled with the engine in its version bubble (build-image.sh, --inputbubble):
+  outside it every engine field offset was an indirection cell and every accessor a call, and the
+  kernel's functions ran 4-8x V8's until Tier1 replaced them (bench/codegen-compare). Boot to
+  first exec 653-696 -> 536-623 ms; kbench fp 60 in the kernel 1081-1089 -> 853-886 ms (JIT on),
+  7182-7591 -> 6573-6594 (interpreted); long interpreted runs unchanged (runOps reaches Tier1
+  either way). `--opt-cross-module` alone measured no gain.
+- The dotnet build workloads, this round against the round before (2 CPUs, medians of four):
+  csc 48.7 -> 44.8 s (ranges 43-54, 43-50), no-op build 21.7 -> 21.2 s, the built program 2.7 ->
+  2.6 s: inside the spread.
+
+Left:
+
+- [ ] runOps against V8's code for it (bench/codegen-compare, kernel workload with kwemu's JIT off).
+- [ ] The Tier1 rejits of image methods take a core during a run; with the bubble image they may
+  matter less: measure a build with DOTNET_TieredCompilation settings for the host.
+- [ ] A block's entry looks up its thread's frames through a thread-static (a helper call).
+
