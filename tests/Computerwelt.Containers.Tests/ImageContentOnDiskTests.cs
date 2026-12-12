@@ -1,0 +1,149 @@
+using System.Formats.Tar;
+using System.Runtime.CompilerServices;
+using System.Security.Cryptography;
+using System.Text;
+using Computerwelt.Emulation.Bash;
+
+namespace Computerwelt.Containers.Tests;
+
+/// <summary>
+/// An image's file contents are written to a file on disk and read through a memory mapping: the built image reads
+/// exactly as one built in memory, layers, whiteouts and hard links included, and its bytes do not count against the
+/// process's managed memory.
+/// </summary>
+[Collection(nameof(ImageContentOnDiskTests))]
+public class ImageContentOnDiskTests
+{
+    const int Big = 64 << 20;
+
+    static readonly byte[] BigFile = RandomBytes(Big);
+
+    static byte[] RandomBytes(int length)
+    {
+        var bytes = new byte[length];
+        new Random(42).NextBytes(bytes);
+        return bytes;
+    }
+
+    static ImageLayer Layer(ImageStore store, Action<TarWriter> write)
+    {
+        var raw = new MemoryStream();
+        using (var w = new TarWriter(raw, TarEntryFormat.Pax, leaveOpen: true)) write(w);
+        byte[] bytes = raw.ToArray();
+        string digest = "sha256:" + Convert.ToHexStringLower(SHA256.HashData(bytes));
+        string path = store.BlobPath(digest);
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        File.WriteAllBytes(path, bytes);
+        return new ImageLayer(digest, "application/vnd.oci.image.layer.v1.tar", bytes.Length);
+    }
+
+    static void Entry(TarWriter w, string name, byte[] content, int mode = 0b110_100_100) =>
+        w.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, name) { Mode = (UnixFileMode)mode, DataStream = new MemoryStream(content) });
+
+    static ContainerImage Image(ImageStore store, bool big)
+    {
+        ImageLayer lower = Layer(store, w =>
+        {
+            Entry(w, "etc/name", "lower"u8.ToArray());
+            Entry(w, "etc/gone", "removed by the upper layer"u8.ToArray());
+            Entry(w, "usr/bin/tool", "#!/bin/sh\necho tool\n"u8.ToArray(), 0b111_101_101);
+            w.WriteEntry(new PaxTarEntry(TarEntryType.HardLink, "usr/bin/tool-link") { LinkName = "usr/bin/tool" });
+            w.WriteEntry(new PaxTarEntry(TarEntryType.SymbolicLink, "usr/bin/alias") { LinkName = "tool" });
+            Entry(w, "empty", []);
+            if (big) Entry(w, "data/big.bin", BigFile);
+        });
+        ImageLayer upper = Layer(store, w =>
+        {
+            Entry(w, "etc/name", "upper"u8.ToArray());
+            w.WriteEntry(new PaxTarEntry(TarEntryType.RegularFile, "etc/.wh.gone"));
+        });
+        string name = big ? "big" : "small";
+        return new ContainerImage(store, ImageReference.Parse("example.test/" + name), "sha256:" + new string('0', 64), "sha256:" + name.PadLeft(64, '0'),
+            new ImageConfig(), [lower, upper]);
+    }
+
+    static ImageStore Store(bool inMemory = false) =>
+        new(Directory.CreateTempSubdirectory("imagestore-disk-").FullName) { IdleImagesKept = 0, KeepImageFilesInMemory = inMemory };
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Reads_as_the_layers_say_from_disk_or_from_memory(bool inMemory)
+    {
+        using ImageStore store = Store(inMemory);
+        IFileSystem root = await Image(store, big: false).GetRootFileSystemAsync();
+
+        Assert.Equal("upper", Encoding.UTF8.GetString(await root.ReadFileAsync("/etc/name")));
+        Assert.False(await root.ExistsAsync("/etc/gone"));
+        Assert.Equal("#!/bin/sh\necho tool\n", Encoding.UTF8.GetString(await root.ReadFileAsync("/usr/bin/tool-link")));
+        Assert.Equal("#!/bin/sh\necho tool\n", Encoding.UTF8.GetString(await root.ReadFileAsync("/usr/bin/alias")));
+        Assert.Equal(0b111_101_101, (await root.StatAsync("/usr/bin/tool")).Mode & 0xFFF);
+        Assert.Empty(await root.ReadFileAsync("/empty"));
+
+        var part = new byte[4];
+        Assert.Equal(4, await ((IRandomAccessFileSystem)root).ReadAtAsync("/usr/bin/tool", 2, part));
+        Assert.Equal("/bin"u8.ToArray(), part);
+        await Assert.ThrowsAnyAsync<Exception>(async () => await root.WriteFileAsync("/etc/name", "x"u8.ToArray()));
+    }
+
+    [Fact]
+    public async Task A_large_file_is_read_back_whole_and_in_blocks()
+    {
+        using ImageStore store = Store();
+        var root = (IRandomAccessFileSystem)await Image(store, big: true).GetRootFileSystemAsync();
+
+        Assert.Equal(BigFile.Length, (await root.StatAsync("/data/big.bin")).Size);
+        byte[] whole = await root.ReadFileAsync("/data/big.bin");
+        Assert.True(Same(whole, 0, whole.Length));
+
+        var block = new byte[8192];
+        foreach (long offset in new long[] { 0, 12345, Big - 8192, Big - 100 })
+        {
+            int n = await root.ReadAtAsync("/data/big.bin", offset, block);
+            Assert.Equal((int)Math.Min(block.Length, Big - offset), n);
+            Assert.True(Same(block, offset, n));
+        }
+
+        // The content file has no name to find: it is unlinked as soon as it is open (delete-on-close on Windows).
+        if (!OperatingSystem.IsWindows()) Assert.Empty(Directory.GetFiles(store.RootsDirectory));
+    }
+
+    static bool Same(byte[] read, long offset, int length) => BigFile.AsSpan((int)offset, length).SequenceEqual(read.AsSpan(0, length));
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static async Task<long> ManagedBytesHeldByAsync(ImageStore store)
+    {
+        long before = Managed();
+        IFileSystem root = await Image(store, big: true).GetRootFileSystemAsync();
+        long held = Managed() - before;
+        GC.KeepAlive(root);
+        return held;
+    }
+
+    static long Managed()
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        return GC.GetTotalMemory(forceFullCollection: true);
+    }
+
+    [Fact]
+    public async Task A_built_image_holds_its_tree_in_memory_not_its_bytes()
+    {
+        using ImageStore onDisk = Store();
+        using ImageStore inMemory = Store(inMemory: true);
+
+        long disk = await ManagedBytesHeldByAsync(onDisk);
+        long memory = await ManagedBytesHeldByAsync(inMemory);
+
+        Assert.True(memory > Big, $"in memory: {memory / (1 << 20)} MiB held for a {Big >> 20} MiB image");
+        Assert.True(disk < 4 << 20, $"on disk: {disk / (1 << 20)} MiB held for a {Big >> 20} MiB image");
+    }
+}
+
+/// <summary>The memory measured is the process's: nothing else may run beside it.</summary>
+[CollectionDefinition(nameof(ImageContentOnDiskTests), DisableParallelization = true)]
+public class ImageContentOnDiskCollection;

@@ -5,8 +5,9 @@ namespace Computerwelt.Containers;
 /// not fit in 32 bits — npm tarballs carry them — is rewritten to zero and the checksum redone.
 /// </summary>
 /// <remarks>
-/// <see cref="System.Formats.Tar.TarReader"/> parses those fields as <c>int</c> and overflows,
-/// failing an archive GNU tar reads. Ownership is never taken from an archive here (files land
+/// <see cref="System.Formats.Tar.TarReader"/> before .NET 11 parses those fields as <c>int</c> and
+/// overflows, failing an archive GNU tar reads; the rewrite keeps a layer readable whatever the
+/// runtime does with them. Ownership is never taken from an archive here (files land
 /// as whatever the file system makes them), so zero loses nothing. Every other byte passes
 /// through as read; a header that cannot be parsed is passed on for the reader to refuse.
 /// </remarks>

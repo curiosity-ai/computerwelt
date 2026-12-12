@@ -93,7 +93,7 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
             var node = ResolveExisting(path);
             return node switch
             {
-                FileNode file => ValueTask.FromResult(file.Content.ToArray()),
+                FileNode file => ValueTask.FromResult(file.ReadAll()),
                 DirectoryNode => throw FsErrors.IsADirectory(path),
                 _ => throw FsErrors.InvalidArgument(path, "Invalid argument"),
             };
@@ -105,6 +105,22 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
     {
         cancellationToken.ThrowIfCancellationRequested();
         WriteFileCore(path, content.ToArray(), append: false);
+        return ValueTask.CompletedTask;
+    }
+
+    /// <summary>
+    /// Writes a file whose bytes stay in <paramref name="content"/> (<see cref="ExternalFileContent"/>), creating or
+    /// replacing it as <see cref="WriteFileAsync"/> does and counting its length against the same limits.
+    /// </summary>
+    public ValueTask WriteExternalFileAsync(VPath path, ExternalFileContent content, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(content);
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            WriteExternalLocked(path, content, mode: null);
+        }
+
         return ValueTask.CompletedTask;
     }
 
@@ -277,7 +293,14 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
                 throw FsErrors.IsADirectory(from);
             }
 
-            WriteFileLocked(to, source.Content.ToArray(), append: false, mode: source.Mode);
+            if (source.External is { } external)
+            {
+                WriteExternalLocked(to, external, source.Mode);
+            }
+            else
+            {
+                WriteFileLocked(to, source.Content.ToArray(), append: false, mode: source.Mode);
+            }
         }
 
         return ValueTask.CompletedTask;
@@ -360,7 +383,7 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
             }
 
             var n = (int)Math.Min(buffer.Length, file.Length - offset);
-            file.Content.Slice((int)offset, n).CopyTo(buffer.Span);
+            file.ReadAt(offset, buffer.Span[..n]);
             return ValueTask.FromResult(n);
         }
     }
@@ -539,6 +562,43 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
         parent.Children[name] = new FileNode(final, now) { Mode = mode ?? 0b110_100_100 };
         parent.Touch(now);
         _totalBytes += final.Length;
+        _fileCount++;
+    }
+
+    private void WriteExternalLocked(VPath path, ExternalFileContent content, int? mode)
+    {
+        var (parent, name) = ResolveParent(path);
+        EnsureNameLength(name);
+        EnsureDepth(path);
+
+        if (parent.Children.TryGetValue(name, out var existing))
+        {
+            existing = Dereference(existing, path);
+            if (existing is DirectoryNode)
+            {
+                throw FsErrors.IsADirectory(path);
+            }
+
+            var file = (FileNode)existing;
+            long delta = content.Length - file.Length;
+            EnsureCapacity(content.Length, delta, newFile: false);
+            file.ReplaceExternal(content);
+            file.ModifiedAt = _time.GetUtcNow();
+            if (mode is { } m)
+            {
+                file.Mode = m;
+            }
+
+            _totalBytes += delta;
+            return;
+        }
+
+        EnsureCapacity(content.Length, content.Length, newFile: true);
+
+        var now = _time.GetUtcNow();
+        parent.Children[name] = new FileNode(content, now) { Mode = mode ?? 0b110_100_100 };
+        parent.Touch(now);
+        _totalBytes += content.Length;
         _fileCount++;
     }
 
@@ -744,12 +804,47 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
         };
     }
 
-    private sealed class FileNode(byte[] content, DateTimeOffset now) : Node(now)
+    private sealed class FileNode : Node
     {
-        /// <summary>The bytes, with room to grow: only the first <see cref="Length"/> are the file's.</summary>
-        public byte[] Data { get; private set; } = content;
+        private byte[] _data;
 
-        public int Length { get; private set; } = content.Length;
+        public FileNode(byte[] content, DateTimeOffset now) : base(now)
+        {
+            _data = content;
+            Length = content.Length;
+        }
+
+        public FileNode(ExternalFileContent content, DateTimeOffset now) : base(now)
+        {
+            _data = [];
+            External = content;
+            Length = content.Length;
+        }
+
+        /// <summary>Where the bytes are while the file has not been written: outside the tree.</summary>
+        public ExternalFileContent? External { get; private set; }
+
+        /// <summary>
+        /// The bytes, with room to grow: only the first <see cref="Length"/> are the file's. Reaching for them is what
+        /// copies external content into the tree, so only a write does.
+        /// </summary>
+        public byte[] Data
+        {
+            get
+            {
+                if (External is { } external)
+                {
+                    var copy = new byte[Length];
+                    external.Read(0, copy);
+                    _data = copy;
+                    External = null;
+                }
+
+                return _data;
+            }
+        }
+
+        public int Length { get; private set; }
 
         public ReadOnlySpan<byte> Content => Data.AsSpan(0, Length);
 
@@ -757,9 +852,43 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
 
         public override long Size => Length;
 
+        /// <summary>The whole file, as a new array, without copying external content into the tree.</summary>
+        public byte[] ReadAll()
+        {
+            if (External is not { } external)
+            {
+                return Content.ToArray();
+            }
+
+            var bytes = new byte[Length];
+            external.Read(0, bytes);
+            return bytes;
+        }
+
+        /// <summary>Bytes from <paramref name="offset"/>, which with the destination's length stays within <see cref="Length"/>.</summary>
+        public void ReadAt(long offset, Span<byte> destination)
+        {
+            if (External is { } external)
+            {
+                external.Read(offset, destination);
+            }
+            else
+            {
+                _data.AsSpan((int)offset, destination.Length).CopyTo(destination);
+            }
+        }
+
         public void Replace(byte[] content)
         {
-            Data = content;
+            _data = content;
+            External = null;
+            Length = content.Length;
+        }
+
+        public void ReplaceExternal(ExternalFileContent content)
+        {
+            _data = [];
+            External = content;
             Length = content.Length;
         }
 
@@ -769,16 +898,17 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
         /// </summary>
         public void SetLength(int length)
         {
-            if (length > Data.Length)
+            var data = Data;
+            if (length > data.Length)
             {
-                var grown = new byte[Math.Max(length, (int)Math.Min(Array.MaxLength, (long)Data.Length * 2))];
+                var grown = new byte[Math.Max(length, (int)Math.Min(Array.MaxLength, (long)data.Length * 2))];
                 Content.CopyTo(grown);
-                Data = grown;
+                _data = grown;
             }
             else if (length > Length)
             {
                 // Bytes past the end may hold what a shrink left there.
-                Data.AsSpan(Length, length - Length).Clear();
+                data.AsSpan(Length, length - Length).Clear();
             }
 
             Length = length;

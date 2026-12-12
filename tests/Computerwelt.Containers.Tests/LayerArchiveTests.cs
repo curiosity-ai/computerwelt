@@ -89,11 +89,8 @@ public class LayerArchiveTests
         foreach (byte b in tar.AsSpan(0, 512)) sum += b;
         Encoding.ASCII.GetBytes(Convert.ToString(sum, 8).PadLeft(6, '0') + "\0 ").CopyTo(tar, 148);
 
-        await Assert.ThrowsAnyAsync<Exception>(async () =>
-        {
-            await using var plain = new TarReader(new MemoryStream(tar));
-            await plain.GetNextEntryAsync();
-        });
+        // Whether TarReader alone accepts such a header depends on the runtime (.NET 11's does, earlier ones overflowed),
+        // so what is pinned is ours: the layer applies, through TarHeaderStream, on any of them.
         var fs = new InMemoryFileSystem();
         await LayerArchive.ApplyAsync(new MemoryStream(tar), fs);
         Assert.Equal("hi", await Read(fs, "/f"));

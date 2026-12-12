@@ -62,8 +62,10 @@ public sealed record ImagePullOptions
 /// written under a temporary name and moved into place.
 /// </summary>
 /// <remarks>
-/// The images' files (<see cref="ContainerImage.GetRootFileSystemAsync"/>) are built in
-/// memory from the cached layers the first time a container of the image runs, and shared
+/// The images' files (<see cref="ContainerImage.GetRootFileSystemAsync"/>) are built from
+/// the cached layers the first time a container of the image runs: the tree (names, modes,
+/// links) in memory, the files' bytes in one file on disk under <c>roots/</c>, read through a
+/// memory mapping (<see cref="KeepImageFilesInMemory"/> puts them in memory instead). They are shared
 /// by every container of that image this store starts while any of them runs. Once none
 /// does, only the <see cref="IdleImagesKept"/> most recently used images stay built; the
 /// others are given back to the garbage collector and built again from their layers when a
@@ -96,6 +98,7 @@ public sealed class ImageStore : IDisposable
     {
         Directory = Path.GetFullPath(directory ?? DefaultDirectory);
         System.IO.Directory.CreateDirectory(Directory);
+        RemoveStaleContentFiles();
         _ownsClient = client is null;
         _client = client ?? new RegistryClient();
     }
@@ -139,6 +142,16 @@ public sealed class ImageStore : IDisposable
     /// images a running container uses are kept regardless. 0 keeps none.
     /// </summary>
     public int IdleImagesKept { get; init; } = 1;
+
+    /// <summary>
+    /// False (the default): an image's file contents go to a file on disk under <c>roots/</c> and are read through a
+    /// memory mapping, so a built image costs its tree in memory, not its size. True: they are held in memory, as
+    /// before.
+    /// </summary>
+    public bool KeepImageFilesInMemory { get; init; }
+
+    /// <summary>Where the files holding built images' contents are made (they have no name once open, see <see cref="ImageContentFile"/>).</summary>
+    public string RootsDirectory => Path.Combine(Directory, "roots");
 
     /// <summary>The limits of the in-memory file system an image's files are built into.</summary>
     public FsLimits RootFileSystemLimits { get; init; } = new()
@@ -321,13 +334,39 @@ public sealed class ImageStore : IDisposable
     async Task<IFileSystem> BuildRootAsync(ContainerImage image)
     {
         var fs = new InMemoryFileSystem(RootFileSystemLimits);
-        await fs.ChangeModeAsync(VPath.Root, 0b111_101_101).ConfigureAwait(false);
-        foreach (ImageLayer layer in image.Layers)
+        ImageContentFile? contents = KeepImageFilesInMemory ? null : ImageContentFile.Create(RootsDirectory);
+        try
         {
-            await using Stream s = OpenBlob(layer.Digest);
-            await LayerArchive.ApplyAsync(s, fs).ConfigureAwait(false);
+            await fs.ChangeModeAsync(VPath.Root, 0b111_101_101).ConfigureAwait(false);
+            foreach (ImageLayer layer in image.Layers)
+            {
+                await using Stream s = OpenBlob(layer.Digest);
+                await LayerArchive.ApplyAsync(s, fs, contents, CancellationToken.None).ConfigureAwait(false);
+            }
+            contents?.Seal();
         }
+        catch
+        {
+            contents?.Dispose();
+            throw;
+        }
+        // The content file lives as long as the files that refer to it, and is given back with them.
         return new ReadOnlyFileSystem(fs);
+    }
+
+    /// <summary>
+    /// Content files a process left when it died on Windows (elsewhere they never have a name). One another process
+    /// still has open cannot be deleted, and is left to it.
+    /// </summary>
+    void RemoveStaleContentFiles()
+    {
+        if (!System.IO.Directory.Exists(RootsDirectory)) return;
+        foreach (string file in System.IO.Directory.EnumerateFiles(RootsDirectory, "*.content"))
+        {
+            try { File.Delete(file); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 
     ContainerImage? TryLoad(ImageReference r)
