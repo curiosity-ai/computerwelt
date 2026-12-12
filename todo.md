@@ -1431,10 +1431,34 @@ Third round: kwemu's own counters, and the two changes that moved the build.
 | edit build | 49 - 56 | 35 - 43.5 |
 | warm no-op | 32 - 35 | 30 - 32 |
 
+Fourth round, on the bounds checks and a compiled block's entry (all measured with the
+code image, interleaved A/B; none kept):
+
+- A cached limit (size less 64 KiB, kept with the size) and one compare per access, the
+  last 64 KiB checked exactly out of line: 10.7 s against 6.8 s with the check out of line
+  as a runtime call (a call there costs every access the registers it clobbers), 9.5 s with
+  it inline (one more live local, recomputed after every call). The near-end path ran 0.6 M
+  times in the run, so it was the code, not the path.
+- Frameless compiled blocks (no frames lookup, stack check or frame record for a function
+  that calls nothing but in tail position, 280 of 315 of kwemu's modules; the runtime gave
+  them a frame when reporting a trap): within noise on the shell loop, `seq | sort` and
+  4x sha256. What the annotation showed at a block's entry is mostly the indirect call
+  landing there.
+- Tiered block methods (a quick Tier0 compile, Tier1 when hot) instead of optimized
+  DynamicMethods: within noise, as three compile threads were. Compile latency is not
+  what limits these workloads.
+- Profiling note: a profile is only valid with the code image in use (`boot to first exec`
+  says "image N functions"; any rebuild of Computerwelt.WebAssembly after
+  build/build-image.sh makes it stale, and the kernel's functions are then compiled on the
+  kernel's thread) and with `DOTNET_EnableWriteXorExecute=0` (otherwise compiled code is in
+  `memfd:doublemapper` and unresolved). Compiled blocks now carry their store address in
+  their name only in a profiling build, not committed.
+
 Left:
 
 - [ ] The rest of the bounds checks (6.8 against 5.6 s): what is left per access is a
-      subtraction, a compare and a branch.
+      subtraction, a compare and a branch. Guard pages are not available for a memory64
+      (any 64-bit index), and masking would replace the trap with a wrap.
 - [ ] A compiled block's entry: the prologue and the register loads, ~30 % of compiled time.
 - [ ] Revalidation after every address-space switch (`kw_set_pgd` retires every block):
       ASID-tagged generations in kwemu and the kernel's TLB code.

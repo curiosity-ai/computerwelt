@@ -109,6 +109,27 @@ public class Memory64BoundsCheckTests
     }
 
     [Fact]
+    public void AroundTheCachedLimit_AccessesAreDecidedExactly()
+    {
+        // Four pages, then five: the compiled check compares the index with the size less
+        // 64 KiB, and the runtime decides the last 64 KiB exactly.
+        var b = new WasmBuilder().Memory(0x05, 4, 5);
+        byte[] i64 = [WasmBuilder.I64];
+        b.Func("load", i64, i64, [0x20, 0x00, 0x29, 0x03, .. WasmBuilder.Uleb(8)]);
+        b.Func("grow", [], i64, [0x42, 0x01, 0x40, 0x00]);
+        var m = new CompiledModule(b.Build());
+        const long Size = 4 * 65536, Slack = 65536;
+        foreach (long p in new[] { 0L, Size - Slack - 16, Size - Slack - 15, Size - Slack, Size - 16 })
+            Assert.Equal(0, m.Call("load", new Value(p)));
+        m.Traps("load", new Value(Size - 15));
+        m.Traps("load", new Value(Size));
+        m.Traps("load", new Value(-16L));
+        Assert.Equal(4, m.Call("grow"));
+        Assert.Equal(0, m.Call("load", new Value(Size + 65536 - 16)));
+        m.Traps("load", new Value(Size + 65536 - 15));
+    }
+
+    [Fact]
     public void AnOffsetPastTheDeclaredMinimum_IsCheckedAgainstTheSize()
     {
         var m = new CompiledModule(Module());
