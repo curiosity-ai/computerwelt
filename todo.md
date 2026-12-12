@@ -1393,12 +1393,51 @@ efficiency as wasm (its interpreter and per-block dispatch) and this engine's co
 (`runOps` is split into regions to stay under RyuJIT's MinOpts limits, and a region takes the
 locals it writes by reference), not file access, allocation or scheduling.
 
+Third round: kwemu's own counters, and the two changes that moved the build.
+
+- **Counters.** `kernel/build.sh stats` builds kwemu with -Dkwemu-stats; bundled as wasm64
+  (`bundle.mjs` on its `vmlinux`) and given with the bench's `--kernel`, `JitStats.Kwemu` reads
+  `kw_debug_stats` at each compile and the bench prints per-command deltas (`kwemu`): an edit
+  build interpreted **77 %** of its guest instructions (9.4 G against 2.9 G compiled), ran
+  468 M interpreted blocks of ~20 instructions, decoded 16.3 M blocks (each ran ~29 times
+  before it was thrown away), revalidated 34 M (every `kw_set_pgd`, ~1,360 blocks a switch)
+  and reset the nursery 222 times. A warm no-op build runs ~11 G guest instructions.
+- **The block table was the limit, not the arena** (`kwemu-wider-block-table.patch`): 32 K
+  blocks against a nursery with room for ~90 K, and an evicted block loses its compile
+  countdown. 128 K blocks (members widened to u32, the CPU block 48 MiB): decodes a quarter,
+  nursery resets a quarter, 3-4x the blocks compiled. On the real kernel 4-9 % (edits 45.3 to
+  41.3 s on average, same engine); the stats kernel, where decoding costs more, halved.
+  The kernel boots in 88 MiB or more.
+- **Compiled blocks cost as much as interpreting.** Per guest instruction the kernel thread
+  spent the same in kwemu's compiled code as in its interpreter (shares over the counters'
+  instructions, before and after the wider table), so compiling more did not shorten a
+  build. ~30 % of compiled-code time is a block's entry: the method prologue (the frames
+  lookup, the frame push, the memories) and loading guest registers that RyuJIT then
+  spills. Against Node (`compare.sh`, steady state): with the JIT tier 1.3x (sha256) to
+  2.4x (shell loop) slower; without it 1.4x - 2.1x.
+- **Bounds checks were most of the interpreter's gap to V8.** kwemu's interpreter alone
+  (`seq | sort | md5sum`, `--no-jit`): 8.0 s here, 4.3 s on Node, 5.6 s with the checks
+  dropped (an experiment). A memory64 check now skips the clamp where the module's declared
+  minimum covers offset + size (the kernel declares 50 MiB): 6.8 s, traps unchanged
+  (`Memory64BoundsCheckTests`). `dotnet build` edits 50-56 s to 35-43.5 s.
+- Measured and not kept: the frames bound to the running thread instead of a thread-static
+  lookup per call, unchecked frame stores, the loop interrupt check through a hoisted
+  reference, three block-compile threads, compile threads at nice 10 (all within noise);
+  outline budgets 2000-6000 (6000: 4 % on the interpreter, the rest slower).
+
+| step (seconds) | the committed kernel before | + wider table + bounds checks |
+|---|---|---|
+| first no-op after a resume | 47 - 49 | 44 |
+| edit build | 49 - 56 | 35 - 43.5 |
+| warm no-op | 32 - 35 | 30 - 32 |
+
 Left:
 
-- [ ] Ship the rebuilt kernel (both patches) as `kernel/unkernel.wasm`, rebuilt from the
-      re-vendored source (60e46a0), with its pinned hash, the SMP test's hash and the images.
-- [ ] Measure `runOps` split differently: fewer by-reference locals in its hot regions, or
-      a bigger budget for it alone.
+- [ ] The rest of the bounds checks (6.8 against 5.6 s): what is left per access is a
+      subtraction, a compare and a branch.
+- [ ] A compiled block's entry: the prologue and the register loads, ~30 % of compiled time.
+- [ ] Revalidation after every address-space switch (`kw_set_pgd` retires every block):
+      ASID-tagged generations in kwemu and the kernel's TLB code.
 - [ ] Make a block compile cheap enough that a lower threshold pays: the synchronous
       instantiate (1.5 ms a block on the kernel's thread) and RyuJIT's 18 ms. A cheaper tier
       (a baseline IL emitter that skips the optimizer for blocks, or the interpreter's form

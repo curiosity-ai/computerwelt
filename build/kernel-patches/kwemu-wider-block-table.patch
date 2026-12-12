@@ -1,0 +1,71 @@
+Computerwelt: a block table of 128K blocks (65536 sets of two) instead of 32K.
+
+A dotnet build interprets 77% of its instructions and decodes 16 M blocks;
+the 32K-block table evicts warm blocks (and with them their compile
+countdown) long before the op arena is full. Region members are block
+indices + 1, so they widen to u32. The CPU block grows by the table's
+5.5 MiB: 48 MiB.
+
+diff -ru a/include/kw_emu.h b/include/kw_emu.h
+--- a/include/kw_emu.h	2026-12-12 13:12:37.817472137 +0000
++++ b/include/kw_emu.h	2026-12-12 13:12:37.831368841 +0000
+@@ -140,7 +140,7 @@
+  * Bytes the kernel must reserve for a struct kw_cpu (8-byte aligned): TLBs,
+  * the decoded-block cache and its op arena, JIT bookkeeping.
+  */
+-#define KW_CPU_SIZE (40 * 1024 * 1024)
++#define KW_CPU_SIZE (48 * 1024 * 1024)
+ 
+ /*
+  * Only the leading fields are public. The rest of the KW_CPU_SIZE bytes
+diff -ru a/src/emu/jitcore.zig b/src/emu/jitcore.zig
+--- a/src/emu/jitcore.zig	2026-12-12 13:12:37.816004314 +0000
++++ b/src/emu/jitcore.zig	2026-12-12 13:12:37.832256884 +0000
+@@ -252,7 +252,7 @@
+     /// Per pool entry: block index + 1 of each region member (0: none).
+     /// A member that was re-decoded since is dead: its `st` no longer
+     /// names this entry, and the region's code never enters it again.
+-    members: [npool][max_members]u16,
++    members: [npool][max_members]u32,
+     /// Per pool entry: the low 16 bits of each member's `op` when it was
+     /// compiled (its code is that decode; see `noteHot`).
+     member_op: [npool][max_members]u16,
+@@ -381,7 +381,7 @@
+     const st = &cpu.priv.jit;
+     // Volatile stores: no memset import in the wasm object.
+     const owner: *volatile [npool]u32 = &st.owner;
+-    const members: *volatile [npool][max_members]u16 = &st.members;
++    const members: *volatile [npool][max_members]u32 = &st.members;
+     for (0..npool) |i| {
+         owner[i] = 0;
+         for (0..max_members) |j| members[i][j] = 0;
+@@ -519,7 +519,7 @@
+ 
+ noinline fn dropMember(cpu: *Cpu, b: *Block, why: Why) void {
+     const i = b.jx.st & slot_mask;
+-    const me: u16 = @intCast(blockIndex(cpu, b) + 1);
++    const me: u32 = blockIndex(cpu, b) + 1;
+     b.jx.st = never;
+     for (cpu.priv.jit.members[i]) |m| {
+         if (m != 0 and m != me and slotOf(&cpu.priv.blocks[m - 1]) == i + 1) return;
+diff -ru a/src/emu/kwemu.zig b/src/emu/kwemu.zig
+--- a/src/emu/kwemu.zig	2026-12-12 13:12:37.815939792 +0000
++++ b/src/emu/kwemu.zig	2026-12-12 13:12:37.831262392 +0000
+@@ -23,7 +23,7 @@
+ const c = @import("kw_h"); // include/kw_emu.h via translate-c
+ 
+ pub const abi_version: u32 = 7;
+-pub const cpu_size: usize = 40 << 20;
++pub const cpu_size: usize = 48 << 20;
+ 
+ pub const Event = extern struct {
+     kind: u32 = 0,
+@@ -130,7 +130,7 @@
+ 
+ /// Block table: 2-way set associative (a pair of hot blocks whose pcs
+ /// collide must not evict each other forever).
+-const nsets = 16384;
++const nsets = 65536;
+ const nblocks = 2 * nsets;
+ /// Op arena (16 bytes per op, 6.45 MiB). With 128K ops, node's startup
+ /// filled it every ~2M instructions (about 270 resets per `npx --version`,

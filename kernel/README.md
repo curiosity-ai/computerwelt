@@ -2,7 +2,7 @@
 
 `unkernel.wasm` is the unkernel Linux kernel `Computerwelt.Unkernel` embeds, built from source by
 `build/build-kernel.sh`. SHA-256
-`7b952d531e541f5253ad4cd3a87f22b66f8a5cc303041b09034bdf589fc17ff5`, pinned as `UnkernelSha256` in
+`d6124d60768e529977d7f38d89d2537c46cff104b1c7f5a2007b208cc60ed4a3`, pinned as `UnkernelSha256` in
 `src/Computerwelt.Unkernel/Computerwelt.Unkernel.csproj`.
 
 It is a bundle of the wasm64 kernel (`vmlinux`: memory64 and table64), made by upstream's own
@@ -10,23 +10,24 @@ It is a bundle of the wasm64 kernel (`vmlinux`: memory64 and table64), made by u
 
 | section | bytes |
 |---|---|
-| the kernel (`vmlinux` as linked) | 11,295,816 |
+| the kernel (`vmlinux` as linked) | 11,295,832 |
 | `unkernel.initrd`: the base initramfs (cpio, not gzipped) | 1,383,256 |
 | `unkernel.cmdline`: `console=hvc0 rdinit=/init` | 25 |
 | `unkernel.datadisk`: the data disk template (gzipped kwsparse) | 17,542 |
-| `unkernel.kernel.smp.kwpatch`: the patch to `vmlinux64-smp.wasm` (kwdiff `--remap`) | 3,885,076 |
+| `unkernel.kernel.smp.kwpatch`: the patch to `vmlinux64-smp.wasm` (kwdiff `--remap`) | 3,884,901 |
 
-16,581,809 bytes in all (section sizes are payloads; the kernel row is the rest of the file). Upstream's release bundles `vmlinux32.wasm` instead, the same kernel
-with its memory and table lowered to 32 bits by `wasm-opt` (13,119,342 bytes, the bundle this
+16,581,650 bytes in all (section sizes are payloads; the kernel row is the rest of the file). Upstream's release bundles `vmlinux32.wasm` instead, the same kernel
+with its memory and table lowered to 32 bits by `wasm-opt` (13,119,138 bytes, the bundle this
 file was until it was measured: the wasm64 kernel runs as fast here and takes more than 4 GiB
 of guest memory; `src/Computerwelt.Unkernel/README.md`, "The kernel in the package"). A 32-bit
 kernel still runs when given as `KernelOptions.Module`; `build/build-kernel.sh` leaves upstream's
 bundle in `artifacts/kernel/unkernel32.wasm`.
 
 Sources:
-- unkernel (curiosity-ai/unkernel) at 60e46a0ea1a9971d8fed50cc9666614ad649a1ab, the vendored tree `.reference/unkernel` (kernel patches under `kernel/patches/linux`), with this repository's two patches to kwemu applied by `build/build-kernel.sh` (`build/kernel-patches/`):
+- unkernel (curiosity-ai/unkernel) at 60e46a0ea1a9971d8fed50cc9666614ad649a1ab, the vendored tree `.reference/unkernel` (kernel patches under `kernel/patches/linux`), with this repository's three patches to kwemu applied by `build/build-kernel.sh` (`build/kernel-patches/`):
   - `kwemu-keep-jit-across-restore.patch`: caps bit 2048; a restored kwemu keeps its compiled and decoded blocks when the host has put back the snapshot's modules.
   - `kwemu-larger-op-arena.patch`: the op arena 2.3 M ops (512 K tenured) and the CPU block 40 MiB, so the guest re-decodes far less of a large program (`todo.md`, "Compiling C# in a container").
+  - `kwemu-wider-block-table.patch`: the decoded-block table 128 K blocks (65536 sets of two) instead of 32 K, region members widened to u32, the CPU block 48 MiB: a `dotnet build` decodes a quarter as many blocks and keeps their compile countdowns.
 - Linux at 5c986616994475d0e5f56f22dfddd2fadcd2c07b (git.kernel.org, stable).
 - busybox-static 1.37.0-r32 from Alpine 3.24.
 
