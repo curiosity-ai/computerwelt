@@ -1475,7 +1475,39 @@ Guest runtime knobs for the CLI process (2 CPUs): `DOTNET_TieredCompilation=0` s
 no-op 27-29 s against 21-22: every method optimized at once costs more than re-tiering
 saves); `DOTNET_TC_CallCountThreshold=100000 DOTNET_TieredPGO=0` within noise.
 
+Sixth round: micro-benchmarks, and code changes from them.
+
+`bench/Computerwelt.Unkernel.KwemuBench` runs kwemu's own micro-benchmarks (kbench: fib, sha,
+interp, mem, fp) under kwemu's wasm64 test harness on the engine alone, and the same module on
+Node; `kbench.json` runs them inside the kernel on both hosts. What they showed:
+
+- **On the engine alone kwemu is about as fast as on V8**, interpreted and compiled, except in
+  floating point. So most of the gap the kernel showed is the kernel's context, and FP.
+- **Fused multiply-adds** (`FmaProbe`, caps bit 64): kwemu handed every FMADD to its interpreter
+  because this host did not offer them; relaxed_madd / relaxed_nmadd are now compiled
+  (`WasmSimd.F64x2Qfma` and friends, `Vector128.FusedMultiplyAdd`) and offered where the probe
+  finds them fused, as upstream's hosts do: fp 10 1050 -> 780 ms.
+- **Lane access as intrinsics**: `WasmSimd`'s wrappers depend on RyuJIT inlining them, and in a
+  large method (a kwemu region) its inlining budget runs out, leaving a call that passes the
+  vector through memory; extract/replace lane now emit `Vector128.As/GetElement/WithElement`
+  directly: fp 60 1565 -> 1340 ms.
+- **A memory floor for kwemu's blocks** (`WasmSharedCode.MinimumMemoryBytes`): a block imports
+  the kernel's memory with a one-page minimum, so every bounds check kept its clamp; the
+  kernel's JitCodeCache vouches for the kernel's declared minimum (about 50 MiB; instantiation
+  ensures it, Attach refuses a smaller memory): sha -7 %, fib -9 %, interp -13 %, mem -20 %.
+- Inside the kernel, against Node (ms, C# / Node): fib 34 115 / 97, sha 60 1292 / 1147,
+  interp 20 270 / 229, mem 30 217-349 / 170, fp 60 705-862 / 531. `dotnet build` on 2 CPUs:
+  edits 27-28 then 20.5-23.5 s (from 31.5-32.7), warm no-op 18.7-22.8 s.
+- Compiled blocks are named with their store address (`wasm-function[0]@N`), so a profile
+  tells them apart.
+- Workflow: an image is accepted only by the engine build the image builder loaded; build the
+  solution, then `build/build-image.sh`, then build nothing (copy `artifacts/image` into a
+  bench's or test's output if it was built before).
+
 Left:
+
+- [ ] The remaining FP gap (fp in the kernel 1.3-1.6x Node): profile its block by name.
+- [ ] The mem gap inside the kernel (1.3-2x, harness ~1x): what the kernel's context adds.
 
 - [x] Containers (and agent environments, and `docker run`) default to two CPUs where the
       host has four or more cores (`ContainerBuilder.DefaultCpus`); two boot in 96 MiB.
