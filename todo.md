@@ -1678,6 +1678,54 @@ Ninth round: the rest of the FP gap.
       new process each time. More guest CPUs (`--cpus`) would let the servers' first start
       overlap the build.
 
+Tenth round: the code itself, against V8's, block by block (`bench/codegen-compare/`).
+
+`codegen_compare.py run --workload harness|kernel --bench fp:60 ...` profiles a kbench run on
+both engines with perf (cpu-clock, only inside the measured run), pairs the code both generated
+for the same wasm (kwemu blocks by the SHA-256 of their bytes, the kernel's or harness's
+functions by index: V8 runs this repository's kernel through `bench.mjs --kernel`), and writes
+per pair both disassemblies with per-instruction samples, hot-path instruction counts, a
+histogram of instruction kinds, and a ranking by excess time. Hooks, opt-in: the engine's
+`COMPUTERWELT_WASM_MODULE_LOG=DIR` (`ModuleLog`), regions named with their store address
+(`wasm-function[N]-region[K]@ADDR`), `BENCH_WINDOW_LOG` in the four bench programs, and a
+preloaded `v8-names.mjs` that names V8's blocks by hash. First run (4 vCPU, shared):
+
+| bench | wall ours / V8 ms | compiled wasm, paired: ours / V8 ms | of which kwemu blocks | the module's own functions |
+|---|---|---|---|---|
+| harness fp 30 | 2663 / 359 | 367 / 295 | 242 / 232 | 125 / 64 |
+| harness mem 15 | 1280 / 151 | 157 / 111 | 142 / 102 | 15 / 8 |
+| kernel fp 60 | 1113 / 559 | 810 / 531 | 501 / 466 | 309 / 65 |
+| kernel mem 120 | 868 / 941 | 834 / 904 | 810 / 887 | 24 / 17 |
+
+- **The blocks are close to V8's**: kbench fp's hottest block 332 / 335 ms in the kernel and
+  158 / 169 under the harness; mem's blocks are faster than V8's in the kernel (440 / 469,
+  291 / 312). What remains in a block is its entry: the thread-static frames lookup
+  (`WasmInstanceData.get_Frames`, 80 ms of the fp run outside any unit), the frame record and
+  the guest registers stored to stack slots, where V8's prologue is six instructions (block
+  3a267f5c: 46.5 / 29.2 ms, +94 stack loads, +64 stack stores on the hot path).
+- **The kernel's own functions are 4-8x V8's** in fp: `.La64.fp.exec` 48 / 12, `runOps`
+  38 / 8, `fp.dp2` 35 / 4.8, `decode.exec` 27 / 3.2, `fparith.mulAdd` 23.5 / 3.8,
+  `execGeneric` 19.8 / 1.2 ms. All of them ran the code image's ReadyToRun code (292 ms
+  `[PreJIT]` against 2 ms of Tier1 rejits): the image is compiled outside the engine's version
+  bubble, so every field offset of an engine type is loaded from an indirection cell
+  (`mov rcx,[rip+X]; mov r8d,[rax+rcx]`) and accessors are calls through cells, not inlined
+  (`MemoryInstance.BaseOf` 26 ms, `ReportStubBlock<MethodCallThunk>` 63 ms, `__tls_get_addr`
+  29 ms). Hot-path kinds summed over the top units: +689 stack loads, +474 stack stores,
+  +462 lea, +482 mov-imm, +151 indirect calls.
+- **The runtime's tiered JIT is busy throughout**: the `.NET Tiered JIT` thread took 1.1 s of
+  CPU in the 1.1 s fp run (477 image methods rejitted at Tier1 inside it) and 0.87 s in mem's
+  0.87 s, a core of a four-core host, and the hot kwemu functions were still on their
+  ReadyToRun code at the end. `DOTNET_TieredCompilation=0` (image code kept, never rejitted):
+  fp 60 within noise (985-1116 against 1092-1170 ms).
+- Under the harness most of our time is RyuJIT compiling (2.46 s CPU in fp 30's 2.66 s run):
+  the harness compiles every block inside the run; V8's Liftoff does it in a millisecond.
+
+- [ ] Compile the code image inside the engine's version bubble (crossgen2 `--inputbubble`
+      with Computerwelt.WebAssembly.dll as an input): `KernelImage` already refuses every
+      other engine build, so it costs no compatibility, and the image's field accesses and
+      small accessors would compile as the JIT's do. Then measure the tiered JIT's rejits again.
+- [ ] A compiled block's entry (above, and the ninth round's item).
+
 ## Known divergences
 
 | Fixture | Why |

@@ -45,7 +45,11 @@ foreach ((string name, string n) in work)
     var h = new Harness(File.ReadAllBytes(harnessPath), jit, background, fma) { Floor = floor };
     for (int r = 1; r <= rounds; r++)
     {
+        long window0 = (long)(Stopwatch.GetTimestamp() * (1e9 / Stopwatch.Frequency));
         (int status, double ms, string output) = h.Run(elf, ["kbench", name, n]);
+        // BENCH_WINDOW_LOG=FILE: the run's start and end, CLOCK_MONOTONIC ns (perf record -k 1's clock), for bench/codegen-compare.
+        if (Environment.GetEnvironmentVariable("BENCH_WINDOW_LOG") is { } windowLog)
+            File.AppendAllText(windowLog, $"{name} {n}\t{r}\t{window0}\t{(long)(Stopwatch.GetTimestamp() * (1e9 / Stopwatch.Frequency))}\n");
         Console.WriteLine(JsonSerializer.Serialize(new { engine = (jit ? (background ? "c#-bg" : "c#") : "c#-nojit") + (fma ? "-fma" : "") + (floor ? "-floor" : ""), name, n, round = r, status, ms = Math.Round(ms), @out = output, compiles = h.Compiles }));
     }
 }

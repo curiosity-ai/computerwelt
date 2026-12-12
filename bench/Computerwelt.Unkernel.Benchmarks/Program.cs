@@ -19,6 +19,9 @@ int cpus = 1;
 string? only = null;
 string workloadsPath = Path.Combine(AppContext.BaseDirectory, "workloads.json");
 bool stats = Environment.GetEnvironmentVariable("UNKERNEL_BENCH_STATS") == "1";
+// BENCH_WINDOW_LOG=FILE: each workload's start and end, CLOCK_MONOTONIC ns (perf record -k 1's clock), for bench/codegen-compare.
+string? windowLog = Environment.GetEnvironmentVariable("BENCH_WINDOW_LOG");
+static long MonotonicNs() => (long)(Stopwatch.GetTimestamp() * (1e9 / Stopwatch.Frequency));
 for (int i = 0; i < args.Length; i++)
 {
     switch (args[i])
@@ -71,10 +74,12 @@ for (int round = 1; round <= rounds; round++)
         TimeSpan pause = GC.GetTotalPauseDuration();
         long alloc = GC.GetTotalAllocatedBytes();
         sw.Restart();
+        long window0 = MonotonicNs();
         GuestExecResult r = null!;
         for (int i = 0; i < repeat; i++)
             r = await k.ExecAsync(w.File, w.Args, new GuestExecOptions { Input = input, MaxBuffer = 64 << 20 });
         double ms = sw.Elapsed.TotalMilliseconds / repeat;
+        if (windowLog is not null) File.AppendAllText(windowLog, $"{w.Name}\t{round}\t{window0}\t{MonotonicNs()}\n");
         string? bad = r.ExitCode != 0 ? $"exit {r.Status}: {r.Stderr}"
             : w.Expect is not null && r.Stdout != w.Expect ? $"unexpected output {r.Stdout}"
             : w.OutputBytes > 0 && r.StdoutBytes.Length != w.OutputBytes ? $"{r.StdoutBytes.Length} bytes of output" : null;

@@ -103,6 +103,7 @@ internal sealed class WasmModuleCompiler
         var data = new WasmInstanceData(engine, module, wireBytes, new WasmModuleCompiler(engine), sharedCode ?? new WasmSharedCode());
         module.Compiler = data;
         data.SharedCode.InstallInto(data);
+        if (ModuleLog.Enabled) ModuleLog.Attached(data);
         if (!engine.Flags.wasm_lazy_compilation)
         {
             // CompileNativeModule: every function, eagerly.

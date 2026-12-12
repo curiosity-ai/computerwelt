@@ -263,6 +263,7 @@ bench/
   Computerwelt.Unkernel.Benchmarks/         the Linux sandbox against unkernel's own Node SDK
   Computerwelt.Unkernel.DotnetBuild/        `dotnet build` in the SDK image as a container, snapshotted; against Node
   Computerwelt.Unkernel.KwemuBench/         kwemu's micro-benchmarks under its own wasm harness, on the engine alone; against Node
+  codegen-compare/                          perf profiles of one kbench run on both engines: our machine code against V8's, block by block
 samples/
   Computerwelt.Sample.Extensibility/        a runnable tour of every extension point
 .reference/bashkit/          vendored bashkit source (read-only)

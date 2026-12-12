@@ -1,8 +1,11 @@
 // Runs ../workloads.json on the original unkernel SDK (the npm package) and
 // prints JSON lines in the shape Program.cs prints.
 //
-//   UNKERNEL_PKG=/path/to/node_modules/unkernel node bench.mjs [--rounds N] [--no-jit] [--cpus N] [--only substring]
-import { readFileSync } from "node:fs";
+//   UNKERNEL_PKG=/path/to/node_modules/unkernel node bench.mjs [--rounds N] [--no-jit] [--cpus N] [--only substring] [--workloads FILE] [--kernel FILE]
+//
+// --kernel runs another kernel than the package's own (this repository's kernel/unkernel.wasm, so
+// both hosts run the same module: bench/codegen-compare does, to pair functions by index).
+import { appendFileSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { pathToFileURL, fileURLToPath } from "node:url";
 
@@ -23,7 +26,8 @@ const workloads = JSON.parse(readFileSync(argv.includes("--workloads") ? path.re
 const emit = (name, round, ms, note) => console.log(JSON.stringify({ engine, name, round, ms: Math.round(ms * 10) / 10, note: note ?? null }));
 
 let t = performance.now();
-const module = await sdk.loadKernelModule(sdk.bundledKernelUrl, { smp: cpus > 1 });
+const kernelUrl = argv.includes("--kernel") ? pathToFileURL(path.resolve(argv[argv.indexOf("--kernel") + 1])) : sdk.bundledKernelUrl;
+const module = await sdk.loadKernelModule(kernelUrl, { smp: cpus > 1 });
 emit("load module", 0, performance.now() - t);
 
 for (let round = 1; round <= rounds; round++) {
@@ -37,9 +41,12 @@ for (let round = 1; round <= rounds; round++) {
 		// inputFile: a host file as the input ($NAME: the file an environment variable names).
 		const input = w.inputFile ? new Uint8Array(readFileSync(w.inputFile.startsWith("$") ? process.env[w.inputFile.slice(1)] : w.inputFile)) : new Uint8Array(w.inputBytes ?? 0);
 		t = performance.now();
+		const window0 = process.hrtime.bigint();
 		let r;
 		for (let i = 0; i < repeat; i++) r = await k.exec(w.file, w.args, { input, encoding: "buffer", maxBuffer: 64 << 20 });
 		const ms = (performance.now() - t) / repeat;
+		// BENCH_WINDOW_LOG=FILE: the workload's start and end, CLOCK_MONOTONIC ns (as Program.cs writes them).
+		if (process.env.BENCH_WINDOW_LOG) appendFileSync(process.env.BENCH_WINDOW_LOG, `${w.name}\t${round}\t${window0}\t${process.hrtime.bigint()}\n`);
 		const out = new TextDecoder().decode(r.stdout);
 		const bad = r.exitCode !== 0 ? `exit ${r.exitCode}` : w.expect && out !== w.expect ? `unexpected output ${out}` : w.outputBytes && r.stdout.length !== w.outputBytes ? `${r.stdout.length} bytes of output` : null;
 		emit(w.name, round, ms, bad);

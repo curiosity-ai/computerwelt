@@ -25,3 +25,8 @@ or more. `--fma` offers kwemu fused multiply-adds (the kernel's JitHost does whe
 `--floor` lets each block's code take the memory's size for granted (the kernel's JitCodeCache
 does with the kernel's declared minimum). The same workloads run inside the kernel through
 `bench/Computerwelt.Unkernel.Benchmarks --workloads kbench.json` (`KWEMU_KBENCH` names the ELF).
+
+`node/run.mjs` finds the JS JIT host (`test/kwemu-jit-host.mjs`) in the work tree the harness was
+built in, or where `KWEMU_JIT_HOST` says. `bench/codegen-compare` profiles these runs on both
+engines and compares the machine code block by block (`BENCH_WINDOW_LOG=FILE`: both programs
+write each run's start and end there).
