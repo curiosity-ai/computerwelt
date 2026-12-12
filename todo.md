@@ -1594,6 +1594,27 @@ Eighth round: the FP patch, opt-in wrapping memory, and strings and reflection.
   interpreted by kwemu, not kwemu's compiled memory or FP code; the differences are inside the
   spread, and the two kernels ran from different snapshots.
 
+Ninth round: the rest of the FP gap.
+
+- V8's code for kbench fp's hot block (node --perf-prof, perf inject) is the same shape as ours:
+  it bounds-checks memory64 accesses too (against code constants), spills vectors around the
+  TLB-miss calls, and runs kwemu's flag and range checks. Its hot path is 129 instructions per
+  iteration against our 146: 13 more `lea` (our checks compute limit - offset from the length
+  register; wrapping memory removes them), 3 more unconditional jumps (RyuJIT lays the TLB-miss
+  arm in line, V8 defers it) and a few more spills. The FP instructions themselves match or beat
+  V8's (one broadcast load where V8 does mov, vmovq, vmovddup, vpinsrq).
+- Tried and not kept: (1) saving only the vectors live across each call (liveness from the
+  outliner's analysis) into an address-taken area, so RyuJIT keeps them in registers through the
+  loop; it did (xmm28-31, no reloads), and kbench fp got 5 % slower in the kernel and no faster
+  under the harness: the stack round trip was not what bounded the loop. Plain local copies are
+  undone by RyuJIT's copy propagation, a save area through ldloca by its promotion; only
+  volatile accesses survive. (2) kwemu's cached blocks as tiered methods (WasmSharedCode.TieredJit:
+  Tier0 with instrumentation, then Tier1 with the real profile): 8 % slower over 2 s and still
+  4 % slower over 5 s. (3) A larger outlining budget (30000, 60000): within noise.
+- Kept: vector locals are zeroed with Vector128.Zero, not ldloca + initobj (an address-taken
+  local is not enregistered); neutral on kbench.
+- Where fp stands in the kernel: 2060-2120 ms checked, 1944-1982 wrapped, V8 about 1680.
+
 - [x] Containers (and agent environments, and `docker run`) default to two CPUs where the
       host has four or more cores (`ContainerBuilder.DefaultCpus`); two boot in 96 MiB.
 - [x] With four CPUs a restore was slower (13 s, and its first build 40-47 s): the snapshot's

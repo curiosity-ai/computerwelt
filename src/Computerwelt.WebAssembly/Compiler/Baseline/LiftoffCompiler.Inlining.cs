@@ -199,8 +199,20 @@ internal sealed partial class LiftoffCompiler
             }
             else
             {
-                _il.Emit(OpCodes.Ldloca, local);
-                _il.Emit(OpCodes.Initobj, WasmKinds.ClrType(locals[i]));
+                // A zero stored, not ldloca + initobj: a local whose address is taken is not enregistered.
+                switch (locals[i])
+                {
+                    case WasmKind.I32: _il.Emit(OpCodes.Ldc_I4_0); break;
+                    case WasmKind.I64: _il.Emit(OpCodes.Ldc_I4_0); _il.Emit(OpCodes.Conv_I8); break;
+                    case WasmKind.F32: _il.Emit(OpCodes.Ldc_R4, 0f); break;
+                    case WasmKind.F64: _il.Emit(OpCodes.Ldc_R8, 0d); break;
+                    case WasmKind.S128: _il.Emit(OpCodes.Call, s_vectorZero); break;
+                    default:
+                        _il.Emit(OpCodes.Ldloca, local);
+                        _il.Emit(OpCodes.Initobj, WasmKinds.ClrType(locals[i]));
+                        continue;
+                }
+                _il.Emit(OpCodes.Stloc, local);
             }
         }
         DecodeBody(WasmKinds.Of(type.ResultType.Types));

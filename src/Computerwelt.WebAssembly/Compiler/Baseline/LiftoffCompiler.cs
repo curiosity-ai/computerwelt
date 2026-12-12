@@ -803,9 +803,10 @@ internal sealed partial class LiftoffCompiler
                     il.Emit(OpCodes.Ldc_R8, 0d);
                     break;
                 case WasmKind.S128:
-                    il.Emit(OpCodes.Ldloca, local);
-                    il.Emit(OpCodes.Initobj, WasmKinds.ClrType(WasmKind.S128));
-                    continue;
+                    // Computerwelt: Vector128<byte>.Zero stored, not ldloca + initobj: a local whose
+                    // address is taken is not enregistered.
+                    il.Emit(OpCodes.Call, s_vectorZero);
+                    break;
                 default:
                     EmitLoadConstantValue(AddConstant(new Value(_function.Locals[i])));
                     break;
@@ -824,6 +825,8 @@ internal sealed partial class LiftoffCompiler
             }
         }
     }
+
+    static readonly MethodInfo s_vectorZero = typeof(System.Runtime.Intrinsics.Vector128<byte>).GetProperty(nameof(System.Runtime.Intrinsics.Vector128<byte>.Zero))!.GetMethod!;
 
     /// <summary>Loads constants[k], a boxed <see cref="Value"/>.</summary>
     void EmitLoadConstantValue(int k)
