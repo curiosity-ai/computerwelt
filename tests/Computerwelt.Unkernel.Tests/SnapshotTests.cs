@@ -406,10 +406,10 @@ public class SnapshotPartsTests
         SnapshotMemory s = SnapshotMemory.Capture(guest, free, 64, out long freeBytes);
         Assert.Equal(17 * 4096, freeBytes);
         Assert.Equal(2, s.UsedChunks);
-        Assert.NotNull(s.Chunks[0]);
-        Assert.Null(s.Chunks[1]);
-        Assert.Equal(3, s.Chunks[2]![4096 * 5]);
-        Assert.Equal(0, s.Chunks[2]![4096 * 6]);
+        Assert.True(s.IsUsed(0));
+        Assert.False(s.IsUsed(1));
+        Assert.Equal(3, s.ChunkSpan(2)[4096 * 5]);
+        Assert.Equal(0, s.ChunkSpan(2)[4096 * 6]);
 
         GuestMemory restored = NewMemory();
         Span<byte> dst = restored.Span(0, 4 * 65536);
@@ -422,14 +422,37 @@ public class SnapshotPartsTests
     }
 
     [Fact]
+    public void SnapshotMemory_IsAnEphemeralFileWithNoName_GoneWithTheSnapshot()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        string dir = Wacs.Core.Runtime.Types.MappedMemory.ScratchDirectory;
+        string file = MakeAndDropSnapshot(dir);
+        Assert.Empty(Directory.GetFiles(dir, "*.snapshot"));
+        SmpModuleTests.AssertReleased(file);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    static string MakeAndDropSnapshot(string dir)
+    {
+        var snapshot = new SnapshotMemory(4 * 65536);
+        snapshot.Set(2, Enumerable.Repeat((byte)5, 65536).ToArray());
+        Assert.Empty(Directory.GetFiles(dir, "*.snapshot"));
+        Assert.Equal(5, snapshot.ChunkSpan(2)[100]);
+        Assert.Equal(0, snapshot.ChunkSpan(1)[100]);
+        using var fork = snapshot.Region.CopyOnWrite();
+        string line = File.ReadLines("/proc/self/maps").First(l => l.Contains(Path.GetFullPath(dir)) && l.EndsWith(".snapshot (deleted)"));
+        return line[line.IndexOf('/')..^" (deleted)".Length];
+    }
+
+    [Fact]
     public void ATemplate_ForksCopyOnWrite()
     {
         var mem = new SnapshotMemory(4 * 65536);
         byte[] chunk = new byte[65536];
         chunk[7] = 7;
         mem.Set(1, chunk);
-        using var template = Wacs.Core.Runtime.Types.MappedMemory.Create(4 * 65536);
-        mem.WriteTo(template);
+        // The snapshot's own region is the template: never written once made.
+        var template = mem.Region;
         using var a = template.CopyOnWrite();
         using var b = template.CopyOnWrite();
         var type = new Wacs.Core.Types.MemoryType(new Wacs.Core.Types.Limits(Wacs.Core.Types.Defs.AddrType.I32, 4, 4));

@@ -1,8 +1,14 @@
 // Computerwelt: linear memory in a memory-mapped region instead of a managed
-// byte[] (MemoryInstance's second backing). The region is anonymous shared
-// memory (MemoryMappedFile.CreateNew with no name: on Linux and macOS an
-// unlinked shm object or memfd, on Windows a section backed by the paging
-// file), so no file on disk holds guest memory. It is mapped once at its
+// byte[] (MemoryInstance's second backing). On Linux the region is a file
+// in BackingDirectory (the temporary folder by default) that has no name
+// once open, preallocated to its capacity: the kernel can write pages the
+// guest is not using back to it and drop them, as it does any file's pages,
+// where anonymous memory could only go to swap, which a server or a
+// container often has none of. Preallocating is what keeps a full disk from
+// failing a page fault (SIGBUS) instead of the allocation: a region that
+// cannot have its space is anonymous shared memory instead, as it is on
+// Windows and macOS (a section the paging file backs, an unlinked shm
+// object) and with BackingDirectory null. It is mapped once at its
 // capacity, the most the memory can grow to: growth never copies and the
 // base never moves, which is what lets several threads (an SMP kernel's
 // CPUs) run on one memory, and lets a memory be larger than a byte[]
@@ -44,13 +50,80 @@ namespace Wacs.Core.Runtime.Types
             Capacity = capacity;
         }
 
+        /// <summary>
+        /// Where regions are backed by a file (Linux only; null: anonymous shared memory everywhere).
+        /// <c>$COMPUTERWELT_MEMORY_DIR</c> when set (<c>none</c> for null), else a folder in the
+        /// temporary folder. A region's file has no name once open and takes its capacity on disk
+        /// while the region lives.
+        /// </summary>
+        public static string? BackingDirectory { get; set; } = DefaultBackingDirectory();
+
+        /// <summary>The folder files of memory go in when <see cref="BackingDirectory"/> is null: snapshots still go to disk.</summary>
+        public static string ScratchDirectory => BackingDirectory ?? Path.Combine(Path.GetTempPath(), "computerwelt-memory");
+
+        static string? DefaultBackingDirectory()
+        {
+            string? env = Environment.GetEnvironmentVariable("COMPUTERWELT_MEMORY_DIR");
+            if (string.Equals(env, "none", StringComparison.OrdinalIgnoreCase)) return null;
+            if (!string.IsNullOrWhiteSpace(env)) return env;
+            return OperatingSystem.IsLinux() ? Path.Combine(Path.GetTempPath(), "computerwelt-memory") : null;
+        }
+
         /// <summary>A new zeroed region of <paramref name="capacity"/> bytes (a multiple of the page size).</summary>
         public static MappedMemory Create(long capacity)
         {
             if (capacity <= 0) throw new ArgumentOutOfRangeException(nameof(capacity));
+            if (OperatingSystem.IsLinux() && BackingDirectory is { } directory && TryCreateFile(directory, capacity) is { } stream)
+            {
+                MemoryMappedFile mapped = MemoryMappedFile.CreateFromFile(stream, null, capacity, MemoryMappedFileAccess.ReadWrite,
+                    HandleInheritability.None, leaveOpen: false);
+                return new MappedMemory(mapped, true, capacity, MemoryMappedFileAccess.ReadWrite);
+            }
+
             MemoryMappedFile file = MemoryMappedFile.CreateNew(null, capacity, MemoryMappedFileAccess.ReadWrite,
                 MemoryMappedFileOptions.DelayAllocatePages, HandleInheritability.None);
             return new MappedMemory(file, true, capacity, MemoryMappedFileAccess.ReadWrite);
+        }
+
+        /// <summary>
+        /// A file of <paramref name="capacity"/> bytes with its space allocated, unlinked; null when the
+        /// folder cannot have it (no space, no permission): the region is anonymous memory then.
+        /// </summary>
+        static FileStream? TryCreateFile(string directory, long capacity)
+        {
+            string path = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".mem");
+            try
+            {
+                Directory.CreateDirectory(directory);
+                var stream = new FileStream(path, new FileStreamOptions
+                {
+                    Mode              = FileMode.CreateNew,
+                    Access            = FileAccess.ReadWrite,
+                    Share             = FileShare.None,
+                    PreallocationSize = capacity,
+                    BufferSize        = 0,
+                });
+                File.Delete(path);
+                stream.SetLength(capacity);
+                return stream;
+            }
+            catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+            {
+                try { File.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// The first <paramref name="capacity"/> bytes of <paramref name="file"/>, which is never
+        /// written again, as a region that is only read and given copy-on-write views (a snapshot's
+        /// memory, written out). The region owns the file from here on.
+        /// </summary>
+        public static MappedMemory OpenFrozen(FileStream file, long capacity)
+        {
+            MemoryMappedFile mapped = MemoryMappedFile.CreateFromFile(file, null, capacity, MemoryMappedFileAccess.CopyOnWrite,
+                HandleInheritability.None, leaveOpen: false);
+            return new MappedMemory(mapped, true, capacity, MemoryMappedFileAccess.Read);
         }
 
         /// <summary>

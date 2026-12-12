@@ -1200,6 +1200,28 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       by the container, weakly by the store) and the `IdleImagesKept` (default 1) most
       recently used; the rest are built again from their layers when next needed. A disposed
       `Container` drops its lowers (`ImageStoreMemoryTests`).
+- [x] A built image's file contents live on disk, not in memory: `LayerArchive` appends each
+      regular file's bytes to one content file per image (`ImageContentFile`, under `roots/`,
+      unlinked as soon as it is open, delete-on-close on Windows) and the tree keeps them as
+      `ExternalFileContent` (new in `InMemoryFileSystem`: reads go to the content, a copy shares
+      it, a write copies it in first); once the layers are applied the file is mapped read-only.
+      A 64 MiB image held 64 MiB of managed memory, now 1.4 MiB (`ImageContentOnDiskTests`);
+      `ImageStore.KeepImageFilesInMemory` restores the old behaviour. Containers boot and run
+      from it (`ContainerTests`, opt-in)
+- [x] Guest memory and snapshots that the operating system can page out without swap. On Linux a
+      guest's memory is a file in `MappedMemory.BackingDirectory` (the temporary folder, or
+      `$COMPUTERWELT_MEMORY_DIR`; `none` for anonymous memory) with no name once open,
+      preallocated so a full disk fails the allocation rather than a page fault (SIGBUS); a
+      region that cannot have its space is anonymous memory, as on Windows and macOS. A
+      snapshot's memory is no longer an array per used 64 KiB chunk: it is one region laid out as
+      the memory (a sparse file, written with plain writes, then mapped read-only; the paging
+      file on Windows), and it is the copy-on-write template itself, so a restored snapshot no
+      longer holds a second, anonymous copy (`SnapshotTests`)
+- [ ] `InMemoryFileSystem` contents (the Bash sandbox's files, and a host's builtins' working
+      trees) stay in managed memory: large files could spill to a file in the temporary folder
+      the same way
+- [x] `Reads_owner_ids_in_base_256` asserted that `TarReader` alone refuses a base-256 owner id;
+      .NET 11's reads it. The test now pins only that a layer with one applies
 - [x] Registries as a multi-tenant host needs them (`RegistryOptions`): credentials per pull
       (`ImagePullOptions.Credentials` / `.Client`, `ContainerBuilder.WithRegistryCredentials`),
       with a cached image re-resolved at the registry before it is served to a pull that brought
