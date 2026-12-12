@@ -19,7 +19,7 @@ ExecResult r = await c.ExecAsync("python3 -c 'import sys; print(sys.version)'");
 | Pull | host | the OCI distribution API (`RegistryClient`): bearer or basic auth from the registry's challenge, an index resolved to `linux/arm64`, every manifest and blob checked against its digest |
 | Cache | host | `ImageStore`: blobs content-addressed under `blobs/sha256/`, tags under `refs/`; `COMPUTERWELT_IMAGE_CACHE`, else `$XDG_CACHE_HOME/computerwelt/images` |
 | Flatten | host | `LayerArchive`: the layers applied in order (gzip or zstd; whiteouts and opaque directories as overlayfs has them) into one read-only `IFileSystem`, built once per store |
-| Root | guest | the image (and any `WithLayer`) mounted over 9p, read-only, as the lower layers of an overlayfs whose upper is a tmpfs: writes go to the container and vanish with it |
+| Root | guest | the image (and any `WithLayer`) mounted over 9p, read-only, as the lower layers of an overlayfs whose upper is a tmpfs: writes go to the container and vanish with it. Their files show as owned by the container's user (root for most images), since an `IFileSystem` keeps no owners |
 | Isolation | guest | `unshare` of pid, mount, uts and ipc namespaces; a fresh `/proc`; `/dev` and a read-only `/sys`; `resolv.conf`, `hosts` and `hostname` written in |
 | Run | guest | `nsenter` into the namespaces, `chroot` into the root, the image's `User`, `WorkingDir` and `Env` (each overridable per call) |
 
@@ -43,6 +43,7 @@ image says so (`ImagePullException`); there is no emulation of other architectur
 | `SpawnAsync`, `OpenTerminalAsync` | a streaming process, a pty |
 | `CopyToAsync`, `CopyFromAsync`, `WriteFileAsync`, `ReadFileAsync` | files in and out of the container's root |
 | `SignalAllAsync(signal)` | a signal to every process in the container, from inside its pid namespace (`docker stop`) |
+| `SnapshotAsync()`, `FromSnapshot(snapshot)`, `ContainerSnapshot.Encode/Decode` | save the container (its machine: the writable layer and running processes) and resume it any number of times, given the same image, layers and volume paths |
 
 ## `docker` in the shell
 

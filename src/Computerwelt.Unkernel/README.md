@@ -593,8 +593,9 @@ put host files in front of the guest: it resolves every name itself, one compone
 a time, so a link on the host that points outside the folder resolves inside it, and
 it refuses to create a link that could lead out.
 
-Owners are not kept (an `IFileSystem` has none): files show as uid/gid 1000 and
-`chown` is accepted and ignored, as upstream's Node backend. Hard links answer `EPERM`,
+Owners are not kept (an `IFileSystem` has none): files show as uid/gid 1000 (or
+`MountOptions.Owner`, which a restore must be given again) and `chown` is accepted and
+ignored, as upstream's Node backend. Hard links answer `EPERM`,
 extended attributes and device nodes `EOPNOTSUPP`. An open file is a path: it follows
 the guest's renames, but once the guest unlinks or replaces its name its reads and
 writes answer `ESTALE` (upstream's in-memory backend keeps the orphaned node).

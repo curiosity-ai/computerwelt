@@ -40,9 +40,10 @@ public sealed record ContainerExecOptions
 /// <para>
 /// The containment is the sandbox's: the container is a set of processes in a guest that
 /// reaches only what the kernel imports. The image's files are an <see cref="IFileSystem"/>,
-/// which keeps no owners: every file of the image is owned by uid 1000 as the guest sees it
-/// (root, the default user, reaches them all), and device nodes are not kept (/dev is the
-/// guest's). Its writes go to guest memory and are gone when it stops, as with
+/// which keeps no owners: every file of the image (and of each extra layer) is owned by the
+/// container's user as the guest sees it (<see cref="ContainerBuilder.WithUser"/>, else the
+/// image's; root for most images, as Docker shows them), and device nodes are not kept (/dev
+/// is the guest's). Its writes go to guest memory and are gone when it stops, as with
 /// <c>docker run --rm</c>; a volume is where files outlive it.
 /// </para>
 /// </remarks>
@@ -63,7 +64,7 @@ public sealed class Container : IAsyncDisposable
     bool _disposed;
 
     internal Container(ContainerImage image, LinuxSandbox sandbox, IReadOnlyList<IFileSystem> lowers, IReadOnlyList<ContainerVolume> volumes,
-        Dictionary<string, string> env, string workdir, string? user, string? hostname, int writableMiB, ImageStore? ownedStore)
+        Dictionary<string, string> env, string workdir, string? user, string? hostname, int writableMiB, ImageStore? ownedStore, ContainerSnapshot? restored = null)
     {
         Image = image;
         Sandbox = sandbox;
@@ -72,10 +73,11 @@ public sealed class Container : IAsyncDisposable
         _env = env;
         WorkingDirectory = CheckPath(workdir, nameof(workdir));
         _user = user;
-        Id = Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
-        Hostname = hostname ?? Id[..12];
+        Id = restored?.Id ?? Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
+        Hostname = restored?.Hostname ?? hostname ?? Id[..12];
         _writableMiB = writableMiB;
         _ownedStore = ownedStore;
+        if (restored is not null) _holder = restored.Holder;
     }
 
     /// <summary>A builder for a container of <paramref name="image"/> (a reference such as <c>alpine:3.22</c>).</summary>
@@ -159,6 +161,19 @@ public sealed class Container : IAsyncDisposable
         if (r.ExitCode != 0 || holder.Length == 0 || !holder.All(char.IsAsciiDigit))
             throw new InvalidOperationException($"the container could not be set up (exit {r.ExitCode}): {r.Stderr.ToString().Trim()}");
         _holder = holder;
+    }
+
+    /// <summary>
+    /// Saves the container (<see cref="LinuxSandbox.SnapshotAsync"/>), which runs on: its machine,
+    /// with the writable layer and the processes running in it, and the state the host keeps for
+    /// it. Resume it with <see cref="ContainerBuilder.FromSnapshot"/>, any number of times.
+    /// </summary>
+    public async Task<ContainerSnapshot> SnapshotAsync(SnapshotOptions? options = null, CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        KernelSnapshot k = await Sandbox.SnapshotAsync(options, cancellationToken).ConfigureAwait(false);
+        return new ContainerSnapshot(k, Image.ConfigDigest, _lowers.Count, [.. _volumes.Select(v => v.ContainerPath)], _holder, Id, Hostname,
+            WorkingDirectory, _user, new Dictionary<string, string>(_env, StringComparer.Ordinal));
     }
 
     /// <summary>Runs <paramref name="script"/> with the image's <c>/bin/sh -c</c>.</summary>
@@ -267,13 +282,17 @@ public sealed class Container : IAsyncDisposable
     }
 
     /// <summary>The uid, gid and home of <paramref name="user"/>, read from the image's /etc/passwd and /etc/group as needed.</summary>
-    internal async Task<(int Uid, int Gid, string? Home)> ResolveUserAsync(string? user, CancellationToken ct)
+    internal Task<(int Uid, int Gid, string? Home)> ResolveUserAsync(string? user, CancellationToken ct) =>
+        ResolveUserAsync(_lowers, Image, user, ct);
+
+    /// <summary>The uid, gid and home of <paramref name="user"/> in an image's layers (the topmost /etc/passwd and /etc/group).</summary>
+    internal static async Task<(int Uid, int Gid, string? Home)> ResolveUserAsync(IReadOnlyList<IFileSystem> lowers, ContainerImage image, string? user, CancellationToken ct)
     {
         if (string.IsNullOrEmpty(user)) user = "0";
         string name = user, group = "";
         int colon = user.IndexOf(':', StringComparison.Ordinal);
         if (colon >= 0) (name, group) = (user[..colon], user[(colon + 1)..]);
-        string[] passwd = (await ReadLayeredTextAsync("/etc/passwd", ct).ConfigureAwait(false))?.Split('\n') ?? [];
+        string[] passwd = (await ReadLayeredTextAsync(lowers, "/etc/passwd", ct).ConfigureAwait(false))?.Split('\n') ?? [];
         int uid, gid = -1;
         string? home = null;
         if (int.TryParse(name, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out uid))
@@ -299,20 +318,20 @@ public sealed class Container : IAsyncDisposable
                 }
                 uid = -1;
             }
-            if (uid < 0) throw new InvalidOperationException($"{Image}: no user '{name}' in the image's /etc/passwd");
+            if (uid < 0) throw new InvalidOperationException($"{image}: no user '{name}' in the image's /etc/passwd");
         }
         if (group.Length > 0)
         {
             if (!int.TryParse(group, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out gid))
             {
                 gid = -1;
-                foreach (string line in (await ReadLayeredTextAsync("/etc/group", ct).ConfigureAwait(false))?.Split('\n') ?? [])
+                foreach (string line in (await ReadLayeredTextAsync(lowers, "/etc/group", ct).ConfigureAwait(false))?.Split('\n') ?? [])
                 {
                     string[] f = line.Split(':');
                     if (f.Length >= 3 && f[0] == group && int.TryParse(f[2], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out gid)) break;
                     gid = -1;
                 }
-                if (gid < 0) throw new InvalidOperationException($"{Image}: no group '{group}' in the image's /etc/group");
+                if (gid < 0) throw new InvalidOperationException($"{image}: no group '{group}' in the image's /etc/group");
             }
         }
         if (gid < 0) gid = uid;
@@ -320,13 +339,15 @@ public sealed class Container : IAsyncDisposable
     }
 
     /// <summary>A file of the image and its layers (the topmost that has it), as the container started; null when none has it.</summary>
-    internal async Task<string?> ReadLayeredTextAsync(string path, CancellationToken ct)
+    internal Task<string?> ReadLayeredTextAsync(string path, CancellationToken ct) => ReadLayeredTextAsync(_lowers, path, ct);
+
+    static async Task<string?> ReadLayeredTextAsync(IReadOnlyList<IFileSystem> lowers, string path, CancellationToken ct)
     {
-        for (int i = _lowers.Count - 1; i >= 0; i--)
+        for (int i = lowers.Count - 1; i >= 0; i--)
         {
             try
             {
-                return Encoding.UTF8.GetString(await _lowers[i].ReadFileAsync(path, ct).ConfigureAwait(false));
+                return Encoding.UTF8.GetString(await lowers[i].ReadFileAsync(path, ct).ConfigureAwait(false));
             }
             catch (FileSystemException)
             {

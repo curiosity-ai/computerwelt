@@ -17,6 +17,7 @@
   <Folder Name="/bench/">
     <Project Path="bench/Computerwelt.Benchmarks/Computerwelt.Benchmarks.csproj" />
     <Project Path="bench/Computerwelt.Unkernel.Benchmarks/Computerwelt.Unkernel.Benchmarks.csproj" />
+    <Project Path="bench/Computerwelt.Unkernel.DotnetBuild/Computerwelt.Unkernel.DotnetBuild.csproj" />
   </Folder>
   <Folder Name="/build/">
     <Project Path="build/Computerwelt.Unkernel.ImageBuilder/Computerwelt.Unkernel.ImageBuilder.csproj" />

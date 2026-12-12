@@ -42,6 +42,9 @@ namespace Computerwelt.Unkernel.NineP;
 internal sealed class P9Stats
 {
     public long Requests, Errors, BytesRead, BytesWritten;
+
+    /// <summary>Requests answered by message type, and the time from their arrival to their answer (Stopwatch ticks).</summary>
+    public readonly long[] Answered = new long[256], Ticks = new long[256], HandlerTicks = new long[256];
 }
 
 /// <summary>A file system the server offers under a made-up attach name (9p.ts Export).</summary>
@@ -515,6 +518,7 @@ internal sealed class P9Connection
             }
             P9Session session = Session!;
             byte[] reply;
+            long started = Stopwatch.GetTimestamp();
             try
             {
                 P9Writer w = await session.CallAsync(req.Type, req.Frame, () => req.Dead).ConfigureAwait(false);
@@ -529,6 +533,11 @@ internal sealed class P9Connection
                 _current = null;
                 if (!req.Dead) Send(reply);
             }
+            long answered = Stopwatch.GetTimestamp();
+            P9Stats st = session.Export.Stats;
+            Interlocked.Increment(ref st.Answered[req.Type]);
+            Interlocked.Add(ref st.Ticks[req.Type], answered - req.Arrived);
+            Interlocked.Add(ref st.HandlerTicks[req.Type], answered - started);
             _slots.Release();
         }
     }

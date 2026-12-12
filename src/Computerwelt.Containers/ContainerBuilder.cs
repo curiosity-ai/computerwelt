@@ -31,6 +31,7 @@ public sealed class ContainerBuilder
     ExecutionLimits _limits = new() { Timeout = TimeSpan.FromMinutes(10), MaxOutputBytes = 64_000_000 };
     NetworkOptions? _network;
     readonly List<string> _trusted = [];
+    ContainerSnapshot? _restore;
 
     internal ContainerBuilder(string reference) => _reference = reference;
 
@@ -185,6 +186,19 @@ public sealed class ContainerBuilder
         return this;
     }
 
+    /// <summary>
+    /// Resume <paramref name="snapshot"/> (<see cref="Container.SnapshotAsync"/>) instead of
+    /// starting a new container. The builder must be given what the snapshot's container was:
+    /// the same image, the same layers (and trusted certificates), and volumes at the same paths,
+    /// whose file systems are served again. Its environment, working directory, user and host
+    /// name are the snapshot's; memory is the machine's.
+    /// </summary>
+    public ContainerBuilder FromSnapshot(ContainerSnapshot snapshot)
+    {
+        _restore = snapshot ?? throw new ArgumentNullException(nameof(snapshot));
+        return this;
+    }
+
     /// <summary>Pulls the image when needed, boots the sandbox, and starts the container.</summary>
     public async Task<Container> StartAsync(CancellationToken cancellationToken = default)
     {
@@ -202,19 +216,39 @@ public sealed class ContainerBuilder
         if (_trusted.Count > 0) extra.Add(await TrustLayerAsync(root, env, cancellationToken).ConfigureAwait(false));
         IReadOnlyList<IFileSystem> lowers = [root, .. extra];
         foreach (ContainerVolume v in _volumes) await Container.CheckNoSymlinkAsync(lowers, v.ContainerPath, cancellationToken).ConfigureAwait(false);
+        if (_restore is { } s)
+        {
+            if (s.ImageConfigDigest != image.ConfigDigest)
+                throw new ArgumentException($"the snapshot is of image {s.ImageConfigDigest}, not {image.ConfigDigest}");
+            if (s.Lowers != lowers.Count)
+                throw new ArgumentException($"the snapshot's container has {s.Lowers} read-only layers, this one {lowers.Count}");
+            if (!s.VolumePaths.SequenceEqual(_volumes.Select(v => v.ContainerPath)))
+                throw new ArgumentException($"the snapshot's container has volumes at [{string.Join(", ", s.VolumePaths)}]; give the same");
+            env = new Dictionary<string, string>(s.Environment, StringComparer.Ordinal);
+        }
 
         var b = LinuxSandbox.CreateBuilder().WithMemory(_memory).WithLimits(_limits).WithUsername("root");
         if (_log is not null) b.WithLog(_log);
-        for (int i = 0; i < lowers.Count; i++) b.WithMount($"{Container.LayersPath}/{i}", lowers[i], readOnly: true);
+        // The layers' files show as the container's user's (an IFileSystem keeps no owners): root
+        // for most images, as Docker shows them. Programs that trust a directory only when it is
+        // their own (.NET's named mutexes, under ~/.dotnet: the MSBuild and compiler servers) need it.
+        string? owner = _restore is { } saved ? saved.User : _user ?? image.Config.User;
+        (int ownerUid, _, _) = await Container.ResolveUserAsync(lowers, image, owner, cancellationToken).ConfigureAwait(false);
+        var layerOptions = new MountOptions { ReadOnly = true, Owner = (uint)ownerUid };
+        for (int i = 0; i < lowers.Count; i++) b.WithMount($"{Container.LayersPath}/{i}", lowers[i], layerOptions);
         for (int i = 0; i < _volumes.Count; i++) b.WithMount($"{Container.VolumesPath}/{i}", _volumes[i].FileSystem, _volumes[i].ReadOnly);
         if (_network is not null) b.WithNetwork(_network);
         foreach (Action<LinuxSandboxBuilder> c in _configure) c(b);
+        if (_restore is not null) b.FromSnapshot(_restore.Kernel);
         LinuxSandbox sandbox = b.Build();
-        var container = new Container(image, sandbox, lowers, [.. _volumes], env,
-            _workdir ?? image.Config.WorkingDir ?? "/", _user ?? image.Config.User, _hostname, _writableMiB ?? Math.Max(64, _memory / 2), owned);
+        var container = _restore is { } r
+            ? new Container(image, sandbox, lowers, [.. _volumes], env, r.WorkingDirectory, r.User, r.Hostname, _writableMiB ?? Math.Max(64, _memory / 2), owned, r)
+            : new Container(image, sandbox, lowers, [.. _volumes], env,
+                _workdir ?? image.Config.WorkingDir ?? "/", _user ?? image.Config.User, _hostname, _writableMiB ?? Math.Max(64, _memory / 2), owned);
         try
         {
-            await container.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            if (_restore is null) await container.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            else await sandbox.StartAsync(cancellationToken).ConfigureAwait(false);
         }
         catch
         {

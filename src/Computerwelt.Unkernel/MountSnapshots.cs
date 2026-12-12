@@ -69,7 +69,7 @@ internal sealed partial class MountTable
             // The kernel's socket: guest port (the connection's remote end), host port.
             keep.Add((conn.RemotePort, conn.LocalPort));
             P9Export exp = await server.RestoreExportAsync(g.FileSystem, m.ReadOnly, g.Options?.RequestTimeout ?? DefaultRequestTimeout, m.Export, c,
-                m.Path == "/" ? 0u : P9.DefaultOwner).ConfigureAwait(false);
+                m.Path == "/" ? 0u : g.Options?.Owner ?? P9.DefaultOwner).ConfigureAwait(false);
             var h = new Mount(this, exp, m.Path, g.FileSystem, m.ReadOnly) { State = 1 };
             lock (_gate) _mounts[m.Path] = h;
             Watch(h);

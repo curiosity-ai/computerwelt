@@ -34,6 +34,15 @@ public sealed record MountOptions
 
     /// <summary>How long one guest request may take before it fails with ETIMEDOUT (and a log line); zero for never. Default 30 s.</summary>
     public TimeSpan? RequestTimeout { get; init; }
+
+    /// <summary>
+    /// The uid and gid every file of the mount shows in the guest (an <see cref="IFileSystem"/>
+    /// keeps no owners). Default 1000, an unprivileged user; 0 for files that are root's, as an
+    /// image's are in a container. Programs that check who owns a directory before trusting it
+    /// (.NET's shared memory for named mutexes, ssh, sudo) see this owner. A restore from a
+    /// snapshot must be given the owner the mount had.
+    /// </summary>
+    public uint? Owner { get; init; }
 }
 
 /// <summary>A file system to mount at boot (<see cref="KernelOptions.Mounts"/>): the guest path, the file system, its options.</summary>
@@ -52,6 +61,12 @@ public sealed class MountException(string code, string message, Exception? inner
 
 /// <summary>What the guest asked of a mount (mounts.ts MountStats).</summary>
 public readonly record struct MountStats(long Requests, long Errors, long BytesRead, long BytesWritten);
+
+/// <summary>
+/// The requests of one 9P message type a mount answered (<see cref="Mount.RequestStats"/>): how many,
+/// the time from their arrival to their answer (queueing included), and the time the handler took.
+/// </summary>
+public readonly record struct MountRequestStats(string Message, long Count, TimeSpan Latency, TimeSpan Handler);
 
 /// <summary>What kind of change the guest made through a mount (memfs.ts MemoryFsChange.type).</summary>
 public enum MountChangeKind
@@ -113,6 +128,25 @@ public sealed class Mount
         {
             P9Stats s = Export.Stats;
             return new(Interlocked.Read(ref s.Requests), Interlocked.Read(ref s.Errors), Interlocked.Read(ref s.BytesRead), Interlocked.Read(ref s.BytesWritten));
+        }
+    }
+
+    /// <summary>The requests answered so far, by 9P message type (diagnostics: where a mount's time goes).</summary>
+    public IReadOnlyList<MountRequestStats> RequestStats
+    {
+        get
+        {
+            P9Stats s = Export.Stats;
+            var list = new List<MountRequestStats>();
+            for (int t = 0; t < 256; t++)
+            {
+                long n = Interlocked.Read(ref s.Answered[t]);
+                if (n == 0) continue;
+                list.Add(new MountRequestStats(NineP.P9.MessageName((byte)t), n,
+                    System.Diagnostics.Stopwatch.GetElapsedTime(0, Interlocked.Read(ref s.Ticks[t])),
+                    System.Diagnostics.Stopwatch.GetElapsedTime(0, Interlocked.Read(ref s.HandlerTicks[t]))));
+            }
+            return list;
         }
     }
 
@@ -258,7 +292,7 @@ internal sealed partial class MountTable
             {
                 throw new MountException("EBUSY", $"cannot serve 9p on vsock port {P9.Port}: {e.Message}", e);
             }
-            P9Export exp = _server.Add(fs, options.ReadOnly, options.RequestTimeout ?? DefaultRequestTimeout);
+            P9Export exp = _server.Add(fs, options.ReadOnly, options.RequestTimeout ?? DefaultRequestTimeout, options.Owner ?? P9.DefaultOwner);
             h = new Mount(this, exp, p, fs, options.ReadOnly);
             _mounts.Add(p, h);
         }

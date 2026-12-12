@@ -1,0 +1,12 @@
+{
+  "setup": "set -e; R=/cw/r; mkdir -p /cw/rw $R; mount -t tmpfs -o size=1536m,mode=755 tmpfs /cw/rw; mkdir -p /cw/rw/upper /cw/rw/work; mount -t overlay overlay -o lowerdir=/cw/l/0,upperdir=/cw/rw/upper,workdir=/cw/rw/work $R; mount -o rbind /dev $R/dev; mount -t proc proc $R/proc; mount -t tmpfs -o mode=1777 tmpfs $R/tmp; echo ready",
+  "env": ["HOME=/root", "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "DOTNET_CLI_TELEMETRY_OPTOUT=1", "DOTNET_SKIP_FIRST_TIME_EXPERIENCE=1", "DOTNET_NOLOGO=1", "DOTNET_GENERATE_ASPNET_CERTIFICATE=false", "MSBUILDTERMINALLOGGER=off", "NUGET_XMLDOC_MODE=skip", "DOTNET_RUNNING_IN_CONTAINER=true"],
+  "steps": [
+    ["cli startup", "dotnet --version"],
+    ["new", "mkdir -p /src/hello && cd /src/hello && dotnet new console --no-restore --force"],
+    ["restore", "cd /src/hello && dotnet restore"],
+    ["first build", "cd /src/hello && dotnet build --no-restore"],
+    ["build (no-op)", "cd /src/hello && dotnet build --no-restore"],
+    ["build (edit)", "cd /src/hello && echo '// edit' >> Program.cs && dotnet build --no-restore -clp:PerformanceSummary"]
+  ]
+}

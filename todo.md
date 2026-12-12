@@ -1200,6 +1200,77 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       `logs -f`, no `inspect`, and `-t` is accepted but output is collected, not a terminal.
 - [ ] Only `linux/arm64` images: there is no emulation of another architecture.
 
+### Compiling C# in a container  (`bench/Computerwelt.Unkernel.DotnetBuild/`)
+
+`mcr.microsoft.com/dotnet/sdk:11.0` (Ubuntu 26.04, SDK 11.0.101) runs unmodified: `dotnet new
+console`, `restore` and `build` all work offline (no package outside the SDK). The benchmark
+prepares the container once, snapshots it (`Container.SnapshotAsync`, 370 – 530 MiB) and
+resumes it per round; `linux` mode runs the same steps on a bare `LinuxSandbox` with the
+image's files from a host directory, which `node/dotnet-build.mjs` runs on upstream's npm SDK.
+
+- [x] `Container.SnapshotAsync` / `ContainerBuilder.FromSnapshot` / `ContainerSnapshot.Encode`:
+      a container's machine (writable layer and running processes included) and the host's
+      state for it; resumed with the same image, layers and volume paths
+      (`A_snapshot_resumes_with_its_writable_layer_and_volumes`).
+- [x] **The build servers could not start.** The image's files showed as uid 1000, and .NET's
+      named mutexes refuse a shared-memory directory the user does not own
+      (`/root/.dotnet/corefx/Runtime/SharedMemory`: "does not have the expected owner"), so
+      the MSBuild server ("the current server state could not be determined") and Roslyn's
+      `VBCSCompiler` ("cannot connect to the server") never ran and every build started a cold
+      `csc`. Image layers are now mounted owned by the container's user
+      (`MountOptions.Owner`; root for most images, as Docker shows them), and both servers run
+      and are in the snapshot, warm.
+- [x] `Mount.RequestStats`: per 9P message type, how many, latency (queueing included) and
+      handler time.
+
+Measured (4 vCPU, 1 guest CPU, code image, seconds):
+
+| step | Node, npm 0.3.0 (32-bit kernel) | Node, `kernel/unkernel.wasm` | C#, before | C#, warm servers from the snapshot |
+|---|---|---|---|---|
+| `dotnet new console` | 20.0 | 21.7 | 33.0 | |
+| `dotnet restore` | 28.2 | 32.2 | 45.0 | |
+| first `dotnet build` | 82.8 | 102.0 | 149.1 (Csc ~66) | 242 once, before the snapshot (both servers start and JIT on one CPU) |
+| no-op build | 23.5 | 25.6 | 34.0 | 32.1 (MSBuild 10.6; first after a resume 53.4) |
+| build after an edit | 84.6 (Csc 58.8) | 87.1 (Csc 61.9) | 100.2 (Csc 65.4) | **46.0 – 47.0 (Csc 10.5 – 12.5)** |
+
+Where the time goes (an edit build from the snapshot, before the fix: 104 s):
+
+- **Not file access.** Guest `/proc/stat`: 99.6 s user, 0.3 s system, 2.8 s iowait. The 9p
+  mount answered 4,000 requests (getattr, walk, lopen, clunk) in under 0.1 s of handler time;
+  no major faults (the page cache is warm in the snapshot).
+- **Emulated CPU.** `perf` (`DOTNET_PerfMapEnabled=1`) of the kernel's thread: 51 % in kernel
+  wasm (the code image), of which kwemu's pre-decoded interpreter `a64.opexec.runOps` 24 %,
+  `kw_run` 10 %, `a64.tier.Blocks.decode` + `validate` 10 % (re-decoding guest code);
+  16 % in compiled kwemu blocks. Most of the guest's code runs interpreted.
+- **Compiling more of it is slower here.** kwemu compiles a block after 131,072 retired
+  instructions (`-Dkwemu-jit-threshold`; doubled while this host reports compiles as slow).
+  Each compile costs ~1.5 ms of decode and instantiate on the kernel's thread and ~18 ms of
+  RyuJIT on a background thread (V8's Liftoff: ~1 ms in all), and blocks are freed about as
+  often as they are compiled (each `dotnet` process has new address spaces). Measured with
+  the guest's `linux` steps: the threshold a quarter (kernel patched in four places) compiled
+  6.4x the blocks, 35 s of instantiate on the kernel's thread, and every step got slower
+  (first build 139 -> 171 s, edit 100 -> 119 s); the "normal" cost (`KW_JIT_COST=1`, half
+  the threshold) 104 -> 108 s. Three background compile threads instead of one changed
+  nothing (139 vs 144 s, 100 vs 103 s), so it was not kept.
+- Guest knobs that changed nothing: `DOTNET_EnableWriteXorExecute=0` (102 s),
+  `DOTNET_TieredPGO=0` (99.5 s). A second edit build in the same machine: 100 s.
+
+Left:
+
+- [ ] Keep compiled blocks across a restore. kwemu's state survives in guest memory, but the
+      kernel's `__kw_resume` calls `kw_host_reset`, which forgets every slot and drops the
+      decoded-block cache, so a resumed machine re-interprets its warm servers until their
+      blocks cross the threshold again (the first build after a resume: 53 s against 32 s).
+      Needs kwemu to offer it (a caps bit: the host re-installs the snapshot's slots, saved
+      with it), then the host to save each live slot's module.
+- [ ] Make a block compile cheap enough that a lower threshold pays: the synchronous
+      instantiate (1.5 ms a block on the kernel's thread) and RyuJIT's 18 ms. A cheaper tier
+      (a baseline IL emitter that skips the optimizer for blocks, or the interpreter's form
+      for cold ones) would let kwemu compile far more of a JIT-heavy guest.
+- [ ] `dotnet build` spends ~21 s outside MSBuild with the servers warm: the CLI client, a
+      new process each time. More guest CPUs (`--cpus`) would let the servers' first start
+      overlap the build.
+
 ## Known divergences
 
 | Fixture | Why |

@@ -540,10 +540,18 @@ public sealed class LinuxSandboxBuilder
     /// (served over 9p, not copied); the first exec waits for it. <paramref name="readOnly"/>:
     /// every change is refused with EROFS.
     /// </summary>
-    public LinuxSandboxBuilder WithMount(string guestPath, IFileSystem fileSystem, bool readOnly = false)
+    public LinuxSandboxBuilder WithMount(string guestPath, IFileSystem fileSystem, bool readOnly = false) =>
+        WithMount(guestPath, fileSystem, new MountOptions { ReadOnly = readOnly });
+
+    /// <summary>
+    /// Mounts <paramref name="fileSystem"/> at <paramref name="guestPath"/> with
+    /// <paramref name="options"/> (read-only, timeouts, the owner its files show).
+    /// </summary>
+    public LinuxSandboxBuilder WithMount(string guestPath, IFileSystem fileSystem, MountOptions options)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
-        _mounts.Add(new MountSpec(MountTable.NormalizeMountPath(guestPath), fileSystem, new MountOptions { ReadOnly = readOnly }));
+        ArgumentNullException.ThrowIfNull(options);
+        _mounts.Add(new MountSpec(MountTable.NormalizeMountPath(guestPath), fileSystem, options));
         return this;
     }
 

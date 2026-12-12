@@ -260,6 +260,7 @@ tests/
 bench/
   Computerwelt.Benchmarks/                  upstream's benchmark corpus, and micro-benchmarks
   Computerwelt.Unkernel.Benchmarks/         the Linux sandbox against unkernel's own Node SDK
+  Computerwelt.Unkernel.DotnetBuild/        `dotnet build` in the SDK image as a container, snapshotted; against Node
 samples/
   Computerwelt.Sample.Extensibility/        a runnable tour of every extension point
 .reference/bashkit/          vendored bashkit source (read-only)
