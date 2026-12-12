@@ -76,17 +76,19 @@ public class SmpModuleTests
     }
 
     [Fact]
-    public void GuestMemory_IsMapped_NotAFileOnDisk()
+    public void GuestMemory_IsAFileWithNoName_InTheBackingDirectory()
     {
         using var k = new Kernel(new KernelOptions { MemoryMiB = 64, Log = _ => { } });
         k.Instantiate(Stopwatch.StartNew());
         Assert.NotNull(k.Mapping);
-        if (!OperatingSystem.IsLinux()) return;
-        // The region's line in this process's maps names no file of a disk (shm, memfd or anonymous).
+        if (!OperatingSystem.IsLinux() || Wacs.Core.Runtime.Types.MappedMemory.BackingDirectory is not { } dir) return;
+        // On Linux the region is a file the kernel can page out to (no swap needed), unlinked as soon as it is open:
+        // nothing in the folder names it, and it goes when the region does.
         string hex = k.Mapping!.Address.ToString("x");
         string line = File.ReadLines("/proc/self/maps").First(l => l.StartsWith(hex + "-", StringComparison.Ordinal));
-        Assert.Matches(@"/dev/shm/|memfd:|\s0\s+$|\(deleted\)", line);
-        Assert.DoesNotContain("/tmp/", line, StringComparison.Ordinal);
+        Assert.Contains(Path.GetFullPath(dir), line);
+        Assert.EndsWith(".mem (deleted)", line);
+        Assert.Empty(Directory.GetFiles(dir, "*.mem"));
     }
 }
 

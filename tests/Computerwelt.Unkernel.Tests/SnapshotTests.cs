@@ -406,10 +406,10 @@ public class SnapshotPartsTests
         SnapshotMemory s = SnapshotMemory.Capture(guest, free, 64, out long freeBytes);
         Assert.Equal(17 * 4096, freeBytes);
         Assert.Equal(2, s.UsedChunks);
-        Assert.NotNull(s.Chunks[0]);
-        Assert.Null(s.Chunks[1]);
-        Assert.Equal(3, s.Chunks[2]![4096 * 5]);
-        Assert.Equal(0, s.Chunks[2]![4096 * 6]);
+        Assert.True(s.IsUsed(0));
+        Assert.False(s.IsUsed(1));
+        Assert.Equal(3, s.ChunkSpan(2)[4096 * 5]);
+        Assert.Equal(0, s.ChunkSpan(2)[4096 * 6]);
 
         GuestMemory restored = NewMemory();
         Span<byte> dst = restored.Span(0, 4 * 65536);
@@ -422,14 +422,31 @@ public class SnapshotPartsTests
     }
 
     [Fact]
+    public void Memory_IsAFileThatHasNoName_OnLinux()
+    {
+        if (!OperatingSystem.IsLinux() || Wacs.Core.Runtime.Types.MappedMemory.BackingDirectory is not { } dir) return;
+        using var region = Wacs.Core.Runtime.Types.MappedMemory.Create(4 * 65536);
+        string maps = File.ReadAllText("/proc/self/maps");
+        Assert.Contains(Path.GetFullPath(dir), maps);
+        Assert.Contains(".mem (deleted)", maps);
+        Assert.Empty(Directory.GetFiles(dir, "*.mem"));
+
+        var snapshot = new SnapshotMemory(4 * 65536);
+        snapshot.Set(2, Enumerable.Repeat((byte)5, 65536).ToArray());
+        Assert.Equal(5, snapshot.ChunkSpan(2)[100]);
+        Assert.Contains(".snapshot (deleted)", File.ReadAllText("/proc/self/maps"));
+        Assert.Equal(0, snapshot.ChunkSpan(1)[100]);
+    }
+
+    [Fact]
     public void ATemplate_ForksCopyOnWrite()
     {
         var mem = new SnapshotMemory(4 * 65536);
         byte[] chunk = new byte[65536];
         chunk[7] = 7;
         mem.Set(1, chunk);
-        using var template = Wacs.Core.Runtime.Types.MappedMemory.Create(4 * 65536);
-        mem.WriteTo(template);
+        // The snapshot's own region is the template: never written once made.
+        var template = mem.Region;
         using var a = template.CopyOnWrite();
         using var b = template.CopyOnWrite();
         var type = new Wacs.Core.Types.MemoryType(new Wacs.Core.Types.Limits(Wacs.Core.Types.Defs.AddrType.I32, 4, 4));

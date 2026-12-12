@@ -1208,6 +1208,18 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       A 64 MiB image held 64 MiB of managed memory, now 1.4 MiB (`ImageContentOnDiskTests`);
       `ImageStore.KeepImageFilesInMemory` restores the old behaviour. Containers boot and run
       from it (`ContainerTests`, opt-in)
+- [x] Guest memory and snapshots that the operating system can page out without swap. On Linux a
+      guest's memory is a file in `MappedMemory.BackingDirectory` (the temporary folder, or
+      `$COMPUTERWELT_MEMORY_DIR`; `none` for anonymous memory) with no name once open,
+      preallocated so a full disk fails the allocation rather than a page fault (SIGBUS); a
+      region that cannot have its space is anonymous memory, as on Windows and macOS. A
+      snapshot's memory is no longer an array per used 64 KiB chunk: it is one region laid out as
+      the memory (a sparse file, written with plain writes, then mapped read-only; the paging
+      file on Windows), and it is the copy-on-write template itself, so a restored snapshot no
+      longer holds a second, anonymous copy (`SnapshotTests`)
+- [ ] `InMemoryFileSystem` contents (the Bash sandbox's files, and a host's builtins' working
+      trees) stay in managed memory: large files could spill to a file in the temporary folder
+      the same way
 - [x] `Reads_owner_ids_in_base_256` asserted that `TarReader` alone refuses a base-256 owner id;
       .NET 11's reads it. The test now pins only that a layer with one applies
 - [x] Registries as a multi-tenant host needs them (`RegistryOptions`): credentials per pull
