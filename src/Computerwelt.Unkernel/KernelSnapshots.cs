@@ -213,6 +213,14 @@ public sealed partial class Kernel
         // The detachable sessions open now (upstream KernelInstance's onSnapshot):
         // the restored guest keeps them through its connection reset.
         foreach (TtySessionSnapshot t in Kwtty.DetachableSessions(Vsock)) snap.Ttys.Add(t);
+        // kwemu's compiled code: every CPU is out of kw_run, so no slot changes under this.
+        if (_opts.Jit)
+        {
+            KernelCpu[] cpus = CpusSnapshot();
+            var jit = new KeyValuePair<int, byte[]>[]?[_cpuCount];
+            foreach (KernelCpu c in cpus) if (c.Index < jit.Length) jit[c.Index] = c.Jit.Slots();
+            snap.JitSlots = jit;
+        }
         try
         {
             OnSnapshot?.Invoke(snap);

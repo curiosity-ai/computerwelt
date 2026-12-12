@@ -234,6 +234,18 @@ public sealed class KernelSnapshot
     /// <summary>Whether this snapshot carries a copy of its machine's host root (taken in this process, not decoded).</summary>
     public bool HasRootFileSystem => HostRoot is not null;
 
+    /// <summary>
+    /// Per CPU, the module kwemu's JIT had compiled into each table slot (JitHost.Slots):
+    /// a restore installs them again, so the resumed machine runs the code it had compiled
+    /// (build/kernel-patches). Null for a snapshot without them; encoded after the memory.
+    /// </summary>
+    internal KeyValuePair<int, byte[]>[]?[]? JitSlots { get; set; }
+
+    /// <summary>The modules <see cref="JitSlots"/> holds, on every CPU.</summary>
+    public int JitModules => JitSlots?.Sum(c => c?.Length ?? 0) ?? 0;
+
+    long JitLength => JitSlots is not { } js ? 0 : 4 + js.Sum(c => 4 + (c?.Sum(e => 8L + e.Value.Length) ?? 0));
+
     /// <summary>Which of the disks the machine could not write: a fork shares their content as it is.</summary>
     internal bool[]? DiskReadOnly { get; }
 
@@ -283,6 +295,8 @@ public sealed class KernelSnapshot
             w.WriteNumber("consoleSize", ConsoleSize);
             w.WriteNumber("inputBytes", Input.Length);
             w.WriteNumber("chunks", Memory.UsedChunks);
+            // Not upstream's: a decoder that does not know it ignores the key and the bytes after the memory.
+            if (JitSlots is not null) w.WriteNumber("jitBytes", JitLength);
             w.WriteStartArray("disks");
             foreach (DiskSnapshotState d in Disks)
             {
@@ -340,6 +354,58 @@ public sealed class KernelSnapshot
             destination.Write(u32);
             destination.Write(data);
         }
+        if (JitSlots is { } js)
+        {
+            // u32 CPUs; per CPU a u32 count, then per slot a u32 slot, a u32 length and the module.
+            BinaryPrimitives.WriteUInt32LittleEndian(u32, (uint)js.Length);
+            destination.Write(u32);
+            foreach (KeyValuePair<int, byte[]>[]? cpu in js)
+            {
+                BinaryPrimitives.WriteUInt32LittleEndian(u32, (uint)(cpu?.Length ?? 0));
+                destination.Write(u32);
+                foreach ((int slot, byte[] module) in cpu ?? [])
+                {
+                    BinaryPrimitives.WriteUInt32LittleEndian(u32, (uint)slot);
+                    destination.Write(u32);
+                    BinaryPrimitives.WriteUInt32LittleEndian(u32, (uint)module.Length);
+                    destination.Write(u32);
+                    destination.Write(module);
+                }
+            }
+        }
+    }
+
+    static KeyValuePair<int, byte[]>[]?[] ReadJit(Stream source, long length)
+    {
+        Span<byte> u32 = stackalloc byte[4];
+        long left = length;
+        uint Next(Span<byte> b)
+        {
+            if ((left -= 4) < 0) throw new SnapshotException("snapshot: its JIT modules are cut short");
+            source.ReadExactly(b);
+            return BinaryPrimitives.ReadUInt32LittleEndian(b);
+        }
+        uint cpus = Next(u32);
+        if (cpus > SnapshotChecks.MaxCpus) throw new SnapshotException($"snapshot: JIT modules for {cpus} CPUs");
+        var js = new KeyValuePair<int, byte[]>[]?[cpus];
+        for (int c = 0; c < cpus; c++)
+        {
+            uint n = Next(u32);
+            if (n > 1 << 16) throw new SnapshotException($"snapshot: {n} JIT modules on one CPU");
+            var slots = new KeyValuePair<int, byte[]>[n];
+            for (int i = 0; i < n; i++)
+            {
+                int slot = (int)Next(u32);
+                uint len = Next(u32);
+                if (len > 1 << 20 || (left -= len) < 0) throw new SnapshotException("snapshot: a JIT module is larger than its section");
+                byte[] module = new byte[len];
+                source.ReadExactly(module);
+                slots[i] = KeyValuePair.Create(slot, module);
+            }
+            js[c] = slots;
+        }
+        if (left != 0) throw new SnapshotException("snapshot: its JIT section has bytes left over");
+        return js;
     }
 
     /// <summary>The encoded snapshot (<see cref="Encode(Stream)"/>) as one array.</summary>
@@ -353,7 +419,7 @@ public sealed class KernelSnapshot
     }
 
     /// <summary>The size of the encoding.</summary>
-    public long EncodedLength => Magic.Length + 4 + Header().Length + Input.Length + (long)Memory.UsedChunks * (4 + SnapshotMemory.Chunk);
+    public long EncodedLength => Magic.Length + 4 + Header().Length + Input.Length + (long)Memory.UsedChunks * (4 + SnapshotMemory.Chunk) + JitLength;
 
     /// <summary>Reads an encoded snapshot (js/core/snapshot.ts decodeSnapshot()).</summary>
     public static KernelSnapshot Decode(ReadOnlySpan<byte> bytes)
@@ -377,7 +443,14 @@ public sealed class KernelSnapshot
             memory.Set(c, bytes.Slice(p + 4, SnapshotMemory.Chunk));
             p += 4 + SnapshotMemory.Chunk;
         }
-        return FromHeader(h, memory, input);
+        KernelSnapshot snap = FromHeader(h, memory, input);
+        if (h["jitBytes"] is JsonValue jb && jb.TryGetValue(out long jitBytes))
+        {
+            if (jitBytes < 0 || p + jitBytes > bytes.Length) throw new SnapshotException("snapshot: its JIT modules are cut short");
+            using var ms = new MemoryStream(bytes.Slice(p, (int)jitBytes).ToArray());
+            snap.JitSlots = ReadJit(ms, jitBytes);
+        }
+        return snap;
     }
 
     /// <summary>Reads an encoded snapshot from a stream.</summary>
@@ -400,7 +473,9 @@ public sealed class KernelSnapshot
             source.ReadExactly(buf);
             memory.Set(BinaryPrimitives.ReadUInt32LittleEndian(buf), buf.AsSpan(4));
         }
-        return FromHeader(h, memory, input);
+        KernelSnapshot snap = FromHeader(h, memory, input);
+        if (h["jitBytes"] is JsonValue jb && jb.TryGetValue(out long jitBytes)) snap.JitSlots = ReadJit(source, jitBytes);
+        return snap;
     }
 
     static JsonObject ParseHeader(ReadOnlySpan<byte> json)

@@ -16,6 +16,8 @@
 
   <ItemGroup>
     <ProjectReference Include="../../src/Computerwelt.Containers/Computerwelt.Containers.csproj" />
+    <!-- The profile option: CPU samples and allocations of this process while each command runs. -->
+    <PackageReference Include="Memory.Introspect" />
     <None Include="steps.json" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

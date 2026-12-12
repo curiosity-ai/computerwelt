@@ -1,7 +1,7 @@
 // Compiling C# inside the Linux sandbox: the .NET SDK image run as a container on
 // Computerwelt.Unkernel, a console project built with `dotnet build`, and where the time goes.
 //
-//   dotnet run -c Release -- prepare [--snapshot FILE] [--image REF] [--memory MiB] [--cpus N] [--tmpfs-sdk]
+//   dotnet run -c Release -- prepare [--snapshot FILE] [--image REF] [--memory MiB] [--cpus N] [--tmpfs-sdk] [--no-aslr] [--cmd NAME=SCRIPT]...
 //       starts the container, creates /src/hello (dotnet new console), restores and builds it
 //       once, and saves the container to FILE (default artifacts/dotnet-build.snap).
 //   dotnet run -c Release -- run [--snapshot FILE] [--rounds N] [--cmd NAME=SCRIPT]... [--only NAME]
@@ -16,13 +16,15 @@ using System.Text.Json;
 using Computerwelt.Containers;
 using Computerwelt.Emulation.Bash;
 using Computerwelt.Unkernel;
+using Memory.Introspect;
+using Memory.Introspect.Trace;
 
 string mode = args.Length > 0 ? args[0] : "run";
 string snapshotPath = Path.GetFullPath(Path.Combine(FindRepo(), "artifacts", "dotnet-build.snap"));
 string image = "mcr.microsoft.com/dotnet/sdk:11.0";
 int memory = 8192, cpus = 1, rounds = 1;
-bool tmpfsSdk = false, perRequest = Environment.GetEnvironmentVariable("DOTNET_BUILD_BENCH_9P") == "1";
-string? only = null, kernelPath = null;
+bool tmpfsSdk = false, noAslr = false, perRequest = Environment.GetEnvironmentVariable("DOTNET_BUILD_BENCH_9P") == "1";
+string? only = null, kernelPath = null, profileDir = null;
 var commands = new List<(string Name, string Script)>();
 for (int i = mode == "linux" ? 2 : 1; i < args.Length; i++)
 {
@@ -34,7 +36,9 @@ for (int i = mode == "linux" ? 2 : 1; i < args.Length; i++)
         case "--cpus": cpus = int.Parse(args[++i], CultureInfo.InvariantCulture); break;
         case "--rounds": rounds = int.Parse(args[++i], CultureInfo.InvariantCulture); break;
         case "--tmpfs-sdk": tmpfsSdk = true; break;
+        case "--no-aslr": noAslr = true; break;
         case "--9p": perRequest = true; break;
+        case "--profile": profileDir = Path.GetFullPath(args[++i]); break;
         case "--only": only = args[++i]; break;
         case "--kernel": kernelPath = args[++i]; break;
         case "--cmd":
@@ -73,6 +77,12 @@ async Task<int> Prepare()
     if (cpus > 1) b.ConfigureSandbox(s => s.WithCpus(cpus));
     await using Container c = await b.StartAsync();
     Log($"container started in {sw.Elapsed.TotalSeconds:F1} s");
+    if (noAslr)
+    {
+        // Every process maps its libraries and heaps at the same addresses from run to run, so the
+        // aarch64 blocks a build executes are the same bytes in every resumed copy of the machine.
+        await Step(c, "no aslr", "echo 0 > /proc/sys/kernel/randomize_va_space && cat /proc/sys/kernel/randomize_va_space");
+    }
     await Step(c, "sdk", "dotnet --version");
     if (tmpfsSdk)
     {
@@ -87,11 +97,16 @@ async Task<int> Prepare()
     await Step(c, "warm (no-op)", $"cd {Project} && dotnet build --no-restore");
     await Step(c, "warm (edit)", $"cd {Project} && echo '// warm' >> Program.cs && dotnet build --no-restore -clp:PerformanceSummary | grep -E 'Csc|Elapsed|rror'");
     await Step(c, "settle", "sync; ps -e -o pid,etime,args");
+    // Round -1: the same commands before the snapshot.
+    foreach ((string name, string script) in commands) await Measure(c, -1, name, script);
     sw.Restart();
     ContainerSnapshot snap = await c.SnapshotAsync();
     Directory.CreateDirectory(Path.GetDirectoryName(snapshotPath)!);
     await using (FileStream f = File.Create(snapshotPath)) snap.Encode(f);
     Log($"snapshot: {new FileInfo(snapshotPath).Length >> 20} MiB in {sw.Elapsed.TotalSeconds:F1} s -> {snapshotPath}");
+    // --cmd: measured here too, in the machine that took the snapshot (round 0), to set
+    // against the same commands in a machine resumed from it.
+    foreach ((string name, string script) in commands) await Measure(c, 0, name, script);
     return 0;
 }
 
@@ -162,6 +177,14 @@ async Task Step(Container c, string name, string script)
 
 async Task Measure(Container c, int round, string name, string script)
 {
+    if (name.StartsWith("raw:", StringComparison.Ordinal))
+    {
+        // As prepare's steps run: the script alone, its output collected by the exec.
+        var raw = Stopwatch.StartNew();
+        ExecResult rr = await c.ExecAsync(script);
+        Emit(new { round, name, seconds = Math.Round(raw.Elapsed.TotalSeconds, 2), exit = rr.ExitCode, tail = Tail(rr.Stdout.ToString() + rr.Stderr.ToString(), 5) });
+        return;
+    }
     // Guest counters before and after, read in the same exec so the host's gaps are not counted.
     const string Probe = "head -1 /proc/stat; grep -E '^(pgfault|pgmajfault|pgpgin) ' /proc/vmstat | tr '\\n' ' '; echo";
     string wrapped = $"{Probe}; echo @@@; ( {script} ) > /tmp/bench.out 2>&1; echo \"exit=$?\"; echo @@@; {Probe}";
@@ -171,12 +194,17 @@ async Task Measure(Container c, int round, string name, string script)
     TimeSpan cpu0 = self.TotalProcessorTime;
     long alloc0 = GC.GetTotalAllocatedBytes();
     int gc0 = GC.CollectionCount(0), gc2 = GC.CollectionCount(2);
+    TimeSpan pause0 = GC.GetTotalPauseDuration();
     Kernel k = c.Sandbox.Kernel!;
     JitStats j0 = Copy(k.Jit);
     long switches0 = k.Stats.Switches, idles0 = k.Stats.Idles, idleTicks0 = k.Stats.IdleTicks;
+    Dictionary<string, double> threads0 = ThreadCpu();
+    Profile? profile = profileDir is null ? null : await Profile.StartAsync(profileDir, $"r{round}-{Safe(name)}");
     var sw = Stopwatch.StartNew();
     ExecResult r = await c.ExecAsync(wrapped);
     double wall = sw.Elapsed.TotalSeconds;
+    Dictionary<string, double> threads1 = ThreadCpu();
+    if (profile is not null) await profile.StopAsync();
     self.Refresh();
     double hostCpu = (self.TotalProcessorTime - cpu0).TotalSeconds;
     string[] parts = r.Stdout.ToString().Split("@@@\n");
@@ -210,12 +238,46 @@ async Task Measure(Container c, int round, string name, string script)
             compile_s = Math.Round(Stopwatch.GetElapsedTime(0, k.Jit.CompileTicks - j0.CompileTicks).TotalSeconds, 2), background = k.Jit.Background - j0.Background,
             background_s = Math.Round(Stopwatch.GetElapsedTime(0, k.Jit.BackgroundTicks - j0.BackgroundTicks).TotalSeconds, 2) },
         kernel = new { switches = k.Stats.Switches - switches0, idles = k.Stats.Idles - idles0, idle_s = Math.Round(Stopwatch.GetElapsedTime(0, k.Stats.IdleTicks - idleTicks0).TotalSeconds, 2) },
-        host = new { cpu = Math.Round(hostCpu, 2), alloc_mb = (GC.GetTotalAllocatedBytes() - alloc0) >> 20, gc0 = GC.CollectionCount(0) - gc0, gc2 = GC.CollectionCount(2) - gc2 },
+        host = new { cpu = Math.Round(hostCpu, 2), alloc_mb = (GC.GetTotalAllocatedBytes() - alloc0) >> 20, gc0 = GC.CollectionCount(0) - gc0, gc2 = GC.CollectionCount(2) - gc2,
+            gc_pause_s = Math.Round((GC.GetTotalPauseDuration() - pause0).TotalSeconds, 2) },
+        // This process's CPU by thread name (/proc/self/task), seconds: the kernel's thread,
+        // the background compilers, the 9p server, the GC, the thread pool.
+        threads = threads1.Select(t => (t.Key, Cpu: t.Value - threads0.GetValueOrDefault(t.Key))).Where(t => t.Cpu >= 0.05)
+            .OrderByDescending(t => t.Cpu).ToDictionary(t => t.Key, t => Math.Round(t.Cpu, 2)),
         ninep,
         tail = Tail(output, 25),
     });
     long D(string k) => vm1.GetValueOrDefault(k) - vm0.GetValueOrDefault(k);
 }
+
+// CPU seconds per thread name, from /proc/self/task/*/stat (utime + stime, in clock ticks of 1/100 s).
+static Dictionary<string, double> ThreadCpu()
+{
+    var cpu = new Dictionary<string, double>();
+    try
+    {
+        foreach (string task in Directory.EnumerateDirectories("/proc/self/task"))
+        {
+            string stat;
+            try { stat = File.ReadAllText(Path.Combine(task, "stat")); }
+            catch (IOException) { continue; }
+            int open = stat.IndexOf('('), close = stat.LastIndexOf(')');
+            if (open < 0 || close < open) continue;
+            string comm = stat[(open + 1)..close];
+            string[] f = stat[(close + 2)..].Split(' ');
+            // f[0] is field 3 (state): utime is field 14, stime 15.
+            double t = (long.Parse(f[11], CultureInfo.InvariantCulture) + long.Parse(f[12], CultureInfo.InvariantCulture)) / 100.0;
+            cpu[comm] = cpu.GetValueOrDefault(comm) + t;
+        }
+    }
+    catch (DirectoryNotFoundException)
+    {
+        // Not Linux: no breakdown.
+    }
+    return cpu;
+}
+
+static string Safe(string name) => new([.. name.Select(ch => char.IsLetterOrDigit(ch) ? ch : '-')]);
 
 static JitStats Copy(JitStats s) => new() { Compiled = s.Compiled, CacheHits = s.CacheHits, Freed = s.Freed, Failed = s.Failed, Bytes = s.Bytes, CompileTicks = s.CompileTicks, Background = s.Background, BackgroundTicks = s.BackgroundTicks };
 
@@ -248,4 +310,66 @@ static string FindRepo()
     for (string? d = AppContext.BaseDirectory; d is not null; d = Path.GetDirectoryName(d))
         if (File.Exists(Path.Combine(d, "Computerwelt.slnx"))) return d;
     return Directory.GetCurrentDirectory();
+}
+
+/// <summary>
+/// --profile: an EventPipe session on this process (Memory.Introspect) for one command: the
+/// GC's allocation ticks (one per ~100 KB allocated) with their stacks, and rundown so the IL
+/// compiler's dynamic methods have names. Written as DIR/NAME.nettrace, and reported as
+/// DIR/NAME.txt: the allocated types and the call stacks they came from.
+/// Not the sample profiler: it suspends the runtime ~100 times a second, and the kernel's
+/// compiled code runs long stretches between safe points, so every sample stalls the guest
+/// (a 36 s build had not finished after 20 minutes). CPU time is `perf` with
+/// DOTNET_PerfMapEnabled=1 (README).
+/// </summary>
+sealed class Profile
+{
+    readonly string _dir, _name;
+    readonly CancellationTokenSource _stop = new();
+    readonly Task<TraceResult> _trace;
+    readonly MemoryIntrospector _introspector = MemoryIntrospector.Create(new MemoryIntrospectorOptions());
+
+    Profile(string dir, string name)
+    {
+        _dir = dir;
+        _name = name;
+        Directory.CreateDirectory(dir);
+        // On the thread pool: the collection runs synchronously until the session ends.
+        _trace = Task.Run(() => _introspector.CollectTraceAsync(Environment.ProcessId, new TraceCollectionOptions
+        {
+            Duration = TimeSpan.FromHours(2),
+            OutputPath = Path.Combine(dir, name + ".nettrace"),
+            ClrEvents = AllocationTracing.RequiredClrEvents,
+            ClrEventLevel = AllocationTracing.RequiredClrEventLevel,
+            Rundown = true,
+        }, _stop.Token));
+    }
+
+    public static async Task<Profile> StartAsync(string dir, string name)
+    {
+        var p = new Profile(dir, name);
+        // The session's first events: the trace file exists once it has started.
+        string file = Path.Combine(dir, name + ".nettrace");
+        for (int i = 0; i < 100 && !(File.Exists(file) && new FileInfo(file).Length > 0) && !p._trace.IsCompleted; i++) await Task.Delay(50);
+        return p;
+    }
+
+    public async Task StopAsync()
+    {
+        await _stop.CancelAsync();
+        TraceResult trace = await _trace;
+        using var w = new StreamWriter(Path.Combine(_dir, _name + ".txt"));
+        if (!trace.Success)
+        {
+            await w.WriteLineAsync($"trace failed: {trace.Exception}");
+            return;
+        }
+        await w.WriteLineAsync($"# {_name}: {trace.TraceSizeInBytes >> 20} MiB of trace");
+        AllocationReport alloc = trace.TopAllocatedTypes(count: 25, resolveCallStacks: true);
+        await w.WriteLineAsync("\n## Allocations");
+        AllocationTracing.Write(w, alloc);
+        await w.WriteLineAsync();
+        AllocationTracing.WriteCallStacks(w, alloc, maxFrames: 14);
+        Console.Error.WriteLine($"profile: {Path.Combine(_dir, _name + ".txt")}");
+    }
 }

@@ -69,6 +69,8 @@ public class SnapshotTests(SnapshotMachine machine, ITestOutputHelper output) : 
         await restored.StartAsync();
         output.WriteLine($"decode and restore to the first exec: {restore.ElapsedMilliseconds} ms");
         Assert.True(restored.Kernel!.Restored);
+        // The snapshot's compiled blocks are back in their slots.
+        Assert.Equal(decoded.JitModules, restored.Kernel.Jit.Restored);
         Assert.Equal("saved\n", await Sh(restored, "cat /tmp/file"));
         string pid = (await Sh(restored, "cat /tmp/pid")).Trim();
         Assert.Equal($"{pid}-alive\n", await Sh(restored, $"kill -USR1 {pid}; for i in $(seq 25); do [ -s /tmp/answer ] && break; sleep 0.2; done; cat /tmp/answer"));
@@ -147,6 +149,32 @@ public class SnapshotTests(SnapshotMachine machine, ITestOutputHelper output) : 
         }
     }
 
+    [Fact]
+    public async Task ARestore_KeepsTheCompiledBlocks_SoAHotLoopIsNotCompiledAgain()
+    {
+        const string Hot = "i=0; while [ $i -lt 20000 ]; do i=$((i+1)); done; echo $i";
+        KernelSnapshot snap;
+        await using (LinuxSandbox linux = Builder().Build())
+        {
+            await linux.StartAsync();
+            await Sh(linux, Hot);
+            long before = linux.Kernel!.Jit.Compiled;
+            Assert.Equal("20000\n", await Sh(linux, Hot));
+            output.WriteLine($"the loop again in the machine that ran it: {linux.Kernel.Jit.Compiled - before} compiles");
+            snap = await linux.SnapshotAsync(new SnapshotOptions { Stop = true });
+        }
+        Assert.True(snap.JitModules > 0);
+        await using LinuxSandbox restored = Builder().FromSnapshot(snap).Build();
+        await restored.StartAsync();
+        Assert.Equal(snap.JitModules, restored.Kernel!.Jit.Restored);
+        long installed = restored.Kernel!.Jit.Compiled;
+        Assert.Equal("20000\n", await Sh(restored, Hot));
+        long again = restored.Kernel.Jit.Compiled - installed;
+        output.WriteLine($"after the restore: {snap.JitModules} modules put back, the loop compiled {again} blocks");
+        // kwemu kept its slots: the loop's blocks were compiled before the snapshot.
+        Assert.True(again < snap.JitModules / 4, $"{again} compiles after a restore of {snap.JitModules} modules");
+    }
+
     static double Uptime(string procUptime) =>
         double.Parse(procUptime.Split(' ')[0], System.Globalization.CultureInfo.InvariantCulture);
 
@@ -171,6 +199,10 @@ public class SnapshotTests(SnapshotMachine machine, ITestOutputHelper output) : 
         Assert.Equal(snap.StoredBytes, back.StoredBytes);
         Assert.Equal(snap.MonotonicMs, back.MonotonicMs);
         Assert.Equal(snap.Disks, back.Disks);
+        // kwemu's compiled modules, after the memory (a section upstream's decoder skips).
+        Assert.True(snap.JitModules > 0, "the booted machine compiled no block");
+        Assert.Equal(snap.JitModules, back.JitModules);
+        Assert.Contains("\"jitBytes\":", header, StringComparison.Ordinal);
         Assert.False(back.HasDiskContent);
         Assert.Throws<SnapshotException>(() => back.ForkDisks());
         Assert.Throws<SnapshotException>(() => KernelSnapshot.Decode("KWSNAP2\n\0\0\0\0"u8));

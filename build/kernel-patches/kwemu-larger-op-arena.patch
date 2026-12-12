@@ -1,0 +1,56 @@
+kwemu: a larger op arena, for guests with a large code footprint
+
+The decoded-block cache's op arena held 448K ops (a 285K nursery and a 128K
+tenured ring) in a 9 MiB struct kw_cpu. A `dotnet build` in the guest runs
+far more code than that holds: profiled on this host, 23% of the guest's
+time went to decoding and validating blocks (Blocks.decode, validate,
+resetNursery, markChunks), most of it blocks decoded again after a nursery
+reset threw their ops away, against 13% running compiled code.
+
+2304K ops (a ~1760K nursery, a 512K tenured ring for compiled blocks) in a
+40 MiB struct kw_cpu. The block table stays at 32K blocks: region members
+name blocks in 16 bits. The kernel's copy of include/kw_emu.h is refreshed
+from it by kernel/build.sh.
+
+diff -ru a/include/kw_emu.h b/include/kw_emu.h
+--- a/include/kw_emu.h	2026-12-12 11:02:40.283275813 +0000
++++ b/include/kw_emu.h	2026-12-12 11:02:40.295475788 +0000
+@@ -140,7 +140,7 @@
+  * Bytes the kernel must reserve for a struct kw_cpu (8-byte aligned): TLBs,
+  * the decoded-block cache and its op arena, JIT bookkeeping.
+  */
+-#define KW_CPU_SIZE (9 * 1024 * 1024)
++#define KW_CPU_SIZE (40 * 1024 * 1024)
+ 
+ /*
+  * Only the leading fields are public. The rest of the KW_CPU_SIZE bytes
+diff -ru a/src/emu/kwemu.zig b/src/emu/kwemu.zig
+--- a/src/emu/kwemu.zig	2026-12-12 11:02:40.276677173 +0000
++++ b/src/emu/kwemu.zig	2026-12-12 11:02:40.295327513 +0000
+@@ -23,7 +23,7 @@
+ const c = @import("kw_h"); // include/kw_emu.h via translate-c
+ 
+ pub const abi_version: u32 = 6;
+-pub const cpu_size: usize = 9 << 20;
++pub const cpu_size: usize = 40 << 20;
+ 
+ pub const Event = extern struct {
+     kind: u32 = 0,
+@@ -140,7 +140,7 @@
+ /// compiled (`tenure`). A full nursery is reset without touching compiled
+ /// code (`resetNursery`); the tenured part is a ring whose oldest blocks
+ /// make room (their code is dropped).
+-const nops = 448 * 1024 - dtlb_extra_ops;
++const nops = 2304 * 1024 - dtlb_extra_ops;
+ /// Ops given up for the data TLBs beyond 1024 entries each, the fill log and
+ /// the write-TLB reverse map (544.5 KiB), in steps of 1024 ops: 35K, so that
+ /// KW_CPU_SIZE stays. The nursery shrinks by as much.
+@@ -151,7 +151,7 @@
+ /// The tenured ring's size in ops (the nursery has the rest, 285K): it holds
+ /// the compiled set of one run of a Bun-based program, and a smaller
+ /// nursery made npm slower (a64/performance.md, Tenured ring).
+-pub const ten_default = 128 * 1024;
++pub const ten_default = 512 * 1024;
+ /// Tenured ops are numbered on from Priv.nursery for good (Block.op; the
+ /// ring position is that number modulo the ring's size, `opIndex`), so a
+ /// number names one copy and a module's member check (jitcore.zig,

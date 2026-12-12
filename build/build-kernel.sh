@@ -53,6 +53,13 @@ bb_sha="${BUSYBOX_STATIC_SHA256:-677be92640c267bb276d96701dbda9c771fcfea7a08a8b7
 sed -i -e "s/^BUSYBOX_STATIC_APK=.*/BUSYBOX_STATIC_APK=\"$bb_apk\"/" \
 	-e "s/^BUSYBOX_STATIC_SHA256=.*/BUSYBOX_STATIC_SHA256=$bb_sha/" "$work/guest/base/pins.sh"
 
+# Computerwelt's own changes to the source, in the work copy only (build/kernel-patches;
+# each says what it changes and why).
+for p in "$repo"/build/kernel-patches/*.patch; do
+	[ -e "$p" ] || continue
+	patch -d "$work" -p1 --quiet < "$p"
+done
+
 cd "$work"
 if [ "${1:-}" = "--check" ]; then
 	exec ./setup.sh --check

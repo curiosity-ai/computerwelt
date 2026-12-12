@@ -57,6 +57,8 @@ public sealed class JitStats
     public long Failed;
     /// <summary>Compiled modules served from the host's cache of identical modules.</summary>
     public long CacheHits;
+    /// <summary>Modules a restore installed again (the snapshot's slots).</summary>
+    public long Restored;
     /// <summary>Total size of the compiled modules, in bytes.</summary>
     public long Bytes;
     /// <summary>Time spent decoding, instantiating and compiling, in <see cref="Stopwatch"/> ticks.</summary>
@@ -87,6 +89,7 @@ public sealed class JitStats
             t.Freed += s.Freed;
             t.Failed += s.Failed;
             t.CacheHits += s.CacheHits;
+            t.Restored += s.Restored;
             t.Bytes += s.Bytes;
             t.CompileTicks += s.CompileTicks;
             t.MaxCompileTicks = Math.Max(t.MaxCompileTicks, s.MaxCompileTicks);
@@ -101,7 +104,7 @@ public sealed class JitStats
 
     /// <inheritdoc />
     public override string ToString() =>
-        $"compiled {Compiled} (cache {CacheHits}), live {Live} (max {MaxLive}), freed {Freed}, failed {Failed}, " +
+        $"compiled {Compiled} (cache {CacheHits}, restored {Restored}), live {Live} (max {MaxLive}), freed {Freed}, failed {Failed}, " +
         $"{Bytes / 1024} KiB, {CompileTime.TotalMilliseconds:F0} ms (decode {Ms(DecodeTicks)}, instantiate {Ms(InstantiateTicks)}, " +
         $"codegen {Ms(CodegenTicks)}; max {Stopwatch.GetElapsedTime(0, MaxCompileTicks).TotalMilliseconds:F2} ms; " +
         $"background {Background}, {Ms(BackgroundTicks)} ms)";
@@ -119,6 +122,11 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
     const int CapTail = 128;
     const int CapV2 = 256;
     const int CapChain = 512;
+    /// <summary>
+    /// Asked by kw_host_reset only (build/kernel-patches): every slot holds the module the
+    /// snapshot's host held there, so kwemu keeps its compiled and decoded code.
+    /// </summary>
+    const int CapRestored = 2048;
     /// <summary>kwemu's emit buffer is 32 KiB; anything much larger is not from kwemu.</summary>
     const int MaxModule = 1 << 20;
     const int MaxLogged = 5;
@@ -151,8 +159,10 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
     TableInstance? _table;
     TableAddr _tableAddr;
     MemAddr _memory;
-    /// <summary>slot -> the function it held before its first compile (kwemu's stub), and the module installed there.</summary>
-    readonly Dictionary<int, (Value Original, ModuleInstance Module)> _saved = [];
+    /// <summary>slot -> the function it held before its first compile (kwemu's stub), and the module installed there, and its bytes.</summary>
+    readonly Dictionary<int, (Value Original, ModuleInstance Module, byte[] Bytes)> _saved = [];
+    /// <summary>A restore's slots, installed when the restored kwemu asks the offer (kw_host_reset).</summary>
+    IReadOnlyList<KeyValuePair<int, byte[]>>? _restore;
     int _logged;
     JitCodeCache? _cache;
     bool _slow;
@@ -215,22 +225,59 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
             caps |= CapTail;
             if (Environment.GetEnvironmentVariable("KW_JIT_CHAIN") != "0") caps |= CapChain;
         }
+        if (_restore is { } restore)
+        {
+            // The snapshot's slots, put back before kwemu decides to keep them: a
+            // slot that could not be is left with the stub, which kwemu answers by
+            // interpreting its block (and frees, and compiles again, as usual).
+            _restore = null;
+            foreach ((int slot, byte[] bytes) in restore) Install(bytes, slot, CompileWarm, restoring: true);
+            Stats.Restored += restore.Count;
+            caps |= CapRestored;
+        }
         return caps;
     }
 
+    /// <summary>The module in each slot, for a snapshot: what <see cref="Restore"/> installs again.</summary>
+    public KeyValuePair<int, byte[]>[] Slots() =>
+        [.. _saved.OrderBy(e => e.Key).Select(e => KeyValuePair.Create(e.Key, e.Value.Bytes))];
+
+    /// <summary>
+    /// A restored kernel's slots (<see cref="Slots"/> of the snapshot's host), installed at
+    /// the restored kwemu's first question (kw_host_reset). Before the kernel starts.
+    /// </summary>
+    public void Restore(IReadOnlyList<KeyValuePair<int, byte[]>> slots)
+    {
+        // COMPUTERWELT_JIT_RESTORE=0: start from empty slots, as upstream's host does.
+        if (!s_restore) return;
+        _restore = slots;
+    }
+
+    static readonly bool s_restore = Environment.GetEnvironmentVariable("COMPUTERWELT_JIT_RESTORE") != "0";
+
     int Compile(long ptr, long len, int slot, int flags)
     {
+        GuestMemory mem = kernel.Memory;
+        if (!(len > 0 && len <= MaxModule && ptr >= 0 && ptr + len <= mem.Length))
+        {
+            Interlocked.Increment(ref Stats.Failed);
+            Warn($"compile into slot {slot} failed: bad module range {ptr}+{len}");
+            return -1;
+        }
+        // The guest's bytes are copied before they are decoded: kwemu
+        // reuses its emit buffer for the next block.
+        return Install(mem.Span(ptr, (int)len).ToArray(), slot, flags);
+    }
+
+    int Install(byte[] bytes, int slot, int flags, bool restoring = false)
+    {
         long t0 = Stopwatch.GetTimestamp();
+        long len = bytes.Length;
         try
         {
             if (!Stats.Enabled || _table is null || _runtime is null) throw new InvalidOperationException("JIT not enabled");
             if (!ValidSlot(slot)) throw new InvalidOperationException($"bad slot {slot}");
-            GuestMemory mem = kernel.Memory;
-            if (!(len > 0 && len <= MaxModule && ptr >= 0 && ptr + len <= mem.Length))
-                throw new InvalidOperationException($"bad module range {ptr}+{len}");
-            // The guest's bytes are copied before they are decoded: kwemu
-            // reuses its emit buffer for the next block.
-            byte[] bytes = mem.Span(ptr, (int)len).ToArray();
+            if (len <= 0 || len > MaxModule) throw new InvalidOperationException($"bad module size {len}");
             bool seen = false;
             // Lazy bodies: the IL compiler reads the wire bytes, so the
             // interpreter's form of the function is never built unless a
@@ -280,7 +327,7 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
             // interpreter than run in this engine's: a synchronous compile
             // that bails out is refused, a background one keeps the stand-in.
             bool queued = !seen && (flags & CompileWarm) != 0 && s_background &&
-                engine.CompileInBackground(f, s_pending, s_warm, ok =>
+                engine.CompileInBackground(f, s_pending, s_warm, bulk: restoring, completed: ok =>
                 {
                     long ticks = Stopwatch.GetTimestamp() - t2;
                     Interlocked.Add(ref Stats.BackgroundTicks, ticks);
@@ -306,11 +353,11 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
                 // which forgets slots) replaces it and keeps the original stub.
                 Release(installed.Module);
                 Stats.Freed++;
-                _saved[slot] = (installed.Original, instance);
+                _saved[slot] = (installed.Original, instance, bytes);
             }
             else
             {
-                _saved[slot] = (prev, instance);
+                _saved[slot] = (prev, instance, bytes);
             }
             Stats.Compiled++;
             Stats.Bytes += len;

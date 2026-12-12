@@ -15,7 +15,7 @@ using System.Threading;
 
 namespace Computerwelt.WebAssembly.Compiler;
 
-internal sealed class WasmBackgroundCompiler(string threadName)
+internal sealed class WasmBackgroundCompiler(string threadName, int threads = 1)
 {
     /// <summary>kwemu's JIT blocks (WasmEngine.CompileInBackground).</summary>
     public static readonly WasmBackgroundCompiler Blocks = new("wasm background compile");
@@ -26,6 +26,17 @@ internal sealed class WasmBackgroundCompiler(string threadName)
     /// would spend interpreted.
     /// </summary>
     public static readonly WasmBackgroundCompiler TierUps = new("wasm tier-up compile");
+
+    /// <summary>
+    /// A restored machine's JIT blocks, put back all at once (hundreds of them): on
+    /// threads of their own, all but one of the machine's cores, so the blocks kwemu
+    /// asks for after the restore are not queued behind them. RyuJIT compiles
+    /// different methods on different threads at once.
+    /// COMPUTERWELT_JIT_RESTORE_THREADS sets how many.
+    /// </summary>
+    public static readonly WasmBackgroundCompiler Restores = new("wasm restore compile",
+        int.TryParse(Environment.GetEnvironmentVariable("COMPUTERWELT_JIT_RESTORE_THREADS"), out int n) && n > 0
+            ? n : Math.Max(1, Environment.ProcessorCount - 1));
 
     readonly ConcurrentQueue<Action> _jobs = new();
     readonly SemaphoreSlim _signal = new(0);
@@ -42,7 +53,8 @@ internal sealed class WasmBackgroundCompiler(string threadName)
         _signal.Release();
         if (Interlocked.Exchange(ref _started, 1) == 0)
         {
-            new Thread(Loop) { IsBackground = true, Name = threadName }.Start();
+            for (int i = 0; i < Math.Max(1, threads); i++)
+                new Thread(Loop) { IsBackground = true, Name = threadName }.Start();
         }
     }
 
