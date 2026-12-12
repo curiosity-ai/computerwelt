@@ -86,6 +86,14 @@ internal sealed class WasmModuleCompiler
         {
             throw new ArgumentException($"memory 0 is smaller than the {floor.MinimumMemoryBytes} bytes the shared code takes for granted", nameof(module));
         }
+        if (sharedCode is { FixedMemory0: true } &&
+            (module.MemAddrs.Count == 0 ||
+             engine.Store[module.MemAddrs[(Wacs.Core.Types.MemIdx)0]] is not { Mapping: not null } fixed0 ||
+             fixed0.Type.Limits.Maximum is not long fixedMax ||
+             fixedMax * Wacs.Core.Utilities.Constants.PageSize != (long)fixed0.ByteLength))
+        {
+            throw new ArgumentException("the shared code takes memory 0 to never change size or move: it must be mapped, and its maximum must be its size", nameof(module));
+        }
         if (sharedCode is { WrapMask: not 0 } wrap)
         {
             // Every wrapped address must stay inside memory 0's own mapping (WasmSharedCode.WrapMask).

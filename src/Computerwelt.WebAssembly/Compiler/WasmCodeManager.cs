@@ -857,6 +857,17 @@ public sealed class WasmInstanceData : ICompiledModule
     public readonly Delegate[] Functions;
     public readonly WasmCode[] Code;
     public readonly MemoryInstance[] Memories;
+
+    /// <summary>
+    /// Computerwelt: memory 0's mapped address and its size, when it never changes size
+    /// (WasmSharedCode.FixedMemory0); 0 otherwise. Compiled code re-reads its cached base
+    /// and size from these after a call: two loads of this object rather than a walk through
+    /// the memory instance, and a value not kept live across the call.
+    /// </summary>
+    public readonly nint Memory0Address;
+
+    /// <inheritdoc cref="Memory0Address"/>
+    public readonly long Memory0Length;
     public readonly GlobalInstance[] Globals;
     public readonly TableInstance[] Tables;
     public readonly TagAddr[] Tags;
@@ -934,6 +945,11 @@ public sealed class WasmInstanceData : ICompiledModule
         Code = new WasmCode[funcs.Count];
         Memories = new MemoryInstance[module.MemAddrs.Count];
         for (int i = 0; i < Memories.Length; i++) Memories[i] = store[module.MemAddrs[(Wacs.Core.Types.MemIdx)i]];
+        if (sharedCode.FixedMemory0 && Memories.Length > 0 && Memories[0].Mapping is { } fixedMapping)
+        {
+            Memory0Address = fixedMapping.Address;
+            Memory0Length = (long)Memories[0].ByteLength;
+        }
         Globals = new GlobalInstance[module.GlobalAddrs.Count];
         for (int i = 0; i < Globals.Length; i++) Globals[i] = store[module.GlobalAddrs[(GlobalIdx)i]];
         Tables = new TableInstance[module.TableAddrs.Count];
@@ -1016,6 +1032,17 @@ public sealed class WasmSharedCode
     /// accesses (larger offsets, bulk operations, other memories) are checked as always.
     /// </summary>
     public long WrapMask { get; init; }
+
+    /// <summary>
+    /// Computerwelt: memory 0 never changes size or moves in any instance this code serves:
+    /// its maximum is its size, so memory.grow always fails, and its storage is never
+    /// replaced. The compiler then reads its base and size once, on entry, rather than again
+    /// after every call (a callee may grow a memory that can grow). Attaching an instance
+    /// whose memory 0 could grow is refused (ModuleCompiler.Attach). The kernel's memory is
+    /// one: its minimum is its maximum. The memory must be mapped (MappedMemory), whose
+    /// address never changes.
+    /// </summary>
+    public bool FixedMemory0 { get; init; }
 
     /// <summary>The reservation a wrapping memory needs beyond mask + 1: the largest offset plus size that wraps.</summary>
     public const long WrapTailBytes = 1 << 20;

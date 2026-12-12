@@ -676,6 +676,8 @@ internal sealed partial class LiftoffCompiler
     static readonly MethodInfo s_dataFrames = typeof(WasmInstanceData).GetProperty(nameof(WasmInstanceData.Frames))!.GetMethod!;
     static readonly FieldInfo s_dataStackGuard = typeof(WasmInstanceData).GetField(nameof(WasmInstanceData.StackGuard))!;
     static readonly FieldInfo s_dataMemories = typeof(WasmInstanceData).GetField(nameof(WasmInstanceData.Memories))!;
+    static readonly FieldInfo s_dataMemory0Address = typeof(WasmInstanceData).GetField(nameof(WasmInstanceData.Memory0Address))!;
+    static readonly FieldInfo s_dataMemory0Length = typeof(WasmInstanceData).GetField(nameof(WasmInstanceData.Memory0Length))!;
     static readonly FieldInfo s_dataFunctions = typeof(WasmInstanceData).GetField(nameof(WasmInstanceData.Functions))!;
     static readonly FieldInfo s_dataCode = typeof(WasmInstanceData).GetField(nameof(WasmInstanceData.Code))!;
     static readonly FieldInfo s_dataGlobals = typeof(WasmInstanceData).GetField(nameof(WasmInstanceData.Globals))!;
@@ -985,6 +987,20 @@ internal sealed partial class LiftoffCompiler
         for (int m = 0; m < _memBase.Length; m++)
         {
             if (_memBase[m] is not { } memBase) continue;
+            if (m == 0 && _data.SharedCode.FixedMemory0)
+            {
+                // A memory that never changes size or moves (WasmSharedCode.FixedMemory0): two
+                // loads of the instance data. Re-read after a call, not kept from entry: a value
+                // live across calls takes a callee-saved register or a stack slot RyuJIT spills to
+                // at its definition, which costs the hot loops (kwemu's runOps) more than this does.
+                _il.Emit(OpCodes.Ldloc, _dataLocal);
+                _il.Emit(OpCodes.Ldfld, s_dataMemory0Address);
+                _il.Emit(OpCodes.Stloc, memBase);
+                _il.Emit(OpCodes.Ldloc, _dataLocal);
+                _il.Emit(OpCodes.Ldfld, s_dataMemory0Length);
+                _il.Emit(OpCodes.Stloc, _memSize[m]!);
+                continue;
+            }
             _il.Emit(OpCodes.Ldloc, _dataLocal);
             _il.Emit(OpCodes.Ldfld, s_dataMemories);
             _il.Emit(OpCodes.Ldc_I4, m);

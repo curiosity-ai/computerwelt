@@ -644,3 +644,67 @@ public class WrappedMemoryTests
         Assert.Throws<ArgumentException>(() => Instantiate(WasmSharedCode.WrapCapacity(Size), Mask - 1));
     }
 }
+
+/// <summary>
+/// WasmSharedCode.FixedMemory0: code compiled for a memory that never changes size or moves
+/// re-reads its base and size from the instance data after a call. A host call that writes the
+/// memory is seen, memory.grow fails, the bounds stay exact, and an instance whose memory could
+/// grow or is not mapped is refused.
+/// </summary>
+public class FixedMemoryTests
+{
+    const long Pages = 2;
+
+    // pokeThenLoad(p) = poke(p); i32.load8_u (p)   grow() = memory.grow 1   load(p) = i32.load8_u (p)
+    static byte[] Module()
+    {
+        var b = new WasmBuilder().ImportMemory(0x01, 1, 4);
+        int poke = b.ImportFunc("env", "poke", [WasmBuilder.I32], []);
+        b.Func("pokeThenLoad", [WasmBuilder.I32], [WasmBuilder.I32], [0x20, 0x00, 0x10, (byte)poke, 0x20, 0x00, 0x2d, 0x00, 0x00]);
+        b.Func("grow", [], [WasmBuilder.I32], [0x41, 0x01, 0x40, 0x00]);
+        b.Func("load", [WasmBuilder.I32], [WasmBuilder.I32], [0x20, 0x00, 0x2d, 0x00, 0x00]);
+        return b.Build();
+    }
+
+    static (WasmRuntime, Dictionary<string, FuncAddr>) Instantiate(MemoryInstance mem)
+    {
+        byte[] wasm = Module();
+        var runtime = new WasmRuntime();
+        MemAddr memAddr = runtime.AddMemory(mem);
+        FuncAddr poke = runtime.AllocateSpanHostFunction("env", "poke",
+            new Wacs.Core.Types.FunctionType(new Wacs.Core.Types.ResultType([Wacs.Core.Types.Defs.ValType.I32]), new Wacs.Core.Types.ResultType(Array.Empty<Wacs.Core.Types.Defs.ValType>())),
+            (_, a, _) => mem.Span(a[0].Data.Int32, 1)[0] = 0x5a);
+        ModuleInstance instance = runtime.InstantiateModule(BinaryModuleParser.ParseWasm(wasm, lazyFunctionBodies: true), [memAddr, poke], new RuntimeOptions());
+        WasmEngine engine = WasmEngine.Get(runtime);
+        engine.Attach(instance, wasm, new WasmSharedCode { FixedMemory0 = true });
+        var fns = new Dictionary<string, FuncAddr>();
+        foreach (ExportInstance e in instance.Exports)
+        {
+            if (e.Value is not ExternalValue.Function f) continue;
+            fns[e.Name] = f.Address;
+            Assert.True(engine.CompileNow(f.Address), e.Name);
+        }
+        return (runtime, fns);
+    }
+
+    static Wacs.Core.Types.MemoryType Type(long min, long max) =>
+        new(new Wacs.Core.Types.Limits(Wacs.Core.Types.Defs.AddrType.I32, min, max));
+
+    [Fact]
+    public void A_write_by_a_callee_is_seen_and_the_bounds_stay_exact()
+    {
+        var mem = new MemoryInstance(Type(Pages, Pages), MappedMemory.Create(Pages * 65536));
+        (WasmRuntime rt, Dictionary<string, FuncAddr> f) = Instantiate(mem);
+        Assert.Equal(0x5a, rt.Invoke(f["pokeThenLoad"], [new Value(1000)])[0].Data.Int32);
+        Assert.Equal(-1, rt.Invoke(f["grow"], [])[0].Data.Int32);
+        Assert.Equal(0, rt.Invoke(f["load"], [new Value((int)(Pages * 65536 - 1))])[0].Data.Int32);
+        Assert.ThrowsAny<TrapException>(() => rt.Invoke(f["load"], [new Value((int)(Pages * 65536))]));
+    }
+
+    [Fact]
+    public void A_memory_that_could_grow_or_is_not_mapped_is_refused()
+    {
+        Assert.Throws<ArgumentException>(() => Instantiate(new MemoryInstance(Type(Pages, 4), MappedMemory.Create(4 * 65536))));
+        Assert.Throws<ArgumentException>(() => Instantiate(new MemoryInstance(Type(Pages, Pages))));
+    }
+}

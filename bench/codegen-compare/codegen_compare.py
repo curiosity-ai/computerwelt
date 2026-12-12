@@ -88,7 +88,7 @@ def record(side, workload, bench, out, a):
             dll = os.path.join(REPO, "bench/Computerwelt.Unkernel.Benchmarks/bin/Release/net11.0/Computerwelt.Unkernel.Benchmarks.dll")
             # Node 24's V8 has no wide multiply: without it on both sides, kwemu emits the same modules.
             env.setdefault("KW_JIT_WIDE_MUL", "0")
-            cmd = ["dotnet", dll, "--workloads", wl, "--rounds", "1"] + (["--kernel", a.kernel] if a.ours_kernel else [])
+            cmd = ["dotnet", dll, "--workloads", wl, "--rounds", "1"] + (["--kernel", a.kernel] if a.ours_kernel else []) + (["--no-jit"] if getattr(a, "no_jit", False) else [])
         if not os.path.exists(dll):
             sys.exit(f"{dll} is not built: dotnet build -c Release {os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(dll))))}")
     else:
@@ -101,7 +101,7 @@ def record(side, workload, bench, out, a):
         else:
             if not os.environ.get("UNKERNEL_PKG"):
                 sys.exit("set UNKERNEL_PKG to an unpacked unkernel npm package (the V8 side's host)")
-            cmd = [a.node] + flags + [os.path.join(REPO, "bench/Computerwelt.Unkernel.Benchmarks/node/bench.mjs"), "--workloads", wl, "--rounds", "1", "--kernel", a.kernel]
+            cmd = [a.node] + flags + [os.path.join(REPO, "bench/Computerwelt.Unkernel.Benchmarks/node/bench.mjs"), "--workloads", wl, "--rounds", "1", "--kernel", a.kernel] + (["--no-jit"] if getattr(a, "no_jit", False) else [])
     perf = ["perf", "record", "-q", "-k", "1", "-e", "cpu-clock", "-c", str(a.period), "-o", os.path.join(out, "perf.data"), "--"]
     meta["command"] = cmd
     print(f"[{side}] {' '.join(cmd)}", file=sys.stderr)
@@ -835,6 +835,7 @@ def main():
         p.add_argument("--node", default=os.environ.get("NODE", "/opt/node24/bin/node" if os.path.exists("/opt/node24/bin/node") else "node"))
         p.add_argument("--node-flags", default=os.environ.get("NODE_FLAGS", ""))
         p.add_argument("--period", type=int, default=250000, help="sampling period, ns of CPU time (default 250000)")
+        p.add_argument("--no-jit", action="store_true", help="kernel workload: kwemu's JIT off on both sides (all guest code through its interpreter)")
 
     p = sub.add_parser("run", help="record both sides of each bench, then report")
     common(p)

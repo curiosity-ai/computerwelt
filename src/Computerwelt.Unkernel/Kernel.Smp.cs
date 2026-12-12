@@ -67,6 +67,9 @@ public sealed partial class Kernel
     /// </summary>
     static readonly bool s_arrayMemory = Environment.GetEnvironmentVariable("COMPUTERWELT_UNKERNEL_MEMORY") == "array";
 
+    /// <summary>Whether guest memory is a managed array (COMPUTERWELT_UNKERNEL_MEMORY=array) rather than a mapping.</summary>
+    internal static bool ArrayMemory => s_arrayMemory;
+
     /// <summary>Every CPU started, CPU 0 first (grows as the kernel brings CPUs up).</summary>
     readonly List<KernelCpu> _cpus;
     readonly object _cpusLock = new();

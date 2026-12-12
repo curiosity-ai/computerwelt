@@ -79,7 +79,7 @@ public static class KernelImage
         // starts empty (no image), and collects what every kernel compiled.
         var clock = Stopwatch.StartNew();
         var trainingModule = KernelModule.FromBytes(module.WireBytes);
-        trainingModule.UseSharedCode(new WasmSharedCode { TieredJit = true });
+        trainingModule.UseSharedCode(new WasmSharedCode { TieredJit = true, FixedMemory0 = true });
         int cpus = trainingModule.IsSmp ? 2 : 1;
         foreach (bool jit in (bool[])[true, false])
         {
@@ -102,7 +102,7 @@ public static class KernelImage
         // instance is made but never run; the compiler reads its module and types.
         clock.Restart();
         var imageModule = KernelModule.FromBytes(module.WireBytes);
-        WasmSharedCode builder = WasmCodeImage.CreateBuilder(AssemblyNameFor(module));
+        WasmSharedCode builder = WasmCodeImage.CreateBuilder(AssemblyNameFor(module), fixedMemory0: true);
         imageModule.UseSharedCode(builder);
         using (var kernel = new Kernel(new KernelOptions { Module = imageModule, Jit = false }))
         {
@@ -122,7 +122,9 @@ public static class KernelImage
     /// </summary>
     internal static WasmSharedCode SharedCodeFor(KernelModule module, out string status)
     {
-        var shared = new WasmSharedCode { TieredJit = true };
+        // A kernel's memory never changes size or moves (Kernel.AllocateGuestMemory: its minimum
+        // is its maximum, in a mapping) unless COMPUTERWELT_UNKERNEL_MEMORY=array puts it in an array.
+        var shared = new WasmSharedCode { TieredJit = true, FixedMemory0 = !Kernel.ArrayMemory };
         string? setting = Environment.GetEnvironmentVariable("COMPUTERWELT_UNKERNEL_IMAGE");
         if (setting == "0")
         {

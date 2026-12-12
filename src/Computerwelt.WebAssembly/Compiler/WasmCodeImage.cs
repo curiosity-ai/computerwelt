@@ -38,7 +38,7 @@ public static class WasmCodeImage
     public const string ManifestResource = "Computerwelt.WebAssembly.Image.manifest";
 
     const uint Magic = 0x49_57_57_43; // "CWWI"
-    const int FormatVersion = 1;
+    const int FormatVersion = 2;
 
     enum Tag : byte { Float = 1, Double = 2, CallSite = 3, Value = 4 }
 
@@ -53,8 +53,10 @@ public static class WasmCodeImage
     /// Nothing compiled into it runs in this process: the functions run in
     /// the interpreter.
     /// </summary>
-    public static WasmSharedCode CreateBuilder(string assemblyName) =>
-        new() { TieredJit = true, Space = WasmCodeSpace.CreatePersisted(assemblyName) };
+    /// <param name="fixedMemory0">compile for instances whose memory 0 never changes size
+    /// (<see cref="WasmSharedCode.FixedMemory0"/>); such an image loads only into shared code that says so too</param>
+    public static WasmSharedCode CreateBuilder(string assemblyName, bool fixedMemory0 = false) =>
+        new() { TieredJit = true, FixedMemory0 = fixedMemory0, Space = WasmCodeSpace.CreatePersisted(assemblyName) };
 
     /// <summary>The identity of this build of the engine, which an image must match.</summary>
     public static Guid EngineVersion => typeof(WasmCodeImage).Assembly.ManifestModule.ModuleVersionId;
@@ -113,6 +115,7 @@ public static class WasmCodeImage
             w.Write(FormatVersion);
             w.Write(EngineVersion.ToByteArray());
             w.Write(SHA256.HashData(wireBytes));
+            w.Write(code.FixedMemory0);
             w.Write(candidates.Count);
             foreach (var (index, (entry, constants)) in candidates)
             {
@@ -182,6 +185,12 @@ public static class WasmCodeImage
         if (!r.ReadBytes(32).AsSpan().SequenceEqual(SHA256.HashData(wireBytes)))
         {
             reason = "the image was compiled from another module";
+            return 0;
+        }
+        if (r.ReadBoolean() && !into.FixedMemory0)
+        {
+            // Its code reads memory 0's base and size once: wrong where the memory can grow.
+            reason = "the image takes memory 0 to never change size, and this shared code does not";
             return 0;
         }
         int count = r.ReadInt32();

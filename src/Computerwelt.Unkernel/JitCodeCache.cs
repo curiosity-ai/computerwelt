@@ -41,7 +41,7 @@ internal sealed class JitCodeCache
         }
         seen = false;
         if (_entries.Count >= MaxEntries) return null;
-        e = _entries.GetOrAdd(key, _ => new Entry(bytes, new WasmSharedCode { MinimumMemoryBytes = MinimumMemoryBytes, WrapMask = WrapMask }));
+        e = _entries.GetOrAdd(key, _ => new Entry(bytes, new WasmSharedCode { MinimumMemoryBytes = MinimumMemoryBytes, WrapMask = WrapMask, FixedMemory0 = !Kernel.ArrayMemory }));
         return e.Bytes.AsSpan().SequenceEqual(bytes) ? e.Code : null;
     }
 }
