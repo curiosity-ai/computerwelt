@@ -27,6 +27,7 @@ public sealed class ContainerBuilder
     string? _user;
     string? _hostname;
     int _memory = 1024;
+    int _cpus = 1;
     int? _writableMiB;
     ExecutionLimits _limits = new() { Timeout = TimeSpan.FromMinutes(10), MaxOutputBytes = 64_000_000 };
     NetworkOptions? _network;
@@ -122,11 +123,29 @@ public sealed class ContainerBuilder
         return this;
     }
 
-    /// <summary>Guest memory in MiB; default 1024 (see <see cref="LinuxSandboxBuilder.WithMemory(int)"/> for the range).</summary>
+    /// <summary>
+    /// Guest memory in MiB; default 1024, at least 96 (the bundled kernel boots in 88 MiB or
+    /// more; see <see cref="LinuxSandboxBuilder.WithMemory(int)"/> for the range).
+    /// </summary>
     public ContainerBuilder WithMemory(int mebibytes)
     {
-        ArgumentOutOfRangeException.ThrowIfLessThan(mebibytes, 64);
+        ArgumentOutOfRangeException.ThrowIfLessThan(mebibytes, 96);
         _memory = mebibytes;
+        return this;
+    }
+
+    /// <summary>
+    /// Guest CPUs (<see cref="LinuxSandboxBuilder.WithCpus(int)"/>), 1 to
+    /// <see cref="Kernel.MaxCpus"/>; default 1. A build of several processes (the .NET SDK's
+    /// CLI, its MSBuild and compiler servers) runs much faster on two: a `dotnet build` of a
+    /// console project, 35-43 s on one, 21-31 s on two (todo.md). A container restored from
+    /// a snapshot has the snapshot's.
+    /// </summary>
+    public ContainerBuilder WithCpus(int cpus)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(cpus, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(cpus, Kernel.MaxCpus);
+        _cpus = cpus;
         return this;
     }
 
@@ -228,6 +247,7 @@ public sealed class ContainerBuilder
         }
 
         var b = LinuxSandbox.CreateBuilder().WithMemory(_memory).WithLimits(_limits).WithUsername("root");
+        if (_cpus > 1 && _restore is null) b.WithCpus(_cpus);
         if (_log is not null) b.WithLog(_log);
         // The layers' files show as the container's user's (an IFileSystem keeps no owners): root
         // for most images, as Docker shows them. Programs that trust a directory only when it is

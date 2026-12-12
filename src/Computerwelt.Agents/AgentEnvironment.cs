@@ -110,6 +110,7 @@ public sealed class AgentEnvironmentBuilder
     IFileSystem? _workspace;
     string _workspacePath = "/workspace";
     int _memory = 2048;
+    int _cpus = 1;
     ExecutionLimits _limits = new() { Timeout = TimeSpan.FromMinutes(30), MaxOutputBytes = 64_000_000 };
     Action<string>? _log;
 
@@ -255,6 +256,15 @@ public sealed class AgentEnvironmentBuilder
         return this;
     }
 
+    /// <summary>Guest CPUs (<see cref="ContainerBuilder.WithCpus(int)"/>); default 1.</summary>
+    public AgentEnvironmentBuilder WithCpus(int cpus)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(cpus, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(cpus, Kernel.MaxCpus);
+        _cpus = cpus;
+        return this;
+    }
+
     /// <summary>The limits each command runs under; default a 30-minute timeout.</summary>
     public AgentEnvironmentBuilder WithLimits(ExecutionLimits limits)
     {
@@ -369,7 +379,7 @@ public sealed class AgentEnvironmentBuilder
     ContainerBuilder Configure(ContainerBuilder b, IReadOnlyList<string> hosts)
     {
         if (_log is not null) b.WithLog(_log);
-        b.WithMemory(_memory).WithLimits(_limits);
+        b.WithMemory(_memory).WithCpus(_cpus).WithLimits(_limits);
         if (_network) b.WithNetwork(new NetworkOptions { AllowedHosts = [.. hosts], HttpProxy = _proxy });
         foreach (string pem in _trusted) b.WithTrustedCertificates(pem);
         return b;

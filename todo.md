@@ -1454,8 +1454,33 @@ code image, interleaved A/B; none kept):
   `memfd:doublemapper` and unresolved). Compiled blocks now carry their store address in
   their name only in a profiling build, not committed.
 
+Fifth round: more guest CPUs, the largest gain of all (the SMP kernel, a host thread per
+CPU; 4 vCPU host; snapshots prepared with `prepare --cpus N`):
+
+| step (seconds) | 1 CPU | 2 CPUs | 4 CPUs |
+|---|---|---|---|
+| first build, before the snapshot | 231 - 312 | 132 | 95 |
+| resume | 8 | 10 | 13 - 14 |
+| first no-op after a resume | 44 | 31.5 | 40 - 47 |
+| edit build | 35 - 43.5 | 21 - 31 | 20 - 32 |
+| warm no-op | 30 - 32 | 20 | 18 |
+
+A build is several processes at once (the CLI, the MSBuild and compiler servers), and the
+kernel's work spreads over its CPUs. Two CPUs on a four-core host give most of it; with
+four, a restore's compiles (every CPU's modules) compete with the CPUs for the host's cores.
+`ContainerBuilder.WithCpus` and `AgentEnvironmentBuilder.WithCpus` now offer it (default 1;
+a container's memory is at least 96 MiB, the kernel booting in 88).
+
+Guest runtime knobs for the CLI process (2 CPUs): `DOTNET_TieredCompilation=0` slower (warm
+no-op 27-29 s against 21-22: every method optimized at once costs more than re-tiering
+saves); `DOTNET_TC_CallCountThreshold=100000 DOTNET_TieredPGO=0` within noise.
+
 Left:
 
+- [ ] Whether containers (and agent environments) should default to two CPUs where the
+      host has four or more cores.
+- [ ] With four CPUs a restore is slower (13 s, and its first build 40-47 s): put back each
+      CPU's compiled blocks as that CPU asks for them, not all at once.
 - [ ] The rest of the bounds checks (6.8 against 5.6 s): what is left per access is a
       subtraction, a compare and a branch. Guard pages are not available for a memory64
       (any 64-bit index), and masking would replace the trap with a wrap.

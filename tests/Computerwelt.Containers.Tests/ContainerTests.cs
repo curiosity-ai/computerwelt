@@ -20,6 +20,25 @@ public class ContainerTests
     }
 
     [Fact]
+    public void Memory_and_cpus_are_checked_when_given()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => Container.Create("alpine:3.22").WithMemory(64));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Container.Create("alpine:3.22").WithCpus(0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Container.Create("alpine:3.22").WithCpus(17));
+        Container.Create("alpine:3.22").WithMemory(96).WithCpus(2);
+    }
+
+    [Fact]
+    public async Task A_container_with_two_cpus_sees_two()
+    {
+        if (!Enabled) return;
+        await using Container c = await Alpine().WithCpus(2).StartAsync();
+        ExecResult r = await c.ExecAsync("nproc");
+        Assert.Equal(0, r.ExitCode);
+        Assert.Equal("2", r.Stdout.ToString().Trim());
+    }
+
+    [Fact]
     public async Task Runs_a_command_in_the_image_with_its_own_pid_namespace()
     {
         if (!Enabled) return;
