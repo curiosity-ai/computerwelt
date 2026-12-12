@@ -298,6 +298,57 @@ internal sealed partial class LiftoffCompiler
 
     static readonly MethodInfo s_simdConst = typeof(WasmSimd).GetMethod(nameof(WasmSimd.Const))!;
 
+    // Computerwelt: lane accesses as Vector128's intrinsics, not WasmSimd's wrappers. RyuJIT
+    // expands an intrinsic whatever its inlining budget; a wrapper is inlined only while the
+    // budget lasts, and in a large method (kwemu's compiled regions: thousands of
+    // instructions) it runs out, leaving a call that passes the vector through memory at
+    // every lane extract and replace (kwemu's scalar floating point is lanes of v128).
+    static readonly MethodInfo s_vAs = typeof(Vector128).GetMethod(nameof(Vector128.As))!;
+    static readonly MethodInfo s_vGetElement = typeof(Vector128).GetMethod(nameof(Vector128.GetElement))!;
+    static readonly MethodInfo s_vWithElement = typeof(Vector128).GetMethod(nameof(Vector128.WithElement))!;
+
+    Dictionary<Type, LocalBuilder>? _laneTemps;
+
+    bool LaneIntrinsic(WasmOpcode opcode, int lane)
+    {
+        (Type element, bool replace, WasmKind kind) = opcode switch
+        {
+            WasmOpcode.kExprI32x4ExtractLane => (typeof(int), false, WasmKind.I32),
+            WasmOpcode.kExprI64x2ExtractLane => (typeof(long), false, WasmKind.I64),
+            WasmOpcode.kExprF32x4ExtractLane => (typeof(float), false, WasmKind.F32),
+            WasmOpcode.kExprF64x2ExtractLane => (typeof(double), false, WasmKind.F64),
+            WasmOpcode.kExprI32x4ReplaceLane => (typeof(int), true, WasmKind.S128),
+            WasmOpcode.kExprI64x2ReplaceLane => (typeof(long), true, WasmKind.S128),
+            WasmOpcode.kExprF32x4ReplaceLane => (typeof(float), true, WasmKind.S128),
+            WasmOpcode.kExprF64x2ReplaceLane => (typeof(double), true, WasmKind.S128),
+            _ => (typeof(void), false, WasmKind.I32),
+        };
+        if (element == typeof(void)) return false;
+        if (replace)
+        {
+            // v, x -> As<byte, T>(v).WithElement(lane, x).As<T, byte>()
+            // One temporary per element type for the method (its value lives only here).
+            _laneTemps ??= [];
+            if (!_laneTemps.TryGetValue(element, out LocalBuilder? x)) _laneTemps[element] = x = _il.DeclareLocal(element);
+            _asm.PopToStack(2);
+            _il.Emit(OpCodes.Stloc, x);
+            _il.Emit(OpCodes.Call, s_vAs.MakeGenericMethod(typeof(byte), element));
+            _il.Emit(OpCodes.Ldc_I4, lane);
+            _il.Emit(OpCodes.Ldloc, x);
+            _il.Emit(OpCodes.Call, s_vWithElement.MakeGenericMethod(element));
+            _il.Emit(OpCodes.Call, s_vAs.MakeGenericMethod(element, typeof(byte)));
+        }
+        else
+        {
+            _asm.PopToStack(1);
+            _il.Emit(OpCodes.Call, s_vAs.MakeGenericMethod(typeof(byte), element));
+            _il.Emit(OpCodes.Ldc_I4, lane);
+            _il.Emit(OpCodes.Call, s_vGetElement.MakeGenericMethod(element));
+        }
+        _asm.PushStack(kind);
+        return true;
+    }
+
     static MethodInfo? SimdMethod(WasmOpcode opcode)
     {
         string? name = Enum.GetName(opcode);
@@ -355,6 +406,7 @@ internal sealed partial class LiftoffCompiler
             case >= 0x58 and <= 0x5b: // v128.storeN_lane
                 return SimdStoreLane(memory, offset, index - 0x58, lane);
         }
+        if (lane >= 0 && LaneIntrinsic(opcode, lane)) return true;
         MethodInfo? method = SimdMethod(opcode);
         if (method is null) return false;
         ParameterInfo[] parameters = method.GetParameters();

@@ -19,6 +19,9 @@ internal sealed class JitCodeCache
 
     readonly ConcurrentDictionary<UInt128, Entry> _entries = new();
 
+    /// <summary>What every memory the cached code runs against has at least (WasmSharedCode.MinimumMemoryBytes).</summary>
+    public long MinimumMemoryBytes { get; init; }
+
     internal sealed record Entry(byte[] Bytes, WasmSharedCode Code);
 
     /// <summary>The shared code of modules equal to <paramref name="bytes"/>; null past the cap.</summary>
@@ -35,7 +38,7 @@ internal sealed class JitCodeCache
         }
         seen = false;
         if (_entries.Count >= MaxEntries) return null;
-        e = _entries.GetOrAdd(key, _ => new Entry(bytes, new WasmSharedCode()));
+        e = _entries.GetOrAdd(key, _ => new Entry(bytes, new WasmSharedCode { MinimumMemoryBytes = MinimumMemoryBytes }));
         return e.Bytes.AsSpan().SequenceEqual(bytes) ? e.Code : null;
     }
 }

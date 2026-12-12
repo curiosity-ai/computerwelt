@@ -394,6 +394,20 @@ public static class WasmSimd
     [MethodImpl(Inline)] public static Vector128<byte> F64x2Abs(Vector128<byte> a) => a & B(Vector128.Create(long.MaxValue));
     [MethodImpl(Inline)] public static Vector128<byte> F64x2Neg(Vector128<byte> a) => a ^ B(Vector128.Create(long.MinValue));
 
+    // Relaxed SIMD's multiply-adds (relaxed_madd: a * b + c; relaxed_nmadd: -(a * b) + c), fused:
+    // one rounding, the hardware's FMA where it has one (Vector128.FusedMultiplyAdd is IEEE fma
+    // either way). The proposal allows fused or not; a host that offers kwemu its fused
+    // multiply-adds (JitHost, caps bit 6) checks first that these are fused. Negating a factor
+    // is exact, so nmadd is fma(-a, b, c).
+    [MethodImpl(Inline)] public static Vector128<byte> F32x4Qfma(Vector128<byte> a, Vector128<byte> b, Vector128<byte> c) =>
+        B(Vector128.FusedMultiplyAdd(a.AsSingle(), b.AsSingle(), c.AsSingle()));
+    [MethodImpl(Inline)] public static Vector128<byte> F32x4Qfms(Vector128<byte> a, Vector128<byte> b, Vector128<byte> c) =>
+        B(Vector128.FusedMultiplyAdd(-a.AsSingle(), b.AsSingle(), c.AsSingle()));
+    [MethodImpl(Inline)] public static Vector128<byte> F64x2Qfma(Vector128<byte> a, Vector128<byte> b, Vector128<byte> c) =>
+        B(Vector128.FusedMultiplyAdd(a.AsDouble(), b.AsDouble(), c.AsDouble()));
+    [MethodImpl(Inline)] public static Vector128<byte> F64x2Qfms(Vector128<byte> a, Vector128<byte> b, Vector128<byte> c) =>
+        B(Vector128.FusedMultiplyAdd(-a.AsDouble(), b.AsDouble(), c.AsDouble()));
+
     /// <summary>pmin: b &lt; a ? b : a (no NaN or zero-sign rules).</summary>
     [MethodImpl(Inline)]
     public static Vector128<byte> F32x4Pmin(Vector128<byte> a, Vector128<byte> b) =>

@@ -923,6 +923,16 @@ public sealed class WasmSharedCode
     /// </summary>
     public bool TieredJit { get; init; }
 
+    /// <summary>
+    /// Computerwelt: bytes memory 0 has at least in every instance this code serves, vouched
+    /// for by whoever shares it (0: only what the module declares). The compiler takes it for
+    /// granted where it shortens a bounds check (LiftoffCompiler.DeclaredMinimumBytes): kwemu's
+    /// compiled blocks import the kernel's memory with a minimum of one page, while every
+    /// kernel's memory has the kernel's own declared minimum, tens of MiB. Attaching an instance
+    /// whose memory is smaller is refused (ModuleCompiler.Attach).
+    /// </summary>
+    public long MinimumMemoryBytes { get; init; }
+
     /// <summary>Where tiered functions are emitted (a persisted space: WasmCodeImage).</summary>
     internal WasmCodeSpace Space { get; init; } = WasmCodeSpace.Runtime;
 

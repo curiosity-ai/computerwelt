@@ -81,6 +81,11 @@ internal sealed class WasmModuleCompiler
     public static void Attach(WasmEngine engine, ModuleInstance module, byte[] wireBytes, WasmSharedCode? sharedCode = null)
     {
         if (!IsEnabled(engine)) return;
+        if (sharedCode is { MinimumMemoryBytes: > 0 } floor && module.MemAddrs.Count > 0 &&
+            (long)engine.Store[module.MemAddrs[(Wacs.Core.Types.MemIdx)0]].ByteLength < floor.MinimumMemoryBytes)
+        {
+            throw new ArgumentException($"memory 0 is smaller than the {floor.MinimumMemoryBytes} bytes the shared code takes for granted", nameof(module));
+        }
         var data = new WasmInstanceData(engine, module, wireBytes, new WasmModuleCompiler(engine), sharedCode ?? new WasmSharedCode());
         module.Compiler = data;
         data.SharedCode.InstallInto(data);

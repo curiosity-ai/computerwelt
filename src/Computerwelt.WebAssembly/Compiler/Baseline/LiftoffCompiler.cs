@@ -193,7 +193,11 @@ internal sealed partial class LiftoffCompiler
         }
         else
         {
-            var method = new DynamicMethod(name, sig.ReturnType, sig.MethodParameterTypes, typeof(LiftoffCompiler).Module, skipVisibility: true)
+            // The function's store address in the name: a profiler (perf with
+            // DOTNET_PerfMapEnabled) tells apart the many modules whose function 0 this is
+            // (kwemu's compiled blocks).
+            var method = new DynamicMethod(name + "@" + code.Address.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                sig.ReturnType, sig.MethodParameterTypes, typeof(LiftoffCompiler).Module, skipVisibility: true)
             {
                 InitLocals = false,
             };

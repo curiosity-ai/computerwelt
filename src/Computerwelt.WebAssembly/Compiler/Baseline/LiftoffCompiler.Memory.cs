@@ -104,7 +104,9 @@ internal sealed partial class LiftoffCompiler
         Wacs.Core.Types.MemoryType? type = memory < imported.Count ? imported[memory]
             : memory - imported.Count < repr.Memories.Count ? repr.Memories[memory - imported.Count] : null;
         long pages = type?.Limits.Minimum ?? 0;
-        return pages is > 0 and < (1L << 47) ? pages * 65536 : 0;
+        long declared = pages is > 0 and < (1L << 47) ? pages * 65536 : 0;
+        // What the code's sharer vouches for (WasmSharedCode.MinimumMemoryBytes; Attach checks it).
+        return memory == 0 ? Math.Max(declared, _data.SharedCode.MinimumMemoryBytes) : declared;
     }
 
     void BoundsCheck(int memory, ulong offset, int size, LocalBuilder address)

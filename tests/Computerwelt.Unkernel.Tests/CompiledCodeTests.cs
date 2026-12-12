@@ -140,6 +140,54 @@ public class Memory64BoundsCheckTests
     }
 }
 
+/// <summary>
+/// WasmSharedCode.MinimumMemoryBytes: the sharer vouches for a memory size, the compiler shortens
+/// bounds checks that fit in it, accesses past the memory's real end still trap, and an instance
+/// whose memory is smaller is refused.
+/// </summary>
+public class MemoryFloorTests
+{
+    // Imports a memory64 of one page at least; load(p) = i64.load offset=8 (p).
+    static byte[] Module()
+    {
+        var b = new WasmBuilder().ImportMemory(0x05, 1, 64);
+        byte[] i64 = [WasmBuilder.I64];
+        b.Func("load", i64, i64, [0x20, 0x00, 0x29, 0x03, .. WasmBuilder.Uleb(8)]);
+        return b.Build();
+    }
+
+    static (WasmRuntime, FuncAddr) Instantiate(int pages, long floor)
+    {
+        byte[] wasm = Module();
+        var runtime = new WasmRuntime();
+        var mem = new MemoryInstance(new Wacs.Core.Types.MemoryType(new Wacs.Core.Types.Limits(Wacs.Core.Types.Defs.AddrType.I64, pages, 64)));
+        MemAddr memAddr = runtime.AddMemory(mem);
+        WasmModule module = BinaryModuleParser.ParseWasm(wasm, lazyFunctionBodies: true);
+        ModuleInstance instance = runtime.InstantiateModule(module, [memAddr], new RuntimeOptions());
+        WasmEngine engine = WasmEngine.Get(runtime);
+        engine.Attach(instance, wasm, new WasmSharedCode { MinimumMemoryBytes = floor });
+        FuncAddr f = instance.Exports.First(e => e.Name == "load").Value is ExternalValue.Function fn ? fn.Address : default;
+        Assert.True(engine.CompileNow(f));
+        return (runtime, f);
+    }
+
+    [Fact]
+    public void Accesses_trap_at_the_real_end_of_a_memory_larger_than_the_floor()
+    {
+        const long Size = 4 * 65536;
+        (WasmRuntime runtime, FuncAddr load) = Instantiate(4, 2 * 65536);
+        Assert.Equal(0, runtime.Invoke(load, [new Value(Size - 16)])[0].Data.Int64);
+        Assert.ThrowsAny<TrapException>(() => runtime.Invoke(load, [new Value(Size - 15)]));
+        Assert.ThrowsAny<TrapException>(() => runtime.Invoke(load, [new Value(-8L)]));
+    }
+
+    [Fact]
+    public void A_memory_smaller_than_the_floor_is_refused()
+    {
+        Assert.Throws<ArgumentException>(() => Instantiate(1, 2 * 65536));
+    }
+}
+
 /// <summary>A module compiled by the IL compiler, every export compiled before it runs.</summary>
 internal sealed class CompiledModule
 {

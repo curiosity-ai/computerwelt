@@ -79,8 +79,30 @@ public sealed class KernelModule
         }
     }
 
-    /// <summary>kwemu's compiled blocks, shared by every kernel of this module.</summary>
-    internal JitCodeCache JitCache { get; } = new();
+    /// <summary>
+    /// kwemu's compiled blocks, shared by every kernel of this module. Every such kernel's
+    /// memory has at least the module's declared minimum (instantiation refuses a smaller
+    /// one), which the blocks' code may then take for granted (WasmSharedCode.MinimumMemoryBytes).
+    /// </summary>
+    internal JitCodeCache JitCache
+    {
+        get
+        {
+            lock (_decodeLock) return _jitCache ??= new JitCodeCache { MinimumMemoryBytes = MemoryMinimumBytes() };
+        }
+    }
+
+    JitCodeCache? _jitCache;
+
+    /// <summary>The kernel's memory import's declared minimum, in bytes (0 if it imports none).</summary>
+    long MemoryMinimumBytes()
+    {
+        foreach (Module.Import i in Decode().Imports)
+        {
+            if (i.Desc is Module.ImportDesc.MemDesc m) return m.MemDef.Limits.Minimum * 65536;
+        }
+        return 0;
+    }
 
     /// <summary>Loads a module from its bytes (validated when it is decoded for a kernel).</summary>
     public static KernelModule FromBytes(byte[] bytes)

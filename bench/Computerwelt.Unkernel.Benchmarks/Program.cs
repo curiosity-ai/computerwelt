@@ -17,6 +17,7 @@ int rounds = 3;
 bool interpret = false, jit = true, fork = false;
 int cpus = 1;
 string? only = null;
+string workloadsPath = Path.Combine(AppContext.BaseDirectory, "workloads.json");
 bool stats = Environment.GetEnvironmentVariable("UNKERNEL_BENCH_STATS") == "1";
 for (int i = 0; i < args.Length; i++)
 {
@@ -29,11 +30,12 @@ for (int i = 0; i < args.Length; i++)
         case "--only": only = args[++i]; break;
         case "--cpus": cpus = int.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
         case "--fork": fork = true; break;
+        case "--workloads": workloadsPath = Path.GetFullPath(args[++i]); break;
         default: Console.Error.WriteLine($"unknown argument {args[i]}"); return 2;
     }
 }
 
-var workloads = JsonSerializer.Deserialize<Workload[]>(File.ReadAllText(Path.Combine(AppContext.BaseDirectory, "workloads.json")), new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
+var workloads = JsonSerializer.Deserialize<Workload[]>(File.ReadAllText(workloadsPath), new JsonSerializerOptions { PropertyNameCaseInsensitive = true })!;
 string engine = (interpret ? "c#-interpreter" : "c#") + (jit ? "" : "-nojit") + (cpus > 1 ? $"-{cpus}cpu" : "")
     + (Environment.GetEnvironmentVariable("COMPUTERWELT_UNKERNEL_MEMORY") == "array" ? "-array" : "");
 void Emit(string name, int round, double ms, string? note = null) =>
@@ -58,7 +60,8 @@ for (int round = 1; round <= rounds; round++)
     {
         if (only is not null && !w.Name.Contains(only, StringComparison.Ordinal)) continue;
         int repeat = Math.Max(1, w.Repeat);
-        byte[] input = new byte[w.InputBytes];
+        // inputFile: a host file as the input ($NAME: the file an environment variable names).
+        byte[] input = w.InputFile is { } f ? File.ReadAllBytes(f.StartsWith('$') ? Environment.GetEnvironmentVariable(f[1..]) ?? throw new InvalidOperationException($"{f} is not set") : f) : new byte[w.InputBytes];
         var proc = Process.GetCurrentProcess();
         TimeSpan cpu0 = proc.TotalProcessorTime;
         long h0 = k.Stats.HandoffTicks;
@@ -107,4 +110,4 @@ for (int round = 1; round <= rounds; round++)
 }
 return 0;
 
-sealed record Workload(string Name, string File, string[] Args, int Repeat, int InputBytes, int OutputBytes, string? Expect);
+sealed record Workload(string Name, string File, string[] Args, int Repeat, int InputBytes, int OutputBytes, string? Expect, string? InputFile = null);

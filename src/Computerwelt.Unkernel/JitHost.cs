@@ -125,6 +125,7 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
     const int CapShared = 8;
     const int CapTable = 16;
     const int CapSimd = 32;
+    const int CapFma = 64;
     const int CapTail = 128;
     const int CapV2 = 256;
     const int CapChain = 512;
@@ -224,7 +225,15 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
         // the engine validates its probe). Without it kwemu emits a call to
         // its interpreter for every NEON instruction: gzip -1 of 4 MB ran
         // 2.6x as long. KW_JIT_SIMD=0 turns it off.
-        if (Environment.GetEnvironmentVariable("KW_JIT_SIMD") != "0") caps |= CapSimd;
+        if (Environment.GetEnvironmentVariable("KW_JIT_SIMD") != "0")
+        {
+            caps |= CapSimd;
+            // kwemu's fused multiply-adds (FMADD and friends, FMLA) as relaxed_madd lanes,
+            // where the engine's are fused, as jit.ts offers them: without, kwemu hands every
+            // one to its interpreter (a double-precision matrix multiply ran 3x as long as on
+            // V8). KW_JIT_FMA=0 turns it off.
+            if (Environment.GetEnvironmentVariable("KW_JIT_FMA") != "0" && FmaProbe.Fused) caps |= CapFma;
+        }
         if (Environment.GetEnvironmentVariable("KW_JIT_V2") == "1") caps |= CapV2;
         // Tail calls, and chaining between compiled blocks (a block enters the
         // next one itself instead of returning to kw_run), as jit.ts offers

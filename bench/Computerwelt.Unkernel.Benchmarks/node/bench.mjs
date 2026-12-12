@@ -19,7 +19,7 @@ const jit = !argv.includes("--no-jit");
 const cpus = argv.includes("--cpus") ? Number(argv[argv.indexOf("--cpus") + 1]) : 1;
 const only = argv.includes("--only") ? argv[argv.indexOf("--only") + 1] : null;
 const engine = (jit ? "node" : "node-nojit") + (cpus > 1 ? `-${cpus}cpu` : "");
-const workloads = JSON.parse(readFileSync(path.join(here, "../workloads.json"), "utf8"));
+const workloads = JSON.parse(readFileSync(argv.includes("--workloads") ? path.resolve(argv[argv.indexOf("--workloads") + 1]) : path.join(here, "../workloads.json"), "utf8"));
 const emit = (name, round, ms, note) => console.log(JSON.stringify({ engine, name, round, ms: Math.round(ms * 10) / 10, note: note ?? null }));
 
 let t = performance.now();
@@ -34,7 +34,8 @@ for (let round = 1; round <= rounds; round++) {
 	for (const w of workloads) {
 		if (only !== null && !w.name.includes(only)) continue;
 		const repeat = Math.max(1, w.repeat ?? 1);
-		const input = new Uint8Array(w.inputBytes ?? 0);
+		// inputFile: a host file as the input ($NAME: the file an environment variable names).
+		const input = w.inputFile ? new Uint8Array(readFileSync(w.inputFile.startsWith("$") ? process.env[w.inputFile.slice(1)] : w.inputFile)) : new Uint8Array(w.inputBytes ?? 0);
 		t = performance.now();
 		let r;
 		for (let i = 0; i < repeat; i++) r = await k.exec(w.file, w.args, { input, encoding: "buffer", maxBuffer: 64 << 20 });
