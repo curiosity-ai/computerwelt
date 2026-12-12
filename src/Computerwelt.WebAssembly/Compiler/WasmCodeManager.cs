@@ -135,7 +135,28 @@ public static class WasmValues
 /// </summary>
 public sealed class WasmSignature
 {
-    static readonly ConcurrentDictionary<string, WasmSignature> s_cache = new();
+    static readonly ConcurrentDictionary<Key, WasmSignature> s_cache = new();
+
+    /// <summary>A signature's kinds, compared by value: the cache's key (formerly their letters as a string, built at every lookup).</summary>
+    readonly struct Key(WasmKind[] parameters, WasmKind[] results) : IEquatable<Key>
+    {
+        public readonly WasmKind[] Parameters = parameters;
+        public readonly WasmKind[] Results = results;
+
+        public bool Equals(Key other) =>
+            Parameters.AsSpan().SequenceEqual(other.Parameters) && Results.AsSpan().SequenceEqual(other.Results);
+
+        public override bool Equals(object? obj) => obj is Key k && Equals(k);
+
+        public override int GetHashCode()
+        {
+            var h = new HashCode();
+            foreach (WasmKind k in Parameters) h.Add(k);
+            h.Add(-1);
+            foreach (WasmKind k in Results) h.Add(k);
+            return h.ToHashCode();
+        }
+    }
 
     public readonly WasmKind[] Params;
     public readonly WasmKind[] Results;
@@ -168,16 +189,24 @@ public sealed class WasmSignature
 
     public static WasmSignature Get(WasmKind[] parameters, WasmKind[] results)
     {
+        if (s_cache.TryGetValue(new Key(parameters, results), out WasmSignature? sig)) return sig;
+        // A copy of the kinds for the entry: the caller's arrays are its own.
+        WasmKind[] p = [.. parameters], r = [.. results];
+        return s_cache.GetOrAdd(new Key(p, r), static k => new WasmSignature(k.Parameters, k.Results, Name(k.Parameters, k.Results)));
+    }
+
+    public override string ToString() => _key;
+
+    /// <summary>The signature's letters ("il_l"), for names of its stubs.</summary>
+    static string Name(WasmKind[] parameters, WasmKind[] results)
+    {
         var chars = new char[parameters.Length + 1 + results.Length];
         int n = 0;
         foreach (WasmKind k in parameters) chars[n++] = WasmKinds.Letter(k);
         chars[n++] = '_';
         foreach (WasmKind k in results) chars[n++] = WasmKinds.Letter(k);
-        string key = new(chars);
-        return s_cache.TryGetValue(key, out WasmSignature? sig) ? sig : s_cache.GetOrAdd(key, _ => new WasmSignature(parameters, results, key));
+        return new string(chars);
     }
-
-    public override string ToString() => _key;
 
     static DynamicMethod NewStub(string name, Type ret, Type[] parameters) =>
         new(name, ret, parameters, typeof(WasmSignature).Module, skipVisibility: true);

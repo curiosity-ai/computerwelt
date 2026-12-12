@@ -158,7 +158,12 @@ internal sealed partial class LiftoffCompiler
     // inlined callees', by function and instruction index), each held in an
     // IL local loaded on entry: RyuJIT cannot know the constants do not
     // change, so it would load and cast them at every use in a loop.
-    Dictionary<(int Function, int Inst), (LocalBuilder Local, WasmCallSite Site)> _callSites = [];
+    // Computerwelt: the constant each site is in, not an IL local the prologue loaded it into.
+    // A kwemu block with chaining has a site per exit (98 in one fp block), and loading every
+    // one at every entry (a load, a type check and a spill each) cost more than the block's
+    // own work when it ran a few instructions and left by one exit. A site is now loaded
+    // where its call is made (EmitLoadCallSite), only when that call is.
+    Dictionary<(int Function, int Inst), (int Constant, WasmCallSite Site)> _callSites = [];
     // The elements of the tables call_indirect reads, by table (the
     // instance's: the code serves every instance).
     Dictionary<int, LocalBuilder> _tableElements = [];
@@ -832,8 +837,8 @@ internal sealed partial class LiftoffCompiler
 
     /// <summary>
     /// Creates the call sites of the method's call_indirect and call_ref
-    /// instructions (in the function and in the callees inlined into it) and
-    /// loads them into IL locals (part of the prologue).
+    /// instructions (in the function and in the callees inlined into it), each in
+    /// a constant its call loads it from.
     /// </summary>
     void PrepareCallSites()
     {
@@ -881,22 +886,19 @@ internal sealed partial class LiftoffCompiler
                     _siteConstants[i] = siteConstant;
                     if (IsOutlined(i)) continue;
                 }
-                _callSites[(functionIndex, i)] = (EmitLoadCallSite(siteConstant), site);
+                _callSites[(functionIndex, i)] = (siteConstant, site);
             }
         }
     }
 
-    /// <summary>Loads the call site in constants[<paramref name="siteConstant"/>] into a new IL local.</summary>
-    LocalBuilder EmitLoadCallSite(int siteConstant)
+    /// <summary>Pushes the call site in constants[<paramref name="siteConstant"/>].</summary>
+    void EmitLoadCallSite(int siteConstant)
     {
-        LocalBuilder local = _il.DeclareLocal(typeof(WasmCallSite));
         _il.Emit(OpCodes.Ldarg_0);
         _il.Emit(OpCodes.Ldfld, s_codeConstants);
         _il.Emit(OpCodes.Ldc_I4, siteConstant);
         _il.Emit(OpCodes.Ldelem_Ref);
         _il.Emit(OpCodes.Castclass, typeof(WasmCallSite));
-        _il.Emit(OpCodes.Stloc, local);
-        return local;
     }
 
     /// <summary>Loads table <paramref name="table"/>'s elements into an IL local (once per method).</summary>
@@ -939,14 +941,13 @@ internal sealed partial class LiftoffCompiler
         }
     }
 
-    /// <summary>The call site of the current instruction and the IL local holding it.</summary>
-    (LocalBuilder Local, WasmCallSite Site) CallSite()
+    /// <summary>The call site of the current instruction and the constant holding it.</summary>
+    (int Constant, WasmCallSite Site) CallSite()
     {
         if (_callSites.TryGetValue(((int)_function.Index.Value, _instIndex), out var site)) return site;
-        // A site in a region that was decoded here after all (a tail whose
-        // block's stack was not empty): loaded where it is used.
+        // A site in a region that was decoded here after all (a tail whose block's stack was not empty).
         int k = _siteConstants[_instIndex];
-        return (EmitLoadCallSite(k), (WasmCallSite)_constants[k]);
+        return (k, (WasmCallSite)_constants[k]);
     }
 
     /// <summary>The IL local holding table <paramref name="table"/>'s elements (loaded here if the prologue did not).</summary>
@@ -1042,6 +1043,7 @@ internal sealed partial class LiftoffCompiler
     /// <summary>Calls a runtime helper whose last two parameters are (code, pc).</summary>
     void EmitRuntimeCall(string name)
     {
+        CompileCensus.Count("runtime:" + name);
         _il.Emit(OpCodes.Ldarg_0);
         _il.Emit(OpCodes.Ldc_I4, _pc);
         _il.Emit(OpCodes.Call, RuntimeWasm.Method(name));

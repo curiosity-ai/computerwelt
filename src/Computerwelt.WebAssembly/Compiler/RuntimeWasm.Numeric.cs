@@ -169,6 +169,22 @@ public static partial class RuntimeWasm
         double.IsNaN(x) ? 0 : x < -9223372036854775808.0 ? long.MinValue : x >= 9223372036854775808.0 ? long.MaxValue : (long)x;
 
     [MethodImpl(Inline)]
+    /// <summary>i64.add128: (al, ah) + (bl, bh); the high half returned, the low through <paramref name="low"/>.</summary>
+    public static long I64Add128(long al, long ah, long bl, long bh, out long low)
+    {
+        UInt128 r = new UInt128((ulong)ah, (ulong)al) + new UInt128((ulong)bh, (ulong)bl);
+        low = (long)(ulong)r;
+        return (long)(ulong)(r >> 64);
+    }
+
+    /// <summary>i64.sub128: (al, ah) - (bl, bh), as <see cref="I64Add128"/>.</summary>
+    public static long I64Sub128(long al, long ah, long bl, long bh, out long low)
+    {
+        UInt128 r = new UInt128((ulong)ah, (ulong)al) - new UInt128((ulong)bh, (ulong)bl);
+        low = (long)(ulong)r;
+        return (long)(ulong)(r >> 64);
+    }
+
     public static long I64TruncSatF64U(double x) =>
         !(x > -1.0) ? 0 : x >= 18446744073709551616.0 ? -1L : (long)(ulong)x;
 

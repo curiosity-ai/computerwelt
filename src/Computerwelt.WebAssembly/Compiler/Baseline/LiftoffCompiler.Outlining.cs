@@ -816,7 +816,7 @@ internal sealed partial class LiftoffCompiler
                 ReadLeb(ref p);
                 EnsureTableElements((int)ReadLeb(ref p));
             }
-            _callSites[(functionIndex, i)] = (EmitLoadCallSite(k), (WasmCallSite)_constants[k]);
+            _callSites[(functionIndex, i)] = (k, (WasmCallSite)_constants[k]);
         }
         _callIndex = r.CallsBefore;
 

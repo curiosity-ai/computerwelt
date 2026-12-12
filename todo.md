@@ -1504,10 +1504,58 @@ Node; `kbench.json` runs them inside the kernel on both hosts. What they showed:
   solution, then `build/build-image.sh`, then build nothing (copy `artifacts/image` into a
   bench's or test's output if it was built before).
 
+Seventh round: what the engine did not handle, and what a block's entry cost.
+
+- **Wide multiply** (caps bit 10): like the FMA, a capability upstream's hosts offer and this one
+  did not, so kwemu emitted UMULH and SMULH as four 32-bit multiplies and their carries. The
+  engine had no wide arithmetic at all; it now parses, validates, interprets and compiles
+  i64.add128, sub128, mul_wide_s and mul_wide_u (`Math.BigMul`, one 64x64->128 multiply), and
+  JitHost offers it (`KW_JIT_WIDE_MUL=0` turns it off). `WideArithmeticTests`.
+- **The SIMD census** (`COMPUTERWELT_WASM_CENSUS=FILE`, `CompileCensus`): how the IL compiler
+  lowered each instruction it compiled. Over kbench and a resumed `dotnet build` no instruction
+  took the generic (interpreted) path and every SIMD method but three rare ones (popcnt, two
+  extending multiplies) was inlined: SIMD coverage is not where the time goes.
+- **Tier0 helpers**: where RyuJIT's inline budget runs out in a large block it calls the WasmSimd
+  method instead, and that method ran its Tier0 code (WasmSimd.B, I64x2Splat, F64x2Qfma were
+  in profiles, QuickJitted). Every WasmSimd method is now AggressiveOptimization as well, which
+  still inlines (checked) and compiles any left call optimized at once.
+- **Call sites loaded at every entry**: the prologue loaded each call_indirect/call_ref site
+  object (a load, a type check, a spill) into a local; a kwemu block with chaining has a site
+  per exit (98 in one fp block), all loaded at every entry. Each is now loaded at its call:
+  kbench fp 200 in the kernel 2400 -> 2180-2260 ms; cold `csc` in the SDK container (2 CPUs,
+  medians of four) 50.0 -> 45.1 s; the no-op build unchanged within its noise.
+- **Typed, not stringly**: the compiler decided fp16, lane kinds and operand kinds of SIMD
+  instructions from their names ("f16", "extract_lane", "i8x16"...) and signature strings,
+  and found each WasmSimd method by reflection per instruction compiled; `SimdOpcodes` is a
+  table by opcode built once (`SimdOpcodeTableTests` checks it against the names). The
+  WasmSignature cache's key was a string of the kinds' letters built at every lookup; it is
+  the kinds now.
+
+Measured and not kept:
+
+- Bounds checks are the whole kbench mem gap inside the kernel: without them (measurement only)
+  mem 150 is 843-861 ms, Node's 815-838 (ours 1010-1040). kwemu's TLB makes every guest access
+  three wasm accesses, each checked. A constant-limit check (the memory's size at compile time
+  as an immediate, an exact check out of line) was no faster with the slow path inline and 20%
+  slower as a call: the branches, not the register or the subtraction, cost. Merging the TLB
+  accesses' checks is not exact (the tag load's branch to the miss path comes between them).
+- A process-wide "interrupt pending" flag for the back-edge check (one compare instead of two
+  dependent loads) would make one tenant's pending interrupt every tenant's slow path: not done.
+
+Workloads from the build (`DotnetBuild run --cmd`): `dotnet --version` (2.4-3 s), the built
+program (2.4-2.6 s), cold `csc` of the project (42-52 s), the no-op build (18-24 s); the first
+round after a resume is slower (blocks compiled afresh). Rounds vary by 10 %.
+
 Left:
 
-- [ ] The remaining FP gap (fp in the kernel 1.3-1.6x Node): profile its block by name.
-- [ ] The mem gap inside the kernel (1.3-2x, harness ~1x): what the kernel's context adds.
+- [ ] Every compiled function's entry looks up its thread's frames through a thread-static
+  (a helper call, not inlined, in every kwemu block's prologue); outlined regions take them as
+  a parameter already. Passing them to every function needs a parameter in every signature.
+- [ ] Bounds checks inside the kernel (the mem gap): branches merged per run of accesses would
+  need trapping early (before an earlier side effect) or kwemu's TLB accesses in another shape;
+  or masking (wrapping inside the reservation) instead of trapping, for the kernel's memory only.
+- [ ] kwemu keeps scalar FP registers in i64 locals: every FP op is a splat, the op and a lane
+  extract (GPR<->XMM moves), which kwemu could avoid by keeping them in v128 or f64 locals.
 
 - [x] Containers (and agent environments, and `docker run`) default to two CPUs where the
       host has four or more cores (`ContainerBuilder.DefaultCpus`); two boot in 96 MiB.

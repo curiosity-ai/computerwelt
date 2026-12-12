@@ -168,7 +168,7 @@ internal sealed partial class LiftoffCompiler
         DefType expected = _module.Types[(TypeIdx)(uint)typeIndex];
         WasmSignature sig = WasmSignature.Get((FunctionType)expected.Expansion);
         // The site: its inline cache and, in code that tiers up, its feedback.
-        LocalBuilder site = CallSite().Local;
+        int site = CallSite().Constant;
         LocalBuilder elements = TableElements(table);
         int n = sig.Params.Length;
         bool table64 = TableAddressKind(table) == WasmKind.I64;
@@ -185,7 +185,7 @@ internal sealed partial class LiftoffCompiler
             // RuntimeWasm.CallIndirectTarget(index, elements, site, code, pc)
             LoadIndex();
             _il.Emit(OpCodes.Ldloc, elements);
-            _il.Emit(OpCodes.Ldloc, site);
+            EmitLoadCallSite(site);
             EmitRuntimeCall(nameof(RuntimeWasm.CallIndirectTarget));
             _il.Emit(OpCodes.Castclass, sig.DelegateType);
             for (int i = 0; i < n; i++) _asm.LoadSettled(first + i);
@@ -212,7 +212,7 @@ internal sealed partial class LiftoffCompiler
         if (!_reachable) return;
         DefType type = _module.Types[(TypeIdx)(uint)typeIndex];
         WasmSignature sig = WasmSignature.Get((FunctionType)type.Expansion);
-        LocalBuilder site = CallSite().Local;
+        int site = CallSite().Constant;
         int n = sig.Params.Length;
         _asm.Settle(n + 1);
         int first = _asm.Height - n - 1;
@@ -220,7 +220,7 @@ internal sealed partial class LiftoffCompiler
         {
             EmitStorePc();
             _asm.LoadSettled(first + n);
-            _il.Emit(OpCodes.Ldloc, site);
+            EmitLoadCallSite(site);
             EmitRuntimeCall(nameof(RuntimeWasm.CallRefTarget));
             _il.Emit(OpCodes.Castclass, sig.DelegateType);
             for (int i = 0; i < n; i++) _asm.LoadSettled(first + i);

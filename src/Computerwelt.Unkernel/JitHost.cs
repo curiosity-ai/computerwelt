@@ -129,6 +129,8 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
     const int CapTail = 128;
     const int CapV2 = 256;
     const int CapChain = 512;
+    /// <summary>i64.mul_wide_s/u compiled: kwemu emits them for UMULH and SMULH instead of a 32x32 decomposition.</summary>
+    const int CapWideMul = 1024;
     /// <summary>
     /// Asked by kw_host_reset only (build/kernel-patches): every slot holds the module the
     /// snapshot's host held there, so kwemu keeps its compiled and decoded code.
@@ -234,6 +236,10 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
             // V8). KW_JIT_FMA=0 turns it off.
             if (Environment.GetEnvironmentVariable("KW_JIT_FMA") != "0" && FmaProbe.Fused) caps |= CapFma;
         }
+        // Wide multiply (jit.ts offers it where the engine validates its probe; the IL compiler
+        // lowers it to one 64x64->128 multiply). Without it UMULH and SMULH are four 32-bit
+        // multiplies and their carries. KW_JIT_WIDE_MUL=0 turns it off.
+        if (Environment.GetEnvironmentVariable("KW_JIT_WIDE_MUL") != "0") caps |= CapWideMul;
         if (Environment.GetEnvironmentVariable("KW_JIT_V2") == "1") caps |= CapV2;
         // Tail calls, and chaining between compiled blocks (a block enters the
         // next one itself instead of returning to kw_run), as jit.ts offers

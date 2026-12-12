@@ -17,6 +17,7 @@ using System.Reflection;
 using System.Runtime.Intrinsics;
 using System.Reflection.Emit;
 using Wacs.Core.Instructions.GC;
+
 using Wacs.Core.Runtime;
 using Wacs.Core.Types;
 using Wacs.Core.Types.Defs;
@@ -58,6 +59,7 @@ internal sealed partial class LiftoffCompiler
     {
         if (!_reachable) return;
         _genericCount++;
+        if (CompileCensus.Enabled) CompileCensus.Count("generic:" + Wacs.Core.OpCodes.OpCodeExtensions.GetMnemonic(_instructions[_instIndex].Op));
         _instanceSpecific = true;
         int k = AddConstant(_instructions[_instIndex]);
         int n = operands.Length;
@@ -82,27 +84,6 @@ internal sealed partial class LiftoffCompiler
             _il.Emit(OpCodes.Stloc, _asm.Slot(first + i, results[i]));
         }
         foreach (WasmKind kind in results) _asm.PushSlot(kind);
-    }
-
-    static WasmKind KindOfLetter(char c) => c switch
-    {
-        'i' => WasmKind.I32,
-        'l' => WasmKind.I64,
-        'f' => WasmKind.F32,
-        'd' => WasmKind.F64,
-        's' => WasmKind.S128,
-        _ => throw new LiftoffBailout("signature " + c),
-    };
-
-    /// <summary>The operands and results of a V8 signature string ("i_il").</summary>
-    static (WasmKind[] Operands, WasmKind[] Results) ParseSignature(string sig)
-    {
-        int bar = sig.IndexOf('_');
-        string result = sig[..bar], operands = sig[(bar + 1)..];
-        WasmKind[] r = result == "v" ? [] : [KindOfLetter(result[0])];
-        var o = new WasmKind[operands == "v" ? 0 : operands.Length];
-        for (int i = 0; i < o.Length; i++) o[i] = KindOfLetter(operands[i]);
-        return (o, r);
     }
 
     // ---- GC ----------------------------------------------------------------------
@@ -240,7 +221,6 @@ internal sealed partial class LiftoffCompiler
     void SimdOp(uint index)
     {
         WasmOpcode opcode = WasmOpcodes.Prefixed(WasmOpcodes.kSimdPrefix, index);
-        string name = WasmOpcodes.OpcodeName(opcode);
         int memory = -1;
         ulong offset = 0;
         int lane = -1;
@@ -264,35 +244,18 @@ internal sealed partial class LiftoffCompiler
                 lane = ReadU8();
                 break;
         }
-        if (name.Contains("f16", StringComparison.Ordinal))
+        if (SimdOpcodes.IsFp16(opcode))
         {
             Unsupported("fp16");
         }
         if (!_reachable) return;
         if (TryNativeSimd(index, opcode, memory, offset, lane, immLow, immHigh)) return;
-        WasmKind[] operands, results;
-        if (index == 0x0c)
+        if (SimdOpcodes.Get(opcode) is not { Operands: { } operands, Results: { } results })
         {
-            (operands, results) = ([], [WasmKind.S128]);
-        }
-        else if (WasmOpcodes.Signature(opcode) is { } sig)
-        {
-            (operands, results) = ParseSignature(sig);
-        }
-        else if (name.Contains("extract_lane", StringComparison.Ordinal))
-        {
-            (operands, results) = ([WasmKind.S128], [LaneKind(name)]);
-        }
-        else if (name.Contains("replace_lane", StringComparison.Ordinal))
-        {
-            (operands, results) = ([WasmKind.S128, LaneKind(name)], [WasmKind.S128]);
-        }
-        else
-        {
-            Unsupported("SIMD opcode " + name);
+            Unsupported("SIMD opcode " + WasmOpcodes.OpcodeName(opcode));
             return;
         }
-        if (memory >= 0 && IsMemory64(memory)) operands[0] = WasmKind.I64;
+        if (memory >= 0 && IsMemory64(memory)) operands = [WasmKind.I64, .. operands[1..]];
         GenericInstruction(operands, results);
     }
 
@@ -349,11 +312,7 @@ internal sealed partial class LiftoffCompiler
         return true;
     }
 
-    static MethodInfo? SimdMethod(WasmOpcode opcode)
-    {
-        string? name = Enum.GetName(opcode);
-        return name is null ? null : typeof(WasmSimd).GetMethod(name["kExpr".Length..], BindingFlags.Public | BindingFlags.Static);
-    }
+    static MethodInfo? SimdMethod(WasmOpcode opcode) => SimdOpcodes.Get(opcode)?.Method;
 
     /// <summary>
     /// The SIMD instructions with an IL implementation (WasmSimd.cs): those
@@ -411,6 +370,7 @@ internal sealed partial class LiftoffCompiler
         if (method is null) return false;
         ParameterInfo[] parameters = method.GetParameters();
         int operands = lane >= 0 ? parameters.Length - 1 : parameters.Length;
+        CompileCensus.CountCall("simd", method);
         _asm.PopToStack(operands);
         if (lane >= 0) _il.Emit(OpCodes.Ldc_I4, lane);
         _il.Emit(OpCodes.Call, method);
@@ -508,15 +468,6 @@ internal sealed partial class LiftoffCompiler
         _il.Emit(store);
         return true;
     }
-
-    static WasmKind LaneKind(string name) => name[..5] switch
-    {
-        "i8x16" or "i16x8" or "i32x4" => WasmKind.I32,
-        "i64x2" => WasmKind.I64,
-        "f32x4" => WasmKind.F32,
-        "f64x2" => WasmKind.F64,
-        _ => throw new LiftoffBailout("lane " + name),
-    };
 
     // ---- Atomics ---------------------------------------------------------------------
     //

@@ -110,6 +110,7 @@ internal sealed partial class LiftoffCompiler
     /// <summary>An operation implemented by a RuntimeWasm helper of the same name.</summary>
     void Helper(int operands, string name, WasmKind result, bool withPc = false)
     {
+        CompileCensus.CountCall("helper", RuntimeWasm.Method(name));
         _asm.PopToStack(operands);
         if (withPc)
         {
@@ -344,6 +345,35 @@ internal sealed partial class LiftoffCompiler
         Unsupported("numeric opcode");
     }
 
+    /// <summary>
+    /// i64.mul_wide_s/u: Math.BigMul, which RyuJIT lowers to one 64x64->128 multiply
+    /// (x64 mul/imul, arm64 umulh/smulh and mul). The high half is left on the IL stack,
+    /// the low half in the slot of its own position below it.
+    /// </summary>
+    void MulWide(bool signed)
+    {
+        _asm.PopToStack(2);
+        LocalBuilder low = _asm.Slot(_asm.Height, WasmKind.I64);
+        _il.Emit(OpCodes.Ldloca, low);
+        _il.Emit(OpCodes.Call, signed ? BigMulSigned : BigMulUnsigned);
+        _asm.PushSlot(WasmKind.I64);
+        _asm.PushStack(WasmKind.I64);
+    }
+
+    static readonly MethodInfo BigMulSigned = typeof(Math).GetMethod(nameof(Math.BigMul), [typeof(long), typeof(long), typeof(long).MakeByRefType()])!;
+    static readonly MethodInfo BigMulUnsigned = typeof(Math).GetMethod(nameof(Math.BigMul), [typeof(ulong), typeof(ulong), typeof(ulong).MakeByRefType()])!;
+
+    /// <summary>i64.add128/sub128: a helper returning the high half, the low half through a slot as in <see cref="MulWide"/>.</summary>
+    void Wide(string helper, int operands)
+    {
+        _asm.PopToStack(operands);
+        LocalBuilder low = _asm.Slot(_asm.Height, WasmKind.I64);
+        _il.Emit(OpCodes.Ldloca, low);
+        _il.Emit(OpCodes.Call, RuntimeWasm.Method(helper));
+        _asm.PushSlot(WasmKind.I64);
+        _asm.PushStack(WasmKind.I64);
+    }
+
     /// <summary>The 0xfc prefix: saturating conversions, bulk memory and table instructions.</summary>
     void NumericPrefixedOp(uint index)
     {
@@ -419,6 +449,14 @@ internal sealed partial class LiftoffCompiler
                 GenericInstruction([ak, WasmKind.Ref, ak], []);
                 return;
             }
+            case 0x13: // i64.add128
+            case 0x14: // i64.sub128
+                if (_reachable) Wide(index == 0x13 ? nameof(RuntimeWasm.I64Add128) : nameof(RuntimeWasm.I64Sub128), 4);
+                return;
+            case 0x15: // i64.mul_wide_s
+            case 0x16: // i64.mul_wide_u
+                if (_reachable) MulWide(signed: index == 0x15);
+                return;
         }
         Unsupported("0xfc opcode " + index);
     }

@@ -514,3 +514,66 @@ public class DataCountTests
         Assert.NotNull(BinaryModuleParser.ParseWasm(Module(true), lazy));
     }
 }
+
+/// <summary>Wide arithmetic (i64.add128, sub128, mul_wide_s/u): compiled, and interpreted, against UInt128 and Math.BigMul.</summary>
+public class WideArithmeticTests
+{
+    static byte[] Module()
+    {
+        var b = new WasmBuilder();
+        byte I = WasmBuilder.I64;
+        byte[] two = [I, I], four = [I, I, I, I], one = [I];
+        // lo: op, drop the high half; hi: op, keep the high half (the local after the parameters), drop the low.
+        foreach ((string name, byte op, byte[] ps) in new[] { ("mul_s", (byte)0x15, two), ("mul_u", (byte)0x16, two), ("add", (byte)0x13, four), ("sub", (byte)0x14, four) })
+        {
+            var gets = new List<byte>();
+            for (int i = 0; i < ps.Length; i++) gets.AddRange(new byte[] { 0x20, (byte)i });
+            b.Func(name + "_lo", ps, one, [.. gets, 0xfc, op, 0x1a], (1, I));
+            b.Func(name + "_hi", ps, one, [.. gets, 0xfc, op, 0x21, (byte)ps.Length, 0x1a, 0x20, (byte)ps.Length], (1, I));
+        }
+        return b.Build();
+    }
+
+    static readonly long[] Samples = [0, 1, -1, 2, long.MaxValue, long.MinValue, 0x1234_5678_9abc_def0, -0x0fed_cba9_8765_4321, 3_000_000_007];
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Matches_the_reference(bool compiled)
+    {
+        byte[] wasm = Module();
+        var runtime = new WasmRuntime();
+        ModuleInstance instance = runtime.InstantiateModule(BinaryModuleParser.ParseWasm(wasm, lazyFunctionBodies: !compiled ? false : true), [], new RuntimeOptions());
+        var fns = new Dictionary<string, FuncAddr>();
+        WasmEngine? engine = null;
+        if (compiled)
+        {
+            engine = WasmEngine.Get(runtime);
+            engine.Attach(instance, wasm);
+        }
+        foreach (ExportInstance e in instance.Exports)
+        {
+            if (e.Value is not ExternalValue.Function f) continue;
+            fns[e.Name] = f.Address;
+            if (engine is not null) Assert.True(engine.CompileNow(f.Address), e.Name);
+        }
+        long Call(string name, params long[] args) => runtime.Invoke(fns[name], args.Select(a => new Value(a)).ToArray())[0].Data.Int64;
+
+        foreach (long a in Samples)
+        foreach (long c in Samples)
+        {
+            long hs = Math.BigMul(a, c, out long ls);
+            Assert.Equal(ls, Call("mul_s_lo", a, c));
+            Assert.Equal(hs, Call("mul_s_hi", a, c));
+            ulong hu = Math.BigMul((ulong)a, (ulong)c, out ulong lu);
+            Assert.Equal((long)lu, Call("mul_u_lo", a, c));
+            Assert.Equal((long)hu, Call("mul_u_hi", a, c));
+            UInt128 x = new((ulong)c, (ulong)a), y = new((ulong)a, (ulong)c);
+            UInt128 sum = x + y, diff = x - y;
+            Assert.Equal((long)(ulong)sum, Call("add_lo", a, c, c, a));
+            Assert.Equal((long)(ulong)(sum >> 64), Call("add_hi", a, c, c, a));
+            Assert.Equal((long)(ulong)diff, Call("sub_lo", a, c, c, a));
+            Assert.Equal((long)(ulong)(diff >> 64), Call("sub_hi", a, c, c, a));
+        }
+    }
+}
