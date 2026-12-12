@@ -91,8 +91,49 @@ internal sealed partial class LiftoffCompiler
     /// address in <paramref name="address"/>, checked to have
     /// <paramref name="size"/> bytes in memory.
     /// </summary>
+    /// <summary>
+    /// The bytes memory <paramref name="memory"/> has at least, by the module's own declaration
+    /// (its import's or its definition's minimum): every instance the compiled code serves
+    /// has a memory that large or larger (instantiation checks the minimum, and memories
+    /// never shrink), whatever this instance's memory is.
+    /// </summary>
+    long DeclaredMinimumBytes(int memory)
+    {
+        var repr = _data.Module.Repr;
+        var imported = repr.ImportedMems;
+        Wacs.Core.Types.MemoryType? type = memory < imported.Count ? imported[memory]
+            : memory - imported.Count < repr.Memories.Count ? repr.Memories[memory - imported.Count] : null;
+        long pages = type?.Limits.Minimum ?? 0;
+        return pages is > 0 and < (1L << 47) ? pages * 65536 : 0;
+    }
+
     void BoundsCheck(int memory, ulong offset, int size, LocalBuilder address)
     {
+        if (IsMemory64(memory) && offset < 1UL << 32 && (long)offset + size - 1 < DeclaredMinimumBytes(memory))
+        {
+            // Computerwelt: the memory is never smaller than offset + size (its declared
+            // minimum), so size - (offset + size - 1) is positive and the index is in bounds
+            // exactly if it is below it: one subtraction and one unsigned compare, which
+            // RyuJIT can share between the accesses of a method (the size is a local), where
+            // the check below has to clamp that difference to 0 at every access.
+            Label inBoundsMin = _il.DefineLabel();
+            _il.Emit(OpCodes.Stloc, address);
+            _il.Emit(OpCodes.Ldloc, address);
+            LoadMemorySize(memory);
+            _il.Emit(OpCodes.Ldc_I8, (long)offset + size - 1);
+            _il.Emit(OpCodes.Sub);
+            _il.Emit(OpCodes.Blt_Un, inBoundsMin);
+            EmitTrap(MessageTemplate.WasmTrapMemOutOfBounds);
+            _il.MarkLabel(inBoundsMin);
+            if (offset != 0)
+            {
+                _il.Emit(OpCodes.Ldloc, address);
+                _il.Emit(OpCodes.Ldc_I8, (long)offset);
+                _il.Emit(OpCodes.Add);
+                _il.Emit(OpCodes.Stloc, address);
+            }
+            return;
+        }
         if (IsMemory64(memory) && offset < 1UL << 32)
         {
             // Computerwelt: inline, as the 32-bit check is (the helper call cost the wasm64

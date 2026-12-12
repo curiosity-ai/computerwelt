@@ -75,6 +75,50 @@ public class BoundsCheckTests
     }
 }
 
+/// <summary>
+/// A memory64's bounds check where the module's declared minimum covers offset + size (one
+/// compare), and where it does not (the clamped check): both trap exactly past the end.
+/// </summary>
+public class Memory64BoundsCheckTests
+{
+    // (memory i64 1 2): two pages after the grow; load(p) = i64.load offset=8 (p),
+    // far(p) = i64.load offset=70000 (p), grow() = memory.grow 1.
+    static byte[] Module()
+    {
+        var b = new WasmBuilder().Memory(0x05, 1, 2);
+        byte[] i64 = [WasmBuilder.I64];
+        b.Func("load", i64, i64, [0x20, 0x00, 0x29, 0x03, .. WasmBuilder.Uleb(8)]);
+        b.Func("far", i64, i64, [0x20, 0x00, 0x29, 0x03, .. WasmBuilder.Uleb(70000)]);
+        b.Func("grow", [], i64, [0x42, 0x01, 0x40, 0x00]);
+        return b.Build();
+    }
+
+    [Fact]
+    public void AnAccessWithinTheDeclaredMinimum_TrapsExactlyPastTheEnd()
+    {
+        var m = new CompiledModule(Module());
+        const long Size = 65536;
+        Assert.Equal(0, m.Call("load", new Value(Size - 16)));
+        m.Traps("load", new Value(Size - 15));
+        m.Traps("load", new Value(-8L));
+        m.Traps("load", new Value(long.MaxValue));
+        // After a grow the same code takes the larger size.
+        Assert.Equal(1, m.Call("grow"));
+        Assert.Equal(0, m.Call("load", new Value(2 * Size - 16)));
+        m.Traps("load", new Value(2 * Size - 15));
+    }
+
+    [Fact]
+    public void AnOffsetPastTheDeclaredMinimum_IsCheckedAgainstTheSize()
+    {
+        var m = new CompiledModule(Module());
+        m.Traps("far", new Value(0L));
+        Assert.Equal(1, m.Call("grow"));
+        Assert.Equal(0, m.Call("far", new Value(2 * 65536 - 70008)));
+        m.Traps("far", new Value(2 * 65536 - 70007));
+    }
+}
+
 /// <summary>A module compiled by the IL compiler, every export compiled before it runs.</summary>
 internal sealed class CompiledModule
 {
