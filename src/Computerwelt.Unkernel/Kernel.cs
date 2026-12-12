@@ -74,6 +74,8 @@ public sealed partial class Kernel : IDisposable
     internal const int IrqSync = 4;
     internal const int IrqInput = 5;
     internal const int IrqVsock = 6;
+    /// <summary>kwvirtio: used buffers or a config change (virtio.ts).</summary>
+    internal const int IrqVirtio = 10;
     const int Enodev = 19;
 
     /// <summary>The thread stack of a kernel task: interpreter and compiled frames run on it.</summary>
@@ -112,7 +114,31 @@ public sealed partial class Kernel : IDisposable
         if (options.Display is { } display) Display = new Display(this, display);
         // A display brings the keyboard, mouse and tablet with it, as upstream's.
         if (options.Input is not null || options.Display is not null) Input = new InputDevices(this, options.Input ?? new InputOptions());
+        if (options.Gpu is { } gpu)
+        {
+            // virtio-gpu shows its scanout on the display; alone, it gets one with kwfb off (upstream's disabled DisplayHost).
+            Display ??= new Display(this, new DisplayOptions(), framebuffer: false);
+            Virtio = new VirtioHost(() => Memory, () => RaiseIrq(IrqVirtio), Log);
+            Gpu = new VirtioGpu(this, () => Memory, Virtio, Display, gpu, Log);
+            Virtio.Add(Gpu);
+        }
+        if ((options.Gl is not null || options.Vulkan is not null) && !options.Vsock)
+            throw new ArgumentException("guest GL and Vulkan need the vsock device (KernelOptions.Vsock)", nameof(options));
+        if (options.Gl is { } gl) Gl = new GlHost(this, gl);
+        if (options.Vulkan is { } vk) Vulkan = new VulkanHost(this, vk);
     }
+
+    /// <summary>The guest's virtio-gpu device, /dev/dri/card0 (<see cref="KernelOptions.Gpu"/>); null without one.</summary>
+    public VirtioGpu? Gpu { get; }
+
+    /// <summary>kwvirtio's host side: the transport of <see cref="Gpu"/>; null without a virtio device.</summary>
+    internal VirtioHost? Virtio { get; }
+
+    /// <summary>Guest GL's link (<see cref="KernelOptions.Gl"/>); null without it.</summary>
+    public GlHost? Gl { get; }
+
+    /// <summary>Guest Vulkan's link (<see cref="KernelOptions.Vulkan"/>); null without it.</summary>
+    public VulkanHost? Vulkan { get; }
 
     /// <summary>The guest's framebuffer, /dev/fb0 (<see cref="KernelOptions.Display"/>); null without one.</summary>
     public Display? Display { get; }
@@ -200,6 +226,7 @@ public sealed partial class Kernel : IDisposable
         _idle.Set();
         VsockDev.Close();
         NetDev.Close();
+        Virtio?.Close();
         SnapshotOnExit(res);
         // Unmapped once the last thread that runs kernel code is gone (each holds a use).
         Mapping?.Dispose();
@@ -354,6 +381,10 @@ public sealed partial class Kernel : IDisposable
         if (restore is { Input.Length: > 0 }) Console.Write(restore.Input.Span);
         StartBootMounts();
         StartBootCommands();
+        Gl?.Start();
+        Vulkan?.Start();
+        // A restored guest's virtio-gpu driver read a display size this host does not know: offer the current one.
+        if (restore is not null) Gpu?.DisplayChanged(force: true);
         return _exited.Task;
     }
 
@@ -569,6 +600,8 @@ public sealed partial class Kernel : IDisposable
         // kwfb and kwinput: without them, their probes answer -ENODEV (HostImports) and the guest has no such device.
         Display?.Register(_imports);
         Input?.Register(_imports);
+        // kwvirtio: without a virtio device its probe answers -ENODEV, and the kernel registers nothing.
+        Virtio?.Register(_imports);
         Wasi.Register(_imports);
         _ = Enodev;
     }

@@ -17,8 +17,14 @@
 // reads the pixels from any thread, while it runs: the guest's memory is a
 // managed array that never moves or shrinks, so a read is always in bounds,
 // and at worst it sees a frame half drawn (torn), which upstream's can too.
-// The virtio-gpu scanout (setScanout) is not ported: this host has no
-// virtio-gpu.
+//
+// Another source may take the display over (SetScanout): the virtio-gpu
+// scanout (VirtioGpu.cs), while a KMS client has a framebuffer on it. The
+// display then shows that picture (Mode, ReadFrame, ReadRgba), and kwfb's
+// again when the scanout goes; both devices stay registered. The size wanted
+// (WantedSize) is the same for both. A virtio-gpu without the display option
+// gets a display whose kwfb is off (no /dev/fb0), as upstream's DisplayHost
+// is there, disabled, without the option.
 using System.Buffers.Binary;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -148,15 +154,20 @@ public sealed class Display
     DisplaySize _size;
     DisplaySize? _offered;
     volatile Attachment? _fb;
+    volatile ScanoutSource? _source;
     long _changes;
 
-    internal Display(Kernel k, DisplayOptions options)
+    internal Display(Kernel k, DisplayOptions options, bool framebuffer = true)
     {
         _k = k;
         _options = options;
+        FramebufferEnabled = framebuffer;
         _size = options.Size;
         _sizeProvider = options.SizeProvider;
     }
+
+    /// <summary>Whether the guest has kwfb (/dev/fb0): false for the display a virtio-gpu brings alone.</summary>
+    public bool FramebufferEnabled { get; }
 
     /// <summary>Did the kernel ask (wasm_driver_fb_init)? False for a kernel without kwfb.</summary>
     public bool Probed { get; private set; }
@@ -164,8 +175,21 @@ public sealed class Display
     /// <summary>Counters.</summary>
     public DisplayStats Stats { get; } = new();
 
-    /// <summary>The mode while some program has /dev/fb0 open, else null.</summary>
-    public DisplayMode? Mode => _fb?.Mode;
+    /// <summary>The mode of what the display shows: the virtio-gpu scanout's, else kwfb's while some program has /dev/fb0 open, else null.</summary>
+    public DisplayMode? Mode => _source?.Mode ?? _fb?.Mode;
+
+    /// <summary>Whether the virtio-gpu scanout has the display (a KMS client set a framebuffer on it).</summary>
+    public bool ScanoutActive => _source is not null;
+
+    /// <summary>Lets another source have the display (virtio-gpu's scanout), or gives it back to kwfb (null).</summary>
+    internal void SetScanout(ScanoutSource? source)
+    {
+        if (source is null && _source is null) return;
+        _source = source;
+        if (source is not null) Interlocked.Increment(ref Stats.Attaches);
+        else Interlocked.Increment(ref Stats.Detaches);
+        Notify();
+    }
 
     /// <summary>Counts mode changes (attaches and detaches): a frame reader learns of one without the event.</summary>
     public long ModeChanges => Interlocked.Read(ref _changes);
@@ -196,17 +220,23 @@ public sealed class Display
     }
 
     /// <summary>
-    /// Replaces the size wanted from now on. A program that has the display open keeps its
-    /// mode (scale the picture): the size is asked at the next first open.
+    /// Replaces the size wanted from now on. A program that has /dev/fb0 open keeps its mode
+    /// (scale the picture): the size is asked at the next first open. A virtio-gpu tells its
+    /// driver at once (a hotplug: <see cref="VirtioGpu.DisplayChanged"/>; instance.ts updateDisplaySize).
     /// </summary>
     public void SetSize(DisplaySize size)
     {
         _size = size;
         _sizeProvider = null;
+        if (_k.Result is null) _k.Gpu?.DisplayChanged();
     }
 
-    /// <summary>Replaces the size wanted with a provider asked at each first open.</summary>
-    public void SetSize(Func<DisplaySize> provider) => _sizeProvider = provider ?? throw new ArgumentNullException(nameof(provider));
+    /// <summary>Replaces the size wanted with a provider asked at each first open (and by a virtio-gpu, which is told now).</summary>
+    public void SetSize(Func<DisplaySize> provider)
+    {
+        _sizeProvider = provider ?? throw new ArgumentNullException(nameof(provider));
+        if (_k.Result is null) _k.Gpu?.DisplayChanged();
+    }
 
     /// <summary>The size in mm at which the host shows <paramref name="mode"/>: fitted into the offered area, aspect kept.</summary>
     int Physical(DisplayMode mode)
@@ -221,6 +251,8 @@ public sealed class Display
 
     internal void Register(HostImports imports)
     {
+        // Without kwfb its probe answers -ENODEV (HostImports): no /dev/fb0.
+        if (!FramebufferEnabled) return;
         imports.Add("unkernel", "wasm_driver_fb_init", (_, r) =>
         {
             Probed = true;
@@ -258,7 +290,8 @@ public sealed class Display
             _fb = null;
             Interlocked.Increment(ref Stats.Detaches);
         }
-        Notify();
+        // While a scanout has the display, kwfb changes nothing that is shown.
+        if (_source is null) Notify();
         return _fb is { } fb ? Physical(fb.Mode) : 0;
     }
 
@@ -331,6 +364,11 @@ public sealed class Display
     /// </summary>
     public DisplayFrame? ReadFrame()
     {
+        if (_source is { } src)
+        {
+            var px = new byte[src.Mode.Stride * src.Mode.Height];
+            return src.CopyTo(px) ? new DisplayFrame(src.Mode, px) : null;
+        }
         Attachment? fb = _fb;
         if (fb is null) return null;
         var pixels = new byte[fb.Mode.Stride * fb.Mode.Height];
@@ -345,6 +383,8 @@ public sealed class Display
     /// </summary>
     public DisplayMode? ReadFrame(Span<byte> destination)
     {
+        if (_source is { } src)
+            return destination.Length >= src.Mode.Stride * src.Mode.Height && src.CopyTo(destination) ? src.Mode : null;
         Attachment? fb = _fb;
         if (fb is null) return null;
         int n = fb.Mode.Stride * fb.Mode.Height;
@@ -360,6 +400,16 @@ public sealed class Display
     public byte[]? ReadRgba(out DisplayMode mode, byte[]? rgba = null)
     {
         mode = default;
+        if (_source is { } src)
+        {
+            var px = new byte[src.Mode.Stride * src.Mode.Height];
+            if (!src.CopyTo(px)) return null;
+            mode = src.Mode;
+            int size = mode.Width * mode.Height * 4;
+            if (rgba is null || rgba.Length != size) rgba = new byte[size];
+            XrgbToRgba(px, mode, rgba);
+            return rgba;
+        }
         Attachment? fb = _fb;
         if (fb is null) return null;
         mode = fb.Mode;

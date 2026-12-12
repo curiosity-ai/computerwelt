@@ -70,6 +70,29 @@ public sealed record KernelOptions
     /// </summary>
     public InputOptions? Input { get; init; }
 
+    /// <summary>
+    /// A virtio-gpu device (kwvirtio: /dev/dri/card0, driver virtio_gpu, KMS on one scanout), whose
+    /// scanout <see cref="Kernel.Display"/> shows instead of kwfb's pixels while a KMS client has a
+    /// framebuffer on it; 2D unless <see cref="GpuOptions.Backend"/> gives a 3D side. Its size is the
+    /// display's (without <see cref="Display"/>, a display with no /dev/fb0 at 640x480). Null (the
+    /// default): no virtio device.
+    /// </summary>
+    public GpuOptions? Gpu { get; init; }
+
+    /// <summary>
+    /// Guest GL over vtest: vsock port 1019 served by <see cref="GlOptions.Renderer"/> (the guest's
+    /// forwarder, <c>kwbox vtest</c>, carries Mesa's virpipe clients there). Needs <see cref="Vsock"/>.
+    /// Null (the default): none.
+    /// </summary>
+    public GlOptions? Gl { get; init; }
+
+    /// <summary>
+    /// Guest Vulkan: vsock port 1018 served by <see cref="VulkanOptions.Renderer"/> (the guest's ICD,
+    /// libvulkan_kw.so, which a base built with KW_VK=1 carries). Needs <see cref="Vsock"/>. Null
+    /// (the default): none.
+    /// </summary>
+    public VulkanOptions? Vulkan { get; init; }
+
     /// <summary>The console's columns (0: unknown).</summary>
     public int ConsoleColumns { get; init; }
 
