@@ -1295,14 +1295,58 @@ Where the time goes (an edit build from the snapshot, before the fix: 104 s):
 - Guest knobs that changed nothing: `DOTNET_EnableWriteXorExecute=0` (102 s),
   `DOTNET_TieredPGO=0` (99.5 s). A second edit build in the same machine: 100 s.
 
+Second round (the kernel rebuilt here from `.reference/unkernel` with two patches under
+`build/kernel-patches/`; the committed `kernel/unkernel.wasm` is unchanged):
+
+- **Guest ASLR off** (`--no-aslr`): no help. The in-process block cache hit 16 – 20 % of the
+  blocks a build compiles with it off, 13 – 21 % with it on.
+- **Compiled blocks kept across a restore** (`kwemu-keep-jit-across-restore.patch`, caps bit
+  2048; the snapshot carries each slot's module, `jitBytes`, and the host reinstalls them on a
+  thread pool): works (a hot loop after a restore compiles 21 blocks instead of 97, a test),
+  but a `dotnet build` is no faster: the first after a resume ~39 – 40 s no-op and ~50 s edit
+  either way. ~130 compiles instead of ~420, and they were never the cost.
+- **A larger op arena** (`kwemu-larger-op-arena.patch`: 2.3 M ops, 512 K tenured; the CPU block
+  40 MiB): block decode + validate fell from ~23 % to ~14 % of the kernel's time, and a warm
+  no-op build used 21 s of kernel CPU instead of ~31 s (33 s wall). The first build before the
+  snapshot: 231 s instead of 262 – 268 s.
+- **Allocations** (`--profile`, Memory.Introspect's EventPipe allocation tracing): 1.07 GiB in
+  a resumed no-op build, nearly all on the compile threads (IL buffers, liveness bit sets,
+  region planning) and module validation; GC pauses 0.4 – 0.5 s. Not the bottleneck.
+- **Scheduling**: wall time is emulated CPU time. The guest's `/proc/stat` shows 56.7 s user in
+  a 57.4 s edit build; task-switch handoffs (`KernelStats.HandoffTicks`, now in the bench's
+  output) cost 0.1 – 0.2 s a build, and the machine was 74 % idle. Without switch affinity,
+  with one restore thread, or with the compile threads at nice 10, builds took the same time.
+  (The per-thread run-queue wait the bench prints is not a cost: it vanishes without affinity
+  and the wall time does not move.)
+- **RyuJIT compiles in parallel**: different methods concurrently; the engine holds a lock only
+  to register finished code. A restore compiles its modules on `ProcessorCount - 1` threads
+  (`COMPUTERWELT_JIT_RESTORE_THREADS`). Ordinary block compiles stay on one thread: their queue
+  is rarely deeper than one, and more threads changed nothing.
+
+Where an edit build's time goes now (steady state, the second edit after a resume, 46.7 s;
+`perf` of the whole process, kernel functions named from `vmlinux64.wasm`):
+
+| | % |
+|---|---|
+| `a64.opexec.runOps` (the decoded-op interpreter) and its outlined regions | 37 |
+| compiled kwemu blocks | 18 |
+| `a64.tier.Blocks.decode` + `validate` + `Cpu.markChunks` + `Cpu.lookupSlow` | 16 |
+| `kw_run` (the dispatch loop: block lookup, budget, JIT entry) | 13 |
+| other kwemu (`decode.exec`, `translate`, `execGeneric`, `loadAtomic`, ...) | ~5 |
+| RyuJIT on the background thread | 3.5 |
+| everything else | ~7 |
+
+So 92 % of the CPU is the kernel's own code running in the engine: what remains is kwemu's
+efficiency as wasm (its interpreter and per-block dispatch) and this engine's code for it
+(`runOps` is split into regions to stay under RyuJIT's MinOpts limits, and a region takes the
+locals it writes by reference), not file access, allocation or scheduling.
+
 Left:
 
-- [ ] Keep compiled blocks across a restore. kwemu's state survives in guest memory, but the
-      kernel's `__kw_resume` calls `kw_host_reset`, which forgets every slot and drops the
-      decoded-block cache, so a resumed machine re-interprets its warm servers until their
-      blocks cross the threshold again (the first build after a resume: 53 s against 32 s).
-      Needs kwemu to offer it (a caps bit: the host re-installs the snapshot's slots, saved
-      with it), then the host to save each live slot's module.
+- [ ] Ship the rebuilt kernel (both patches) as `kernel/unkernel.wasm`, rebuilt from the
+      re-vendored source (60e46a0), with its pinned hash, the SMP test's hash and the images.
+- [ ] Measure `runOps` split differently: fewer by-reference locals in its hot regions, or
+      a bigger budget for it alone.
 - [ ] Make a block compile cheap enough that a lower threshold pays: the synchronous
       instantiate (1.5 ms a block on the kernel's thread) and RyuJIT's 18 ms. A cheaper tier
       (a baseline IL emitter that skips the optimizer for blocks, or the interpreter's form
