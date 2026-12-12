@@ -33,6 +33,7 @@ code 124, a missing program 127).
 | `WriteFileAsync` / `ReadFileAsync` | one file |
 | `BashBuilder.WithLinux(sandbox)` | a `linux CMD ARGS...` command in a Bash session: `echo hi \| linux tr a-z A-Z` |
 | `LinuxSandboxBuilder.WithDisk(IBlockDevice)` | `/dev/wda`, `/dev/wdb`, ...: `MemoryDisk`, `FileDisk`, `CowDisk` |
+| `LinuxSandboxBuilder.WithDistro(path, sha256)` | a distro image (`kwroot`, erofs or ext4) booted instead of the base shell: always `/dev/wda`, read-only, the root's changes in memory; `DistroImages.FetchAsync(DistroImages.Debian, cacheDir)` downloads and checks the release's Debian 13 or Alpine image |
 | `OpenTerminalAsync(file, args, GuestPtyOptions)` | a program (default a login shell) on a pty of its own: `GuestPty` |
 | `AttachTerminalAsync(sessionId)` | take over a detachable terminal |
 | `SpawnAsync(file, args, GuestSpawnOptions)` | a program on pipes, streaming: `GuestSubprocess` |
@@ -269,7 +270,7 @@ and forwarded on a new upstream connection. Without it (the default) nothing cha
   Java key stores, NSS databases, roots compiled into a binary, and clients that pin. The
   bundled base image has no validating HTTPS client at all: its busybox `wget` refuses
   `https://` without `--no-check-certificate` ("TLS certificate validation not
-  implemented"), and has no curl or openssl; with a distro image (`WithDisk`) the bundle
+  implemented"), and has no curl or openssl; with a distro image (`WithDistro`) the bundle
   is what curl, Python and Node read. `InstallCertificate = false` leaves the guest alone.
 - **The CA** is made when the options are first used (ECDSA P-256, a year) and shared by
   every sandbox and fork built from that options instance; its key stays in this

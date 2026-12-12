@@ -428,6 +428,7 @@ public sealed class LinuxSandboxBuilder
     int _cpus;
     string? _appendCmdline;
     readonly List<IBlockDevice> _disks = [];
+    DistroDisk? _distro;
     ExecutionLimits _limits = ExecutionLimits.Default;
     readonly Dictionary<string, string> _env = new(StringComparer.Ordinal);
     string? _cwd;
@@ -491,14 +492,33 @@ public sealed class LinuxSandboxBuilder
         return this;
     }
 
-    /// <summary>Adds a disk: /dev/wda, /dev/wdb, ... in the order added.</summary>
+    /// <summary>Adds a disk: /dev/wda, /dev/wdb, ... in the order added (after the distro image, <see cref="WithDistro(DistroDisk)"/>).</summary>
     public LinuxSandboxBuilder WithDisk(IBlockDevice disk)
     {
         ArgumentNullException.ThrowIfNull(disk);
-        if (_disks.Count == 16) throw new InvalidOperationException("at most 16 disks (/dev/wda to /dev/wdp)");
+        if (_disks.Count + (_distro is null ? 0 : 1) == 16) throw new InvalidOperationException("at most 16 disks (/dev/wda to /dev/wdp), the distro image included");
         _disks.Add(disk);
         return this;
     }
+
+    /// <summary>
+    /// Boots <paramref name="distro"/> (distro.ts, createKernel({ distro })): a read-only image labelled
+    /// <c>kwroot</c> that the base initramfs mounts under an overlay root and runs the init of, instead of
+    /// the base shell. It is the first disk (/dev/wda), before those of <see cref="WithDisk"/>, and is never
+    /// written: the root's changes stay in guest memory. Programs run as the image's default user unless
+    /// <see cref="WithUsername"/> names another. <see cref="DistroImages"/> fetches the release's images.
+    /// With <see cref="FromSnapshot"/>, it must be the snapshot's image (its SHA-256, or the same file).
+    /// </summary>
+    public LinuxSandboxBuilder WithDistro(DistroDisk distro)
+    {
+        ArgumentNullException.ThrowIfNull(distro);
+        if (_distro is null && _disks.Count == 16) throw new InvalidOperationException("at most 16 disks (/dev/wda to /dev/wdp), the distro image included");
+        _distro = distro;
+        return this;
+    }
+
+    /// <summary>Boots the image file at <paramref name="path"/> (<see cref="WithDistro(DistroDisk)"/>), stamped in snapshots with <paramref name="sha256"/> when given.</summary>
+    public LinuxSandboxBuilder WithDistro(string path, string? sha256 = null) => WithDistro(DistroDisk.Open(path, sha256, _log));
 
     /// <summary>Appended to the kernel command line.</summary>
     public LinuxSandboxBuilder WithKernelArguments(string args)
@@ -739,7 +759,7 @@ public sealed class LinuxSandboxBuilder
             MemoryMiB = _memoryMiB,
             Cpus = _cpus > 0 ? _cpus : _restore is null ? 1 : 0,
             AppendCmdline = _appendCmdline,
-            Disks = _restore is not null && _disks.Count == 0 ? _restore.ForkDisks() : [.. _disks],
+            Disks = _restore is not null && _disks.Count == 0 && _distro is null ? _restore.ForkDisks() : _distro is null ? [.. _disks] : [_distro, .. _disks],
             Restore = _restore,
             Log = _log,
             Compile = _compile,

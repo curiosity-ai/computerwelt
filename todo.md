@@ -954,7 +954,13 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       WIDE_MUL either.
 - [ ] The persisted compiled assembly (above).
 - [x] Lazy decode (above).
-- [ ] The distro images (9p mounts, the network, pty sessions, snapshots, SMP: done).
+- [x] The distro images: `DistroDisk` (distro.ts: erofs/ext4 probe, the KWDISTRO header, the
+      identity the Node host records, read-only, stamped `sha256=` in snapshots), `WithDistro` (the
+      first disk, whatever the call order), `DistroImages` (the pinned release's Debian 13.7 and
+      Alpine 3.24, downloaded once and checked by size and SHA-256, a `.verified` sidecar).
+      `DistroTests`; Debian booted, snapshotted and restored (fork and by path) opt-in with
+      `COMPUTERWELT_DISTRO_TESTS=1`. Not ported: the KWDISTRO prefetch/background hints (the image
+      is a host file, read on demand) and the default-user probe (below).
 
 ### SMP, mapped guest memory, wasm64  (cpu.ts, kpatch.ts, kremap.ts, kernel.ts)
 
