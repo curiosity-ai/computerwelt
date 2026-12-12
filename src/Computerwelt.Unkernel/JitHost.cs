@@ -45,6 +45,12 @@ public sealed class JitStats
     public bool Enabled { get; internal set; }
     /// <summary>The kernel's kwemu asked for it (kw_host_jit_caps was called).</summary>
     public bool Requested { get; internal set; }
+    /// <summary>
+    /// kwemu's own counters (struct Stats of src/emu/kwemu.zig, word by word) as of the last
+    /// compile, from a kernel built with -Dkwemu-stats (upstream's kernel/build.sh stats);
+    /// null from any other kernel. See <see cref="KwemuCounters"/> for the words' meaning.
+    /// </summary>
+    public ulong[]? Kwemu;
     /// <summary>Blocks compiled and installed.</summary>
     public long Compiled;
     /// <summary>Compiled blocks currently installed.</summary>
@@ -156,6 +162,8 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
     static readonly Action<Delegate> s_warm = static d => ((Func<long, long, long, long, long>)d)(0, 0, 0, 0);
 
     WasmRuntime? _runtime;
+    /// <summary>kw_debug_stats and kw_debug_cpu_of_jit_buf, exported by a -Dkwemu-stats kernel only.</summary>
+    FuncAddr? _debugStats, _cpuOfBuf;
     TableInstance? _table;
     TableAddr _tableAddr;
     MemAddr _memory;
@@ -190,6 +198,8 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
                 _tableAddr = t.Address;
                 _table = runtime.RuntimeStore[t.Address];
             }
+            else if (e.Name == "kw_debug_stats" && e.Value is ExternalValue.Function ds) _debugStats = ds.Address;
+            else if (e.Name == "kw_debug_cpu_of_jit_buf" && e.Value is ExternalValue.Function cb) _cpuOfBuf = cb.Address;
         }
     }
 
@@ -266,7 +276,35 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
         }
         // The guest's bytes are copied before they are decoded: kwemu
         // reuses its emit buffer for the next block.
-        return Install(mem.Span(ptr, (int)len).ToArray(), slot, flags);
+        byte[] bytes = mem.Span(ptr, (int)len).ToArray();
+        ReadKwemuStats(ptr);
+        return Install(bytes, slot, flags);
+    }
+
+    /// <summary>
+    /// A -Dkwemu-stats kernel's counters, copied into the emit buffer at <paramref name="buf"/>
+    /// (free once the module is copied out of it) and read from there: what upstream's
+    /// js/core/jit.ts kwemuStats does. On the kernel's thread, inside the compile import.
+    /// </summary>
+    void ReadKwemuStats(long buf)
+    {
+        if (_debugStats is not { } ds || _cpuOfBuf is not { } cb || _runtime is null) return;
+        const int Words = KwemuCounters.Words;
+        GuestMemory mem = kernel.Memory;
+        if (buf < 0 || buf + Words * 8 > mem.Length) return;
+        try
+        {
+            Value[] cpu = _runtime.Invoke(cb, [new Value(buf)]);
+            _runtime.Invoke(ds, [cpu[0], new Value(buf)]);
+            var words = new ulong[Words];
+            System.Runtime.InteropServices.MemoryMarshal.Cast<byte, ulong>(mem.Span(buf, Words * 8)).CopyTo(words);
+            Stats.Kwemu = words;
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            _debugStats = null;
+            Warn("kw_debug_stats failed: " + e.Message);
+        }
     }
 
     int Install(byte[] bytes, int slot, int flags, bool restoring = false)

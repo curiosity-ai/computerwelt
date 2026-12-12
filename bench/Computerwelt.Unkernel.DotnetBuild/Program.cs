@@ -75,6 +75,7 @@ async Task<int> Prepare()
         .WithLimits(new ExecutionLimits { Timeout = TimeSpan.FromHours(1), MaxOutputBytes = 64_000_000 })
         .WithEnvironment(env);
     if (cpus > 1) b.ConfigureSandbox(s => s.WithCpus(cpus));
+    if (kernelPath is not null) b.ConfigureSandbox(s => s.WithKernel(KernelModule.FromFile(kernelPath)));
     await using Container c = await b.StartAsync();
     Log($"container started in {sw.Elapsed.TotalSeconds:F1} s");
     if (noAslr)
@@ -128,6 +129,7 @@ async Task<int> Run()
         sw.Restart();
         ContainerBuilder b = Container.Create(image).WithImageStore(store).WithPullPolicy(PullPolicy.Never).FromSnapshot(snap)
             .WithLimits(new ExecutionLimits { Timeout = TimeSpan.FromHours(1), MaxOutputBytes = 64_000_000 });
+        if (kernelPath is not null) b.ConfigureSandbox(s => s.WithKernel(KernelModule.FromFile(kernelPath)));
         await using Container c = await b.StartAsync();
         Emit(new { round, name = "resume", seconds = Math.Round(sw.Elapsed.TotalSeconds, 2) });
         foreach ((string name, string script) in commands)
@@ -197,6 +199,7 @@ async Task Measure(Container c, int round, string name, string script)
     TimeSpan pause0 = GC.GetTotalPauseDuration();
     Kernel k = c.Sandbox.Kernel!;
     JitStats j0 = Copy(k.Jit);
+    ulong[]? kw0 = k.Jit.Kwemu;
     long switches0 = k.Stats.Switches, idles0 = k.Stats.Idles, idleTicks0 = k.Stats.IdleTicks, handoff0 = Interlocked.Read(ref k.Stats.HandoffTicks);
     Dictionary<string, double> threads0 = ThreadCpu();
     Profile? profile = profileDir is null ? null : await Profile.StartAsync(profileDir, $"r{round}-{Safe(name)}");
@@ -237,6 +240,9 @@ async Task Measure(Container c, int round, string name, string script)
         jit = new { compiled = k.Jit.Compiled - j0.Compiled, cache_hits = k.Jit.CacheHits - j0.CacheHits, freed = k.Jit.Freed - j0.Freed, failed = k.Jit.Failed - j0.Failed, live = k.Jit.Live, kib = (k.Jit.Bytes - j0.Bytes) >> 10,
             compile_s = Math.Round(Stopwatch.GetElapsedTime(0, k.Jit.CompileTicks - j0.CompileTicks).TotalSeconds, 2), background = k.Jit.Background - j0.Background,
             background_s = Math.Round(Stopwatch.GetElapsedTime(0, k.Jit.BackgroundTicks - j0.BackgroundTicks).TotalSeconds, 2) },
+        // kwemu's own counters, from a kernel built with -Dkwemu-stats (--kernel): as of the
+        // command's last compile.
+        kwemu = k.Jit.Kwemu is { } kw ? KwemuCounters.Delta(kw, kw0) : null,
         kernel = new { switches = k.Stats.Switches - switches0, idles = k.Stats.Idles - idles0, idle_s = Math.Round(Stopwatch.GetElapsedTime(0, k.Stats.IdleTicks - idleTicks0).TotalSeconds, 2), handoff_s = Math.Round(Stopwatch.GetElapsedTime(0, Interlocked.Read(ref k.Stats.HandoffTicks) - handoff0).TotalSeconds, 2) },
         host = new { cpu = Math.Round(hostCpu, 2), alloc_mb = (GC.GetTotalAllocatedBytes() - alloc0) >> 20, gc0 = GC.CollectionCount(0) - gc0, gc2 = GC.CollectionCount(2) - gc2,
             gc_pause_s = Math.Round((GC.GetTotalPauseDuration() - pause0).TotalSeconds, 2) },

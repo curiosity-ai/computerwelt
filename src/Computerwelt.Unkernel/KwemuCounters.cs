@@ -1,0 +1,42 @@
+// The counters of a kernel built with -Dkwemu-stats (JitStats.Kwemu): the layout of
+// struct Stats in src/emu/kwemu.zig, as upstream's js/cli.ts printKwemuStats reads it.
+namespace Computerwelt.Unkernel;
+
+/// <summary>Named words of kwemu's counters (<see cref="JitStats.Kwemu"/>).</summary>
+public static class KwemuCounters
+{
+    /// <summary>Handler kinds the op histogram has room for (kwemu's max_ops).</summary>
+    internal const int MaxOps = 192;
+    /// <summary>The words kw_debug_stats writes: 11 counters, the op histogram, then the JIT's (insns, handbacks, hand-backs per handler, Ax reasons, Jx exits, generic words).</summary>
+    public const int Words = 11 + MaxOps + 2 + MaxOps + 40 + 64 + 3 * 256;
+
+    internal const int LookupsSlow = 0, Revalidated = 1, Decoded = 2, Resets = 3, Blocks = 4, BlockInsns = 5,
+        SingleSteps = 6, WalksR = 7, WalksW = 8, WalksX = 9, Generic = 10;
+    /// <summary>The first word of the per-handler histogram of interpreted ops.</summary>
+    internal const int OpHistogram = 11;
+    /// <summary>Instructions retired by compiled code, and its hand-backs.</summary>
+    internal const int CompiledInsns = 11 + MaxOps, Handbacks = 12 + MaxOps;
+    /// <summary>The first exit counter (jitcore.zig Jx): entries 0, handbacks 1, side 2, direct 3, jalr 4.</summary>
+    internal const int Exits = 11 + 2 * MaxOps + 2 + 40;
+
+    /// <summary>The named counters of <paramref name="now"/> less those of <paramref name="before"/> (null: from zero).</summary>
+    public static Dictionary<string, ulong> Delta(ulong[] now, ulong[]? before)
+    {
+        ulong D(int i) => now[i] - (before?[i] ?? 0);
+        return new Dictionary<string, ulong>
+        {
+            ["interpreted_insns"] = D(BlockInsns),
+            ["compiled_insns"] = D(CompiledInsns),
+            ["blocks"] = D(Blocks),
+            ["decoded"] = D(Decoded),
+            ["revalidated"] = D(Revalidated),
+            ["lookups_slow"] = D(LookupsSlow),
+            ["nursery_resets"] = D(Resets),
+            ["single_steps"] = D(SingleSteps),
+            ["walks_x"] = D(WalksX),
+            ["generic_ops"] = D(Generic),
+            ["compiled_entries"] = D(Exits),
+            ["handbacks"] = D(Handbacks),
+        };
+    }
+}
