@@ -114,8 +114,10 @@ namespace Wacs.Core.Runtime
         /// InstantiateModule glue, binding lookups).
         /// </summary>
         // V8Sharp: internal (the engine's wasm compiler binds compiled code to it).
+        // Computerwelt: a static factory with its argument, not a lambda capturing
+        // this, which allocated a closure and a delegate on every call.
         internal ExecContext GetExecContext() =>
-            _threadContext.GetOrAdd(Thread.CurrentThread.ManagedThreadId, _ => new ExecContext(_shared));
+            _threadContext.GetOrAdd(Thread.CurrentThread.ManagedThreadId, static (_, shared) => new ExecContext(shared), _shared);
 
         private Store Store => _shared.Store;
         public Store RuntimeStore => _shared.Store;

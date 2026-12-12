@@ -298,28 +298,40 @@ public static partial class RuntimeWasm
     /// <summary>
     /// Calls a function with <see cref="Value"/>s: a host function directly,
     /// a wasm function in the interpreter (the compiler bailed out on it).
+    /// The results are written to <paramref name="results"/> (its length: the
+    /// function's result arity).
     /// </summary>
-    internal static Value[] CallWithValues(WasmCode code, Value[] args)
+    internal static void CallWithValues(WasmCode code, ExecContext context, ReadOnlySpan<Value> args, Span<Value> results)
     {
         WasmEngine engine = code.Engine;
         // The interpreter's frames are deep on the native stack: check it here,
         // between compiled code and the interpreter.
         if (!RuntimeHelpers.TryEnsureSufficientExecutionStack())
         {
-            throw new WasmRuntimeException("Runtime call stack exhausted", engine.ExecContext.SnapshotCallStack())
+            throw new WasmRuntimeException("Runtime call stack exhausted", context.SnapshotCallStack())
             {
                 CalleeFuncAddr = code.Address.Value,
             };
         }
-        if (code.Function is HostFunction { Raw: { } raw } host)
+        if (code.Function is HostFunction host)
         {
-            var results = new Value[host.Type.ResultType.Arity];
-            raw(engine.ExecContext, args, results);
-            return results;
+            if (host.Span is { } span)
+            {
+                span(context, args, results);
+                return;
+            }
+            if (host.Raw is { } raw)
+            {
+                // The array convention: arrays of the call's own, which the host may keep.
+                var resultArray = new Value[results.Length];
+                raw(context, args.ToArray(), resultArray);
+                resultArray.CopyTo(results);
+                return;
+            }
         }
         try
         {
-            return engine.Runtime.Invoke(code.Address, args);
+            engine.Runtime.Invoke(code.Address, args, results);
         }
         catch (UnhandledWasmException e)
         {

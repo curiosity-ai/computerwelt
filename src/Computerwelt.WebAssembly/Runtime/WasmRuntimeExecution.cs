@@ -32,6 +32,19 @@ namespace Wacs.Core.Runtime
         private InstructionBase? lastInstruction = null;
         public bool TraceExecution = false;
 
+        /// <summary>
+        /// Computerwelt: the invoker of a CreateInvokerFunc / CreateInvokerAction
+        /// delegate, created at its first call and kept. It was created on every
+        /// call (a validation, an invoker and its wrapper per call); it is still
+        /// created at the first call, so an error in it is still raised there,
+        /// and again at the next call (a failed creation is not kept).
+        /// </summary>
+        private Func<Delegate> CachedInvoker(FuncAddr funcAddr, Type delegateType, bool returnsResult, InvokerOptions? options)
+        {
+            Delegate? invoker = null;
+            return () => invoker ??= CreateInvokerInternal(funcAddr, delegateType, returnsResult, options);
+        }
+
         private Delegate CreateInvokerInternal(FuncAddr funcAddr, Type delegateType, bool returnsResult, InvokerOptions? options = default)
         {
             options ??= new InvokerOptions();
@@ -79,71 +92,130 @@ namespace Wacs.Core.Runtime
         /// <summary>
         /// Bind a wasm Func to C# via dynamic invocation (AOT compatible)
         /// </summary>
-        public Func<TResult> CreateInvokerFunc<TResult>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            () => UnboxReturn<TResult>(CreateInvokerInternal(funcAddr, typeof(Func<TResult>), true, options).DynamicInvoke());
+        public Func<TResult> CreateInvokerFunc<TResult>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Func<TResult>), true, options);
+            return () => UnboxReturn<TResult>(invoker().DynamicInvoke());
+        }
 
-        public Func<T1,TResult> CreateInvokerFunc<T1,TResult>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            (arg1) => UnboxReturn<TResult>(CreateInvokerInternal(funcAddr, typeof(Func<T1,TResult>), true, options).DynamicInvoke(arg1));
+        public Func<T1,TResult> CreateInvokerFunc<T1,TResult>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Func<T1,TResult>), true, options);
+            return (arg1) => UnboxReturn<TResult>(invoker().DynamicInvoke(arg1));
+        }
 
-        public Func<T1,T2,TResult> CreateInvokerFunc<T1,T2,TResult>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            (arg1, arg2) => UnboxReturn<TResult>(CreateInvokerInternal(funcAddr, typeof(Func<T1,T2,TResult>), true, options).DynamicInvoke(arg1, arg2));
+        public Func<T1,T2,TResult> CreateInvokerFunc<T1,T2,TResult>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Func<T1,T2,TResult>), true, options);
+            return (arg1, arg2) => UnboxReturn<TResult>(invoker().DynamicInvoke(arg1, arg2));
+        }
 
-        public Func<T1,T2,T3,TResult> CreateInvokerFunc<T1,T2,T3,TResult>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            (arg1, arg2, arg3) => UnboxReturn<TResult>(CreateInvokerInternal(funcAddr, typeof(Func<T1,T2,T3,TResult>), true, options).DynamicInvoke(arg1, arg2, arg3));
+        public Func<T1,T2,T3,TResult> CreateInvokerFunc<T1,T2,T3,TResult>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Func<T1,T2,T3,TResult>), true, options);
+            return (arg1, arg2, arg3) => UnboxReturn<TResult>(invoker().DynamicInvoke(arg1, arg2, arg3));
+        }
 
-        public Func<T1,T2,T3,T4,TResult> CreateInvokerFunc<T1,T2,T3,T4,TResult>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            (arg1, arg2, arg3, arg4) => UnboxReturn<TResult>(CreateInvokerInternal(funcAddr, typeof(Func<T1,T2,T3,T4,TResult>), true, options).DynamicInvoke(arg1, arg2, arg3, arg4));
+        public Func<T1,T2,T3,T4,TResult> CreateInvokerFunc<T1,T2,T3,T4,TResult>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Func<T1,T2,T3,T4,TResult>), true, options);
+            return (arg1, arg2, arg3, arg4) => UnboxReturn<TResult>(invoker().DynamicInvoke(arg1, arg2, arg3, arg4));
+        }
 
-        public Func<T1,T2,T3,T4,T5,TResult> CreateInvokerFunc<T1,T2,T3,T4,T5,TResult>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            (arg1, arg2, arg3, arg4, arg5) => UnboxReturn<TResult>(CreateInvokerInternal(funcAddr, typeof(Func<T1,T2,T3,T4,T5,TResult>), true, options).DynamicInvoke(arg1, arg2, arg3, arg4, arg5));
+        public Func<T1,T2,T3,T4,T5,TResult> CreateInvokerFunc<T1,T2,T3,T4,T5,TResult>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Func<T1,T2,T3,T4,T5,TResult>), true, options);
+            return (arg1, arg2, arg3, arg4, arg5) => UnboxReturn<TResult>(invoker().DynamicInvoke(arg1, arg2, arg3, arg4, arg5));
+        }
 
-        public Func<T1,T2,T3,T4,T5,T6,TResult> CreateInvokerFunc<T1,T2,T3,T4,T5,T6,TResult>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            (arg1, arg2, arg3, arg4, arg5, arg6) => UnboxReturn<TResult>(CreateInvokerInternal(funcAddr, typeof(Func<T1,T2,T3,T4,T5,T6,TResult>), true, options).DynamicInvoke(arg1, arg2, arg3, arg4, arg5, arg6));
+        public Func<T1,T2,T3,T4,T5,T6,TResult> CreateInvokerFunc<T1,T2,T3,T4,T5,T6,TResult>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Func<T1,T2,T3,T4,T5,T6,TResult>), true, options);
+            return (arg1, arg2, arg3, arg4, arg5, arg6) => UnboxReturn<TResult>(invoker().DynamicInvoke(arg1, arg2, arg3, arg4, arg5, arg6));
+        }
 
-        public Func<T1,T2,T3,T4,T5,T6,T7,TResult> CreateInvokerFunc<T1,T2,T3,T4,T5,T6,T7,TResult>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            (arg1, arg2, arg3, arg4, arg5, arg6, arg7) => UnboxReturn<TResult>(CreateInvokerInternal(funcAddr, typeof(Func<T1,T2,T3,T4,T5,T6,T7,TResult>), true, options).DynamicInvoke(arg1, arg2, arg3, arg4, arg5, arg6, arg7));
+        public Func<T1,T2,T3,T4,T5,T6,T7,TResult> CreateInvokerFunc<T1,T2,T3,T4,T5,T6,T7,TResult>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Func<T1,T2,T3,T4,T5,T6,T7,TResult>), true, options);
+            return (arg1, arg2, arg3, arg4, arg5, arg6, arg7) => UnboxReturn<TResult>(invoker().DynamicInvoke(arg1, arg2, arg3, arg4, arg5, arg6, arg7));
+        }
 
-        public Func<T1,T2,T3,T4,T5,T6,T7,T8,TResult> CreateInvokerFunc<T1,T2,T3,T4,T5,T6,T7,T8,TResult>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            (arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8) => UnboxReturn<TResult>(CreateInvokerInternal(funcAddr, typeof(Func<T1,T2,T3,T4,T5,T6,T7,T8,TResult>), true, options).DynamicInvoke(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8));
+        public Func<T1,T2,T3,T4,T5,T6,T7,T8,TResult> CreateInvokerFunc<T1,T2,T3,T4,T5,T6,T7,T8,TResult>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Func<T1,T2,T3,T4,T5,T6,T7,T8,TResult>), true, options);
+            return (arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8) => UnboxReturn<TResult>(invoker().DynamicInvoke(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8));
+        }
 
-        public Func<T1,T2,T3,T4,T5,T6,T7,T8,T9,TResult> CreateInvokerFunc<T1,T2,T3,T4,T5,T6,T7,T8,T9,TResult>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            (arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9) => UnboxReturn<TResult>(CreateInvokerInternal(funcAddr, typeof(Func<T1,T2,T3,T4,T5,T6,T7,T8,T9,TResult>), true, options).DynamicInvoke(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9));
+        public Func<T1,T2,T3,T4,T5,T6,T7,T8,T9,TResult> CreateInvokerFunc<T1,T2,T3,T4,T5,T6,T7,T8,T9,TResult>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Func<T1,T2,T3,T4,T5,T6,T7,T8,T9,TResult>), true, options);
+            return (arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9) => UnboxReturn<TResult>(invoker().DynamicInvoke(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9));
+        }
 
 
-        public Action CreateInvokerAction(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            () =>
+        public Action CreateInvokerAction(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Action), false, options);
+            return () =>
             {
                 var funcInst = Context.Store[funcAddr];
-                var invoker = CreateInvokerInternal(funcAddr, typeof(Action), false, options);
-                invoker.DynamicInvoke();
+                invoker().DynamicInvoke();
             };
+        }
 
-        public Action<T1> CreateInvokerAction<T1>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            (arg1) => { CreateInvokerInternal(funcAddr, typeof(Action<T1>), false, options).DynamicInvoke(arg1); };
+        public Action<T1> CreateInvokerAction<T1>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Action<T1>), false, options);
+            return (arg1) => { invoker().DynamicInvoke(arg1); };
+        }
 
-        public Action<T1,T2> CreateInvokerAction<T1,T2>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            (arg1, arg2) => { CreateInvokerInternal(funcAddr, typeof(Action<T1,T2>), false, options).DynamicInvoke(arg1, arg2); };
+        public Action<T1,T2> CreateInvokerAction<T1,T2>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Action<T1,T2>), false, options);
+            return (arg1, arg2) => { invoker().DynamicInvoke(arg1, arg2); };
+        }
 
-        public Action<T1,T2,T3> CreateInvokerAction<T1,T2,T3>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            (arg1, arg2, arg3) => { CreateInvokerInternal(funcAddr, typeof(Action<T1,T2,T3>), false, options).DynamicInvoke(arg1, arg2, arg3); };
+        public Action<T1,T2,T3> CreateInvokerAction<T1,T2,T3>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Action<T1,T2,T3>), false, options);
+            return (arg1, arg2, arg3) => { invoker().DynamicInvoke(arg1, arg2, arg3); };
+        }
 
-        public Action<T1,T2,T3,T4> CreateInvokerAction<T1,T2,T3,T4>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            (arg1, arg2, arg3, arg4) => { CreateInvokerInternal(funcAddr, typeof(Action<T1,T2,T3,T4>), false, options).DynamicInvoke(arg1, arg2, arg3, arg4); };
+        public Action<T1,T2,T3,T4> CreateInvokerAction<T1,T2,T3,T4>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Action<T1,T2,T3,T4>), false, options);
+            return (arg1, arg2, arg3, arg4) => { invoker().DynamicInvoke(arg1, arg2, arg3, arg4); };
+        }
 
-        public Action<T1,T2,T3,T4,T5> CreateInvokerAction<T1,T2,T3,T4,T5>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            (arg1, arg2, arg3, arg4, arg5) => { CreateInvokerInternal(funcAddr, typeof(Action<T1,T2,T3,T4,T5>), false, options).DynamicInvoke(arg1, arg2, arg3, arg4, arg5); };
+        public Action<T1,T2,T3,T4,T5> CreateInvokerAction<T1,T2,T3,T4,T5>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Action<T1,T2,T3,T4,T5>), false, options);
+            return (arg1, arg2, arg3, arg4, arg5) => { invoker().DynamicInvoke(arg1, arg2, arg3, arg4, arg5); };
+        }
 
-        public Action<T1,T2,T3,T4,T5,T6> CreateInvokerAction<T1,T2,T3,T4,T5,T6>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            (arg1, arg2, arg3, arg4, arg5, arg6) => { CreateInvokerInternal(funcAddr, typeof(Action<T1,T2,T3,T4,T5,T6>), false, options).DynamicInvoke(arg1, arg2, arg3, arg4, arg5, arg6); };
+        public Action<T1,T2,T3,T4,T5,T6> CreateInvokerAction<T1,T2,T3,T4,T5,T6>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Action<T1,T2,T3,T4,T5,T6>), false, options);
+            return (arg1, arg2, arg3, arg4, arg5, arg6) => { invoker().DynamicInvoke(arg1, arg2, arg3, arg4, arg5, arg6); };
+        }
 
-        public Action<T1,T2,T3,T4,T5,T6,T7> CreateInvokerAction<T1,T2,T3,T4,T5,T6,T7>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            (arg1, arg2, arg3, arg4, arg5, arg6, arg7) => { CreateInvokerInternal(funcAddr, typeof(Action<T1,T2,T3,T4,T5,T6,T7>), false, options).DynamicInvoke(arg1, arg2, arg3, arg4, arg5, arg6, arg7); };
+        public Action<T1,T2,T3,T4,T5,T6,T7> CreateInvokerAction<T1,T2,T3,T4,T5,T6,T7>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Action<T1,T2,T3,T4,T5,T6,T7>), false, options);
+            return (arg1, arg2, arg3, arg4, arg5, arg6, arg7) => { invoker().DynamicInvoke(arg1, arg2, arg3, arg4, arg5, arg6, arg7); };
+        }
 
-        public Action<T1,T2,T3,T4,T5,T6,T7,T8> CreateInvokerAction<T1,T2,T3,T4,T5,T6,T7,T8>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            (arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8) => { CreateInvokerInternal(funcAddr, typeof(Action<T1,T2,T3,T4,T5,T6,T7,T8>), false, options).DynamicInvoke(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8); };
+        public Action<T1,T2,T3,T4,T5,T6,T7,T8> CreateInvokerAction<T1,T2,T3,T4,T5,T6,T7,T8>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Action<T1,T2,T3,T4,T5,T6,T7,T8>), false, options);
+            return (arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8) => { invoker().DynamicInvoke(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8); };
+        }
 
-        public Action<T1,T2,T3,T4,T5,T6,T7,T8,T9> CreateInvokerAction<T1,T2,T3,T4,T5,T6,T7,T8,T9>(FuncAddr funcAddr, InvokerOptions? options = default) =>
-            (arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9) => { CreateInvokerInternal(funcAddr, typeof(Action<T1,T2,T3,T4,T5,T6,T7,T8,T9>), false, options).DynamicInvoke(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9); };
+        public Action<T1,T2,T3,T4,T5,T6,T7,T8,T9> CreateInvokerAction<T1,T2,T3,T4,T5,T6,T7,T8,T9>(FuncAddr funcAddr, InvokerOptions? options = default)
+        {
+            var invoker = CachedInvoker(funcAddr, typeof(Action<T1,T2,T3,T4,T5,T6,T7,T8,T9>), false, options);
+            return (arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9) => { invoker().DynamicInvoke(arg1, arg2, arg3, arg4, arg5, arg6, arg7, arg8, arg9); };
+        }
 
         //No type checking, but you can get multiple return values
         public Delegates.StackFunc CreateStackInvoker(FuncAddr funcAddr, InvokerOptions? options = default)

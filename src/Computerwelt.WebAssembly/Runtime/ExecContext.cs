@@ -68,6 +68,14 @@ namespace Wacs.Core.Runtime
 
         public readonly OpStack OpStack;
 
+        private HostCallScratch? _hostScratch;
+
+        /// <summary>
+        /// Computerwelt: the arguments and results of span host function calls
+        /// made on this context (see <see cref="HostCallScratch"/>).
+        /// </summary>
+        public HostCallScratch HostScratch => _hostScratch ??= new HostCallScratch();
+
         public readonly Stopwatch ProcessTimer = new();
 
         /// <summary>

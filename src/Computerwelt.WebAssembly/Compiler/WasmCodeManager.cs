@@ -248,31 +248,39 @@ public sealed class WasmSignature
 
     DynamicMethod BuildValueStub()
     {
+        // Computerwelt: the arguments and results go in a slice of the calling
+        // thread's HostCallScratch (WasmCode.RentValues), not in arrays per call.
         DynamicMethod m = NewStub("wasm-to-values:" + _key, ReturnType, MethodParameterTypes);
         ILGenerator il = m.GetILGenerator();
-        LocalBuilder args = il.DeclareLocal(typeof(Value[]));
-        il.Emit(OpCodes.Ldc_I4, Params.Length);
-        il.Emit(OpCodes.Newarr, typeof(Value));
-        il.Emit(OpCodes.Stloc, args);
+        LocalBuilder buffer = il.DeclareLocal(typeof(Value[]));
+        LocalBuilder start = il.DeclareLocal(typeof(int));
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Ldloca, start);
+        il.Emit(OpCodes.Call, typeof(WasmCode).GetMethod(nameof(WasmCode.RentValues))!);
+        il.Emit(OpCodes.Stloc, buffer);
         for (int i = 0; i < Params.Length; i++)
         {
-            il.Emit(OpCodes.Ldloc, args);
-            il.Emit(OpCodes.Ldc_I4, i);
+            il.Emit(OpCodes.Ldloc, buffer);
+            il.Emit(OpCodes.Ldloc, start);
+            if (i > 0)
+            {
+                il.Emit(OpCodes.Ldc_I4, i);
+                il.Emit(OpCodes.Add);
+            }
             il.Emit(OpCodes.Ldarg, (short)(i + 1));
             WasmValues.EmitToValue(il, Params[i]);
             il.Emit(OpCodes.Stelem, typeof(Value));
         }
         il.Emit(OpCodes.Ldarg_0);
-        il.Emit(OpCodes.Ldloc, args);
-        il.Emit(OpCodes.Call, typeof(WasmCode).GetMethod(nameof(WasmCode.CallWithValues))!);
+        il.Emit(OpCodes.Ldloc, buffer);
+        il.Emit(OpCodes.Ldloc, start);
+        il.Emit(OpCodes.Call, typeof(WasmCode).GetMethod(nameof(WasmCode.CallWithScratch))!);
         if (Results.Length == 0)
         {
             il.Emit(OpCodes.Pop);
         }
         else
         {
-            il.Emit(OpCodes.Ldc_I4_0);
-            il.Emit(OpCodes.Ldelem, typeof(Value));
             WasmValues.EmitFromValue(il, Results[0]);
         }
         il.Emit(OpCodes.Ret);
@@ -729,13 +737,47 @@ public sealed class WasmCode : ICompiledFunctionCode
     /// </summary>
     public Value[] CallWithValues(Value[] args)
     {
-        Value[] results = RuntimeWasm.CallWithValues(this, args);
+        ExecContext context = Engine.ExecContext;
+        var results = new Value[Signature.Results.Length];
+        RuntimeWasm.CallWithValues(this, context, args, results);
         if (results.Length > 1)
         {
-            Value[] returns = Engine.ExecContext.CompiledFrames.EnsureReturns(results.Length - 1);
+            Value[] returns = context.CompiledFrames.EnsureReturns(results.Length - 1);
             Array.Copy(results, 1, returns, 0, results.Length - 1);
         }
         return results.Length == 0 ? [default] : results;
+    }
+
+    /// <summary>
+    /// The value stub's first half: a slice of the calling thread's
+    /// <see cref="HostCallScratch"/> for the arguments, then the results.
+    /// <see cref="CallWithScratch"/> releases it.
+    /// </summary>
+    public Value[] RentValues(out int start) =>
+        Engine.ExecContext.HostScratch.Rent(Signature.Params.Length + Signature.Results.Length, out start);
+
+    /// <summary>
+    /// The value stub's second half: calls the function with the arguments
+    /// the stub stored at <paramref name="start"/> of <paramref name="buffer"/>,
+    /// returns its first result (extra results go to the frames' return
+    /// buffer, as compiled code returns them) and releases the slice.
+    /// </summary>
+    public Value CallWithScratch(Value[] buffer, int start)
+    {
+        ExecContext context = Engine.ExecContext;
+        try
+        {
+            int parameters = Signature.Params.Length, count = Signature.Results.Length;
+            var results = new Span<Value>(buffer, start + parameters, count);
+            RuntimeWasm.CallWithValues(this, context, new ReadOnlySpan<Value>(buffer, start, parameters), results);
+            if (count == 0) return default;
+            if (count > 1) results[1..].CopyTo(context.CompiledFrames.EnsureReturns(count - 1));
+            return results[0];
+        }
+        finally
+        {
+            context.HostScratch.Release(buffer, start);
+        }
     }
 
     /// <summary>The interpreter (or the embedder, through it) calls compiled code.</summary>

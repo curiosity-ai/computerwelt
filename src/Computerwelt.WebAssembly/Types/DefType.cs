@@ -73,8 +73,14 @@ namespace Wacs.Core.Types
         {
             if (GetHashCode() == other.GetHashCode())
                 return true;
-            if (SuperTypes.Any(super => super.Matches(other, types))) 
-                return true;
+            // Computerwelt: a loop, not Any with a lambda: the lambda's closure
+            // was allocated on every call (every call_indirect's type check in
+            // the interpreter), the equal-hash fast path included.
+            foreach (DefType super in SuperTypes)
+            {
+                if (super.Matches(other, types))
+                    return true;
+            }
             return false;
         }
     }

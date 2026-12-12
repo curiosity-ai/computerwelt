@@ -974,6 +974,46 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
   the one its name binds to (`WasmCodeSpace.CanCallDirectly`): a test loads a second
   image from bytes, whose calls by name reached the first one's methods.
 
+### Allocations on the engine's per-call paths
+
+Measured with `GC.GetAllocatedBytesForCurrentThread` around small exported functions,
+compiled and with `COMPUTERWELT_WASM_INTERPRETER=1` (bytes per operation, before → after):
+
+| Path | Before | After | What it was |
+|---|---|---|---|
+| a host import called by wasm (2 args, 1 result) | 144 | 0 | an argument array and a result array per call, in the interpreter (`HostFunction.Invoke`) and from compiled code (the value stub) |
+| `WasmRuntime.Invoke` of a 2-arg, 1-result function | 112 | 56 | `GetExecContext`'s `GetOrAdd` lambda captured `this`: a closure and a delegate per call (the 56 left is the result array the API returns) |
+| `call_indirect` in the interpreter | 32 | 0 | `DefType.Matches` used `SuperTypes.Any(lambda)`: its closure was allocated on entry, the equal-hash fast path included |
+| a `CreateInvokerFunc` delegate's call | 600 | 256 | the invoker was created (validated and wrapped) on every call; now at the first call, and kept |
+
+The host-call change is a new calling convention rather than pooling of the old one:
+`HostFunction.SpanHostFunc` (`WasmRuntime.AllocateSpanHostFunction`) takes
+`ReadOnlySpan<Value>` arguments and a `Span<Value>` of results, slices of the calling
+thread's `ExecContext.HostScratch`: a bump-allocated stack, rented and released (and
+cleared) in a `finally`, so nested calls (a host function re-entering wasm) take the slice
+above, and a span cannot be kept past the call. The array convention (`RawHostFunc`) is
+unchanged and still allocates, because its arrays are the host's to keep. The kernel's
+imports (`HostImports`) use spans. `WasmRuntime.Invoke(addr, args, results)` writes results
+to a span; compiled code calling a function the compiler left to the interpreter uses it.
+`HostCallTests` covers both tiers, nesting across a growing buffer, a throwing host and
+the zero-allocation call.
+
+In the Linux sandbox, all allocations of the process per exec: `true` 139 → 117 KiB,
+`dd` of 4 MiB 323 → 294 KiB, the shell loop of 3,000 iterations 58.0 → 56.3 MiB (that one
+is noise around what the JIT allocates, below). Left, and why:
+
+- [ ] The shell loop's ~24 MiB per run is kwemu's JIT: about 11 blocks compiled per run even
+      warm (each a parse, an instantiation of ~8 KiB and a RyuJIT compile through
+      Reflection.Emit). The compiler's own allocations belong to the IL compiler, not here.
+- [ ] A new thread's `ExecContext` costs ~430 KiB (the compiled frames' two 32,769-entry
+      arrays, a 2,048-value operand stack, 512 primed frames). Kernel stack threads are
+      kept (`MaxIdleThreads`), so this is paid per burst, not per fork; shrinking the frame
+      arrays means growing them from compiled code, which the IL compiler indexes directly.
+- [ ] V128 values in the interpreter box into a `VecRef` per push: changing that is
+      changing `Value`'s layout. The compiled tier keeps them in registers.
+- [ ] `WasmRuntime.Invoke` still returns a fresh `Value[]` (its contract); the span overload
+      is the allocation-free route.
+
 ### Not yet
 
 - [x] kwemu's JIT (`kw_host_jit_*`): the kernel emits wasm for hot aarch64 code, compiled
