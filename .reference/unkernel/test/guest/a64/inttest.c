@@ -214,6 +214,18 @@ static void branches(void) {
     u64 t;
     __asm__ volatile("adr %0, 1f\n\tblr %0\n\tb 2f\n1:\tret\n2:\tadr %0, 3f\n\tbr %0\n\tbrk #1\n3:" : "=&r"(t) : : "x30");
     report("bl/br/adr");
+    /* Tagged targets: Linux sets TBI0, so a branch ignores the top byte of
+       an address whose bit 55 is clear. OCaml 5 returns through return
+       addresses it marks with bit 60. The tags stay in the registers. */
+    u64 l, u;
+    __asm__ volatile("adr %0, 1f\n\torr %0, %0, #0x1000000000000000\n\tblr %0\n\tb 2f\n"
+                     "1:\tmov %1, x30\n\torr x30, x30, #0xff00000000000000\n\tret\n"
+                     "2:\tadr %2, 3f\n\torr %2, %2, #0x0f00000000000000\n\tbr %2\n\tbrk #1\n3:"
+                     : "=&r"(t), "=&r"(l), "=&r"(u) : : "x30");
+    mix(t >> 56);
+    mix(u >> 56);
+    mix((t & 0x00ffffffffffffffull) - l); /* 1: is 4 bytes past the link */
+    report("tbi");
 }
 
 static unsigned char buf[512] __attribute__((aligned(16)));

@@ -335,6 +335,8 @@ export interface HttpDiskOptions {
 	/** Save the overlay in IndexedDB on each flush (default true, if IndexedDB exists). */
 	persist?: boolean;
 	chunkSize?: number;
+	/** Take turns on the HTTP cache (HttpBaseOptions.cacheTurns), default true. */
+	cacheTurns?: boolean;
 	log?: (msg: string) => void;
 	/** A save failed (e.g. QuotaExceededError). */
 	onError?: (err: unknown) => void;
@@ -346,8 +348,8 @@ export interface HttpDiskOptions {
  * A saved overlay that belongs to another version of the image (size, ETag)
  * is dropped, loudly (it would corrupt the file system).
  */
-export async function openHttpDisk(url: string, { name = url, persist = true, chunkSize, log, onError }: HttpDiskOptions = {}): Promise<CowDisk> {
-	const base = await HttpBase.open(url, { chunkSize });
+export async function openHttpDisk(url: string, { name = url, persist = true, chunkSize, cacheTurns = true, log, onError }: HttpDiskOptions = {}): Promise<CowDisk> {
+	const base = await HttpBase.open(url, { chunkSize, cacheTurns });
 	const store = persist && typeof indexedDB !== "undefined" ? new IdbStore(name, { log }) : null;
 	return new CowDisk(base, { store, log, onError }).open({ onMismatch: "clear" });
 }
@@ -374,11 +376,12 @@ export async function resetHttpDisk(name: string): Promise<void> {
  * distro is the snapshot's first disk);
  * createKernel({ distro: url }) opens it the same way. The disk's `stats`
  * say what was fetched. `sha256` (the image's, hex) is the stamp a snapshot
- * records instead of the URL, size and ETag (distro.ts).
+ * records instead of the URL, size and ETag (distro.ts). `cacheTurns`
+ * (HttpBaseOptions.cacheTurns) defaults to true.
  */
-export async function openDistroDisk(url: string, { chunkSize, prefetch, ignoreValidator, log, sha256 }: { chunkSize?: number; prefetch?: number | false; ignoreValidator?: boolean; log?: (msg: string) => void; sha256?: string } = {}): Promise<DistroDisk> {
+export async function openDistroDisk(url: string, { chunkSize, prefetch, ignoreValidator, cacheTurns = true, log, sha256 }: { chunkSize?: number; prefetch?: number | false; ignoreValidator?: boolean; cacheTurns?: boolean; log?: (msg: string) => void; sha256?: string } = {}): Promise<DistroDisk> {
 	const abs = typeof location === "object" && location?.href ? new URL(url, location.href).href : url;
-	return DistroDisk.open(new BaseDisk(await HttpBase.open(abs, { chunkSize, prefetch, ignoreValidator, log, strict: true })), { name: abs, log, sha256 });
+	return DistroDisk.open(new BaseDisk(await HttpBase.open(abs, { chunkSize, prefetch, ignoreValidator, cacheTurns, log, strict: true })), { name: abs, log, sha256 });
 }
 
 

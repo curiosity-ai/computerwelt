@@ -990,12 +990,19 @@ fn gen(r: std.Random, out: []u32, i: usize) usize {
         72...73 => w = 0x3600_0000 | (r.uintLessThan(u32, 2) << 31) | (r.uintLessThan(u32, 2) << 24) | (r.uintLessThan(u32, 32) << 19) | ((@as(u32, @bitCast(off(r, -12, 24))) & 0x3fff) << 5) | anyReg(r), // tbz
         74...75 => w = A.b(off(r, -16, 40)),
         76 => w = A.bl(off(r, -16, 600)),
-        77 => if (words_left >= 2) { // adr x16, target; br/blr x16
+        77 => if (words_left >= 3) { // adr x16, target; [orr x16, x16, #tag;] br/blr x16
             const tgt: i32 = off(r, -20, 40);
             const imm: u32 = @bitCast(tgt * 4);
             out[i] = 0x1000_0000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7ffff) << 5) | 16;
-            out[i + 1] = (if (r.boolean()) @as(u32, 0xd61f_0000) else 0xd63f_0000) | (16 << 5);
-            return 2;
+            var n: usize = 1;
+            if (r.boolean()) {
+                // bit 60, the top byte, or bit 55 (kept: faults)
+                const masks = [_]u32{ 0xb244_0210, 0xb248_1e10, 0xb249_0210 };
+                out[i + n] = masks[r.uintLessThan(usize, masks.len)];
+                n += 1;
+            }
+            out[i + n] = (if (r.boolean()) @as(u32, 0xd61f_0000) else 0xd63f_0000) | (16 << 5);
+            return n + 1;
         } else {
             w = A.nop;
         },

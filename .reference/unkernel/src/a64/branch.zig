@@ -56,7 +56,7 @@ fn condBranch(s: c.St, inst: u32) c.Exit {
 fn branchReg(s: c.St, inst: u32) c.Exit {
     // opc<24:21> op2<20:16> = 11111, op3<15:10> = 0, op4<4:0> = 0
     if (inst & 0x001f_fc1f != 0x001f_0000) return c.ill(s, inst);
-    const target = c.xr(s, c.rn(inst));
+    const target = c.untag(c.xr(s, c.rn(inst)));
     switch (c.bits(inst, 24, 21)) {
         0 => {}, // BR
         1 => s.r.x[30] = s.r.pc +% 4, // BLR (target read first: BLR x30)

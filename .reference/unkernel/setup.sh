@@ -51,13 +51,13 @@ check() {
 		case "$v" in 0.16.*) note zig "$v"; zig="$bin" ;; *) fail zig "need 0.16.x, have $v" ;; esac
 	fi
 
-	if tool node "Node.js >= 24 from https://nodejs.org/"; then
+	if tool node "Node.js >= 24.20 from https://nodejs.org/"; then
 		v="$("$bin" --version)"
 		t="${v#v}"
 		if [ "${t%%.*}" -lt 24 ] 2>/dev/null; then
 			fail node "need >= 24, have $v"
 		elif ! "$bin" -e 'process.exit(typeof WebAssembly.Suspending === "function" ? 0 : 1)'; then
-			fail node "$v has no JSPI (WebAssembly.Suspending); need Node >= 24"
+			fail node "$v has no JSPI (WebAssembly.Suspending); need Node >= 24.20"
 		else
 			note node "$v (JSPI ok)"
 		fi

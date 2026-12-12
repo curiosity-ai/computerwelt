@@ -81,7 +81,7 @@
 extern "C" {
 #endif
 
-#define KW_ABI_VERSION 6
+#define KW_ABI_VERSION 7
 
 /*
  * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
@@ -173,7 +173,10 @@ void kw_cpu_init(struct kw_cpu *cpu);
  * taken branch out of a block (a branch the decoder followed
  * inside a page is not a check point). Every event leaves regs (incl. pc)
  * exactly at an instruction boundary. Data accesses may be unaligned
- * (SCTLR_EL1.A = 0); SP alignment is not checked.
+ * (SCTLR_EL1.A = 0); SP alignment is not checked. Entry is an exception
+ * return: like BR, BLR and RET it reads the top byte of regs->pc as zero
+ * when bit 55 is clear (TCR_EL1.TBI0 = 1, TBI1 = 0), so regs->pc is never
+ * tagged while guest code runs. Data addresses keep their top byte.
  */
 uint32_t kw_run(struct kw_cpu *cpu, struct kw_regs *regs);
 

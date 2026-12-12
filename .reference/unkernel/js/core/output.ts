@@ -6,6 +6,12 @@
 
 /** Console output kept for the `output` stream until it is first read. */
 const OUTPUT_BACKLOG = 1 << 20;
+/**
+ * Backlog chunks under a quarter of this are copied into blocks of this
+ * size: a chunk costs some 230 bytes of heap besides its bytes, and the
+ * console writes mostly one or two bytes at a time.
+ */
+const BACKLOG_BLOCK = 4096;
 
 export class ConsoleOutput {
 	#listeners = new Set<(bytes: Uint8Array) => void>();
@@ -13,6 +19,9 @@ export class ConsoleOutput {
 	#backlog: Uint8Array[] | null = [];
 	#backlogHead = 0;
 	#backlogBytes = 0;
+	/** The block small chunks are copied into: #backlog's last chunk, of which #blockUsed bytes are output. */
+	#block: Uint8Array | undefined;
+	#blockUsed = 0;
 	#stream: ReadableStream<Uint8Array> | undefined;
 	#controller: ReadableStreamDefaultController<Uint8Array> | undefined;
 	#closed = false;
@@ -30,7 +39,20 @@ export class ConsoleOutput {
 			this.#controller.enqueue(bytes);
 		} else if (this.#backlog) {
 			const b = this.#backlog;
-			b.push(bytes);
+			if (bytes.length < BACKLOG_BLOCK / 4) {
+				let block = this.#block;
+				if (!block || this.#blockUsed + bytes.length > BACKLOG_BLOCK) {
+					this.#endBlock();
+					b.push(block = this.#block = new Uint8Array(BACKLOG_BLOCK));
+				}
+				// A loop: set() costs more than copying a byte or two.
+				const used = this.#blockUsed;
+				for (let i = 0; i < bytes.length; i++) block[used + i] = bytes[i]!;
+				this.#blockUsed += bytes.length;
+			} else {
+				this.#endBlock();
+				b.push(bytes);
+			}
 			this.#backlogBytes += bytes.length;
 			while (this.#backlogBytes > OUTPUT_BACKLOG && b.length - this.#backlogHead > 1) {
 				this.#backlogBytes -= b[this.#backlogHead]!.length;
@@ -48,11 +70,21 @@ export class ConsoleOutput {
 		this.#closed = true;
 		try { this.#controller?.close(); } catch {}
 		this.#backlog = null;
+		this.#block = undefined;
+	}
+
+	/** The block being filled becomes a chunk of the bytes it holds. */
+	#endBlock(): void {
+		if (!this.#block) return;
+		this.#backlog![this.#backlog!.length - 1] = this.#block.subarray(0, this.#blockUsed);
+		this.#block = undefined;
+		this.#blockUsed = 0;
 	}
 
 	/** The one output stream: the backlog first, then everything as it comes; closed once the kernel exits. */
 	get stream(): ReadableStream<Uint8Array> {
 		if (!this.#stream) {
+			this.#endBlock();
 			const backlog = this.#backlog?.slice(this.#backlogHead) ?? [];
 			this.#backlog = null;
 			this.#stream = new ReadableStream<Uint8Array>({

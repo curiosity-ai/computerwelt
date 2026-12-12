@@ -24,7 +24,7 @@ kernel still runs when given as `KernelOptions.Module`; `build/build-kernel.sh` 
 bundle in `artifacts/kernel/unkernel32.wasm`.
 
 Sources:
-- unkernel (curiosity-ai/unkernel) at 8d0d14abd98ff033ee5b5d74e2fbb756d41b3ffd, vendored in this repository at `.reference/unkernel` (kernel patches under `kernel/patches/linux`).
+- unkernel (curiosity-ai/unkernel) at 8d0d14abd98ff033ee5b5d74e2fbb756d41b3ffd (kernel patches under `kernel/patches/linux`). The vendored tree, `.reference/unkernel`, has since moved to 60e46a0ea1a9971d8fed50cc9666614ad649a1ab (upstream PR #1); this file was not rebuilt from it.
 - Linux at 5c986616994475d0e5f56f22dfddd2fadcd2c07b (git.kernel.org, stable).
 - busybox-static 1.37.0-r32 from Alpine 3.24.
 

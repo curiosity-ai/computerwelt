@@ -615,6 +615,17 @@ files themselves are not in the snapshot: the restore serves whatever the given 
 system holds, and opens the open files again by path (one that is gone answers
 `ESTALE`). Builder mounts that were not in the snapshot are mounted as at boot.
 
+Inode numbers are the hash of each path (an `IFileSystem` has none), which upstream
+offers as the opt-in `inodes: "path"` and this host always is; each saved mount says so
+in the JSON. So a restore may be given a copy of the tree rather than the same file
+system (another `InMemoryFileSystem` with the same files, a folder deleted and created
+again under a `RealFileSystem`, a copy on another host): the restored guest's current
+directories and open files go on wherever the same path holds the same kind of file,
+where upstream's default (the backend's own inode numbers) answers `ESTALE`. The cost is
+upstream's for that option: a rename gives the file, or everything below a renamed
+directory, new numbers, so once the guest's 1 s attribute cache expires a process whose
+current directory was renamed gets `ESTALE` for `.` until it changes directory by path.
+
 Reading a 16 MB file through the mount runs at 130 – 210 MB/s, writing one at
 75 – 180 MB/s (an `InMemoryFileSystem`, two runs under the bench lock, 2026-12-10).
 

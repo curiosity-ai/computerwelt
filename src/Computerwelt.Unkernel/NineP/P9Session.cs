@@ -67,7 +67,9 @@ internal sealed class P9Session(P9Export exp, int msize)
     /// <remarks>
     /// 9p.ts also checks that a reopened file is the same one by its inode number. An
     /// IFileSystem has none (qid.path is the hash of the path, P9.Inode), so a file put at the
-    /// same path since is taken as the same file: the guest sees no difference either way.
+    /// same path since is taken as the same file, as 9p.ts takes it for an export with
+    /// <c>inodes: "path"</c>: the guest sees no difference either way. The given file system
+    /// may therefore be a copy of the saved one's tree.
     /// </remarks>
     public async Task RestoreAsync(IReadOnlyList<P9FidSnapshot> saved)
     {

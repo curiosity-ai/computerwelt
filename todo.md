@@ -537,7 +537,8 @@ matching any value; an absent attribute has no value to match and still fails.
 ## The Linux sandbox  (`src/Computerwelt.Unkernel/`, `src/Computerwelt.WebAssembly/`)
 
 Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
-`.reference/unkernel/` (commit `8d0d14a`; `VENDORED.md` says what was kept). Its
+`.reference/unkernel/` (commit `60e46a0`, curiosity-ai/unkernel PR #1 on top of `8d0d14a`;
+`VENDORED.md` says what was kept). Its
 `js/core/` is the specification for the host.
 
 ### Done
@@ -637,6 +638,45 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
       else the committed kernel/unkernel.wasm, SHA-256 checked). The from-source build runs on
       a developer machine and its bundle is committed; no pipeline builds the kernel.
 
+### Re-vendored to `60e46a0` (upstream PR #1, twelve commits on `8d0d14a`)
+
+The committed `kernel/unkernel.wasm` (and the code images built from it) predates this: it
+was built from `8d0d14a`, and its pinned SHA-256 is unchanged. The kwemu, guest and kernel
+commits below arrive only when `build/build-kernel.sh` (then `build/build-image.sh`) is
+run again. `build/kernel-patches/` still applies: `kwemu-larger-op-arena.patch` was
+regenerated for one moved context line (`abi_version` is 7 now), with the same change;
+`kwemu-keep-jit-across-restore.patch` applies as it was (offset only).
+
+- [x] `9ee2bda` mounts `inodes: "path"` (#164): nothing to add to `MountOptions`, because
+      this host has only that mode: an `IFileSystem` has no inode numbers, so qid.path has
+      always been the hash of the path, and a restore has always reopened files by path
+      alone. What changed: each saved mount now carries `inodes: "path"` in upstream's
+      JSON, as mounts.ts writes it for such an export (read back leniently: a mount without
+      it is a snapshot of this host from before, numbered the same way; any other value is
+      malformed), and a restore onto a copy of the tree is tested (a 9p session restored
+      onto another file system keeps its inode numbers; a guest process whose current
+      directory is on the mount goes on in a machine restored with a copy). Not
+      detectable: a snapshot of the Node host with its default (`backend`) numbering
+      restored here gives the guest new inode numbers, so its directories answer ESTALE.
+- Not applicable: `88d94a0` FCVT from half inline (#318), `ca24925` page-straddling
+      vector loads (#319), `c62cd44` TBI0 branch targets and the `kw_run` entry pc (#316,
+      KW_ABI_VERSION 7): kwemu, in the kernel. The host protocol is unchanged: the straddling
+      loads call `Cpu.jitLoadSplit` through `env.table`, which `JitHost` already offers
+      (caps bit 4), and the new SIMD ops (`i32x4.extend_{low,high}_i16x8_u`) are ones the
+      engine compiles already. This host does not check KW_ABI_VERSION.
+- Not applicable: `8c60aa6` mkfs.erofs at exit with `-Efragments` (a guest build tool's
+      patch), and the pins it brought (busybox-static r32, erofs-utils from GitHub, the ext4
+      size guess): the kernel build.
+- Not applicable: `8f60041` small console chunks copied into blocks in the output
+      backlog (#315): `KernelConsole` keeps no backlog; output goes to `Output` handlers
+      as it comes.
+- Not applicable: `5e3c87b` `HttpBase` cache turns (#271): browser HTTP-cache
+      behaviour of HTTP disks, which this host does not have (no `HttpBase`).
+- Not applicable: `6bddc48` FileDisk flushes off the kernel's thread (#236) and its
+      revert `3eabe4d`: no net change.
+- Not applicable: `82fd4ee` Node 24.20 (#324), `999a157` wterm's WebGL renderer (#326),
+      `60e46a0` Hex in the web page's Tools: Node and browser only (`web/` is not vendored).
+
 ### kwtty: left
 
 - [ ] CONNECT (connectGuest: a raw stream to a TCP port on the guest's loopback) and the
@@ -649,7 +689,7 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
 - [ ] Requests of one connection run one at a time (9p.ts runs 16 behind a path gate);
       fids are found by path only (an `IFileSystem` has no inode numbers, so 9p.ts's
       lookup by directory identity has nothing to key on, and a restore takes a file at
-      the same path as the same file).
+      the same path as the same file: upstream's `inodes: "path"`, always).
 - [ ] An open file is a path: once the guest unlinks or replaces its name, its reads and
       writes answer ESTALE (upstream's MemoryFs keeps the orphaned node).
 - [ ] Owners are not kept (uid/gid 1000, chown accepted and ignored, as nodeFs); hard

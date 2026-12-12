@@ -13,6 +13,14 @@
 // these connections (VsockDevice.Keep). The files are the given file
 // system's: nothing of them is in the snapshot. Mounts not in the snapshot
 // are mounted once the restored kernel runs, as at boot.
+//
+// Every mount here numbers its files by path (upstream's `inodes: "path"`:
+// an IFileSystem has no inode numbers, P9Backend.cs), so each saved mount
+// says so in upstream's JSON, and a restore may be given a copy of the tree
+// rather than the same one (another InMemoryFileSystem with the same files, a
+// folder deleted and created again under a RealFileSystem): the restored
+// guest's directories, current directories included, and its open files keep
+// their inode numbers wherever the same path holds the same kind of file.
 using System.Globalization;
 using System.Text.Json.Nodes;
 using Computerwelt.Emulation.Bash;
@@ -87,7 +95,10 @@ internal sealed partial class MountTable
 
     // --- JSON: upstream's MountsSnapshot, as the vsock device's "mounts" ---------------------
 
-    /// <summary>A snapshot's mounts as upstream's JSON: { next, mounts: [{ path, readOnly, export: { name, conn, msize, fids } }] }.</summary>
+    /// <summary>
+    /// A snapshot's mounts as upstream's JSON: { next, mounts: [{ path, readOnly, inodes: "path", export: { name, conn, msize, fids } }] }.
+    /// Upstream writes <c>inodes</c> only for an export numbered by path, which every export here is.
+    /// </summary>
     internal static JsonObject ToJson(MountsSnapshot s)
     {
         var mounts = new JsonArray();
@@ -122,12 +133,19 @@ internal sealed partial class MountTable
                 };
             exp["msize"] = m.Export.MSize;
             exp["fids"] = fids;
-            mounts.Add(new JsonObject { ["path"] = m.Path, ["readOnly"] = m.ReadOnly, ["export"] = exp });
+            mounts.Add(new JsonObject { ["path"] = m.Path, ["readOnly"] = m.ReadOnly, ["inodes"] = InodesByPath, ["export"] = exp });
         }
         return new JsonObject { ["next"] = s.Next, ["mounts"] = mounts };
     }
 
-    /// <summary>Reads what <see cref="ToJson"/> wrote; null for none. Throws a <see cref="SnapshotException"/> if it is malformed.</summary>
+    /// <summary>A mount's <c>inodes</c> in upstream's JSON when its qid.path is the hash of the path (mounts.ts MountsSnapshot).</summary>
+    internal const string InodesByPath = "path";
+
+    /// <summary>
+    /// Reads what <see cref="ToJson"/> wrote; null for none. Throws a <see cref="SnapshotException"/> if it is malformed.
+    /// A mount without <c>inodes</c> (a snapshot from before this host wrote it) is read as numbered by path,
+    /// which is how this host has always served it; any value but "path" is malformed, as upstream writes no other.
+    /// </summary>
     internal static MountsSnapshot? FromJson(JsonNode? node)
     {
         if (node is not JsonObject o) return null;
@@ -137,6 +155,8 @@ internal sealed partial class MountTable
             foreach (JsonNode? mn in o["mounts"] as JsonArray ?? [])
             {
                 JsonObject m = mn!.AsObject();
+                if (m["inodes"] is { } inodes && (string?)inodes != InodesByPath)
+                    throw new FormatException($"{(string?)m["path"]}: inodes {inodes.ToJsonString()} (this host numbers a mount's files by path)");
                 JsonObject e = m["export"]!.AsObject();
                 var fids = new List<P9FidSnapshot>();
                 foreach (JsonNode? fn in e["fids"] as JsonArray ?? [])

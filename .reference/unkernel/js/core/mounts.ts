@@ -47,6 +47,22 @@ export interface MountOptions {
 	timeout?: number;
 	/** How long a handler may take before the guest's request fails with ETIMEDOUT (and a log line), in ms; 0 for never. Default 30000. */
 	requestTimeout?: number;
+	/**
+	 * Where the guest's inode numbers come from: the file system's own
+	 * (`ino`, `dev`) where it gives them ("backend", the default), or a hash
+	 * of each path ("path"). With "path" a snapshot restores onto another
+	 * copy of the tree (a directory deleted and created again, a copy on
+	 * another host): the restored guest's directories, current directories
+	 * included, and the files it has open keep their inode numbers wherever
+	 * the same path holds the same kind of file. The cost: every name is a
+	 * file of its own to the guest (hard links show as separate files), a
+	 * file replaced at a path the guest has open is not told apart from the
+	 * one it opened, and a rename gives the file (or everything below a
+	 * renamed directory) new numbers, so a current directory there answers
+	 * ESTALE once the guest's attribute cache expires. A snapshot restores
+	 * only with the same setting.
+	 */
+	inodes?: "backend" | "path";
 }
 
 export interface MountSpec extends MountOptions {
@@ -109,7 +125,7 @@ export interface Mount {
 export interface MountsSnapshot {
 	/** The 9p server's next export number. */
 	next: number;
-	mounts: Array<{ path: string; readOnly: boolean; export: P9ExportSnapshot }>;
+	mounts: Array<{ path: string; readOnly: boolean; inodes?: "path"; export: P9ExportSnapshot }>;
 }
 
 /**
@@ -123,13 +139,14 @@ export function snapshotMountMismatch(saved: MountsSnapshot | undefined, given: 
 		const g = given.find((x) => x.path === m.path);
 		if (!g) return `the snapshot has a host file system at ${m.path}, which this machine is not given (mounts)`;
 		if (!!g.opts.readOnly !== m.readOnly) return `the host file system at ${m.path} is ${m.readOnly ? "" : "not "}read-only in the snapshot`;
+		if ((g.opts.inodes === "path") !== (m.inodes === "path")) return `the host file system at ${m.path} has inode numbers from ${m.inodes === "path" ? "its paths" : "the file system"} in the snapshot (inodes)`;
 	}
 	return null;
 }
 
 const BOOT_TIMEOUT_MS = 120000;
 const DEFAULT_TIMEOUT_MS = 30000;
-const SPEC_KEYS = new Set(["fs", "readOnly", "timeout", "requestTimeout"]);
+const SPEC_KEYS = new Set(["fs", "readOnly", "timeout", "requestTimeout", "inodes"]);
 
 const isFs = (v: unknown): v is Fs => !!v && typeof v === "object" && typeof (v as Fs).getattr === "function";
 
@@ -275,7 +292,7 @@ export class MountTable {
 		if (!this.#mounts.size || !this.#server) return undefined;
 		return {
 			next: this.#server.next,
-			mounts: [...this.#mounts.values()].map((h) => ({ path: h.path, readOnly: h.readOnly, export: this.#server!.saveExport(h.exp) })),
+			mounts: [...this.#mounts.values()].map((h) => ({ path: h.path, readOnly: h.readOnly, ...(h.exp.byPath ? { inodes: "path" as const } : {}), export: this.#server!.saveExport(h.exp) })),
 		};
 	}
 
@@ -298,7 +315,7 @@ export class MountTable {
 			const conn = vsock.adopt(m.export.conn);
 			// The kernel's socket: guest port (the connection's remote end) : host port.
 			keep.add(`${m.export.conn.remotePort}:${m.export.conn.localPort}`);
-			const exp = await this.#server.restoreExport(toFs(g.fs), { readOnly: m.readOnly, timeout: g.opts.requestTimeout }, m.export, conn);
+			const exp = await this.#server.restoreExport(toFs(g.fs), { readOnly: m.readOnly, timeout: g.opts.requestTimeout, inodes: m.inodes }, m.export, conn);
 			const h = new MountHandle(this, exp, m.path, m.readOnly);
 			h.state = "mounted";
 			this.#mounts.set(m.path, h);
@@ -349,7 +366,8 @@ export class MountTable {
 				throw new MountError("EBUSY", `cannot serve 9p on vsock port ${P9_PORT}: ${(e as Error)?.message ?? e}`, e);
 			}
 		}
-		const exp = this.#server.add(fs, { readOnly: opts.readOnly, timeout: opts.requestTimeout });
+		if (opts.inodes !== undefined && opts.inodes !== "backend" && opts.inodes !== "path") throw new MountError("EINVAL", `inodes must be "backend" or "path", not ${JSON.stringify(opts.inodes)}`);
+		const exp = this.#server.add(fs, { readOnly: opts.readOnly, timeout: opts.requestTimeout, inodes: opts.inodes });
 		const h = new MountHandle(this, exp, p, !!opts.readOnly);
 		this.#mounts.set(p, h);
 		this.#watch(h);

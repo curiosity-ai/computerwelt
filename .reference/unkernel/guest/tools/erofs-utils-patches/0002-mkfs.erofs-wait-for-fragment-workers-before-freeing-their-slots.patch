@@ -1,0 +1,58 @@
+SPDX-License-Identifier: GPL-2.0-or-later OR MIT
+Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+
+erofs-utils: lib: wait for fragment workers before freeing their slots (unkernel)
+
+With -Efragments and more than one worker, z_erofs_mt_f_workfn() runs a
+work, whose end wakes the writer, and only then takes its fragment slot's
+lock to look for more pending work. The writer can meanwhile finish the
+image, and z_erofs_compress_exit() frees sbi->zmgr, which holds the slots,
+while the worker is about to lock one: mkfs.erofs dies with SIGSEGV in
+pthread_mutex_lock() at exit, about one run in 400 on two CPUs (also seen
+in CI). Upstream dev (2026-12-07) has the same code.
+
+z_erofs_compress_exit() now waits, slot by slot under its lock, until no
+worker is in progress before freeing them. A slot's inprogress flag stays
+set from queueing until the worker clears it under the lock, after which
+the worker does not touch the slot again. The image is unchanged.
+
+Same license as the file it changes: GPL-2.0+ OR MIT (lib/).
+
+--- a/lib/compress.c
++++ b/lib/compress.c
+@@ -10,6 +10,7 @@
+ #endif
+ #ifdef EROFS_MT_ENABLED
+ #include <pthread.h>
++#include <sched.h>
+ #endif
+ #include <string.h>
+ #include <stdlib.h>
+@@ -2328,6 +2329,27 @@
+ 	if (!sbi->zmgr)
+ 		return 0;
+ 
++#ifdef EROFS_MT_ENABLED
++	/*
++	 * z_erofs_mt_f_workfn() takes its slot's lock after the work it has
++	 * finished woke the writer, so a worker can still be using a slot
++	 * here: wait until every slot is idle before freeing them.
++	 */
++	if (sbi->zmgr->fslot[0].pending.next) {
++		for (i = 0; i < ARRAY_SIZE(sbi->zmgr->fslot); ++i) {
++			struct z_erofs_compress_fslot *fs = &sbi->zmgr->fslot[i];
++
++			pthread_mutex_lock(&fs->lock);
++			while (fs->inprogress) {
++				pthread_mutex_unlock(&fs->lock);
++				sched_yield();
++				pthread_mutex_lock(&fs->lock);
++			}
++			pthread_mutex_unlock(&fs->lock);
++		}
++	}
++#endif
++
+ 	for (i = 0; i < ARRAY_SIZE(sbi->zmgr->ccfg); ++i) {
+ 		if (!sbi->zmgr->ccfg[i].enable)
+ 			continue;

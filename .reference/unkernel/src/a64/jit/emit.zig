@@ -688,7 +688,11 @@ fn genFp(r: std.Random, out: []u32, pc: u64) usize {
         9 => out[0] = 0x1e20_4800 | ftype | (vm << 16) | (r.uintLessThan(u32, 4) << 12) | (vn << 5) | vd, // fmax, fmin, fmaxnm, fminnm
         10 => out[0] = 0x1f00_0000 | ftype | (r.uintLessThan(u32, 2) << 21) | (vm << 16) | (r.uintLessThan(u32, 2) << 15) | (v.reg(r) << 10) | (vn << 5) | vd, // fmadd, fmsub, fnmadd, fnmsub
         11 => out[0] = 0x1e20_4000 | ftype | (r.uintLessThan(u32, 4) << 15) | (vn << 5) | vd, // fmov, fabs, fneg, fsqrt
-        12 => out[0] = if (r.boolean()) 0x1e62_4000 | (vn << 5) | vd else 0x1e22_c000 | (vn << 5) | vd, // fcvt sD, dN / dD, sN
+        12 => out[0] = switch (r.uintLessThan(u32, 3)) {
+            0 => 0x1e62_4000 | (vn << 5) | vd, // fcvt sD, dN
+            1 => 0x1e22_c000 | (vn << 5) | vd, // fcvt dD, sN
+            else => 0x1ee2_4000 | (r.uintLessThan(u32, 2) << 15) | (vn << 5) | vd, // fcvt sD, hN / dD, hN
+        },
         13 => out[0] = 0x1e20_1000 | ftype | (r.uintLessThan(u32, 256) << 13) | vd, // fmov (immediate)
         14 => { // fcsel after a compare
             out[0] = 0xeb00_001f | (kt.anyReg(r) << 16) | ((kt.anyReg(r) & 30) << 5);
@@ -851,7 +855,8 @@ fn genXzrLoad(r: std.Random, out: []u32, pc: u64) usize {
 /// Scalar FP forms off their fast paths (generic.zig `fpSlow`, through
 /// opexec.jitFp) over V0..V5 holding mostly NaN, infinite and tiny values
 /// (vec.specialFp, FMOV): FADD, FSUB, FMUL, FDIV, FNMUL, FMAX/FMIN(NM),
-/// FSQRT, FMADD/FMSUB/FNMADD/FNMSUB, FRINT*, FCVT (S to D, D to S), FCMP/
+/// FSQRT, FMADD/FMSUB/FNMADD/FNMSUB, FRINT*, FCVT (S to D, D to S; H to S
+/// and D from half edge values under AHP, FZ16, FZ, DN), FCMP/
 /// FCMPE (register and #0.0), FCCMP/FCCMPE; FPCR mostly 0 (else FZ, DN or a
 /// rounding mode), FPSR mostly IXC alone, read back with NZCV after half
 /// the ops and set to IXC again.
@@ -894,7 +899,21 @@ fn genFpSpecial(r: std.Random, out: []u32, pc: u64) usize {
         11 => out[0] = 0x1e21_c000 | ftype | (vn << 5) | vd, // fsqrt
         12 => out[0] = 0x1f00_0000 | ftype | (r.uintLessThan(u32, 2) << 21) | (vm << 16) | (r.uintLessThan(u32, 2) << 15) | (r.uintLessThan(u32, 6) << 10) | (vn << 5) | vd, // fmadd, fmsub, fnmadd, fnmsub
         13 => out[0] = 0x1e24_4000 | ftype | (([_]u32{ 0, 1, 2, 3, 4, 6, 7 })[r.uintLessThan(usize, 7)] << 15) | (vn << 5) | vd, // frint[npmzaxi]
-        14 => out[0] = if (r.boolean()) 0x1e62_4000 | (vn << 5) | vd else 0x1e22_c000 | (vn << 5) | vd, // fcvt sD, dN / dD, sN
+        14 => {
+            if (r.boolean()) {
+                out[0] = if (r.boolean()) 0x1e62_4000 | (vn << 5) | vd else 0x1e22_c000 | (vn << 5) | vd; // fcvt sD, dN / dD, sN
+            } else { // FPCR (AHP, FZ16, FZ, DN), a half edge value into Vn, fcvt sD/dD, hN, FPSR read
+                const fc = vec.pick(r, u32, &.{ 0, 1 << 10, 1 << 3, 1 << 8, 1 << 9, (1 << 10) | (1 << 9), (1 << 10) | (1 << 8) | (1 << 3) });
+                const h = vec.pick(r, u32, &.{ 0x0000, 0x0001, 0x03ff, 0x0400, 0x0401, 0x3c00, 0x3555, 0x7bff, 0x7c00, 0x7c01, 0x7dff, 0x7e00, 0x7fff, r.uintLessThan(u32, 0x8000) }) | (r.uintLessThan(u32, 2) << 15);
+                out[0] = 0xd2a0_0000 | (fc << 5) | x9; // movz x9, #fc, lsl 16
+                out[1] = 0xd51b_4400 | x9; // msr fpcr, x9
+                out[2] = 0x5280_0000 | (h << 5) | x9; // movz w9, #h
+                out[3] = 0x1e27_0000 | (x9 << 5) | vn; // fmov sN, w9
+                out[4] = 0x1ee2_4000 | (r.uintLessThan(u32, 2) << 15) | (vn << 5) | vd; // fcvt sD, hN / dD, hN
+                out[5] = 0xd53b_4420 | kt.dst(r); // mrs xD, fpsr
+                return 6;
+            }
+        },
         15, 16 => { // fcmp/fcmpe (register or #0.0), NZCV read
             const zero = r.boolean();
             out[0] = 0x1e20_2000 | ftype | ((if (zero) 0 else vm) << 16) | (vn << 5) | (r.uintLessThan(u32, 2) << 4) | (@as(u32, @intFromBool(zero)) << 3);

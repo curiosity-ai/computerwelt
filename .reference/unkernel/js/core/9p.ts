@@ -30,8 +30,12 @@
 // - Names are UTF-8: a name that is not (in a walk, create, rename, ...)
 //   is answered EILSEQ, never decoded lossily, so two names cannot alias.
 // - Inode numbers (qid.path) are the backend's (dev, ino), else a hash of
-//   the path; the export root's is always the hash (inode()). qid.version is the backend's `version`, else from mtime and
-//   size; 0 makes the guest read the file uncached (computed files).
+//   the path; the export root's is always the hash (inode()), and so is
+//   every file's in an export added with `inodes: "path"`
+//   (MountOptions.inodes), while the directories' ids (Fid.ids, below)
+//   stay the backend's. qid.version is the backend's `version`, else from
+//   mtime and size; 0 makes the guest read the file uncached (computed
+//   files).
 // - A fid holds the path it was walked to, and the backend resolves that
 //   path one name at a time. A name is only below the export while every
 //   directory on it stays a directory, so once the guest removes a fid's
@@ -102,6 +106,8 @@ export interface P9Export {
 	readonly stats: MountStats;
 	/** Its guest connection is open. */
 	readonly connected: boolean;
+	/** Its qid.path is the hash of the path, whatever the backend's inode numbers (inodes: "path"). */
+	readonly byPath: boolean;
 	/** Called when its guest connection opens (true) or ends (false). */
 	onConnection: ((connected: boolean) => void) | undefined;
 	/** Drop it: its connection is reset, and the backend's close() runs if no other export uses it. */
@@ -134,8 +140,8 @@ export interface P9ExportSnapshot {
 
 /** @internal */
 export interface P9Server {
-	/** Serve `fs` (EROFS for every change with readOnly; handlers time out after `timeout` ms, 0 for never). */
-	add(fs: Fs, opts?: { readOnly?: boolean; timeout?: number }): P9Export;
+	/** Serve `fs` (EROFS for every change with readOnly; handlers time out after `timeout` ms, 0 for never; inode numbers per `inodes`). */
+	add(fs: Fs, opts?: ExportOptions): P9Export;
 	/** Stop listening, reset every connection and drop every export. */
 	close(): void;
 	/** The number the next export's name gets (fs1, fs2, ...); a restore continues it. */
@@ -150,7 +156,15 @@ export interface P9Server {
 	 * fids; open files are opened again by path (ESTALE for those that
 	 * cannot be).
 	 */
-	restoreExport(fs: Fs, opts: { readOnly?: boolean; timeout?: number }, saved: P9ExportSnapshot, conn: VsockConnection): Promise<P9Export>;
+	restoreExport(fs: Fs, opts: ExportOptions, saved: P9ExportSnapshot, conn: VsockConnection): Promise<P9Export>;
+}
+
+/** @internal How an export serves its file system (MountOptions). */
+export interface ExportOptions {
+	readOnly?: boolean;
+	timeout?: number;
+	/** Where qid.path comes from: the backend's (dev, ino) when it has them ("backend", the default) or a hash of the path ("path"). */
+	inodes?: "backend" | "path";
 }
 
 /** @internal Listen on vsock port 564. Throws a VsockError EADDRINUSE if the port is taken. */
@@ -342,13 +356,14 @@ function inode(path: string, ino: number | bigint | undefined, dev: number | big
 
 const qidType = (t: FsFileType) => (t === "dir" ? QTDIR : t === "symlink" ? QTSYMLINK : QTFILE);
 
-function qidOf(path: string, a: FsAttr): Qid {
+/** A file's qid; with `byPath` its path is the hash of `path` whatever the backend's inode number. */
+function qidOf(path: string, a: FsAttr, byPath: boolean): Qid {
 	let version = a.version;
 	if (version === undefined) {
 		const t = Math.floor((a.mtimeMs ?? 0) * 1000) % 0x100000000;
 		version = ((t ^ Math.imul((a.size ?? 0) % 0x100000000, 0x9e3779b1)) >>> 0) || 1;
 	}
-	return { type: qidType(a.type), version: version >>> 0, path: inode(path, a.ino, a.dev) };
+	return { type: qidType(a.type), version: version >>> 0, path: inode(path, byPath ? undefined : a.ino, a.dev) };
 }
 
 const MSG_NAMES: Record<number, string> = {
@@ -369,6 +384,8 @@ class Export implements P9Export {
 	readonly fs: Fs;
 	readonly readOnly: boolean;
 	readonly timeout: number;
+	/** qid.path is always the hash of the path (inodes: "path"). */
+	readonly byPath: boolean;
 	readonly stats: MountStats = { requests: 0, errors: 0, bytesRead: 0, bytesWritten: 0 };
 	/** The connection that attached first; it stays bound after it ends, so the export is never attached again. */
 	conn: Connection | undefined;
@@ -377,12 +394,13 @@ class Export implements P9Export {
 	readonly server: Server;
 	removed = false;
 
-	constructor(server: Server, name: string, fs: Fs, readOnly: boolean, timeout: number) {
+	constructor(server: Server, name: string, fs: Fs, opts: ExportOptions) {
 		this.server = server;
 		this.name = name;
 		this.fs = fs;
-		this.readOnly = readOnly;
-		this.timeout = timeout;
+		this.readOnly = !!opts.readOnly;
+		this.timeout = opts.timeout ?? DEFAULT_TIMEOUT;
+		this.byPath = opts.inodes === "path";
 	}
 
 	/** Its connection attached (true) or ended (false). */
@@ -421,9 +439,9 @@ class Server implements P9Server {
 		});
 	}
 
-	add(fs: Fs, opts: { readOnly?: boolean; timeout?: number } = {}): P9Export {
+	add(fs: Fs, opts: ExportOptions = {}): P9Export {
 		if (this.#closed) throw new FsError("ECONNABORTED", "the 9p server is closed");
-		const e = new Export(this, `fs${this.next++}`, fs, !!opts.readOnly, opts.timeout ?? DEFAULT_TIMEOUT);
+		const e = new Export(this, `fs${this.next++}`, fs, opts);
 		this.#exports.set(e.name, e);
 		this.#users.set(fs, (this.#users.get(fs) ?? 0) + 1);
 		return e;
@@ -440,10 +458,10 @@ class Server implements P9Server {
 		return { name: e.name, ...e.conn!.save() };
 	}
 
-	async restoreExport(fs: Fs, opts: { readOnly?: boolean; timeout?: number }, saved: P9ExportSnapshot, conn: VsockConnection): Promise<P9Export> {
+	async restoreExport(fs: Fs, opts: ExportOptions, saved: P9ExportSnapshot, conn: VsockConnection): Promise<P9Export> {
 		if (this.#closed) throw new FsError("ECONNABORTED", "the 9p server is closed");
 		if (this.#exports.has(saved.name)) throw new FsError("EEXIST", `export ${saved.name} exists`);
-		const e = new Export(this, saved.name, fs, !!opts.readOnly, opts.timeout ?? DEFAULT_TIMEOUT);
+		const e = new Export(this, saved.name, fs, opts);
 		this.#exports.set(e.name, e);
 		this.#users.set(fs, (this.#users.get(fs) ?? 0) + 1);
 		const n = /^fs(\d+)$/.exec(saved.name);
@@ -841,7 +859,7 @@ class Session {
 					}
 					file = opened;
 					const a = opened.getattr ? await opened.getattr() : await this.#fs.getattr(s.path);
-					return a.type === "file" && String(inode(s.path, a.ino, a.dev)) === o.ino && (!o.write || !!opened.write);
+					return a.type === "file" && String(inode(s.path, this.exp.byPath ? undefined : a.ino, a.dev)) === o.ino && (!o.write || !!opened.write);
 				})();
 				const same = await (t > 0 ? Promise.race([opening, new Promise<boolean>((r) => (timer = setTimeout(() => r(false), t)))]) : opening);
 				if (same) {
@@ -1066,7 +1084,7 @@ class Session {
 			const a = await fs.getattr("/");
 			if (a.type !== "dir") throw new FsError("ENOTDIR", "the file system's root is not a directory");
 			if (!state.dead) this.#fids.set(fid, { path: "/", type: "dir", chain: Promise.resolve(), ids: [dirId(a)] });
-			return new Writer(HDR + 13).qid(qidOf("/", a));
+			return new Writer(HDR + 13).qid(qidOf("/", a, this.exp.byPath));
 		}
 		case Twalk: {
 			const fid = r.u32(), newfid = r.u32(), n = r.u16();
@@ -1089,7 +1107,7 @@ class Session {
 					if (i === 0) throw e;
 					break;
 				}
-				qids.push(qidOf(path, a));
+				qids.push(qidOf(path, a, this.exp.byPath));
 				ftype = a.type;
 			}
 			if (qids.length === n && !state.dead) {
@@ -1139,10 +1157,10 @@ class Session {
 				const read = (flags & O_ACCMODE) !== 1, append = (flags & O_APPEND) !== 0;
 				const file = await this.#open(f, state, fs.open(f.path, { read, write, truncate, append }), write);
 				if (truncate) a = (await file.getattr?.()) ?? (await fs.getattr(f.path));
-				if (!state.dead && f.file === file) f.open = { read, write, append, ino: inode(f.path, a.ino, a.dev) };
+				if (!state.dead && f.file === file) f.open = { read, write, append, ino: inode(f.path, this.exp.byPath ? undefined : a.ino, a.dev) };
 			}
 			f.dir = undefined;
-			return new Writer(HDR + 17).qid(qidOf(f.path, a)).u32(0);
+			return new Writer(HDR + 17).qid(qidOf(f.path, a, this.exp.byPath)).u32(0);
 		}
 		case Tlcreate: {
 			const f = this.#dir(r.u32());
@@ -1167,9 +1185,9 @@ class Session {
 			if (!state.dead) {
 				f.path = path;
 				f.type = "file";
-				if (f.file === file) f.open = { ...how, ino: inode(path, a.ino, a.dev) };
+				if (f.file === file) f.open = { ...how, ino: inode(path, this.exp.byPath ? undefined : a.ino, a.dev) };
 			}
-			return new Writer(HDR + 17).qid(qidOf(path, a)).u32(0);
+			return new Writer(HDR + 17).qid(qidOf(path, a, this.exp.byPath)).u32(0);
 		}
 		case Tmkdir:
 		case Tsymlink: {
@@ -1179,7 +1197,7 @@ class Session {
 			const path = join(f.path, name);
 			if (type === Tmkdir) await this.#need("mkdir")(path, r.u32() & 0o7777);
 			else await this.#need("symlink", "EOPNOTSUPP")(path, r.name());
-			return new Writer(HDR + 13).qid(qidOf(path, await fs.getattr(path)));
+			return new Writer(HDR + 13).qid(qidOf(path, await fs.getattr(path), this.exp.byPath));
 		}
 		case Tlink: {
 			// Tlink dfid fid name: a new name in the directory dfid for the file fid.
@@ -1251,7 +1269,7 @@ class Session {
 			const size = a.size ?? 0;
 			const perm = a.mode ?? (a.type === "dir" ? 0o755 : a.type === "symlink" ? 0o777 : 0o644);
 			const fmt = a.type === "dir" ? S_IFDIR : a.type === "symlink" ? S_IFLNK : S_IFREG;
-			const w = new Writer(HDR + 153).u64(P9_STATS_BASIC).qid(qidOf(f.path, a)).u32(fmt | (perm & 0o7777))
+			const w = new Writer(HDR + 153).u64(P9_STATS_BASIC).qid(qidOf(f.path, a, this.exp.byPath)).u32(fmt | (perm & 0o7777))
 				.u32(a.uid ?? FS_DEFAULT_OWNER).u32(a.gid ?? FS_DEFAULT_OWNER).u64(a.nlink ?? (a.type === "dir" ? 2 : 1)).u64(0).u64(size).u64(4096)
 				.u64(Math.ceil(size / 512));
 			const m = a.mtimeMs ?? Date.now();
@@ -1292,7 +1310,7 @@ class Session {
 				const name = enc.encode(e.name);
 				if (w.n - start + 24 + name.length > max) break;
 				const path = e.name === "." ? f.path : e.name === ".." ? parent(f.path) : join(f.path, e.name);
-				w.u8(qidType(e.type)).u32(0).u64(inode(path, e.ino, e.dev));
+				w.u8(qidType(e.type)).u32(0).u64(inode(path, this.exp.byPath ? undefined : e.ino, e.dev));
 				w.u64(i + 1).u8(e.type === "dir" ? DT_DIR : e.type === "symlink" ? DT_LNK : DT_REG);
 				w.u16(name.length).bytes(name);
 			}

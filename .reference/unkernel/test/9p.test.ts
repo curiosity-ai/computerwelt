@@ -14,7 +14,7 @@ import { P9FrameAssembler, serve9p } from "../js/core/9p.ts";
 import { FsError, type Fs, type FsAttr, type FsFile } from "../js/core/fs.ts";
 import { MemoryFs, type MemoryFsChange } from "../js/core/memfs.ts";
 import { hostMode, nodeFs } from "../js/node/nodefs.ts";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { createRequire, syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join as joinPath } from "node:path";
@@ -1185,6 +1185,63 @@ test("snapshot of an export: the session and its connection are saved when quiet
 	srv2.close();
 });
 
+test("inodes: \"path\": a snapshot restores onto a copy of the tree with the same inode numbers; the backend's inode numbers are not used", async () => {
+	const tmp = mkdtempSync(joinPath(tmpdir(), "kw9p-ino-"));
+	try {
+		const a = joinPath(tmp, "a"), b = joinPath(tmp, "b");
+		mkdirSync(joinPath(a, "sub"), { recursive: true });
+		writeFileSync(joinPath(a, "sub", "f.txt"), "one");
+		const g = new GuestVsock(4000);
+		const host1 = hostFor(g);
+		const srv1 = serve9p(host1);
+		const exp = srv1.add(nodeFs(a), { inodes: "path" });
+		assert.equal(exp.byPath, true);
+		await g.connect();
+		const c = new Client(g);
+		const root = await c.mount(exp.name);
+		const sub = await c.walk(0, ["sub"]);             // a current directory, say
+		const f = await c.open("sub/f.txt", O_RDWR);
+		const before = { root: root.path, sub: sub.qids[0]!.path, f: (await c.getattr(f)).qid.path };
+		const st = statSync(joinPath(a, "sub"), { bigint: true });
+		assert.notEqual(before.sub, BigInt.asUintN(64, (st.dev << 40n) ^ st.ino), "not the host's inode number");
+		await tick(5);
+		const saved = JSON.parse(JSON.stringify(srv1.saveExport(exp)));
+
+		// The tree comes back as a copy elsewhere: every inode number on the host is new.
+		cpSync(a, b, { recursive: true });
+		rmSync(a, { recursive: true });
+		const host2 = hostFor(g);
+		const srv2 = serve9p(host2);
+		await srv2.restoreExport(nodeFs(b), { inodes: "path" }, saved, host2.adopt(saved.conn));
+		assert.equal((await c.getattr(sub.fid)).qid.path, before.sub, "the directory keeps its inode number");
+		assert.equal((await c.getattr(0)).qid.path, before.root);
+		assert.equal((await c.getattr(f)).qid.path, before.f);
+		assert.equal(dec.decode(await c.read(f, 0, 10)), "one", "the open file reopened on the copy");
+		assert.equal(await c.write(f, 3, "+two"), 4);
+		assert.equal(readFileSync(joinPath(b, "sub", "f.txt"), "utf8"), "one+two");
+		const d = await c.open("sub");
+		const e = (await c.readdir(d, 0, 8192)).find((x) => x.name === "f.txt")!;
+		assert.equal(e.ino, before.f, "readdir gives the same numbers");
+		assert.equal(g.resets, 0);
+		srv1.close();
+		srv2.close();
+
+		// Without it, the same copy gives the guest's directory another inode number, which the guest's kernel answers with ESTALE.
+		const g3 = new GuestVsock(4000);
+		const srv3 = serve9p(hostFor(g3));
+		const exp3 = srv3.add(nodeFs(b));
+		assert.equal(exp3.byPath, false);
+		await g3.connect();
+		const c3 = new Client(g3);
+		await c3.mount(exp3.name);
+		const st3 = statSync(joinPath(b, "sub"), { bigint: true });
+		assert.equal((await c3.walk(0, ["sub"])).qids[0]!.path, BigInt.asUintN(64, (st3.dev << 40n) ^ st3.ino), "the host's inode number by default");
+		srv3.close();
+	} finally {
+		rmSync(tmp, { recursive: true, force: true });
+	}
+});
+
 test("snapshot mount checks: each saved mount path given, read-only as saved; others are mounted as at boot", () => {
 	const saved = { next: 3, mounts: [{ path: "/a", readOnly: false, export: {} as never }, { path: "/b", readOnly: true, export: {} as never }] };
 	const tree = { "f.txt": "x" };
@@ -1192,5 +1249,9 @@ test("snapshot mount checks: each saved mount path given, read-only as saved; ot
 	assert.match(snapshotMountMismatch(saved, parseMounts({ "/a": tree }, true))!, /has a host file system at \/b, which this machine is not given/);
 	assert.match(snapshotMountMismatch(saved, parseMounts({ "/a": tree, "/b": tree }, true))!, /\/b is read-only in the snapshot/);
 	assert.match(snapshotMountMismatch(saved, parseMounts({ "/a": { fs: tree, readOnly: true }, "/b": { fs: tree, readOnly: true } }, true))!, /\/a is not read-only/);
+	const byPath = { next: 2, mounts: [{ path: "/a", readOnly: false, inodes: "path" as const, export: {} as never }] };
+	assert.equal(snapshotMountMismatch(byPath, parseMounts({ "/a": { fs: tree, inodes: "path" } }, true)), null);
+	assert.match(snapshotMountMismatch(byPath, parseMounts({ "/a": tree }, true))!, /\/a has inode numbers from its paths in the snapshot/);
+	assert.match(snapshotMountMismatch(saved, parseMounts({ "/a": { fs: tree, inodes: "path" }, "/b": { fs: tree, readOnly: true } }, true))!, /\/a has inode numbers from the file system in the snapshot/);
 	assert.equal(snapshotMountMismatch(undefined, []), null);
 });

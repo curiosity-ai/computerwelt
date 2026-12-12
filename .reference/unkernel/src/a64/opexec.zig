@@ -664,11 +664,11 @@ pub inline fn doOp(comptime h: H, w: u64, o: [*]const Op, x: [*]u64, cpu: *Cpu, 
             return .done;
         },
         .br => {
-            x[ops.zr] = slot(x, w, 2).*;
+            x[ops.zr] = c.untag(slot(x, w, 2).*);
             return .done;
         },
         .blr => {
-            const t = slot(x, w, 2).*;
+            const t = c.untag(slot(x, w, 2).*);
             x[30] = end_pc;
             x[ops.zr] = t;
             return .done;

@@ -30,7 +30,7 @@ diff -ru a/src/emu/kwemu.zig b/src/emu/kwemu.zig
 @@ -23,7 +23,7 @@
  const c = @import("kw_h"); // include/kw_emu.h via translate-c
  
- pub const abi_version: u32 = 6;
+ pub const abi_version: u32 = 7;
 -pub const cpu_size: usize = 9 << 20;
 +pub const cpu_size: usize = 40 << 20;
  

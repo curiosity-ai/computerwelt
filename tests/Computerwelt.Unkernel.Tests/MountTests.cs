@@ -419,4 +419,51 @@ public class MountTests(MountedSandbox fixture, ITestOutputHelper output) : ICla
         Assert.Contains("/mnt/extra", (await restored.ExecAsync("grep kw9p /proc/mounts")).Stdout.ToString(), StringComparison.Ordinal);
         output.WriteLine($"restored mounts: {string.Join(", ", restored.Mounts.Keys)}");
     }
+
+    /// <summary>
+    /// A snapshot restores onto a copy of the mounted tree (upstream's <c>inodes: "path"</c>, which
+    /// every mount here is): a process whose current directory is on the mount goes on there in the
+    /// restored machine, given another file system with the same files, rather than getting ESTALE.
+    /// </summary>
+    [Fact]
+    public async Task AMount_RestoresOntoACopyOfTheTree_WithACurrentDirectoryOnIt()
+    {
+        var a = new InMemoryFileSystem();
+        await a.CreateDirectoryAsync("/sub", false);
+        await a.WriteFileAsync("/sub/f.txt", "one\n"u8.ToArray());
+        LinuxSandboxBuilder Builder() => LinuxSandbox.CreateBuilder()
+            .WithLimits(new ExecutionLimits { Timeout = TimeSpan.FromSeconds(120), MaxOutputBytes = 1 << 20 })
+            .WithLog(_ => { });
+
+        KernelSnapshot snap;
+        string pid;
+        await using (LinuxSandbox linux = Builder().WithMount("/mnt/snap", a).Build())
+        {
+            await linux.StartAsync();
+            // A process in /mnt/snap/sub that lists its current directory into it when asked (SIGUSR1).
+            pid = (await linux.ExecAsync("""
+                setsid sh -c 'cd /mnt/snap/sub && echo ready > ready; trap "ls . > out 2>&1; echo \$? >> out" USR1; while :; do sleep 0.1; done' </dev/null >/dev/null 2>&1 &
+                echo $!
+                """)).Stdout.ToString().Trim();
+            for (int i = 0; i < 50 && !await a.ExistsAsync("/sub/ready"); i++) await Task.Delay(100);
+            Assert.True(await a.ExistsAsync("/sub/ready"));
+            snap = await linux.SnapshotAsync(new SnapshotOptions { Stop = true });
+        }
+
+        // The tree comes back as a copy: another file system, the same paths.
+        var b = new InMemoryFileSystem();
+        await b.CreateDirectoryAsync("/sub", false);
+        await b.WriteFileAsync("/sub/f.txt", await a.ReadFileAsync("/sub/f.txt"));
+        await b.WriteFileAsync("/sub/ready", await a.ReadFileAsync("/sub/ready"));
+        await using LinuxSandbox restored = Builder().FromSnapshot(KernelSnapshot.Decode(snap.Encode())).WithMount("/mnt/snap", b).Build();
+        await restored.StartAsync();
+        Assert.True(restored.Kernel!.Restored);
+        // Past the guest's 1 s attribute cache, so the kernel asks the copy again.
+        await Task.Delay(1500);
+        await restored.ExecAsync($"kill -USR1 {pid}");
+        for (int i = 0; i < 50 && !(await b.ExistsAsync("/sub/out") && Text(await b.ReadFileAsync("/sub/out")).EndsWith("0\n", StringComparison.Ordinal)); i++)
+            await Task.Delay(100);
+        Assert.Equal("f.txt\nout\nready\n0\n", Text(await b.ReadFileAsync("/sub/out")));
+        Assert.False(await a.ExistsAsync("/sub/out"));
+    }
 }

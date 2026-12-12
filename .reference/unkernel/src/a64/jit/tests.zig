@@ -912,3 +912,43 @@ test "a64 jit: BRK, HVC, UDF and unallocated words in compiled code are handed b
         }
     }
 }
+
+test "a64 jit: vector loads across a page end run on in compiled code, a fault still hands back" {
+    const words = [_]u32{
+        0x3dc0_00a0, // ldr q0, [x5]
+        0xad40_08c1, // ldp q1, q2, [x6]
+        0xfd40_00e3, // ldr d3, [x7]
+        0x4c40_a0a4, // ld1 {v4.16b, v5.16b}, [x5]
+        0x7d40_0128, // ldr h8, [x9]
+        svc,
+    };
+    // Both pages mapped: every load straddles, none is handed back.
+    // Second page unmapped: the first load faults as in the reference.
+    for ([_]usize{ 2, 1 }) |pages| {
+        var ms = [2]Machine{ try Machine.init(t.allocator), try Machine.init(t.allocator) };
+        defer for (&ms) |*m| m.deinit();
+        for (&ms) |*m| {
+            m.mapData(0x40000, pages);
+            for (0..pages * 4096) |i| m.at(0x40000 + i)[0] = @truncate(i *% 7 +% 3);
+            m.regs.x[5] = 0x40ff8;
+            m.regs.x[6] = 0x40ff0;
+            m.regs.x[7] = 0x40ffc;
+            m.regs.x[9] = 0x40fff;
+            m.code(0x10000, &words);
+        }
+        for (0..3) |_| {
+            for (&ms) |*m| m.regs.pc = 0x10000;
+            const et = ms[0].run(100);
+            const er = ms[1].runRef(100);
+            try t.expectEqual(er, et);
+            try t.expectEqual(if (pages == 2) @as(u32, mach.EV_SYSCALL) else et, et);
+            try t.expect(std.mem.eql(u8, std.mem.asBytes(&ms[0].regs), std.mem.asBytes(&ms[1].regs)));
+            try t.expectEqual(ms[1].cpu.icount, ms[0].cpu.icount);
+        }
+        if (jc.enabled) {
+            const st = jitStats(&ms[0]);
+            try t.expect(st.entries >= 1);
+            if (pages == 2) try t.expectEqual(@as(u64, 0), st.handbacks) else try t.expect(st.handbacks >= 1);
+        }
+    }
+}
