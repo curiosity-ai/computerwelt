@@ -1193,6 +1193,14 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       by the container, weakly by the store) and the `IdleImagesKept` (default 1) most
       recently used; the rest are built again from their layers when next needed. A disposed
       `Container` drops its lowers (`ImageStoreMemoryTests`).
+- [x] Registries as a multi-tenant host needs them (`RegistryOptions`): credentials per pull
+      (`ImagePullOptions.Credentials` / `.Client`, `ContainerBuilder.WithRegistryCredentials`),
+      with a cached image re-resolved at the registry before it is served to a pull that brought
+      its own credentials; static bearer tokens (`RegistryCredentials.FromBearerToken`); mirrors
+      with a path prefix and no fallback to the origin; plain HTTP only for listed hosts;
+      per-host certificate authorities (`RegistryClient.CreateHttpHandler`);
+      `ForgetAuthentication`. A TLS refusal is no longer retried. Tested against an in-process
+      fake registry and a loopback TLS server (`RegistryTests`).
 
 ### Measured  (4 vCPU, cached image)
 
@@ -1223,6 +1231,10 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
 - [ ] `docker` has no `start` (an exited container keeps its output, not its machine), no
       `logs -f`, no `inspect`, and `-t` is accepted but output is collected, not a terminal.
 - [ ] Only `linux/arm64` images: there is no emulation of another architecture.
+- [ ] `DockerOptions` has no per-host registry credentials: a `DockerHost` pulls with its
+      store's client, so tenants with different credentials need a store (or client) each.
+- [ ] `ImageStoreMemoryTests.AFreedImage_IsBuiltAgainFromItsLayers` depends on a GC collecting
+      a weakly held root and fails now and then.
 
 ## Known divergences
 
