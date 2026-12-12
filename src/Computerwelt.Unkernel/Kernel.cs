@@ -161,6 +161,9 @@ public sealed partial class Kernel : IDisposable
     /// <summary>The guest's network (<see cref="KernelOptions.Network"/>), once its driver started; null without one.</summary>
     public NetStack? Network => NetDev.Stack;
 
+    /// <summary>Block I/O on the guest's disks (kwblk), all of them together.</summary>
+    public BlockStats BlockStats => Block.Stats;
+
     /// <summary>kwemu's JIT tier: what it compiled (<see cref="KernelOptions.Jit"/>), on every CPU together.</summary>
     public JitStats Jit => JitStatsAll();
 

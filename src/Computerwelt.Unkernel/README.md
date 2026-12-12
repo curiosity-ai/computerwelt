@@ -34,6 +34,7 @@ code 124, a missing program 127).
 | `BashBuilder.WithLinux(sandbox)` | a `linux CMD ARGS...` command in a Bash session: `echo hi \| linux tr a-z A-Z` |
 | `LinuxSandboxBuilder.WithDisk(IBlockDevice)` | `/dev/wda`, `/dev/wdb`, ...: `MemoryDisk`, `FileDisk`, `CowDisk` |
 | `LinuxSandboxBuilder.WithDistro(path, sha256)` | a distro image (`kwroot`, erofs or ext4) booted instead of the base shell: always `/dev/wda`, read-only, the root's changes in memory; `DistroImages.FetchAsync(DistroImages.Debian, cacheDir)` downloads and checks the release's Debian 13 or Alpine image |
+| `new SystemMonitor(sandbox).SampleAsync()` | a system monitor's reading: CPU (busy, per CPU, load, tasks, switches), memory, disks (bytes read and written, df), network bytes and connections, the emulator (JIT blocks, task switches, idle time) and the busiest processes; rates against the previous sample |
 | `OpenTerminalAsync(file, args, GuestPtyOptions)` | a program (default a login shell) on a pty of its own: `GuestPty` |
 | `AttachTerminalAsync(sessionId)` | take over a detachable terminal |
 | `SpawnAsync(file, args, GuestSpawnOptions)` | a program on pipes, streaming: `GuestSubprocess` |

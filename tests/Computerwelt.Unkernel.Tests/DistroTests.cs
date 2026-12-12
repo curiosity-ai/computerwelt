@@ -189,6 +189,12 @@ public class DistroTests(ITestOutputHelper output)
         Assert.Contains("Debian GNU/Linux 13 (trixie)", o);
         Assert.Contains("/usr/bin/apt-get", o);
 
+        // The system monitor reads Debian's /proc and df too: the root is the overlay over the image.
+        SystemSample sample = await new SystemMonitor(linux).SampleAsync();
+        Assert.Contains(sample.Disk.FileSystems, f => f.MountPoint == "/" && f.Size > 0);
+        Assert.True(sample.Disk.BytesRead > 0, "nothing was read from the image");
+        Assert.Contains(sample.Processes, p => p.Pid == 1);
+
         // A snapshot carries the image: a fork reads it again, and so does a restore given it by path.
         await linux.ExecAsync("echo kept > /tmp/kept");
         KernelSnapshot snap = await linux.SnapshotAsync(new SnapshotOptions { Stop = true });

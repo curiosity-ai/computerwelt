@@ -40,6 +40,10 @@ public sealed class NetStats
     public long Rx;
     /// <summary>Frames to the guest.</summary>
     public long Tx;
+    /// <summary>Bytes of the frames from the guest (what it sent).</summary>
+    public long RxBytes;
+    /// <summary>Bytes of the frames to the guest (what it received).</summary>
+    public long TxBytes;
     /// <summary>TCP connections the guest opened.</summary>
     public long TcpOpened;
     /// <summary>UDP flows opened (DHCP and DNS are not flows).</summary>
@@ -173,6 +177,7 @@ public sealed class NetStack
     internal void Send(byte[] frame)
     {
         Interlocked.Increment(ref Stats.Rx);
+        Interlocked.Add(ref Stats.RxBytes, frame.Length);
         Loop.Post(_inputFn, frame);
     }
 
@@ -206,6 +211,7 @@ public sealed class NetStack
     {
         if (_closed) return;
         Interlocked.Increment(ref Stats.Tx);
+        Interlocked.Add(ref Stats.TxBytes, frame.Length);
         _output(frame);
     }
 

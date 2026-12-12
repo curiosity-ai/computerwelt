@@ -954,6 +954,11 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       WIDE_MUL either.
 - [ ] The persisted compiled assembly (above).
 - [x] Lazy decode (above).
+- [x] A system monitor (`SystemMonitor`): one guest shell per sample reads /proc (stat, meminfo,
+      loadavg, every PID's stat) and df; the host adds block and network bytes (`Kernel.BlockStats`,
+      `NetStats.RxBytes`/`TxBytes`, new), task switches, idle time and the JIT. Rates against the
+      previous sample. `SystemMonitorParseTests`, `SystemMonitorTests` (booted), and on Debian in
+      `Debian_Boots`.
 - [x] The distro images: `DistroDisk` (distro.ts: erofs/ext4 probe, the KWDISTRO header, the
       identity the Node host records, read-only, stamped `sha256=` in snapshots), `WithDistro` (the
       first disk, whatever the call order), `DistroImages` (the pinned release's Debian 13.7 and
