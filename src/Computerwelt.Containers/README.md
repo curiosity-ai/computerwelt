@@ -32,6 +32,8 @@ image says so (`ImagePullException`); there is no emulation of other architectur
 |---|---|
 | `Container.Create(image)` | a `ContainerBuilder` for `alpine`, `ghcr.io/o/r:tag`, `name@sha256:…` |
 | `WithPullPolicy` | `IfNotPresent` (default), `Always`, `Never` |
+| `WithRegistryCredentials(f)`, `WithRegistryClient(client)` | this pull's own credentials or client instead of the store's (a cached image is then re-resolved at the registry first: see below) |
+| `WithCachedImageVerification(bool)` | override that: `false` trusts the cache, `true` verifies even with the store's client |
 | `WithEnvironmentVariable`, `WithWorkingDirectory`, `WithUser`, `WithHostname` | override the image's config |
 | `WithVolume(path, fs, readOnly)` | any `IFileSystem` at a path in the container; writes reach it |
 | `WithLayer(fs)` | an `IFileSystem` stacked read-only over the image (how `Computerwelt.Agents` installs) |
@@ -42,7 +44,58 @@ image says so (`ImagePullException`); there is no emulation of other architectur
 | `ExecAsync(script)`, `RunAsync(argv)`, `RunDefaultAsync()` | `/bin/sh -c`, an argv, or the image's `Entrypoint` + `Cmd` |
 | `SpawnAsync`, `OpenTerminalAsync` | a streaming process, a pty |
 | `CopyToAsync`, `CopyFromAsync`, `WriteFileAsync`, `ReadFileAsync` | files in and out of the container's root |
+| `CreateSystemMonitor()` | a `SystemMonitor` of the container: its file systems as it sees them (`/`, its volumes), its processes (its pid namespace, its numbering); CPU, memory, disk and network bytes and the emulator are the machine's, which is the container's alone |
 | `SignalAllAsync(signal)` | a signal to every process in the container, from inside its pid namespace (`docker stop`) |
+
+## Registries
+
+`RegistryClient` takes `RegistryOptions`; every setting is off by default, and none falls back to another.
+
+```csharp
+var registries = new RegistryClient(new RegistryOptions
+{
+    Credentials = host => host switch
+    {
+        "artifactory.example.com" => new RegistryCredentials("ci", password),
+        "ghcr.io" => RegistryCredentials.FromBearerToken(token),   // sent as it is, with every request
+        _ => null,
+    },
+    Mirrors = new Dictionary<string, RegistryMirror>
+    {
+        ["docker.io"] = new("artifactory.example.com", "docker-remote"),  // /v2/docker-remote/library/redis/...
+    },
+    InsecureRegistries = ["localhost:5000"],                               // plain HTTP, this host and port only
+    TrustedCertificateAuthorities = new Dictionary<string, string> { ["registry.internal"] = caPem },
+});
+using var store = new ImageStore(client: registries);
+```
+
+| Option | |
+|---|---|
+| `Credentials` | asked with the host a request goes to: the registry's name (`docker.io`, `ghcr.io`), or for a mirrored registry the mirror's host, so a mirror's credentials never reach the registry it mirrors. A user name and password answer the registry's challenge (Basic, or its token service); `RegistryCredentials.FromBearerToken` is sent from the first request, and a refusal is an error |
+| `Mirrors` | a registry's requests all go to the mirror, under an optional path prefix (Artifactory, Nexus); the registry itself is never contacted, and a mirror that fails is a failed pull |
+| `InsecureRegistries` | hosts (with port) asked over HTTP, token services on them included. A host not listed is asked over HTTPS only, whatever happens there |
+| `TrustedCertificateAuthorities` | PEM per host name: a certificate that chains to it, for server authentication, and names the host is accepted for that host and no other. Enforced by the handler `RegistryClient.CreateHttpHandler(options)` builds (the client's own when it is given no `HttpClient`) |
+
+`ForgetAuthentication(host)`, `ForgetAuthentication(host, repository)` and `ForgetAuthentication()`
+drop the Basic headers and tokens a client cached (a static token is asked for again too: how a
+rotated one is picked up). `WithCredentials(f)` makes a client with the same settings and
+connections and a token cache of its own.
+
+### One cache, several tenants
+
+The blob cache is shared; a registry's authorization is not. A pull that brings its own
+credentials (`ImagePullOptions.Credentials`, `ImagePullOptions.Client`, or the builder's
+`WithRegistryCredentials` / `WithRegistryClient`) is served a cached image only after the registry
+has resolved the reference again with them: `IfNotPresent` behaves as `Always`, so the manifest is
+fetched and checked, and the blobs already cached are not downloaded again. An image Alice's
+credentials pulled therefore reaches Bob only if the registry shows Bob the same manifest, and his
+pull never carries her tokens (each pull's client caches its own). The cached blobs are content
+addressed, and a registry that serves a manifest serves the blobs it lists to the same reader,
+so reusing them grants nothing the registry did not. `ImagePullOptions.VerifyCachedImage = false`
+opts out; `Never` cannot verify and is refused with per-pull credentials. `TryGet`, `List` and a
+pull with the store's own client read the cache as they always did, as does `docker` in the shell
+(one `DockerHost` per tenant, with a store or a client per tenant if their credentials differ).
 
 ## `docker` in the shell
 

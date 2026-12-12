@@ -81,7 +81,7 @@ public sealed record ImageConfig
 
 /// <summary>
 /// An image in an <see cref="ImageStore"/>: its manifest, config and layers, all on disk
-/// in the store's cache. <see cref="ImageStore.PullAsync"/> gives one.
+/// in the store's cache. <see cref="ImageStore.PullAsync(string, ImagePullOptions, CancellationToken)"/> gives one.
 /// </summary>
 public sealed class ContainerImage
 {

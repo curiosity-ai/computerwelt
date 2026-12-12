@@ -18,6 +18,9 @@ public sealed class ContainerBuilder
     ImageStore? _store;
     PullPolicy _pull = PullPolicy.IfNotPresent;
     IProgress<PullProgress>? _progress;
+    Func<string, RegistryCredentials?>? _credentials;
+    RegistryClient? _client;
+    bool? _verifyCached;
     readonly Dictionary<string, string> _env = new(StringComparer.Ordinal);
     readonly List<IFileSystem> _layers = [];
     readonly List<ContainerVolume> _volumes = [];
@@ -54,6 +57,36 @@ public sealed class ContainerBuilder
     public ContainerBuilder WithPullProgress(IProgress<PullProgress> progress)
     {
         _progress = progress;
+        return this;
+    }
+
+    /// <summary>
+    /// The credentials this container's pull answers registries with, instead of the store
+    /// client's (<see cref="ImagePullOptions.Credentials"/>). A cached image is then served only
+    /// once the registry has resolved it again with them.
+    /// </summary>
+    public ContainerBuilder WithRegistryCredentials(Func<string, RegistryCredentials?> credentials)
+    {
+        _credentials = credentials ?? throw new ArgumentNullException(nameof(credentials));
+        _client = null;
+        return this;
+    }
+
+    /// <summary>
+    /// The client this container's pull uses instead of the store's (<see cref="ImagePullOptions.Client"/>):
+    /// a tenant's own. A cached image is then served only once the registry has resolved it again through it.
+    /// </summary>
+    public ContainerBuilder WithRegistryClient(RegistryClient client)
+    {
+        _client = client ?? throw new ArgumentNullException(nameof(client));
+        _credentials = null;
+        return this;
+    }
+
+    /// <summary>Whether a cached image is re-resolved at the registry before it is used (<see cref="ImagePullOptions.VerifyCachedImage"/>).</summary>
+    public ContainerBuilder WithCachedImageVerification(bool verify)
+    {
+        _verifyCached = verify;
         return this;
     }
 
@@ -194,7 +227,14 @@ public sealed class ContainerBuilder
         else
         {
             ImageStore store = _store ?? (owned = new ImageStore());
-            image = await store.PullAsync(_reference!, _pull, _progress, cancellationToken).ConfigureAwait(false);
+            image = await store.PullAsync(_reference!, new ImagePullOptions
+            {
+                Policy = _pull,
+                Progress = _progress,
+                Credentials = _credentials,
+                Client = _client,
+                VerifyCachedImage = _verifyCached,
+            }, cancellationToken).ConfigureAwait(false);
         }
         IFileSystem root = await image.GetRootFileSystemAsync(cancellationToken).ConfigureAwait(false);
         var env = new Dictionary<string, string>(_env, StringComparer.Ordinal);
