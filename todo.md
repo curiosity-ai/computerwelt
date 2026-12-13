@@ -2622,8 +2622,8 @@ Fourteenth round: measured again from scratch, and kwemu's JIT costs a dotnet bu
 Left:
 
 - [x] Pick the JIT policy: 2^20 (fifteenth round).
-- [x] Make compiled blocks cheaper to enter: the prologue, fifteenth round. call_indirect through a
-  funcref side array with type ids inline is still open (CallIndirectMiss 1.8 % of a build).
+- [x] Make compiled blocks cheaper to enter: the prologue, fifteenth round; the call_indirect side
+  array, sixteenth round.
 
 Fifteenth round: the JIT threshold at 2^20, and frameless leaf functions.
 
@@ -2649,4 +2649,57 @@ Fifteenth round: the JIT threshold at 2^20, and frameless leaf functions.
   on csc. The no-op build moved within its spread (18.8-28.1 s) this time, less than the sweep's
   26.2 -> 22.3 s. kbench (long loops inside a block, few entries): frameless within noise, as in the
   eleventh round.
+
+Sixteenth round: call_indirect through a side array of each table (Wasmtime's funcref array).
+
+- TableInstance.CallTargets: per slot, the function address it held, its code and the hash of the
+  type it was checked against. A site's miss into another instance finds the entry inline instead of
+  calling CallIndirectMiss (an engine lookup and a rewrite of the site's cache). An entry holds only
+  while its slot holds the same function, its type hash is the site's, and its code was not
+  released, so table writes need no hook. COMPUTERWELT_WASM_NO_CALL_TARGETS=1 turns it off.
+- It is used: one no-op build made 85.2 M calls through the side array against 68 K misses
+  (1,901 entries made).
+- Measured (fresh snapshot, 2 CPUs, three interleaved passes of three, medians of nine): no-op
+  build 21.7 s with it, 21.6 s without; csc 35.9 s / 36.2 s; host CPU 59 / 60 and 76 / 77 CPU-s.
+  No difference this measurement resolves: the miss path was 1.8 % of the profile, and runs spread
+  about 10 %.
+  Kept: it removes 85 M runtime calls a build, in about 60 lines.
+- Fresh profile after the threshold (steady no-op build, 2 CPUs): the block compiler 1.5 % of the
+  process (16 % before); in the guest threads runOps 39 %, compiled blocks 20 %, kw_run 16 % (stalls
+  after its block-table loads), decode 6 %, validate 5 %.
+- Huge pages (KernelOptions.HugePages, WithHugePages, --huge-pages; opt-in): the guest's memory was a
+  shared file mapping in 4 KiB pages (ab8b58d: pageable without swap), and shared mappings get no
+  transparent huge pages here (shmem_enabled never; a file on a disk file system never). With it the
+  memory is private anonymous memory with MADV_HUGEPAGE, and a restore copies the snapshot's used
+  chunks into it (~0.2 s for 650 MiB) instead of mapping them copy-on-write. Two measurements, fresh
+  snapshot, 2 CPUs, interleaved, medians:
+
+  | | no-op build | cold csc | host CPU (csc) |
+  |---|---|---|---|
+  | file mapping (default) | 20.9 / 21.3 s | 35.0 / 35.7 s | 74 / 76 |
+  | huge pages | 18.9 / 21.0 s | 32.7 / 33.5 s | 69 / 72 |
+
+  (first: an experimental version, eight and nine runs; second: the committed one, nine each.) csc 6-7 % faster in both, the no-op build 10 % in the first and
+  within noise in the second. Fresh boots (kbench, busybox): kbench mem ~10 % faster, the rest within
+  noise. Off by default for what it gives up: memory the OS pages out without swap, and pages shared
+  between forks of one snapshot. A host whose tmpfs gives shared memory huge pages could keep the file
+  mapping instead (BackingDirectory on such a tmpfs, madvise on the mapping): not testable here.
+  Containers turn it on by default (ContainerBuilder.WithHugePages); off Linux it changes nothing.
+- Four guest CPUs now beat two on this four-core host: kwemu's compiles, which competed with the CPUs
+  for the host's cores in the fifth round, are 1.5 % of the process at 2^20. Snapshots of each,
+  huge pages, three interleaved passes of three, medians of nine (host CPU-s):
+
+  | | 2 CPUs | 4 CPUs |
+  |---|---|---|
+  | cold csc | 35.8 s (76) | 21.7 s (84) |
+  | edit build | 23.9 s (50) | 18.0 s (68) |
+  | no-op build | 19.5 s (54) | 18.6 s (68) |
+
+  The first build before the snapshot: 59.8 s on four (111 s on two, before huge pages).
+  ContainerBuilder.DefaultCpus is now four on hosts of four cores or more (was two), and so is the
+  agents' default, which is the same.
+- The largest single stall left: kw_run's block-table lookup, the tag loads of a set's two ways (a
+  cache miss each, often on two lines: 56-byte blocks, 112-byte sets), ~36 % of kw_run's samples and
+  ~6 % of a build. Keeping a set's two tags in one cache line is a kwemu layout change (Block is
+  extern and the JIT emits its offsets): not done.
 

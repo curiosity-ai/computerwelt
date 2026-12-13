@@ -65,6 +65,12 @@ public sealed class WasmCallSite
     /// <summary>call_indirect's expected type (the defined type of its module), once a call was checked against it.</summary>
     public Wacs.Core.Types.DefType? ExpectedType;
 
+    /// <summary>
+    /// The table the site calls through, once a target from another instance was seen there
+    /// (its <see cref="Wacs.Core.Runtime.Types.TableInstance.CallTargets"/> then serve the site's misses).
+    /// </summary>
+    public Wacs.Core.Runtime.Types.TableInstance? Table;
+
     /// <summary><see cref="Record"/> of a target that cannot be inlined (another instance's function, not an import of the caller's).</summary>
     internal void RecordOther(long ptr, WasmCode target)
     {

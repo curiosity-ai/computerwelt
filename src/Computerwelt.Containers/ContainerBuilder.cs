@@ -33,10 +33,14 @@ public sealed class ContainerBuilder
     int _cpus = DefaultCpus;
 
     /// <summary>
-    /// A container's CPUs when not given: two where the host has four or more cores (a build's
-    /// processes, the CLI and its servers, run side by side; todo.md), else one.
+    /// A container's CPUs when not given: four where the host has four or more cores, else one. A
+    /// build's processes (the CLI, the MSBuild and compiler servers) and the compiler's own threads
+    /// run side by side: on a four-core host a cold csc in the SDK image took 21.7 s on four CPUs
+    /// against 35.8 s on two, an edit build 18.0 s against 23.9 s (todo.md, the sixteenth round). Two
+    /// lost to four until kwemu's compile threshold went up, when its compiles competed with the CPUs
+    /// for the host's cores.
     /// </summary>
-    public static int DefaultCpus => Environment.ProcessorCount >= 4 ? 2 : 1;
+    public static int DefaultCpus => Environment.ProcessorCount >= 4 ? 4 : 1;
     int? _writableMiB;
     ExecutionLimits _limits = new() { Timeout = TimeSpan.FromMinutes(10), MaxOutputBytes = 64_000_000 };
     NetworkOptions? _network;
@@ -176,8 +180,9 @@ public sealed class ContainerBuilder
     /// <summary>
     /// Guest CPUs (<see cref="LinuxSandboxBuilder.WithCpus(int)"/>), 1 to
     /// <see cref="Kernel.MaxCpus"/>; default <see cref="DefaultCpus"/>. A build of several processes (the .NET SDK's
-    /// CLI, its MSBuild and compiler servers) runs much faster on two: a `dotnet build` of a
-    /// console project, 35-43 s on one, 21-31 s on two (todo.md). A container restored from
+    /// CLI, its MSBuild and compiler servers) runs much faster on several: a `dotnet build` of a
+    /// console project, 35-43 s on one, 21-31 s on two; a cold csc 35.8 s on two, 21.7 s on four
+    /// (todo.md). A container restored from
     /// a snapshot has the snapshot's.
     /// </summary>
     public ContainerBuilder WithCpus(int cpus)
@@ -200,6 +205,22 @@ public sealed class ContainerBuilder
     }
 
     GuestMemoryAccess _memoryAccess;
+
+    /// <summary>
+    /// The guest's memory in anonymous memory with transparent huge pages
+    /// (<see cref="LinuxSandboxBuilder.WithHugePages(bool)"/>). On by default for a container, unlike
+    /// a plain sandbox: a container is where builds run, and a cold csc in the SDK image ran 6-7 %
+    /// faster with less host CPU. <c>WithHugePages(false)</c> keeps the memory a file the OS can page
+    /// out without swap, and lets forks of one snapshot share the pages they only read. Applies to a
+    /// container restored from a snapshot too. Linux only: elsewhere it changes nothing.
+    /// </summary>
+    public ContainerBuilder WithHugePages(bool hugePages = true)
+    {
+        _hugePages = hugePages;
+        return this;
+    }
+
+    bool _hugePages = true;
 
     /// <summary>The size of the writable layer (a tmpfs in guest memory) in MiB; default half the memory.</summary>
     public ContainerBuilder WithWritableLayerSize(int mebibytes)
@@ -308,6 +329,7 @@ public sealed class ContainerBuilder
         var b = LinuxSandbox.CreateBuilder().WithMemory(_memory).WithLimits(_limits).WithUsername("root");
         if (_cpus > 1 && _restore is null) b.WithCpus(_cpus);
         b.WithMemoryAccess(_memoryAccess);
+        b.WithHugePages(_hugePages);
         if (_log is not null) b.WithLog(_log);
         // The layers' files show as the container's user's (an IFileSystem keeps no owners): root
         // for most images, as Docker shows them. Programs that trust a directory only when it is

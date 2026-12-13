@@ -146,6 +146,22 @@ public sealed record KernelOptions
     /// </summary>
     public GuestMemoryAccess MemoryAccess { get; init; }
 
+    /// <summary>
+    /// The guest's memory in private anonymous memory with transparent huge pages asked for
+    /// (Linux; <see cref="Wacs.Core.Runtime.Types.MappedMemory.CreateAnonymous"/>), instead of a
+    /// file in <see cref="Wacs.Core.Runtime.Types.MappedMemory.BackingDirectory"/>. kwemu's
+    /// accesses to the guest's memory, its block table and its TLB are spread over far more pages
+    /// than the host's TLB holds at 4 KiB: with 2 MiB pages a `dotnet build` in the guest ran 7-10 %
+    /// faster with a tenth less host CPU (todo.md, the sixteenth round). Off by default, for what
+    /// it gives up: the memory is no longer a file the OS can page out without swap, and a restore
+    /// (<see cref="Restore"/>) copies the snapshot's pages into it (about 0.2 s for 650 MiB) instead
+    /// of mapping them copy-on-write, so forks of one snapshot no longer share the pages they only
+    /// read. Without transparent huge pages on the host it is anonymous memory with 4 KiB pages.
+    /// Linux only: on Windows and macOS the setting changes nothing (the memory and restores are
+    /// as without it). Containers turn it on by default (ContainerBuilder.WithHugePages).
+    /// </summary>
+    public bool HugePages { get; init; }
+
     /// <summary>Skip validating the module when it is instantiated (a trusted, bundled kernel).</summary>
     public bool SkipValidation { get; init; } = true;
 

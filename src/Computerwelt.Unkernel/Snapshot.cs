@@ -192,6 +192,22 @@ public sealed class KernelSnapshot
         }
     }
 
+    /// <summary>
+    /// The snapshot's memory copied into a new anonymous region of <paramref name="capacity"/> bytes
+    /// with huge pages asked for (<see cref="KernelOptions.HugePages"/>): its used chunks only.
+    /// </summary>
+    internal Wacs.Core.Runtime.Types.MappedMemory AnonymousMemory(long capacity)
+    {
+        var region = Wacs.Core.Runtime.Types.MappedMemory.CreateAnonymous(Math.Max(capacity, Memory.Length), hugePages: true);
+        for (int c = 0; c < Memory.ChunkCount; c++)
+        {
+            if (!Memory.IsUsed(c)) continue;
+            Memory.ChunkSpan(c).CopyTo(System.Runtime.InteropServices.MemoryMarshal.CreateSpan(
+                ref Unsafe.Add(ref region.Base, (nint)((long)c * SnapshotMemory.Chunk)), SnapshotMemory.Chunk));
+        }
+        return region;
+    }
+
     /// <summary>Bytes of memory the snapshot holds: the 64 KiB chunks that are not zero.</summary>
     public long StoredBytes => Memory.StoredBytes;
 
