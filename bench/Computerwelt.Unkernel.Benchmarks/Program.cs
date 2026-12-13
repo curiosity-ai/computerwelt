@@ -2,7 +2,7 @@
 // measurement, in the same shape node/bench.mjs prints for the original
 // unkernel SDK, so the two can be put side by side (compare.sh).
 //
-//   dotnet run -c Release -- [--kernel path.wasm] [--rounds N] [--interpret] [--no-jit] [--only substring] [--cpus N] [--fork] [--wrap]
+//   dotnet run -c Release -- [--kernel path.wasm] [--rounds N] [--interpret] [--no-jit] [--only substring] [--cpus N] [--fork] [--wrap] [--huge-pages]
 //
 // --cpus N boots the SMP kernel on N CPUs. --fork adds a row per round: a snapshot of the
 // machine, then three kernels restored from it, to their first exec (guest memory as a
@@ -15,6 +15,7 @@ using Computerwelt.Unkernel;
 string? kernelPath = null;
 int rounds = 3;
 bool interpret = false, jit = true, fork = false, wrap = Environment.GetEnvironmentVariable("UNKERNEL_BENCH_WRAP") == "1";
+bool hugePages = Environment.GetEnvironmentVariable("UNKERNEL_BENCH_HUGE_PAGES") == "1";
 int cpus = 1;
 string? only = null;
 string workloadsPath = Path.Combine(AppContext.BaseDirectory, "workloads.json");
@@ -33,6 +34,7 @@ for (int i = 0; i < args.Length; i++)
         case "--only": only = args[++i]; break;
         case "--cpus": cpus = int.Parse(args[++i], System.Globalization.CultureInfo.InvariantCulture); break;
         case "--wrap": wrap = true; break;
+        case "--huge-pages": hugePages = true; break;
         case "--fork": fork = true; break;
         case "--workloads": workloadsPath = Path.GetFullPath(args[++i]); break;
         default: Console.Error.WriteLine($"unknown argument {args[i]}"); return 2;
@@ -54,7 +56,7 @@ Emit("load module", 0, sw.Elapsed.TotalMilliseconds);
 for (int round = 1; round <= rounds; round++)
 {
     sw.Restart();
-    var options = new KernelOptions { Module = module, Cpus = cpus, Compile = !interpret, Jit = jit, MemoryAccess = wrap ? GuestMemoryAccess.Wrapped : GuestMemoryAccess.Checked, Log = m => { if (m.StartsWith("[jit]", StringComparison.Ordinal)) Console.Error.WriteLine(m); } };
+    var options = new KernelOptions { Module = module, Cpus = cpus, Compile = !interpret, Jit = jit, MemoryAccess = wrap ? GuestMemoryAccess.Wrapped : GuestMemoryAccess.Checked, HugePages = hugePages, Log = m => { if (m.StartsWith("[jit]", StringComparison.Ordinal)) Console.Error.WriteLine(m); } };
     using var k = new Kernel(options);
     Task<ExitResult> exited = k.BootAsync();
     await k.ExecAsync("true", options: new GuestExecOptions { ConnectTimeout = TimeSpan.FromMinutes(10) });

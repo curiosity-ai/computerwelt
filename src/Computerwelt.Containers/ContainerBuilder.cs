@@ -201,6 +201,19 @@ public sealed class ContainerBuilder
 
     GuestMemoryAccess _memoryAccess;
 
+    /// <summary>
+    /// The guest's memory in anonymous memory with transparent huge pages
+    /// (<see cref="LinuxSandboxBuilder.WithHugePages(bool)"/>); default off. Applies to a container
+    /// restored from a snapshot too.
+    /// </summary>
+    public ContainerBuilder WithHugePages(bool hugePages = true)
+    {
+        _hugePages = hugePages;
+        return this;
+    }
+
+    bool _hugePages;
+
     /// <summary>The size of the writable layer (a tmpfs in guest memory) in MiB; default half the memory.</summary>
     public ContainerBuilder WithWritableLayerSize(int mebibytes)
     {
@@ -308,6 +321,7 @@ public sealed class ContainerBuilder
         var b = LinuxSandbox.CreateBuilder().WithMemory(_memory).WithLimits(_limits).WithUsername("root");
         if (_cpus > 1 && _restore is null) b.WithCpus(_cpus);
         b.WithMemoryAccess(_memoryAccess);
+        b.WithHugePages(_hugePages);
         if (_log is not null) b.WithLog(_log);
         // The layers' files show as the container's user's (an IFileSystem keeps no owners): root
         // for most images, as Docker shows them. Programs that trust a directory only when it is

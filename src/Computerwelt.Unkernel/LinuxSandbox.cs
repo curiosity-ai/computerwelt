@@ -504,6 +504,19 @@ public sealed class LinuxSandboxBuilder
     GuestMemoryAccess _memoryAccess;
 
     /// <summary>
+    /// The guest's memory in anonymous memory with transparent huge pages (<see cref="KernelOptions.HugePages"/>):
+    /// faster, at the cost of memory the OS can page out without swap and of copy-on-write restores.
+    /// A host choice, not the machine's: it applies to a restore as to a boot.
+    /// </summary>
+    public LinuxSandboxBuilder WithHugePages(bool hugePages = true)
+    {
+        _hugePages = hugePages;
+        return this;
+    }
+
+    bool _hugePages;
+
+    /// <summary>
     /// Guest RAM in MiB: 16 to 16384 with the bundled kernel, the wasm64 one (guest memory is
     /// mapped, not a managed array); at most 4096 with a 32-bit kernel. Default 256. The bundled
     /// kernel boots in 88 MiB or more: each guest CPU's emulator takes 48 MiB of it for its
@@ -834,6 +847,7 @@ public sealed class LinuxSandboxBuilder
             Restore = _restore,
             RestoreCompiledCode = _restoreCompiledCode,
             MemoryAccess = _memoryAccess,
+            HugePages = _hugePages,
             Log = _log,
             Compile = _compile,
             ConsoleOutput = console,
