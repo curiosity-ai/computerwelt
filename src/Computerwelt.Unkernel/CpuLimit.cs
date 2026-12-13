@@ -21,6 +21,8 @@ public enum CpuLimitReason
     NotWorker,
     /// <summary>A platform or engine without what CPU threads need: one CPU.</summary>
     Unsupported,
+    /// <summary>The guest's memory holds kwemu's state for fewer CPUs (<see cref="Kernel.CpusThatFit"/>).</summary>
+    Memory,
 }
 
 /// <summary>The kernel got fewer CPUs than <see cref="Requested"/> (cpu.ts CpuLimit, stats().cpuLimit).</summary>
@@ -30,6 +32,7 @@ public sealed record CpuLimit(int Requested, CpuLimitReason Reason)
     public string ReasonName => Reason switch
     {
         CpuLimitReason.Max => "max",
+        CpuLimitReason.Memory => "memory",
         CpuLimitReason.ModuleNotSmp => "module-not-smp",
         CpuLimitReason.KernelNotSmp => "kernel-not-smp",
         CpuLimitReason.NotIsolated => "not-isolated",

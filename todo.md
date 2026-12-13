@@ -2772,3 +2772,54 @@ Eighteenth round: the interpreter (runOps), measured.
   rest could give back together. A dispatch duplicated at every handler (runOps has one back edge,
   `br $label`, after a shared continuation) would take part of it, and V8 does not do it either.
 
+
+A correctness review of the session's work (five independent reviewers, read-only, each finding
+confirmed by running it or by reading; the critical ones checked again before fixing).
+
+- Fixed, critical (each with a regression test that fails on the old code):
+  - Wrapped memory (`WasmSharedCode.WrapMask`): an access whose address was already checked
+    (a bounds fact on its local) skipped the mask, so a second access from the same local reached
+    past the reservation. A wrapped access now neither records nor uses facts. And the tail test
+    (`offset + size <= WrapTailBytes`) could overflow for an offset near 2^64: written as
+    `size <= WrapTailBytes - offset` after `offset <= WrapTailBytes` (`WrappedMemoryTests`).
+  - Frameless and probe-free functions were chosen by local count alone, while a function's frame
+    also holds its operand stack (on the IL evaluation stack, which RyuJIT spills): a deep-operand
+    function could overflow the host thread's stack without a check. The compiler now estimates
+    the frame (locals by type, inlined callees' too, and the operand stack's peak); over 16 KiB a
+    function keeps its frame and stack check, over 48 KiB it is left to the interpreter
+    (`LargeFrameTests`).
+  - Atomics on memory32 cast the effective address to `int`: past 2 GiB they wrapped negative and
+    reached before the memory (wait/notify, rmw, cmpxchg, interpreter and compiled; SIMD lane
+    loads too). Addresses stay `long` throughout (`HighAddressAtomicsTests`, a 2.5 GiB memory).
+- Fixed, important:
+  - `JitCodeCache`: a module compiled for one CPU was offered to the next as already validated
+    before its first instantiation had succeeded; it is now marked validated only once one has
+    (`JitCodeCacheTests`).
+  - The exec-TLB patch: an op-arena reset freed blocks the saved copies still named (now dropped
+    with it); the generation bump lacked a full barrier; and switching to an mm while this CPU's
+    TLB was marked stale cleared the mark without flushing. Kernel rebuilt (kwemu's suite passes in
+    every configuration).
+  - CPUs beyond what guest memory holds (48 MiB of kwemu state each past the first) left the guest
+    out of memory at boot: capped, reason `memory` (`CpuLimit_CapsCpusByMemory`). Docker's minimum
+    `-m` is the container's (96 MiB), and a refused option releases its machine slot.
+  - A restore refused by its checks left the mapped memory held: the boot now holds its use only
+    while the first stack starts.
+  - virtio-gpu: commands over 1 MiB are refused before being copied, at most 4096 resources and
+    256 MiB of host copies (`Commands_AndResources_AreBounded`); the GL link takes messages up to
+    64 MiB (upstream: 512) and at most 8 links.
+- Fixed, minor: a late GPU answer is not written into a queue the driver replaced; a snapshot's
+  virtqueues pass the checks the guest's own setup does; frame-size arithmetic in `Display` is
+  checked; `HeadlessGles` sets its result when the driver throws, survives `Dispose` from a work
+  item, and terminates the shared surfaceless display only with its last context; a kernel stack
+  thread withdraws its frames from `ActiveFrames` as it ends; `ContainerBuilder.StartAsync`
+  disposes the store and sandbox it made when it fails before the container owns them. Huge pages
+  are off again by default for containers (the file mapping pages out without swap).
+- Left, documented: per-connection reply queues on vsock (GL, Vulkan) are bounded only by the
+  guest's credit, not by a host byte cap; `KernelImage.Find`'s fallback load path does not repeat
+  the engine check (the path is the package's own directory); side-array entries keep released
+  JIT blocks alive until the slot is reused (bounded by the table); a frameless frame pushed at
+  `MaxFrames` reports the overflow one frame late; image layers show as the container user's even
+  when the image's files were root's; wrapped mode preallocates its 1 MiB tail on disk; two
+  threshold-heat effects in the exec-TLB patch (a restored copy keeps its countdowns; keepHost
+  resets the threshold) are performance, not correctness; `Display.SetScanout` notifies while
+  holding its gate.

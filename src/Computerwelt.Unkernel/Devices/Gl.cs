@@ -104,8 +104,12 @@ public static class VtestMux
     public const byte Open = 1, Data = 2, Close = 3, Ready = 4, Log = 5;
 #pragma warning restore CS1591
 
-    /// <summary>The largest message the link takes (512 MiB, as upstream's).</summary>
-    public const int MaxMessage = 512 << 20;
+    /// <summary>
+    /// The largest message the link takes: 64 MiB (a 4096 x 4096 RGBA texture). Upstream takes 512 MiB,
+    /// where it costs one browser tab; here a connection buffered that much of an unfinished frame (and
+    /// twice it while growing) in a process every tenant shares.
+    /// </summary>
+    public const int MaxMessage = 64 << 20;
 
     /// <summary>One message for the stream link: u32 length, u32 client id, u8 type, payload.</summary>
     public static byte[] Frame(byte type, uint id, ReadOnlySpan<byte> payload = default)
@@ -135,7 +139,8 @@ internal sealed class VtestDeframer
             _r = 0;
             if (_w + chunk.Length > _b.Length)
             {
-                var b = new byte[Math.Max(_b.Length * 2, _w + chunk.Length)];
+                // Doubled, but never past what one message needs (Next refuses a longer one).
+                var b = new byte[Math.Min(Math.Max(_b.Length * 2, _w + chunk.Length), Math.Max(_w + chunk.Length, VtestMux.MaxMessage + 4))];
                 Buffer.BlockCopy(_b, 0, b, 0, _w);
                 _b = b;
             }
@@ -315,6 +320,9 @@ public sealed class GlHost
     VsockListener? _listener;
     readonly HashSet<VsockConnection> _conns = [];
 
+    /// <summary>The most stream links open at once.</summary>
+    const int MaxLinks = 8;
+
     internal GlHost(Kernel k, GlOptions options)
     {
         _k = k;
@@ -340,7 +348,17 @@ public sealed class GlHost
     {
         while (await l.AcceptAsync().ConfigureAwait(false) is { } conn)
         {
-            lock (_conns) _conns.Add(conn);
+            lock (_conns)
+            {
+                // The forwarder multiplexes every GL client over one link: more than a few links is a
+                // guest program holding them open (each may buffer a frame), refused.
+                if (_conns.Count >= MaxLinks)
+                {
+                    conn.Reset();
+                    continue;
+                }
+                _conns.Add(conn);
+            }
             _ = Serve(conn);
         }
     }

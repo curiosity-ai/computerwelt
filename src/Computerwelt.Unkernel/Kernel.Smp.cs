@@ -59,6 +59,16 @@ public sealed partial class Kernel
     /// <summary>The most CPUs the SMP kernel runs on (cpu.ts MAX_CPUS, NR_CPUS of kw_smp.config).</summary>
     public const int MaxCpus = 16;
 
+    /// <summary>kwemu's state for each CPU past the first, out of the guest's memory (KW_CPU_SIZE, 48 MiB).</summary>
+    public const int KwCpuMiB = 48;
+
+    /// <summary>
+    /// The CPUs a kernel of <paramref name="memoryMiB"/> boots on: the kernel with one CPU needs about
+    /// 80 MiB, and each further CPU <see cref="KwCpuMiB"/>. Past it the boot fails or a CPU never comes
+    /// up (200 MiB with four CPUs trapped, measured: todo.md), so fewer are started, with the reason.
+    /// </summary>
+    public static int CpusThatFit(int memoryMiB) => 1 + Math.Max(0, (memoryMiB - 80) / KwCpuMiB);
+
     /// <summary>A secondary CPU cannot serve a kwblk request: kwblk hands it to CPU 0 (block.ts SUBMIT_DEFER).</summary>
     const int SubmitDefer = 2;
 
@@ -154,6 +164,13 @@ public sealed partial class Kernel
                     limit = CpuLimitReason.Max;
                     cpus = MaxCpus;
                     Log($"[host] {asked} CPUs asked: the SMP kernel runs on at most {MaxCpus}");
+                }
+                int fit = CpusThatFit(_opts.MemoryMiB);
+                if (_opts.Restore is null && cpus > fit)
+                {
+                    limit = CpuLimitReason.Memory;
+                    cpus = fit;
+                    Log($"[host] {asked} CPUs asked: {_opts.MemoryMiB} MiB of memory holds kwemu's state for {fit} (each CPU past the first takes {KwCpuMiB} MiB)");
                 }
             }
         }

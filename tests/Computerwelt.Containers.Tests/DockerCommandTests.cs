@@ -135,6 +135,7 @@ public class DockerCommandTests
     [Theory]
     [InlineData("docker run -m 8g alpine true", "at most 1024m")]
     [InlineData("docker run -m 1m alpine true", "Minimum memory")]
+    [InlineData("docker run -m 80m alpine true", "Minimum memory")]
     [InlineData("docker run --network host alpine true", "only 'none' and 'default'")]
     [InlineData("docker run --platform linux/amd64 alpine true", "linux/arm64")]
     [InlineData("docker run --name 'bad name' alpine true", "Invalid container name")]

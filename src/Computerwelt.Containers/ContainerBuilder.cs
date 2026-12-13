@@ -32,13 +32,17 @@ public sealed class ContainerBuilder
     int _memory = 1024;
     int _cpus = DefaultCpus;
 
+    /// <summary>The least guest memory a container takes, in MiB (the bundled kernel boots in 88).</summary>
+    public const int MinMemoryMiB = 96;
+
     /// <summary>
     /// A container's CPUs when not given: four where the host has four or more cores, else one. A
     /// build's processes (the CLI, the MSBuild and compiler servers) and the compiler's own threads
     /// run side by side: on a four-core host a cold csc in the SDK image took 21.7 s on four CPUs
     /// against 35.8 s on two, an edit build 18.0 s against 23.9 s (todo.md, the sixteenth round). Two
     /// lost to four until kwemu's compile threshold went up, when its compiles competed with the CPUs
-    /// for the host's cores.
+    /// for the host's cores. A container whose memory holds fewer CPUs' state gets fewer, with the
+    /// reason in its stats (Kernel.CpusThatFit: 224 MiB holds four).
     /// </summary>
     public static int DefaultCpus => Environment.ProcessorCount >= 4 ? 4 : 1;
     int? _writableMiB;
@@ -172,7 +176,7 @@ public sealed class ContainerBuilder
     /// </summary>
     public ContainerBuilder WithMemory(int mebibytes)
     {
-        ArgumentOutOfRangeException.ThrowIfLessThan(mebibytes, 96);
+        ArgumentOutOfRangeException.ThrowIfLessThan(mebibytes, MinMemoryMiB);
         _memory = mebibytes;
         return this;
     }
@@ -208,11 +212,12 @@ public sealed class ContainerBuilder
 
     /// <summary>
     /// The guest's memory in anonymous memory with transparent huge pages
-    /// (<see cref="LinuxSandboxBuilder.WithHugePages(bool)"/>). On by default for a container, unlike
-    /// a plain sandbox: a container is where builds run, and a cold csc in the SDK image ran 6-7 %
-    /// faster with less host CPU. <c>WithHugePages(false)</c> keeps the memory a file the OS can page
-    /// out without swap, and lets forks of one snapshot share the pages they only read. Applies to a
-    /// container restored from a snapshot too. Linux only: elsewhere it changes nothing.
+    /// (<see cref="LinuxSandboxBuilder.WithHugePages(bool)"/>); default off. A cold csc in the SDK image
+    /// ran 6-7 % faster with less host CPU, but the memory is then not a file the OS can page out
+    /// without swap (under memory pressure the host process is killed instead, every tenant with it),
+    /// a host with strict overcommit may refuse the mapping, and forks of one snapshot no longer share
+    /// the pages they only read. Applies to a container restored from a snapshot too. Linux only:
+    /// elsewhere it changes nothing.
     /// </summary>
     public ContainerBuilder WithHugePages(bool hugePages = true)
     {
@@ -220,7 +225,7 @@ public sealed class ContainerBuilder
         return this;
     }
 
-    bool _hugePages = true;
+    bool _hugePages;
 
     /// <summary>The size of the writable layer (a tmpfs in guest memory) in MiB; default half the memory.</summary>
     public ContainerBuilder WithWritableLayerSize(int mebibytes)
@@ -295,58 +300,70 @@ public sealed class ContainerBuilder
     public async Task<Container> StartAsync(CancellationToken cancellationToken = default)
     {
         ImageStore? owned = null;
-        ContainerImage image;
-        if (_image is not null) image = _image;
-        else
+        LinuxSandbox? sandbox = null;
+        Container container;
+        try
         {
-            ImageStore store = _store ?? (owned = new ImageStore());
-            image = await store.PullAsync(_reference!, new ImagePullOptions
+            ContainerImage image;
+            if (_image is not null) image = _image;
+            else
             {
-                Policy = _pull,
-                Progress = _progress,
-                Credentials = _credentials,
-                Client = _client,
-                VerifyCachedImage = _verifyCached,
-            }, cancellationToken).ConfigureAwait(false);
-        }
-        IFileSystem root = await image.GetRootFileSystemAsync(cancellationToken).ConfigureAwait(false);
-        var env = new Dictionary<string, string>(_env, StringComparer.Ordinal);
-        List<IFileSystem> extra = [.. _layers];
-        if (_trusted.Count > 0) extra.Add(await TrustLayerAsync(root, env, cancellationToken).ConfigureAwait(false));
-        IReadOnlyList<IFileSystem> lowers = [root, .. extra];
-        foreach (ContainerVolume v in _volumes) await Container.CheckNoSymlinkAsync(lowers, v.ContainerPath, cancellationToken).ConfigureAwait(false);
-        if (_restore is { } s)
-        {
-            if (s.ImageConfigDigest != image.ConfigDigest)
-                throw new ArgumentException($"the snapshot is of image {s.ImageConfigDigest}, not {image.ConfigDigest}");
-            if (s.Lowers != lowers.Count)
-                throw new ArgumentException($"the snapshot's container has {s.Lowers} read-only layers, this one {lowers.Count}");
-            if (!s.VolumePaths.SequenceEqual(_volumes.Select(v => v.ContainerPath)))
-                throw new ArgumentException($"the snapshot's container has volumes at [{string.Join(", ", s.VolumePaths)}]; give the same");
-            env = new Dictionary<string, string>(s.Environment, StringComparer.Ordinal);
-        }
+                ImageStore store = _store ?? (owned = new ImageStore());
+                image = await store.PullAsync(_reference!, new ImagePullOptions
+                {
+                    Policy = _pull,
+                    Progress = _progress,
+                    Credentials = _credentials,
+                    Client = _client,
+                    VerifyCachedImage = _verifyCached,
+                }, cancellationToken).ConfigureAwait(false);
+            }
+            IFileSystem root = await image.GetRootFileSystemAsync(cancellationToken).ConfigureAwait(false);
+            var env = new Dictionary<string, string>(_env, StringComparer.Ordinal);
+            List<IFileSystem> extra = [.. _layers];
+            if (_trusted.Count > 0) extra.Add(await TrustLayerAsync(root, env, cancellationToken).ConfigureAwait(false));
+            IReadOnlyList<IFileSystem> lowers = [root, .. extra];
+            foreach (ContainerVolume v in _volumes) await Container.CheckNoSymlinkAsync(lowers, v.ContainerPath, cancellationToken).ConfigureAwait(false);
+            if (_restore is { } s)
+            {
+                if (s.ImageConfigDigest != image.ConfigDigest)
+                    throw new ArgumentException($"the snapshot is of image {s.ImageConfigDigest}, not {image.ConfigDigest}");
+                if (s.Lowers != lowers.Count)
+                    throw new ArgumentException($"the snapshot's container has {s.Lowers} read-only layers, this one {lowers.Count}");
+                if (!s.VolumePaths.SequenceEqual(_volumes.Select(v => v.ContainerPath)))
+                    throw new ArgumentException($"the snapshot's container has volumes at [{string.Join(", ", s.VolumePaths)}]; give the same");
+                env = new Dictionary<string, string>(s.Environment, StringComparer.Ordinal);
+            }
 
-        var b = LinuxSandbox.CreateBuilder().WithMemory(_memory).WithLimits(_limits).WithUsername("root");
-        if (_cpus > 1 && _restore is null) b.WithCpus(_cpus);
-        b.WithMemoryAccess(_memoryAccess);
-        b.WithHugePages(_hugePages);
-        if (_log is not null) b.WithLog(_log);
-        // The layers' files show as the container's user's (an IFileSystem keeps no owners): root
-        // for most images, as Docker shows them. Programs that trust a directory only when it is
-        // their own (.NET's named mutexes, under ~/.dotnet: the MSBuild and compiler servers) need it.
-        string? owner = _restore is { } saved ? saved.User : _user ?? image.Config.User;
-        (int ownerUid, _, _) = await Container.ResolveUserAsync(lowers, image, owner, cancellationToken).ConfigureAwait(false);
-        var layerOptions = new MountOptions { ReadOnly = true, Owner = (uint)ownerUid };
-        for (int i = 0; i < lowers.Count; i++) b.WithMount($"{Container.LayersPath}/{i}", lowers[i], layerOptions);
-        for (int i = 0; i < _volumes.Count; i++) b.WithMount($"{Container.VolumesPath}/{i}", _volumes[i].FileSystem, _volumes[i].ReadOnly);
-        if (_network is not null) b.WithNetwork(_network);
-        foreach (Action<LinuxSandboxBuilder> c in _configure) c(b);
-        if (_restore is not null) b.FromSnapshot(_restore.Kernel);
-        LinuxSandbox sandbox = b.Build();
-        var container = _restore is { } r
-            ? new Container(image, sandbox, lowers, [.. _volumes], env, r.WorkingDirectory, r.User, r.Hostname, _writableMiB ?? Math.Max(64, _memory / 2), owned, r)
-            : new Container(image, sandbox, lowers, [.. _volumes], env,
-                _workdir ?? image.Config.WorkingDir ?? "/", _user ?? image.Config.User, _hostname, _writableMiB ?? Math.Max(64, _memory / 2), owned);
+            var b = LinuxSandbox.CreateBuilder().WithMemory(_memory).WithLimits(_limits).WithUsername("root");
+            if (_cpus > 1 && _restore is null) b.WithCpus(_cpus);
+            b.WithMemoryAccess(_memoryAccess);
+            b.WithHugePages(_hugePages);
+            if (_log is not null) b.WithLog(_log);
+            // The layers' files show as the container's user's (an IFileSystem keeps no owners): root
+            // for most images, as Docker shows them. Programs that trust a directory only when it is
+            // their own (.NET's named mutexes, under ~/.dotnet: the MSBuild and compiler servers) need it.
+            string? owner = _restore is { } saved ? saved.User : _user ?? image.Config.User;
+            (int ownerUid, _, _) = await Container.ResolveUserAsync(lowers, image, owner, cancellationToken).ConfigureAwait(false);
+            var layerOptions = new MountOptions { ReadOnly = true, Owner = (uint)ownerUid };
+            for (int i = 0; i < lowers.Count; i++) b.WithMount($"{Container.LayersPath}/{i}", lowers[i], layerOptions);
+            for (int i = 0; i < _volumes.Count; i++) b.WithMount($"{Container.VolumesPath}/{i}", _volumes[i].FileSystem, _volumes[i].ReadOnly);
+            if (_network is not null) b.WithNetwork(_network);
+            foreach (Action<LinuxSandboxBuilder> c in _configure) c(b);
+            if (_restore is not null) b.FromSnapshot(_restore.Kernel);
+                sandbox = b.Build();
+            container = _restore is { } r
+                ? new Container(image, sandbox, lowers, [.. _volumes], env, r.WorkingDirectory, r.User, r.Hostname, _writableMiB ?? Math.Max(64, _memory / 2), owned, r)
+                : new Container(image, sandbox, lowers, [.. _volumes], env,
+                    _workdir ?? image.Config.WorkingDir ?? "/", _user ?? image.Config.User, _hostname, _writableMiB ?? Math.Max(64, _memory / 2), owned);
+        }
+        catch
+        {
+            // Before the container owns them: the store this call made, and a sandbox built.
+            if (sandbox is not null) await sandbox.DisposeAsync().ConfigureAwait(false);
+            owned?.Dispose();
+            throw;
+        }
         try
         {
             if (_restore is null) await container.InitializeAsync(cancellationToken).ConfigureAwait(false);

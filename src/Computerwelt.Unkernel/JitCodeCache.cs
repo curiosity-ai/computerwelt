@@ -25,9 +25,30 @@ internal sealed class JitCodeCache
     /// <summary>The wrap mask of every memory the cached code runs against (WasmSharedCode.WrapMask; 0: checked).</summary>
     public long WrapMask { get; init; }
 
-    internal sealed record Entry(byte[] Bytes, WasmSharedCode Code);
+    internal sealed record Entry(byte[] Bytes, WasmSharedCode Code)
+    {
+        /// <summary>
+        /// A module of these bytes passed validation (<see cref="MarkValidated"/>). Only then may another
+        /// with the same bytes skip it: the entry is made before the first one is validated, and a module
+        /// that failed must be validated, and refused, every time (the bytes are guest-writable, and the
+        /// cache is the kernel module's, shared by every kernel in the process).
+        /// </summary>
+        public volatile bool Validated;
+    }
 
-    /// <summary>The shared code of modules equal to <paramref name="bytes"/>; null past the cap.</summary>
+    /// <summary>Records that the module of <paramref name="bytes"/> (gotten from <see cref="Get"/>) passed validation.</summary>
+    public void MarkValidated(byte[] bytes)
+    {
+        Span<byte> hash = stackalloc byte[32];
+        SHA256.HashData(bytes, hash);
+        var key = new UInt128(BitConverter.ToUInt64(hash), BitConverter.ToUInt64(hash[8..]));
+        if (_entries.TryGetValue(key, out Entry? e) && e.Bytes.AsSpan().SequenceEqual(bytes)) e.Validated = true;
+    }
+
+    /// <summary>
+    /// The shared code of modules equal to <paramref name="bytes"/>; null past the cap.
+    /// <paramref name="seen"/>: an equal module passed validation already.
+    /// </summary>
     public WasmSharedCode? Get(byte[] bytes, out bool seen)
     {
         Span<byte> hash = stackalloc byte[32];
@@ -36,8 +57,9 @@ internal sealed class JitCodeCache
         if (_entries.TryGetValue(key, out Entry? e))
         {
             // A hash collision would hand one module another's code.
-            seen = e.Bytes.AsSpan().SequenceEqual(bytes);
-            return seen ? e.Code : null;
+            bool equal = e.Bytes.AsSpan().SequenceEqual(bytes);
+            seen = equal && e.Validated;
+            return equal ? e.Code : null;
         }
         seen = false;
         if (_entries.Count >= MaxEntries) return null;

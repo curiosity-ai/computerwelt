@@ -66,8 +66,8 @@ public sealed class DockerHost : IAsyncDisposable
 
     readonly ImageStore? _ownedStore;
 
-    /// <summary>The least memory a container gets, in MiB.</summary>
-    public const int MinMemoryMiB = 64;
+    /// <summary>The least memory a container gets, in MiB: what a container takes (ContainerBuilder.MinMemoryMiB).</summary>
+    public const int MinMemoryMiB = ContainerBuilder.MinMemoryMiB;
 
     /// <summary>What the host allows.</summary>
     public DockerOptions Options { get; }

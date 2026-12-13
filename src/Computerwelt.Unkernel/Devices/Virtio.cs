@@ -159,6 +159,8 @@ internal sealed class Virtqueue
     /// <summary>Writes <paramref name="data"/> into the chain's writable buffers; the bytes written.</summary>
     public int Write(VirtqChain chain, ReadOnlySpan<byte> data)
     {
+        // A queue the driver reset or replaced: its buffers may be memory the guest reuses.
+        if (!Alive) return 0;
         int off = 0;
         foreach (VirtqBuffer b in chain.Writable)
         {
@@ -506,15 +508,17 @@ internal sealed class VirtioHost
             d.Queues[i] = null;
             return 0;
         }
-        if (n < 0 || n > d.Model.QueueSizes[i] || (n & (n - 1)) != 0) return -22;
         GuestMemory mem = _memory();
-        long size = mem.Length;
-        if (desc < 0 || avail < 0 || used < 0 || desc + 16L * n > size || avail + 6 + 2L * n > size || used + 6 + 8L * n > size
-            || (avail & 1) != 0 || (used & 3) != 0)
-            return -22;
+        if (!QueueFits(d, i, n, desc, avail, used, mem.Length)) return -22;
         d.Queues[i] = new Virtqueue(i, n, desc, avail, used, mem, q => Pushed(d, q));
         return 0;
     }
+
+    /// <summary>A queue the device takes: its size a power of two within the device's, its rings aligned and inside guest memory.</summary>
+    static bool QueueFits(Slot d, int i, int n, long desc, long avail, long used, long size) =>
+        n > 0 && n <= d.Model.QueueSizes[i] && (n & (n - 1)) == 0
+        && desc >= 0 && avail >= 0 && used >= 0 && desc <= size - 16L * n && avail <= size - 6 - 2L * n && used <= size - 6 - 8L * n
+        && (avail & 1) == 0 && (used & 3) == 0;
 
     /// <summary>Why a snapshot cannot be taken now, or "".</summary>
     public string Blocker()
@@ -571,7 +575,12 @@ internal sealed class VirtioHost
                     for (int qi = 0; qi < qs.Count && qi < queues.Length; qi++)
                     {
                         if (qs[qi] is not JsonObject q) continue;
-                        var vq = new Virtqueue(qi, DeviceJson.Int(q["num"]), DeviceJson.Long(q["desc"]), DeviceJson.Long(q["avail"]), DeviceJson.Long(q["used"]), mem, x => Pushed(d, x))
+                        int num = DeviceJson.Int(q["num"]);
+                        long desc = DeviceJson.Long(q["desc"]), avail = DeviceJson.Long(q["avail"]), used = DeviceJson.Long(q["used"]);
+                        // A snapshot is input: its queues pass the checks the guest's own setup does.
+                        if (!QueueFits(d, qi, num, desc, avail, used, mem.Length))
+                            throw new InvalidDataException($"snapshot: virtio device {i} queue {qi} does not fit guest memory");
+                        var vq = new Virtqueue(qi, num, desc, avail, used, mem, x => Pushed(d, x))
                         {
                             LastAvail = DeviceJson.Int(q["lastAvail"]),
                         };
