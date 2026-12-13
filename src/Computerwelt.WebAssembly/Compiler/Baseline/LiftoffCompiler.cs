@@ -141,6 +141,13 @@ internal sealed partial class LiftoffCompiler
     // Prologue locals.
     LocalBuilder _dataLocal = null!;
     LocalBuilder _framesLocal = null!;
+    /// <summary>
+    /// The function records no frame (<see cref="Frameless"/>): no frames lookup,
+    /// stack check or frame record in its prologue, nothing to pop at its exits.
+    /// </summary>
+    bool _frameless;
+    /// <summary>COMPUTERWELT_WASM_ALWAYS_FRAMES=1: every function keeps its frame (for measuring <see cref="Frameless"/>).</summary>
+    static readonly bool s_framesAlways = Environment.GetEnvironmentVariable("COMPUTERWELT_WASM_ALWAYS_FRAMES") == "1";
     LocalBuilder _spLocal = null!;
     LocalBuilder _pcsLocal = null!;
     LocalBuilder? _stackGuardLocal;
@@ -305,6 +312,7 @@ internal sealed partial class LiftoffCompiler
         // shared: it reads the feedback through its code, and an instance that
         // takes it gets feedback of its own (WasmCode.InstallShared).
         code.Shareable = !compiler._instanceSpecific && !tierUp;
+        code.Frameless = compiler._frameless;
         code.ILSize = compiler._il.ILOffset;
         // A persisted code space's methods are saved, not run (WasmCodeImage):
         // the function's entry stays the interpreter's.
@@ -548,6 +556,7 @@ internal sealed partial class LiftoffCompiler
 
         _regions = PlanRegions();
         ScanFunction();
+        _frameless = Frameless();
         EmitPrologue(locals, parameters.Length);
         if (_collectFeedback)
         {
@@ -628,6 +637,48 @@ internal sealed partial class LiftoffCompiler
             if (_bytes[offset] is 0x11 or 0x13 or 0x14 or 0x15) return true;
         }
         return false;
+    }
+
+    /// <summary>
+    /// Whether the function can go without a frame (Wasmtime's and V8's leaf
+    /// frames: no frame bookkeeping where nothing below could ask for it). Such
+    /// a function calls nothing but in tail position, where its frame is gone
+    /// anyway, so the frames between it and its caller are its caller's: the
+    /// prologue skips the frames lookup (a thread-static read), the stack check
+    /// (its caller's check left room for a frame of fewer than 1024 locals, as
+    /// <see cref="RuntimeWasm.StackCheck"/> keeps a 16 KiB window) and the frame
+    /// record, and its exits pop nothing. The runtime functions that read the
+    /// frames are handed its code and position, and push its frame there
+    /// (<see cref="RuntimeWasm.PushFramelessFrame"/>). kwemu's compiled blocks are
+    /// mostly such functions: entered millions of times, each entry paid for a
+    /// frame nothing ever read.
+    /// </summary>
+    bool Frameless()
+    {
+        if (s_framesAlways) return false;
+        if (_inline is not null || _collectFeedback || _tierUp) return false;
+        if (_plan is not null && _plan.InlinedNodes().Skip(1).Any()) return false;
+        if (_regions is not null || _totalLocals >= 1024) return false;
+        if (_function.Type.ResultType.Types.Length > 1) return false;
+        for (int i = 0; i < _offsets.Length; i++)
+        {
+            int at = (int)_offsets[i];
+            switch (_bytes[at])
+            {
+                // try, catch, throw, rethrow, throw_ref, delegate, catch_all, try_table:
+                // a handler restores the frame count from its frame's.
+                case 0x06 or 0x07 or 0x08 or 0x09 or 0x0a or 0x18 or 0x19 or 0x1f:
+                // call, call_indirect, call_ref: the callee's frame goes above this one's.
+                case 0x10 or 0x11 or 0x14:
+                // GC and asm.js instructions: runtime calls that read the frames.
+                case 0xfb or WasmOpcodes.kAsmJsPrefix:
+                    return false;
+                // memory.atomic.notify, memory.atomic.wait32/64 record the position.
+                case 0xfe when _bytes[at + 1] <= 0x02:
+                    return false;
+            }
+        }
+        return true;
     }
 
     /// <summary>
@@ -717,6 +768,11 @@ internal sealed partial class LiftoffCompiler
             il.Emit(OpCodes.Ldfld, s_dataStackGuard);
             il.Emit(OpCodes.Stloc, _guardLocal);
         }
+        if (_frameless)
+        {
+            EmitPrologueLocals(locals, paramCount);
+            return;
+        }
         il.Emit(OpCodes.Ldloc, _dataLocal);
         il.Emit(OpCodes.Call, s_dataFrames);
         il.Emit(OpCodes.Stloc, _framesLocal);
@@ -775,7 +831,13 @@ internal sealed partial class LiftoffCompiler
         il.Emit(OpCodes.Ldloc, _framesLocal);
         il.Emit(OpCodes.Ldfld, s_framesPc);
         il.Emit(OpCodes.Stloc, _pcsLocal);
+        EmitPrologueLocals(locals, paramCount);
+    }
 
+    /// <summary>The prologue after the frame: the memories cached, the locals set to their defaults.</summary>
+    void EmitPrologueLocals(WasmKind[] locals, int paramCount)
+    {
+        ILGenerator il = _il;
         _memSize = new LocalBuilder?[_data.Memories.Length];
         _memBase = new LocalBuilder?[_data.Memories.Length];
         _memoriesFixed = _data.AsmJs;
@@ -1017,6 +1079,7 @@ internal sealed partial class LiftoffCompiler
     /// <summary>Pops this frame from the compiled frames (frames.Sp = sp).</summary>
     void EmitLeaveFrame()
     {
+        if (_frameless) return;
         _il.Emit(OpCodes.Ldloc, _framesLocal);
         _il.Emit(OpCodes.Ldloc, _spLocal);
         _il.Emit(OpCodes.Stfld, s_framesSp);
@@ -1034,6 +1097,7 @@ internal sealed partial class LiftoffCompiler
     /// <summary>Records this frame's position (before a call or a runtime call that can throw).</summary>
     void EmitStorePc()
     {
+        if (_frameless) return;
         _il.Emit(OpCodes.Ldloc, _pcsLocal);
         _il.Emit(OpCodes.Ldloc, _spLocal);
         _il.Emit(OpCodes.Ldc_I4, _pc);

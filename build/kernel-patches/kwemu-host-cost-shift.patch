@@ -1,0 +1,24 @@
+Computerwelt: let a slow host raise the JIT compile threshold up to 2^4 times the built-in one.
+
+kwemu caps the raise at 2x (max_cost_shift = 1), tuned on Node, where a block compiles
+in about a millisecond. This host takes ~20 ms per block (RyuJIT optimizing), and a
+dotnet build in the guest ran 12-18 % faster with the JIT off altogether. A threshold
+sweep on two guest CPUs (no-op build / cold csc): 2^18 26.2 / 41.0 s, 2^20 22.3 / 37.3 s,
+2^21 21.0 / 33.6 s, off 21.4 / 33.2 s; hot shell loops lost 10-25 % at 2^21. The cap
+goes to 2^4, and the host answers kw_host_jit_compile with up to 5 (Computerwelt's
+JitHost answers 4, 2^20, while its compiles are slow).
+
+diff -ruN a/src/emu/jitcore.zig b/src/emu/jitcore.zig
+--- a/src/emu/jitcore.zig
++++ b/src/emu/jitcore.zig
+@@ -116,7 +116,9 @@
+ /// shift (`costShift`): with a host that compiles 4x slower than an i7-10700K
+ /// in Node 24 (about 45 us per KiB of module), 2^18 beat 2^17 by 7% on
+ /// test/app-bench.mjs and 2^19 was worse again (2026-12-01).
+-pub const max_cost_shift = 1;
++/// Computerwelt: 4, for a host compiling ~20 ms a block, where 2^20 beat
++/// 2^18 by 15% on a dotnet build in the guest (2026-12-13).
++pub const max_cost_shift = 4;
+ /// The engine's tail calls (`return_call`) are cheap (V8, SpiderMonkey; not
+ /// JavaScriptCore, 3-7.5 ns per hop): v2 member transfers tail-call the
+ /// target member; without it they call it and return its result, with a

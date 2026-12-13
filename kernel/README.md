@@ -2,7 +2,7 @@
 
 `unkernel.wasm` is the unkernel Linux kernel `Computerwelt.Unkernel` embeds, built from source by
 `build/build-kernel.sh`. SHA-256
-`ee52a19365c1444652d574f173282276c7fe46ac19d5c780bd76b05ed7d7078b`, pinned as `UnkernelSha256` in
+`c2f22d70a63309a3b8e7b7df99e9791f8419fa4567304eaf130a7f0e7fd81151`, pinned as `UnkernelSha256` in
 `src/Computerwelt.Unkernel/Computerwelt.Unkernel.csproj`.
 
 It is a bundle of the wasm64 kernel (`vmlinux`: memory64 and table64), made by upstream's own
@@ -24,11 +24,12 @@ kernel still runs when given as `KernelOptions.Module`; `build/build-kernel.sh` 
 bundle in `artifacts/kernel/unkernel32.wasm`.
 
 Sources:
-- unkernel (curiosity-ai/unkernel) at 60e46a0ea1a9971d8fed50cc9666614ad649a1ab, the vendored tree `.reference/unkernel` (kernel patches under `kernel/patches/linux`), with this repository's five patches to kwemu applied by `build/build-kernel.sh` (`build/kernel-patches/`):
+- unkernel (curiosity-ai/unkernel) at 60e46a0ea1a9971d8fed50cc9666614ad649a1ab, the vendored tree `.reference/unkernel` (kernel patches under `kernel/patches/linux`), with this repository's six patches to kwemu applied by `build/build-kernel.sh` (`build/kernel-patches/`):
   - `kwemu-keep-jit-across-restore.patch`: caps bit 2048; a restored kwemu keeps its compiled and decoded blocks when the host has put back the snapshot's modules.
   - `kwemu-larger-op-arena.patch`: the op arena 2.3 M ops (512 K tenured) and the CPU block 40 MiB, so the guest re-decodes far less of a large program (`todo.md`, "Compiling C# in a container"); its tier test of arena resets fills the larger arena.
   - `kwemu-wider-block-table.patch`: the decoded-block table 128 K blocks (65536 sets of two) instead of 32 K, region members widened to u32, the CPU block 48 MiB: a `dotnet build` decodes a quarter as many blocks and keeps their compile countdowns.
   - `kwemu-xtlb-kept-across-switches.patch`: `kw_set_pgd` takes the address space's TLB generation (ABI 8), and kwemu keeps the exec TLB of an address space it switches away from (8 copies), putting it back when that space returns with the same generation, instead of checking every block again; the exec TLB grows to 2048 sets of two, with a log of the sets filled since the switch so a switch saves, restores and clears only those. It adds `wasm-give-each-mm-a-TLB-generation-so-kwemu-keeps-it.patch` to the Linux series (each mm a generation from one counter, taken anew at every flush of it, loaded or not), which `build/build-kernel.sh` also applies to an existing kernel tree.
+  - `kwemu-host-cost-shift.patch`: `max_cost_shift` 4 instead of 1, so a host whose compiles are slow may raise the JIT's compile threshold up to 2^4 times the built-in 2^17; `Computerwelt.Unkernel` asks for 2^20 (`JitHost.SlowCost`), where a `dotnet build` in the guest ran 15 % faster than at upstream's 2^18 (`todo.md`, the fourteenth round).
   - `kwemu-fma-in-vector-registers.patch`: the JIT's fused multiply-adds take the V registers as they are and write the destination from the result vector, instead of moving each operand and the result through an i64 (kbench fp in the kernel 5-7 % faster here, 8-20 % on V8).
 - Linux at 5c986616994475d0e5f56f22dfddd2fadcd2c07b (git.kernel.org, stable).
 - busybox-static 1.37.0-r32 from Alpine 3.24.

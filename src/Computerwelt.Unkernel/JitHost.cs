@@ -433,9 +433,11 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
 
     /// <summary>
     /// kw_host_jit_compile's result for a compile that worked: 0 (no opinion)
-    /// for the first compiles, then 2 while compiles are slow, else 1, with
-    /// hysteresis (js/core/jit.ts #cost). KW_JIT_COST=1..5 pins it (kwemu raises
-    /// the threshold by at most its max_cost_shift, 2x as vendored).
+    /// for the first compiles, then <see cref="SlowCost"/> while compiles are slow,
+    /// else 1, with hysteresis (js/core/jit.ts #cost answers 2). kwemu raises its
+    /// threshold (2^17) by 2^(result - 1), at most 2^max_cost_shift (4 in the
+    /// bundled kernel, build/kernel-patches/kwemu-host-cost-shift.patch).
+    /// KW_JIT_COST=1..5 pins it.
     /// </summary>
     int Cost()
     {
@@ -444,8 +446,17 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
         if (Stats.Compiled < CostMinCompiles || Stats.Bytes <= 0) return 0;
         double us = Stopwatch.GetElapsedTime(0, Stats.CompileTicks).TotalMicroseconds / (Stats.Bytes / 1024.0);
         _slow = us >= (_slow ? CostNormalUsPerKiB : CostSlowUsPerKiB);
-        return _slow ? 2 : 1;
+        return _slow ? SlowCost : 1;
     }
+
+    /// <summary>
+    /// The answer while compiles are slow: 4, a threshold of 2^20. RyuJIT takes
+    /// ~20 ms a block where V8 takes ~1, and on a dotnet build in the guest (two
+    /// CPUs) 2^20 beat upstream's 2^18 by 15% (no-op build 26.2 -> 22.3 s, cold
+    /// csc 41.0 -> 37.3 s); 2^21 gained a little more there but cost hot shell
+    /// loops 10-25% (todo.md, the fourteenth round).
+    /// </summary>
+    internal const int SlowCost = 4;
 
     void Free(int slot)
     {
