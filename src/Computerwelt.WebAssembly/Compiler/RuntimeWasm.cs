@@ -38,7 +38,10 @@ public static partial class RuntimeWasm
     {
         WasmInstanceData data = code.Instance!;
         CompiledFrames frames = data.Frames;
-        if (frames.Sp > 0) frames.Pc[frames.Sp - 1] = pc;
+        // Code without a frame gets one for the trap (it is left there: whoever
+        // catches the exception restores the frame count it had).
+        if (code.Frameless) PushFramelessFrame(code, frames, pc);
+        else if (frames.Sp > 0) frames.Pc[frames.Sp - 1] = pc;
         WasmStackFrame[] snapshot = data.Context.SnapshotCallStack();
         if (instruction != null && snapshot.Length > 0)
         {
@@ -80,8 +83,43 @@ public static partial class RuntimeWasm
     public static void HandleInterrupts(WasmCode code, int pc)
     {
         WasmInstanceData data = code.Instance!;
-        data.Frames.Pc[data.Frames.Sp - 1] = pc;
+        CompiledFrames frames = data.Frames;
+        if (code.Frameless)
+        {
+            int sp = PushFramelessFrame(code, frames, pc);
+            try
+            {
+                data.StackGuard.HandleInterrupts();
+            }
+            finally
+            {
+                frames.Sp = sp;
+            }
+            return;
+        }
+        frames.Pc[frames.Sp - 1] = pc;
         data.StackGuard.HandleInterrupts();
+    }
+
+    /// <summary>
+    /// Records the frame of code that keeps none (LiftoffCompiler.Frameless) at
+    /// <paramref name="pc"/>, for a runtime function that reads the frames; returns
+    /// the frame count to restore. Its caller's frame is below it, as it would be.
+    /// </summary>
+    internal static int PushFramelessFrame(WasmCode code, CompiledFrames frames, int pc)
+    {
+        int sp = frames.Sp;
+        if ((uint)sp >= (uint)CompiledFrames.MaxFrames)
+        {
+            throw new WasmRuntimeException("Runtime call stack exhausted", code.Instance!.Context.SnapshotCallStack())
+            {
+                CalleeFuncAddr = code.Address.Value,
+            };
+        }
+        frames.Func[sp] = code.Address.Value;
+        frames.Pc[sp] = pc;
+        frames.Sp = sp + 1;
+        return sp;
     }
 
     // ---- Traps ----------------------------------------------------------------------

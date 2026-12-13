@@ -38,7 +38,7 @@ public static class WasmCodeImage
     public const string ManifestResource = "Computerwelt.WebAssembly.Image.manifest";
 
     const uint Magic = 0x49_57_57_43; // "CWWI"
-    const int FormatVersion = 2;
+    const int FormatVersion = 3;
 
     enum Tag : byte { Float = 1, Double = 2, CallSite = 3, Value = 4 }
 
@@ -139,6 +139,7 @@ public static class WasmCodeImage
                 {
                     w.Write(-1);
                 }
+                w.Write(entry.Frameless);
             }
         }
 
@@ -210,7 +211,8 @@ public static class WasmCodeImage
                 feedback = new (int, int)[sites];
                 for (int f = 0; f < sites; f++) feedback[f] = (r.ReadInt32(), r.ReadInt32());
             }
-            entries[index] = new ImageFunction(type, method, constants, callees, feedback);
+            bool frameless = r.ReadBoolean();
+            entries[index] = new ImageFunction(type, method, constants, callees, feedback, frameless);
         }
         into.AttachImage(image, entries);
         reason = null;
@@ -267,13 +269,13 @@ public static class WasmCodeImage
     }
 
     /// <summary>A function of a loaded image, resolved to its method on first use.</summary>
-    internal sealed record ImageFunction(string Type, string Method, object[] Constants, int[] DirectCallees, (int Instruction, int Constant)[]? FeedbackSites)
+    internal sealed record ImageFunction(string Type, string Method, object[] Constants, int[] DirectCallees, (int Instruction, int Constant)[]? FeedbackSites, bool Frameless)
     {
         public WasmSharedCode.Entry Resolve(Assembly image)
         {
             MethodInfo method = image.GetType(Type, throwOnError: true)!.GetMethod(Method, BindingFlags.Public | BindingFlags.Static)
                 ?? throw new MissingMethodException(Type, Method);
-            return new WasmSharedCode.Entry(method, Constants, DirectCallees, FeedbackSites);
+            return new WasmSharedCode.Entry(method, Constants, DirectCallees, FeedbackSites, Frameless);
         }
     }
 
