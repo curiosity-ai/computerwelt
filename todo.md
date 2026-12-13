@@ -1243,6 +1243,14 @@ is noise around what the JIT allocates, below). Left, and why:
       get `http_proxy`/`https_proxy`/`no_proxy` (both cases) unless the host sets a proxy
       variable. 19 host tests, 5 in a booted guest (busybox `wget` through it, HTTP and
       HTTPS with the secret, refusals, deny, a direct connection still intercepted).
+- [x] A refusal that says why: `NetPolicyVerdict.Reason` (`RefuseBecause(reason)`, source-compatible
+      with every existing verdict). The explicit proxy answers a refused `CONNECT` or absolute-form
+      request with it: the body (UTF-8, its length in bytes), and the status line
+      (`403 Forbidden: <reason>`, printable ASCII on one line, at most 200 characters), since a
+      client reporting a failed `CONNECT` (curl, Python's `http.client`, busybox `wget`) shows the
+      status line and never the body. Without a reason the proxy's own wording goes the same way.
+      A reset, ICMP or NXDOMAIN carries no text, so the reason is the proxy's only. 10 host tests,
+      1 in a booted guest (busybox `wget` prints it for http and https).
 - [x] HTTP/2 to the guest (`Http2`, off by default): `Http2Session` and `Hpack` (RFC 9113,
       7541, no dependency), rules per stream on decoded fields, `421` per stream, limits
       against rapid reset, ping/settings/empty-frame/priority floods, CONTINUATION floods,

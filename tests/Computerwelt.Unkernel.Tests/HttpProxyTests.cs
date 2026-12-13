@@ -159,6 +159,71 @@ public class HttpProxyTests
     }
 
     [Fact]
+    public void Connect_ARefusalWithAReason_CarriesIt_InTheBodyAndTheStatusLine()
+    {
+        using var rig = new InterceptRig(Proxy());
+        using Stream g = rig.ConnectProxy();
+        Send(g, "CONNECT explained.test:443 HTTP/1.1\r\nHost: explained.test:443\r\n\r\n");
+        string r = InterceptRig.ReadToEnd(g);
+        Assert.StartsWith("HTTP/1.1 403 Forbidden: " + InterceptRig.ExplainedReason + "\r\n", r, StringComparison.Ordinal);
+        Assert.EndsWith("\r\n\r\n" + InterceptRig.ExplainedReason + "\n", r, StringComparison.Ordinal);
+        Assert.Contains("X-Sandbox-Policy: deny\r\n", r, StringComparison.Ordinal);
+        Assert.Contains(rig.Audit, static a => a.Action == "deny" && a.Method == "CONNECT" && a.Host == "explained.test" && a.Reason == InterceptRig.ExplainedReason);
+        Assert.Equal(0, rig.Tls.Accepted);
+    }
+
+    [Fact]
+    public void AbsoluteForm_ARefusalWithAReason_CarriesIt_InTheBodyAndTheStatusLine()
+    {
+        using var rig = new InterceptRig(Proxy());
+        using Stream g = rig.ConnectProxy();
+        Send(g, "GET http://explained.test/x HTTP/1.1\r\nHost: explained.test\r\n\r\n");
+        string r = InterceptRig.ReadResponse(g);
+        Assert.StartsWith("HTTP/1.1 403 Forbidden: " + InterceptRig.ExplainedReason + "\r\n", r, StringComparison.Ordinal);
+        Assert.EndsWith(InterceptRig.ExplainedReason + "\n", r, StringComparison.Ordinal);
+        Assert.Equal(0, rig.Plain.Accepted);
+    }
+
+    [Fact]
+    public void ARefusalWithoutAReason_SaysWhatItAlwaysSaid()
+    {
+        using var rig = new InterceptRig(Proxy());
+        using Stream g = rig.ConnectProxy();
+        Send(g, "GET http://denied.test/ HTTP/1.1\r\nHost: denied.test\r\n\r\n");
+        string r = InterceptRig.ReadResponse(g);
+        Assert.StartsWith("HTTP/1.1 403 Forbidden: denied.test:80 is not allowed by the network policy\r\n", r, StringComparison.Ordinal);
+        Assert.EndsWith("denied.test:80 is not allowed by the network policy\n", r, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("line one\r\nline two", "line one line two")]
+    [InlineData("  tabs\tand   spaces  ", "tabs and spaces")]
+    [InlineData("caf\u00e9 \u2603 ok", "caf ok")]
+    [InlineData("\u0000\u001b[31mred", "[31mred")]
+    [InlineData("", "")]
+    public void TheStatusLine_CarriesOnlyPrintableAsciiOnOneLine(string reason, string phrase) =>
+        Assert.Equal(phrase, HttpSession.PhraseOf(reason));
+
+    [Fact]
+    public void TheStatusLine_IsCut_ButTheBodyKeepsTheWholeReason()
+    {
+        string reason = new string('a', 500);
+        string r = Encoding.UTF8.GetString(HttpSession.PolicyRefusal(reason));
+        string status = r[..r.IndexOf("\r\n", StringComparison.Ordinal)];
+        Assert.Equal("HTTP/1.1 403 Forbidden: " + new string('a', HttpSession.MaxPhraseReason), status);
+        Assert.EndsWith("\r\n\r\n" + reason + "\n", r, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ABodyThatIsNotAscii_IsSentAsUtf8_WithItsLengthInBytes()
+    {
+        string r = Encoding.UTF8.GetString(HttpSession.PolicyRefusal("caf\u00e9"));
+        Assert.Contains("Content-Length: 6\r\n", r, StringComparison.Ordinal);
+        Assert.EndsWith("caf\u00e9\n", r, StringComparison.Ordinal);
+        Assert.StartsWith("HTTP/1.1 403 Forbidden: caf\r\n", r, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void Connect_ATlsServerNameOtherThanTheConnectHost_IsRefused()
     {
         using var rig = new InterceptRig(WithSecret());

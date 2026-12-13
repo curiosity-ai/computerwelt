@@ -224,17 +224,58 @@ internal sealed class HttpSession
         {
             // The network's policy refused the request's endpoint (explicit proxy).
             Audit("deny", status, reason, null, "network");
-            Enqueue(new Pending { Synthetic = ErrorResponse(status, reason, "deny"), CloseAfter = true });
+            Enqueue(new Pending { Synthetic = PolicyRefusal(reason), CloseAfter = true });
             return;
         }
         Audit("error", status, reason, null);
         Enqueue(new Pending { Synthetic = ErrorResponse(status, reason), CloseAfter = true });
     }
 
-    internal static byte[] ErrorResponse(int status, string reason, string policy = "error")
+    internal static byte[] ErrorResponse(int status, string reason, string policy = "error", string? phrase = null)
     {
-        string body = reason + "\n";
-        return Encoding.ASCII.GetBytes($"HTTP/1.1 {status} {HttpSyntax.Reason(status)}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {body.Length}\r\nConnection: close\r\nX-Sandbox-Policy: {policy}\r\n\r\n{body}");
+        byte[] body = Encoding.UTF8.GetBytes(reason + "\n");
+        byte[] head = Encoding.ASCII.GetBytes($"HTTP/1.1 {status} {phrase ?? HttpSyntax.Reason(status)}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {body.Length}\r\nConnection: close\r\nX-Sandbox-Policy: {policy}\r\n\r\n");
+        return [.. head, .. body];
+    }
+
+    /// <summary>The longest reason the status line of a policy refusal carries after "Forbidden: ".</summary>
+    internal const int MaxPhraseReason = 200;
+
+    /// <summary>
+    /// The network's policy refused the request's endpoint (explicit proxy): <c>403</c>, the reason
+    /// as the body, and also in the status line ("Forbidden: ..."), since clients that report a
+    /// failed CONNECT show its status line and never its body. In the status line the reason is
+    /// reduced to printable ASCII on one line and cut at <see cref="MaxPhraseReason"/> characters.
+    /// </summary>
+    internal static byte[] PolicyRefusal(string reason)
+    {
+        string phrase = PhraseOf(reason);
+        return ErrorResponse(403, reason, "deny", phrase.Length == 0 ? null : HttpSyntax.Reason(403) + ": " + phrase);
+    }
+
+    /// <summary><paramref name="text"/> as a reason phrase: printable ASCII, whitespace runs as one space, at most <see cref="MaxPhraseReason"/> characters.</summary>
+    internal static string PhraseOf(string? text)
+    {
+        var sb = new StringBuilder();
+        bool space = false;
+        foreach (char c in text ?? "")
+        {
+            if (c is ' ' or '\t' or '\r' or '\n')
+            {
+                space = sb.Length > 0;
+                continue;
+            }
+            if (c < 0x21 || c > 0x7E) continue;
+            if (space)
+            {
+                if (sb.Length + 1 >= MaxPhraseReason) break;
+                sb.Append(' ');
+                space = false;
+            }
+            if (sb.Length >= MaxPhraseReason) break;
+            sb.Append(c);
+        }
+        return sb.ToString();
     }
 
     void Audit(string action, int status, string reason, CompiledHttpRule? rule, string? ruleName = null)

@@ -204,7 +204,7 @@ internal sealed class HttpInterceptor
             if (policy.ProxyTarget(name, cport, null, out string why) is not { } target)
             {
                 Record(new HttpAuditRecord("deny", "http", "CONNECT", name, cport, "", "network", 403, why));
-                pipe.Write(HttpSession.ErrorResponse(403, why, "deny"));
+                pipe.Write(HttpSession.PolicyRefusal(why));
                 return;
             }
             reader.Start = head.HeadLength;

@@ -82,7 +82,8 @@ internal sealed partial class NetPolicyBackend : INetBackend
     /// <summary>
     /// Where a proxy request for <paramref name="host"/> (lower case, as the request named it)
     /// and <paramref name="port"/> goes, as the policy decides it for a connection there:
-    /// null with a reason when refused. Blocks (a session thread asks).
+    /// null with a reason when refused (the verdict's <see cref="NetPolicyVerdict.Reason"/> when
+    /// the policy gave one). Blocks (a session thread asks).
     /// </summary>
     internal NetEndpoint? ProxyTarget(string host, int port, SniffProtocol? protocol, out string reason)
     {
@@ -110,7 +111,9 @@ internal sealed partial class NetPolicyBackend : INetBackend
         }
         NetPolicyVerdict v = AskAsync(info).GetAwaiter().GetResult();
         NetEndpoint? t = Target(info, v);
-        reason = t is null ? $"{host}:{port} is not allowed by the network policy" : "";
+        reason = t is not null ? ""
+            : !v.Allowed && !string.IsNullOrWhiteSpace(v.Reason) ? v.Reason
+            : $"{host}:{port} is not allowed by the network policy";
         return t;
     }
 

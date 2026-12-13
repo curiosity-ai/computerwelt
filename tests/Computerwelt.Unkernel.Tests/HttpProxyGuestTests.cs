@@ -11,6 +11,7 @@ namespace Computerwelt.Unkernel.Tests;
 public sealed class ProxiedSandbox : IAsyncLifetime
 {
     public const string Secret = "s3cret-7d2f";
+    public const string ExplainedReason = "explained.test is not allowed in this sandbox; ask with: stage request-network explained.test";
 
     public EchoUpstream Plain { get; } = new();
     public EchoUpstream Tls { get; } = new(TestPki.Pair.Value.Server);
@@ -30,6 +31,7 @@ public sealed class ProxiedSandbox : IAsyncLifetime
                 lock (Asked) Asked.Add(i);
                 return ValueTask.FromResult(i.Name is "upstream.test" or "other.test"
                     ? i.Transport == NetTransport.Dns ? NetPolicyVerdict.Allow : NetPolicyVerdict.RouteTo(null, i.Port == 443 ? tls : plain)
+                    : i.Name == "explained.test" ? NetPolicyVerdict.RefuseBecause(ExplainedReason)
                     : NetPolicyVerdict.Refuse);
             },
             HttpInterception = new HttpInterceptionOptions
@@ -115,6 +117,15 @@ public class HttpProxyGuestTests(ProxiedSandbox fixture) : IClassFixture<Proxied
     {
         string o = await Run("wget -O - http://refused.test/ 2>&1; echo rc=$?; wget --no-check-certificate -O - https://refused.test/ 2>&1; echo rc=$?");
         Assert.Equal(2, o.Split("403").Length - 1);
+        Assert.Equal(2, o.Split("rc=1").Length - 1);
+    }
+
+    [Fact]
+    public async Task ARefusalWithAReason_ReachesTheProgram_ThroughTheProxy()
+    {
+        // busybox wget prints the status line it was refused with, for http (absolute form) and https (CONNECT).
+        string o = await Run("wget -O - http://explained.test/ 2>&1; echo rc=$?; wget --no-check-certificate -O - https://explained.test/ 2>&1; echo rc=$?");
+        Assert.Equal(2, o.Split(ProxiedSandbox.ExplainedReason).Length - 1);
         Assert.Equal(2, o.Split("rc=1").Length - 1);
     }
 
