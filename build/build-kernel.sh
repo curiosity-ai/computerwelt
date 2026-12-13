@@ -70,6 +70,22 @@ fi
 # are not vendored), so the base layer leaves them out.
 export KW_SMP="${KW_SMP:-1}" KW_RELEASE=1 KW_VK="${KW_VK:-0}" KW_VA="${KW_VA:-0}"
 kernel/build.sh toolchain
+
+# Upstream's kernel/build.sh applies kernel/patches/linux to the Linux tree only when it
+# makes the tree; the patches above may add to that series. Bring an existing tree up to
+# date: apply the series' patches past the commits it has (the series is applied in order).
+ksrc=vendor/src/linux-wasm-kernel
+if [ -e "$ksrc/.git" ] && git -C "$ksrc" rev-parse -q --verify kw-arm64-user >/dev/null; then
+	base=$(sed -n 's/^LINUX_BASE=\(.*\)$/\1/p' kernel/build.sh | tr -d '"' | head -1)
+	have=$(git -C "$ksrc" rev-list --count "$base..kw-arm64-user")
+	want=$(wc -l <kernel/patches/linux/series)
+	if [ "$have" -lt "$want" ]; then
+		git -C "$ksrc" checkout -q kw-arm64-user
+		tail -n +"$((have + 1))" kernel/patches/linux/series | while read -r lp; do
+			git -C "$ksrc" -c user.name=build -c user.email=build@localhost am -q --keep-cr "$work/kernel/patches/linux/$lp"
+		done
+	fi
+fi
 if [ "$KW_SMP" != 0 ]; then
 	# The SMP kernel is relinked every time, after the UP one: the kernels' banners carry a
 	# stamp of the source tree (kwemu and the patches included), and bundle --smp refuses
