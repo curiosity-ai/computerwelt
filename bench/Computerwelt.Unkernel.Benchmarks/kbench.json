@@ -1,0 +1,51 @@
+[
+  {
+    "name": "stage kbench",
+    "file": "/bin/sh",
+    "args": [
+      "-c",
+      "cat > /tmp/kbench && chmod +x /tmp/kbench"
+    ],
+    "inputFile": "$KWEMU_KBENCH"
+  },
+  {
+    "name": "kbench fib 34",
+    "file": "/tmp/kbench",
+    "args": [
+      "fib",
+      "34"
+    ]
+  },
+  {
+    "name": "kbench sha 60",
+    "file": "/tmp/kbench",
+    "args": [
+      "sha",
+      "60"
+    ]
+  },
+  {
+    "name": "kbench interp 20",
+    "file": "/tmp/kbench",
+    "args": [
+      "interp",
+      "20"
+    ]
+  },
+  {
+    "name": "kbench mem 30",
+    "file": "/tmp/kbench",
+    "args": [
+      "mem",
+      "30"
+    ]
+  },
+  {
+    "name": "kbench fp 60",
+    "file": "/tmp/kbench",
+    "args": [
+      "fp",
+      "60"
+    ]
+  }
+]

@@ -11,8 +11,10 @@
 //! no writeback, no store done): faults, page straddles (also an access
 //! that wraps past 2^64), stores into pages holding decoded code
 //! (code_flag), and an LDP/STP Q whose 32 bytes cross a page end all go
-//! back to the interpreter, which keeps them exact. Past the check nothing
-//! can fail, so the reference's order of register writes (writeback, then
+//! back to the interpreter, which keeps them exact; but a load into a V
+//! register that crosses a page end takes `e.tlbCheckSplit`, which reads
+//! it through Cpu.jitLoadSplit and runs on (a64/jit.md, Memory). Past the
+//! check nothing can fail, so the reference's order of register writes (writeback, then
 //! Rt, then Rt2) matters only where registers coincide: a writeback whose
 //! base is also a loaded register is dropped, Rt2 is written after Rt.
 //! Store data is read before the writeback (STR Xn, [Xn], #8 stores the
@@ -209,6 +211,14 @@ fn storeOp(size: u64) u8 {
 
 // ---- emission -----------------------------------------------------------------
 
+/// The TLB check of a load into V registers: `tlbCheckSplit`, but a plain
+/// `tlbCheck` for a literal (`lit`: the address `va` is the op's) that
+/// stays in its page, which saves the call's bytes in FP code full of
+/// constant loads.
+fn vCheck(e: *Emit, at: At, lit: bool, va: u64, n: u64) void {
+    if (lit and (va & 4095) + n <= 4096) e.tlbCheck(at.k, at.pc, jc.tlb_r_off, n) else e.tlbCheckSplit(at.k, at.pc, n);
+}
+
 pub fn emit(e: *Emit, o: Op, at: At) void {
     const r_off = jc.tlb_r_off;
     const w_off = jc.tlb_w_off;
@@ -280,7 +290,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 1 => vaIndex(e, o, o.f),
                 else => vaReg(e, o.b, o.c, o.f, o.g, o.imm),
             }
-            e.tlbCheck(at.k, at.pc, r_off, n);
+            vCheck(e, at, o.e == 0 and o.b == ops.zr, o.imm, n);
             e.mem(loadOp(n, false), 0, 0);
             if (o.e == 1) writeback(e, o); // the base is an X register
             cm.setScalar(e, o.a);
@@ -291,7 +301,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 .ldr_q_w => vaIndex(e, o, o.f),
                 else => vaReg(e, o.b, o.c, o.e, o.f, o.imm),
             }
-            e.tlbCheck(at.k, at.pc, r_off, 16);
+            vCheck(e, at, o.h == .ldr_q_i and o.b == ops.zr, o.imm, 16);
             if (e.simd) {
                 vmem(e, cm.S.v128_load, 0);
                 cm.setV(e, vreg(o.a));
@@ -327,7 +337,7 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .ldp_q, .ldp_q_w => {
             if (o.h == .ldp_q_w) vaIndex(e, o, o.e) else vaImm(e, o.b, o.imm);
-            e.tlbCheck(at.k, at.pc, r_off, 32);
+            e.tlbCheckSplit(at.k, at.pc, 32);
             keepHost(e);
             if (e.simd) {
                 // Rt, then Rt2: Rt2 wins when they are equal.
@@ -391,8 +401,9 @@ pub fn sync(e: *Emit) void {
 // `movi` ops, so the compiled prefix reaches the access). The base is
 // chosen so the access lands where the generator wants: mostly inside the
 // RW pages, else at a page end (straddling into the next RW page, which
-// the interpreter performs and the JIT must hand back, or into the
-// unmapped page), on the read-only page (stores fault), on the code page
+// the interpreter performs and the JIT must hand back, or for a V load
+// read through Cpu.jitLoadSplit; or into the unmapped page), on the
+// read-only page (stores fault), on the code page
 // (stores fault, or with `rwx_code` hit decoded code), unmapped, or
 // wrapping past 2^64. Rt is now and then the base or the index register
 // (writeback with Rn == Rt, Rt == Rt2), store data XZR.

@@ -46,6 +46,18 @@ namespace Wacs.Core.Runtime.Types
 
         private readonly RawHostFunc? _raw;
 
+        /// <summary>
+        /// Computerwelt: a raw host function over spans. The arguments (in
+        /// parameter order) and the results are slices of the calling
+        /// thread's <see cref="ExecContext.HostScratch"/>, valid for the call
+        /// only, so a call allocates nothing; a span cannot be kept, which is
+        /// what makes the buffer safe to reuse. Results not written are the
+        /// default <see cref="Value"/>, as an array's would be.
+        /// </summary>
+        public delegate void SpanHostFunc(ExecContext context, ReadOnlySpan<Value> arguments, Span<Value> results);
+
+        private readonly SpanHostFunc? _span;
+
         private ConversionHelper?[] _parameterConversions = null!;
         private ConversionHelper?[] _resultConversions = null!;
 
@@ -110,8 +122,29 @@ namespace Wacs.Core.Runtime.Types
             ParameterBuffer = Array.Empty<object>();
         }
 
+        /// <summary>
+        /// Computerwelt: a span host function (see <see cref="SpanHostFunc"/>).
+        /// A factory rather than a constructor overload, so a lambda passed to
+        /// the <see cref="RawHostFunc"/> constructor stays unambiguous.
+        /// </summary>
+        public static HostFunction FromSpan((string module, string entity) id, FunctionType type, SpanHostFunc function) =>
+            new(id, type, function, spanMarker: true);
+
+        private HostFunction((string module, string entity) id, FunctionType type, SpanHostFunc function, bool spanMarker)
+        {
+            _ = spanMarker;
+            Type = type;
+            _hostFunction = function;
+            _span = function;
+            (ModuleName, Name) = id;
+            ParameterBuffer = Array.Empty<object>();
+        }
+
         /// <summary>V8Sharp: the raw delegate, or null for a reflection-bound host function.</summary>
         public RawHostFunc? Raw => _raw;
+
+        /// <summary>Computerwelt: the span delegate, or null for any other host function.</summary>
+        public SpanHostFunc? Span => _span;
 
         /// <summary>V8Sharp: an object the embedder associates with the function (the JS callable).</summary>
         public object? HostData { get; set; }
@@ -304,6 +337,11 @@ namespace Wacs.Core.Runtime.Types
         /// </summary>
         public void Invoke(ExecContext context)
         {
+            if (_span != null)
+            {
+                InvokeSpan(context);
+                return;
+            }
             if (_raw != null)
             {
                 // V8Sharp: buffers are per call, as a raw host function may
@@ -369,6 +407,30 @@ namespace Wacs.Core.Runtime.Types
             catch (TargetInvocationException ex)
             {
                 throw ex.InnerException!;
+            }
+        }
+
+        /// <summary>
+        /// A span host function called by the interpreter: the arguments
+        /// popped into the context's scratch, the results pushed from it.
+        /// </summary>
+        private void InvokeSpan(ExecContext context)
+        {
+            int parameters = Type.ParameterTypes.Arity, results = Type.ResultType.Arity;
+            HostCallScratch scratch = context.HostScratch;
+            Value[] buffer = scratch.Rent(parameters + results, out int start);
+            try
+            {
+                OpStack stack = context.OpStack;
+                for (int i = start + parameters - 1; i >= start; --i)
+                    buffer[i] = stack.PopAny();
+                _span!(context, new ReadOnlySpan<Value>(buffer, start, parameters), new Span<Value>(buffer, start + parameters, results));
+                for (int i = 0; i < results; ++i)
+                    stack.PushValue(buffer[start + parameters + i]);
+            }
+            finally
+            {
+                scratch.Release(buffer, start);
             }
         }
 

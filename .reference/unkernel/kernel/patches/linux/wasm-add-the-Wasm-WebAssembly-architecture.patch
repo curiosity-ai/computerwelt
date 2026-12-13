@@ -191,7 +191,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  arch/wasm/include/asm/irq.h              |   62 ++
  arch/wasm/include/asm/irq_work.h         |   15 +
  arch/wasm/include/asm/irqflags.h         |   98 ++
- arch/wasm/include/asm/kw_emu.h           |  249 +++++
+ arch/wasm/include/asm/kw_emu.h           |  252 +++++
  arch/wasm/include/asm/kwcpu.h            |   23 +
  arch/wasm/include/asm/kwprof.h           |  106 ++
  arch/wasm/include/asm/linkage.h          |   15 +
@@ -275,7 +275,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
  drivers/tty/hvc/Makefile                 |    1 +
  drivers/tty/hvc/hvc_wasm.c               |  183 ++++
  scripts/Makefile.clang                   |    1 +
- 106 files changed, 10833 insertions(+)
+ 106 files changed, 10836 insertions(+)
  create mode 100644 arch/wasm/Kbuild
  create mode 100644 arch/wasm/Kconfig
  create mode 100644 arch/wasm/Kconfig.debug
@@ -1482,7 +1482,7 @@ diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/include/asm/kw_emu.h
-@@ -0,0 +1,249 @@
+@@ -0,0 +1,252 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/*
 + * Contract between the wasm Linux kernel (arch side) and the guest CPU
@@ -1566,7 +1566,7 @@ new file mode 100644
 +extern "C" {
 +#endif
 +
-+#define KW_ABI_VERSION 6
++#define KW_ABI_VERSION 7
 +
 +/*
 + * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
@@ -1658,7 +1658,10 @@ new file mode 100644
 + * taken branch out of a block (a branch the decoder followed
 + * inside a page is not a check point). Every event leaves regs (incl. pc)
 + * exactly at an instruction boundary. Data accesses may be unaligned
-+ * (SCTLR_EL1.A = 0); SP alignment is not checked.
++ * (SCTLR_EL1.A = 0); SP alignment is not checked. Entry is an exception
++ * return: like BR, BLR and RET it reads the top byte of regs->pc as zero
++ * when bit 55 is clear (TCR_EL1.TBI0 = 1, TBI1 = 0), so regs->pc is never
++ * tagged while guest code runs. Data addresses keep their top byte.
 + */
 +uint32_t kw_run(struct kw_cpu *cpu, struct kw_regs *regs);
 +

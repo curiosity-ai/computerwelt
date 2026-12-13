@@ -276,6 +276,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         cpu.icount +%= start - left;
     }
     _ = epochCheck(cpu); // an exception return: a context synchronisation
+    regs.pc = c.untag(regs.pc); // which ignores the top byte as a branch does
     const irq = cpu.irq_pending;
     if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .entry, 0);
     const x: [*]u64 = @ptrCast(&regs.x);

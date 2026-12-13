@@ -220,4 +220,97 @@ public class NinePTests
         r.U64();
         Assert.Equal(5UL, r.U64());
     }
+
+    static async Task<ulong> QidPath(Client c, uint fid)
+    {
+        (byte t, P9Reader r) = await c.Call(P9.Tgetattr, w => w.U32(fid).U64(P9.StatsBasic));
+        Assert.Equal(P9.Tgetattr + 1, t);
+        r.U64();
+        r.U8();
+        r.U32();
+        return r.U64();
+    }
+
+    /// <summary>
+    /// 9p.ts with <c>inodes: "path"</c>, which every export here is: a session saved on one tree
+    /// and restored onto a copy of it (another file system with the same files) gives the guest
+    /// the same inode numbers for its directories, the root and its open files, in getattr and in
+    /// readdir, and the open file is opened again on the copy (test/9p.test.ts, inodes: "path").
+    /// </summary>
+    [Fact]
+    public async Task ASessionRestoredOntoACopyOfTheTree_KeepsItsInodeNumbers()
+    {
+        var a = new InMemoryFileSystem();
+        await a.CreateDirectoryAsync("/sub", false);
+        await a.WriteFileAsync("/sub/f.txt", "one"u8.ToArray());
+        (Client c, _) = Session(a);
+        await c.Ok(P9.Tattach, Attach(0));
+        await c.Ok(P9.Twalk, Walk(0, 1, "sub"));                // a current directory, say
+        await c.Ok(P9.Twalk, Walk(0, 2, "sub", "f.txt"));
+        await c.Ok(P9.Tlopen, w => w.U32(2).U32(2));           // O_RDWR
+        (ulong root, ulong sub, ulong f) = (await QidPath(c, 0), await QidPath(c, 1), await QidPath(c, 2));
+        IReadOnlyList<P9FidSnapshot> saved = c.S.Save();
+
+        // The tree comes back as a copy: another file system, the same paths.
+        var b = new InMemoryFileSystem();
+        await b.CreateDirectoryAsync("/sub", false);
+        await b.WriteFileAsync("/sub/f.txt", "one"u8.ToArray());
+        (_, P9Export exp) = Session(b);
+        var restored = new P9Session(exp, P9.MSize);
+        await restored.RestoreAsync(saved);
+        var c2 = new Client(restored);
+        Assert.Equal(root, await QidPath(c2, 0));
+        Assert.Equal(sub, await QidPath(c2, 1));
+        Assert.Equal(f, await QidPath(c2, 2));
+        (byte t, P9Reader r) = await c2.Call(P9.Tread, w => w.U32(2).U64(0).U32(10));
+        Assert.Equal(P9.Tread + 1, t);
+        Assert.Equal("one", Encoding.UTF8.GetString(r.Bytes((int)r.U32()).Span));
+        await c2.Ok(P9.Twrite, w => w.U32(2).U64(3).U32(4).Bytes("+two"u8));
+        Assert.Equal("one+two"u8.ToArray(), await b.ReadFileAsync("/sub/f.txt"));
+        Assert.Equal("one"u8.ToArray(), await a.ReadFileAsync("/sub/f.txt"));
+
+        // readdir gives the same numbers.
+        await c2.Ok(P9.Twalk, Walk(0, 3, "sub"));
+        await c2.Ok(P9.Tlopen, w => w.U32(3).U32(0));
+        (t, r) = await c2.Call(P9.Treaddir, w => w.U32(3).U64(0).U32(8192));
+        Assert.Equal(P9.Treaddir + 1, t);
+        uint count = r.U32();
+        var inos = new Dictionary<string, ulong>();
+        for (int used = 0; used < count;)
+        {
+            r.U8();
+            r.U32();
+            ulong ino = r.U64();
+            r.U64();
+            r.U8();
+            string n = r.Str();
+            inos[n] = ino;
+            used += 24 + Encoding.UTF8.GetByteCount(n);
+        }
+        Assert.Equal(f, inos["f.txt"]);
+        Assert.Equal(sub, inos["."]);
+    }
+
+    /// <summary>
+    /// A snapshot's mounts in upstream's JSON say <c>inodes: "path"</c> (mounts.ts writes it for an
+    /// export numbered by path); a mount without it (an older snapshot of this host) reads as such,
+    /// and any other value is malformed.
+    /// </summary>
+    [Fact]
+    public void SnapshotMounts_RecordThatTheirInodeNumbersAreByPath()
+    {
+        var conn = new VsockConnSnapshot(564, 1025, 1, 2, 3, 4, 5, 6);
+        var snap = new MountsSnapshot(3, [new MountSnapshot("/mnt/a", false, new P9ExportSnapshot("fs2", conn, P9.MSize, []))]);
+        System.Text.Json.Nodes.JsonObject json = MountTable.ToJson(snap);
+        Assert.Equal("path", (string?)json["mounts"]![0]!["inodes"]);
+        MountsSnapshot back = MountTable.FromJson(System.Text.Json.Nodes.JsonNode.Parse(json.ToJsonString()))!;
+        Assert.Equal("/mnt/a", back.Mounts[0].Path);
+        Assert.Equal("fs2", back.Mounts[0].Export.Name);
+
+        json["mounts"]![0]!.AsObject().Remove("inodes");
+        Assert.Single(MountTable.FromJson(System.Text.Json.Nodes.JsonNode.Parse(json.ToJsonString()))!.Mounts);
+
+        json["mounts"]![0]!["inodes"] = "backend";
+        Assert.Contains("inodes", Assert.Throws<SnapshotException>(() => MountTable.FromJson(System.Text.Json.Nodes.JsonNode.Parse(json.ToJsonString()))).Message, StringComparison.Ordinal);
+    }
 }

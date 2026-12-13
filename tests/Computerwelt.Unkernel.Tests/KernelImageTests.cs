@@ -50,7 +50,10 @@ public class KernelImageTests
         Assembly image = Assembly.Load(bytes);
         Assert.Equal(KernelImage.AssemblyName, image.GetName().Name);
         var module = KernelModule.FromBytes(KernelModules.Bundled.Bytes.ToArray());
-        var shared = new WasmSharedCode { TieredJit = true };
+        // Its code takes the kernel's memory to never change size: shared code that does not say so refuses it.
+        Assert.Equal(0, WasmCodeImage.Load(image, module.Bytes.Span, new WasmSharedCode { TieredJit = true }, out string? refused));
+        Assert.Contains("never change size", refused);
+        var shared = new WasmSharedCode { TieredJit = true, FixedMemory0 = true };
         Assert.Equal(result.Functions, WasmCodeImage.Load(image, module.Bytes.Span, shared, out string? reason));
         Assert.Null(reason);
         module.UseSharedCode(shared);
@@ -69,6 +72,33 @@ public class KernelImageTests
         other[^1] ^= 1;
         Assert.Equal(0, WasmCodeImage.Load(image, other, new WasmSharedCode(), out string? reason));
         Assert.Contains("another module", reason, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task AnImageFile_IsCheckedAgainstTheEngine_BeforeItIsLoaded()
+    {
+        // Loading an image compiled against another build of the engine can end the process
+        // (its machine code has the engine in its version bubble), so the file is read first.
+        var (_, bytes) = await BuildSmallImage();
+        string file = Path.Combine(Path.GetTempPath(), $"cw-image-{Guid.NewGuid():N}.dll");
+        try
+        {
+            File.WriteAllBytes(file, bytes);
+            Assert.True(WasmCodeImage.MatchesEngine(file, out string? reason), reason);
+            // The engine's id is the manifest's bytes 8..24 (after magic and format): another build's.
+            int at = bytes.AsSpan().IndexOf(WasmCodeImage.EngineVersion.ToByteArray());
+            Assert.True(at > 0);
+            bytes[at] ^= 0xff;
+            File.WriteAllBytes(file, bytes);
+            Assert.False(WasmCodeImage.MatchesEngine(file, out reason));
+            Assert.Contains("another build", reason, StringComparison.Ordinal);
+        }
+        finally
+        {
+            File.Delete(file);
+        }
+        Assert.False(WasmCodeImage.MatchesEngine(typeof(KernelImageTests).Assembly.Location, out string? none));
+        Assert.Contains("no code image manifest", none, StringComparison.Ordinal);
     }
 
     [Fact]

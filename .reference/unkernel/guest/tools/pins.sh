@@ -3,10 +3,10 @@
 # Pinned inputs of the host tools in this directory, sourced: erofs-utils
 # for the distro images' mkfs.erofs (erofs-utils.sh), with lz4 (lz4hc) and
 # zstd built in from their release sources; lz4 also for apt-lz4
-# (distro/debian/tools/apt-lz4.sh). The kernel.org snapshot of the tag
-# (GitHub's archive of it is the same file).
+# (distro/debian/tools/apt-lz4.sh). GitHub's archive of the tag, the same
+# file as the kernel.org snapshot, which refuses automated downloads.
 EROFS_UTILS_VERSION=1.9.4
-EROFS_UTILS_URL="https://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs-utils.git/snapshot/erofs-utils-$EROFS_UTILS_VERSION.tar.gz"
+EROFS_UTILS_URL="https://github.com/erofs/erofs-utils/archive/refs/tags/v$EROFS_UTILS_VERSION.tar.gz"
 EROFS_UTILS_SHA256=7d135aa2550326a5acf20f53c518aea5a8900015ce50700044e40f818c31dd80
 LZ4_VERSION=1.10.0
 LZ4_URL="https://github.com/lz4/lz4/releases/download/v$LZ4_VERSION/lz4-$LZ4_VERSION.tar.gz"

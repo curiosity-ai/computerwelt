@@ -706,7 +706,13 @@ pub const Cx = struct {
     pub const chained = 0;
     pub const chain_left = 1;
     pub const v2_xfer = 2;
+    /// Loads that crossed a page end and ran on (`tlbCheckSplit`).
+    pub const split = 3;
 };
+
+/// Most bytes of one access through `tlbCheckSplit` (Cpu.jitLoadSplit's
+/// buffer).
+pub const split_max = 64;
 
 /// Exit reasons of Jx.next_by.
 pub const Xr = enum(u32) { side, direct, jalr, stop };
@@ -1338,6 +1344,52 @@ pub fn Jit(comptime I: type) type {
                 e.mem(W.i64_load, 3, tlb_off + 8); // add
                 e.get(I.l_va);
                 e.op(W.i64_add);
+                e.addr();
+            }
+
+            /// `tlbCheck` for a load of `size` bytes (at most `split_max`)
+            /// that may cross a page end: on a miss, Cpu.jitLoadSplit copies
+            /// a straddling access's bytes from both pages and the code loads
+            /// them from its buffer and runs on; an in-page miss or a fault
+            /// still hands op k back. Without env.table, plain `tlbCheck`.
+            pub fn tlbCheckSplit(e: *Emit, k: usize, pc: u64, size: u64) void {
+                std.debug.assert(size <= split_max);
+                if (!e.table or size < 2) return e.tlbCheck(k, pc, tlb_r_off, size);
+                e.get(l_cpu);
+                e.get(I.l_va);
+                e.k64(8);
+                e.op(W.i64_shr_u);
+                e.k64(dtlb_mask);
+                e.op(W.i64_and);
+                e.op(W.i64_add);
+                e.tee(I.l_e);
+                e.addr();
+                e.mem(W.i64_load, 3, tlb_r_off); // tag
+                e.get(I.l_va);
+                e.k64(size - 1);
+                e.op(W.i64_add);
+                e.k64(12);
+                e.op(W.i64_shr_u);
+                e.op(W.i64_ne);
+                e.open(W.@"if", W.i64_t);
+                e.get(l_x);
+                e.get(l_cpu);
+                e.get(I.l_va);
+                e.k64(size);
+                e.callTable(@intFromPtr(&Cpu.jitLoadSplit));
+                e.tee(I.l_e);
+                e.op(W.i64_eqz);
+                e.open(W.@"if", W.void_t);
+                e.handBack(k, pc);
+                e.close();
+                e.get(I.l_e);
+                e.op(W.@"else");
+                e.get(I.l_e);
+                e.addr();
+                e.mem(W.i64_load, 3, tlb_r_off + 8); // add
+                e.get(I.l_va);
+                e.op(W.i64_add);
+                e.close();
                 e.addr();
             }
 

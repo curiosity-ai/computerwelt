@@ -17,6 +17,7 @@
   <ItemGroup>
     <ProjectReference Include="../../src/Computerwelt.Unkernel/Computerwelt.Unkernel.csproj" />
     <None Include="workloads.json" CopyToOutputDirectory="PreserveNewest" />
+    <None Include="kbench.json" CopyToOutputDirectory="PreserveNewest" />
     <None Include="node/bench.mjs" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

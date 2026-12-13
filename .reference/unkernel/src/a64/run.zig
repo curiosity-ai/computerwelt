@@ -64,6 +64,7 @@ pub fn runRef(cpu: *Cpu, regs: *Regs) u32 {
         cpu.budget = left;
         cpu.icount +%= start - left;
     }
+    regs.pc = c.untag(regs.pc); // an exception return, as in tier.run
     const irq = cpu.irq_pending;
     if (irq) |p| if (p.* != 0) return tier.stopEvent(cpu, .interrupt, .entry, 0);
     const h = &cpu.priv.hart;

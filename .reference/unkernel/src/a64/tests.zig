@@ -256,6 +256,49 @@ test "a64 run: illegal, breakpoint, misaligned pc, interrupt polling" {
     m.cpu.irq_pending = null;
 }
 
+test "a64 run: indirect branches ignore the top byte of their target" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.code(0x10000, &.{0xd420_0000}); // brk #0
+    // br x2, blr x2, ret x2 to 0x10000 with bit 60 set, as OCaml 5 marks
+    // a scanned return address.
+    const branches = [_]u32{ 0xd61f_0040, 0xd63f_0040, 0xd65f_0040 };
+    for (branches, 0..) |inst, i| {
+        const va = 0x11000 + 0x1000 * @as(u64, i);
+        m.code(va, &.{inst});
+        m.regs.pc = va;
+        m.regs.x[2] = 0x1000_0000_0001_0000;
+        try t.expectEqual(@as(u32, mach.EV_BREAKPOINT), m.run(10));
+        try t.expectEqual(@as(u64, 0x10000), m.regs.pc);
+        if (i == 1) try t.expectEqual(va + 4, m.regs.x[30]);
+    }
+    // blr x30 with a tagged x30 jumps to the old one, untagged.
+    m.code(0x14000, &.{0xd63f_03c0});
+    m.regs.pc = 0x14000;
+    m.regs.x[30] = 0xff00_0000_0001_0000;
+    try t.expectEqual(@as(u32, mach.EV_BREAKPOINT), m.run(10));
+    try t.expectEqual(@as(u64, 0x10000), m.regs.pc);
+    try t.expectEqual(@as(u64, 0x14004), m.regs.x[30]);
+    // kw_run enters as an exception return, which also ignores the tag.
+    m.regs.pc = 0x0f00_0000_0001_0000;
+    try t.expectEqual(@as(u32, mach.EV_BREAKPOINT), m.run(10));
+    try t.expectEqual(@as(u64, 0x10000), m.regs.pc);
+    // With bit 55 set the address is kept whole (TBI1 is clear): it faults
+    // there, or is misaligned there.
+    m.code(0x15000, &.{0xd61f_0040}); // br x2
+    for ([_]u64{ 0x1080_0000_0001_0000, 0x0080_0000_0001_0000 }) |tgt| {
+        m.regs.pc = 0x15000;
+        m.regs.x[2] = tgt;
+        try t.expectEqual(@as(u32, mach.EV_FAULT), m.run(10));
+        try t.expectEqual(tgt, m.regs.pc);
+        try t.expectEqual(tgt, m.cpu.ev.addr);
+    }
+    m.regs.pc = 0x15000;
+    m.regs.x[2] = 0x0080_0000_0001_0002;
+    try t.expectEqual(@as(u32, mach.EV_MISALIGNED), m.run(10));
+    try t.expectEqual(@as(u64, 0x0080_0000_0001_0002), m.cpu.ev.addr);
+}
+
 test "a64 run: faults are precise (pair store across a page end, writeback, loads)" {
     var m = try Machine.init(t.allocator);
     defer m.deinit();

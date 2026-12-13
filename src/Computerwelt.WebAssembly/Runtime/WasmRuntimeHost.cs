@@ -116,6 +116,21 @@ namespace Wacs.Core.Runtime
             Allocate(store => store.AddFunction(new HostFunction((module, name), type, function) { HostData = hostData }));
 
         /// <summary>
+        /// Computerwelt: allocates a span host function (see
+        /// <see cref="HostFunction.SpanHostFunc"/>): a call passes its
+        /// arguments and results in the calling thread's scratch buffer, and
+        /// allocates nothing.
+        /// </summary>
+        public FuncAddr AllocateSpanHostFunction(string module, string name, FunctionType type,
+            HostFunction.SpanHostFunc function, object? hostData = null) =>
+            Allocate(store =>
+            {
+                HostFunction host = HostFunction.FromSpan((module, name), type, function);
+                host.HostData = hostData;
+                return store.AddFunction(host);
+            });
+
+        /// <summary>
         /// Computerwelt: forgets the calling thread's execution context, for a
         /// host that runs wasm on threads that end (one per suspended stack).
         /// </summary>
@@ -163,8 +178,27 @@ namespace Wacs.Core.Runtime
         public Value[] Invoke(FuncAddr funcAddr, ReadOnlySpan<Value> args)
         {
             var ctx = GetExecContext();
+            int arity = ctx.Store[funcAddr].Type.ResultType.Arity;
+            var results = arity == 0 ? Array.Empty<Value>() : new Value[arity];
+            Invoke(ctx, funcAddr, args, results);
+            return results;
+        }
+
+        /// <summary>
+        /// Computerwelt: <see cref="Invoke(FuncAddr, ReadOnlySpan{Value})"/>
+        /// with the results written to <paramref name="results"/>, whose
+        /// length must be the function's result arity: a call allocates no
+        /// result array.
+        /// </summary>
+        public void Invoke(FuncAddr funcAddr, ReadOnlySpan<Value> args, Span<Value> results) =>
+            Invoke(GetExecContext(), funcAddr, args, results);
+
+        private void Invoke(ExecContext ctx, FuncAddr funcAddr, ReadOnlySpan<Value> args, Span<Value> results)
+        {
             var funcInst = ctx.Store[funcAddr];
             var funcType = funcInst.Type;
+            if (results.Length != funcType.ResultType.Arity)
+                throw new ArgumentException($"{funcType.ResultType.Arity} results expected, room for {results.Length}", nameof(results));
 
             int savedPointer = ctx.InstructionPointer;
             int savedHeight = ctx.StackHeight;
@@ -190,14 +224,10 @@ namespace Wacs.Core.Runtime
                 ctx.InvokeResolved(funcInst);
                 RunUntilReturn(ctx, InterruptPoll);
 
-                var results = funcType.ResultType.Arity == 0
-                    ? Array.Empty<Value>()
-                    : new Value[funcType.ResultType.Arity];
                 for (int i = results.Length - 1; i >= 0; --i)
                     results[i] = ctx.OpStack.PopAny();
                 ctx.GetModule(funcAddr)?.DerefTypes(results);
                 completed = true;
-                return results;
             }
             finally
             {

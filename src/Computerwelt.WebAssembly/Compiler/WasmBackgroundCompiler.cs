@@ -15,7 +15,7 @@ using System.Threading;
 
 namespace Computerwelt.WebAssembly.Compiler;
 
-internal sealed class WasmBackgroundCompiler(string threadName)
+internal sealed class WasmBackgroundCompiler(string threadName, int threads = 1)
 {
     /// <summary>kwemu's JIT blocks (WasmEngine.CompileInBackground).</summary>
     public static readonly WasmBackgroundCompiler Blocks = new("wasm background compile");
@@ -26,6 +26,17 @@ internal sealed class WasmBackgroundCompiler(string threadName)
     /// would spend interpreted.
     /// </summary>
     public static readonly WasmBackgroundCompiler TierUps = new("wasm tier-up compile");
+
+    /// <summary>
+    /// A restored machine's JIT blocks, put back all at once (hundreds of them): on
+    /// threads of their own, all but one of the machine's cores, so the blocks kwemu
+    /// asks for after the restore are not queued behind them. RyuJIT compiles
+    /// different methods on different threads at once.
+    /// COMPUTERWELT_JIT_RESTORE_THREADS sets how many.
+    /// </summary>
+    public static readonly WasmBackgroundCompiler Restores = new("wasm restore compile",
+        int.TryParse(Environment.GetEnvironmentVariable("COMPUTERWELT_JIT_RESTORE_THREADS"), out int n) && n > 0
+            ? n : Math.Max(1, Environment.ProcessorCount - 1));
 
     readonly ConcurrentQueue<Action> _jobs = new();
     readonly SemaphoreSlim _signal = new(0);
@@ -42,7 +53,8 @@ internal sealed class WasmBackgroundCompiler(string threadName)
         _signal.Release();
         if (Interlocked.Exchange(ref _started, 1) == 0)
         {
-            new Thread(Loop) { IsBackground = true, Name = threadName }.Start();
+            for (int i = 0; i < Math.Max(1, threads); i++)
+                new Thread(Loop) { IsBackground = true, Name = threadName }.Start();
         }
     }
 
@@ -77,25 +89,31 @@ internal sealed class WasmBackgroundCompiler(string threadName)
     }
 
     /// <summary>
-    /// DynamicMethod.GetMethodDescriptor: the runtime handle of a dynamic
-    /// method, which <see cref="RuntimeHelpers.PrepareMethod(RuntimeMethodHandle)"/>
-    /// takes. A DynamicMethod has no public handle (its MethodHandle throws),
-    /// so RyuJIT would compile it at its first call, on the thread that makes
-    /// it; null if this runtime has no such method (the code is then compiled
-    /// there, as before).
+    /// DynamicMethod.GetMethodDescriptor: the runtime handle of a dynamic method, which
+    /// <see cref="RuntimeHelpers.PrepareMethod(RuntimeMethodHandle)"/> takes. A DynamicMethod
+    /// has no public handle (its MethodHandle throws), so RyuJIT would compile it at its first
+    /// call, on the thread that makes it. An UnsafeAccessor: a direct call the runtime binds,
+    /// not a MethodInfo invoked by reflection at every compile.
     /// </summary>
-    static readonly MethodInfo? s_getMethodDescriptor =
-        typeof(DynamicMethod).GetMethod("GetMethodDescriptor", BindingFlags.NonPublic | BindingFlags.Instance, Type.EmptyTypes);
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "GetMethodDescriptor")]
+    static extern RuntimeMethodHandle GetMethodDescriptor(DynamicMethod method);
+
+    internal static int s_noDescriptor;
 
     /// <summary>Has RyuJIT compile <paramref name="method"/> now, on this thread (best effort).</summary>
     public static void Prepare(DynamicMethod method)
     {
-        if (s_getMethodDescriptor is null) return;
+        if (Volatile.Read(ref s_noDescriptor) != 0) return;
         try
         {
-            if (s_getMethodDescriptor.Invoke(method, null) is RuntimeMethodHandle handle) RuntimeHelpers.PrepareMethod(handle);
+            RuntimeHelpers.PrepareMethod(GetMethodDescriptor(method));
         }
-        catch (Exception e) when (e is TargetInvocationException or InvalidOperationException or ArgumentException or NotSupportedException)
+        catch (MissingMethodException)
+        {
+            // A runtime without the method: the code is compiled at its first call, as before.
+            Volatile.Write(ref s_noDescriptor, 1);
+        }
+        catch (Exception e) when (e is InvalidOperationException or ArgumentException or NotSupportedException)
         {
             // Not prepared: RyuJIT compiles it at its first call instead.
         }

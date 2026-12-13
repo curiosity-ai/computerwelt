@@ -8,6 +8,7 @@ internal sealed class WasmBuilder
     readonly List<(byte[] Params, byte[] Results)> _types = [];
     readonly List<byte[]> _imports = [];
     readonly List<int> _funcTypes = [];
+    int _importedFuncs;
     readonly List<byte[]> _bodies = [];
     readonly List<(string Name, byte Kind, int Index)> _exports = [];
     byte[]? _memory;
@@ -36,6 +37,18 @@ internal sealed class WasmBuilder
         if ((flags & 1) != 0) b.AddRange(Uleb(max));
         _imports.Add([.. b]);
         return this;
+    }
+
+    /// <summary>Imports a function (before any <see cref="Func"/>): its function index.</summary>
+    public int ImportFunc(string module, string name, byte[] parameters, byte[] results)
+    {
+        var b = new List<byte>();
+        b.AddRange(Name(module));
+        b.AddRange(Name(name));
+        b.Add(0x00);
+        b.AddRange(Uleb(Type(parameters, results)));
+        _imports.Add([.. b]);
+        return _importedFuncs++;
     }
 
     /// <summary>Defines memory 0 and exports it as "memory".</summary>
@@ -79,7 +92,7 @@ internal sealed class WasmBuilder
         body.AddRange(code);
         body.Add(0x0b);
         _bodies.Add([.. body]);
-        int index = _funcTypes.Count - 1;
+        int index = _importedFuncs + _funcTypes.Count - 1;
         if (export is not null) _exports.Add((export, 0, index));
         return index;
     }

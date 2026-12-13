@@ -186,11 +186,11 @@ public sealed class WasmEngine
     /// False: nothing was queued (the function is not lazy, or the placeholder
     /// does not fit it).
     /// </summary>
-    public bool CompileInBackground(FuncAddr address, Delegate placeholder, Action<Delegate>? warm = null, Action<bool>? completed = null)
+    public bool CompileInBackground(FuncAddr address, Delegate placeholder, Action<Delegate>? warm = null, Action<bool>? completed = null, bool bulk = false)
     {
         WasmCode? code = FindCode(address);
         if (code is not { State: WasmCodeState.Lazy, Instance: not null } || !code.SetPlaceholder(placeholder)) return false;
-        WasmBackgroundCompiler.Blocks.Enqueue(() =>
+        (bulk ? WasmBackgroundCompiler.Restores : WasmBackgroundCompiler.Blocks).Enqueue(() =>
         {
             bool ok = false;
             try

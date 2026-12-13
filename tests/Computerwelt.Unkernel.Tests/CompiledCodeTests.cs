@@ -75,6 +75,119 @@ public class BoundsCheckTests
     }
 }
 
+/// <summary>
+/// A memory64's bounds check where the module's declared minimum covers offset + size (one
+/// compare), and where it does not (the clamped check): both trap exactly past the end.
+/// </summary>
+public class Memory64BoundsCheckTests
+{
+    // (memory i64 1 2): two pages after the grow; load(p) = i64.load offset=8 (p),
+    // far(p) = i64.load offset=70000 (p), grow() = memory.grow 1.
+    static byte[] Module()
+    {
+        var b = new WasmBuilder().Memory(0x05, 1, 2);
+        byte[] i64 = [WasmBuilder.I64];
+        b.Func("load", i64, i64, [0x20, 0x00, 0x29, 0x03, .. WasmBuilder.Uleb(8)]);
+        b.Func("far", i64, i64, [0x20, 0x00, 0x29, 0x03, .. WasmBuilder.Uleb(70000)]);
+        b.Func("grow", [], i64, [0x42, 0x01, 0x40, 0x00]);
+        return b.Build();
+    }
+
+    [Fact]
+    public void AnAccessWithinTheDeclaredMinimum_TrapsExactlyPastTheEnd()
+    {
+        var m = new CompiledModule(Module());
+        const long Size = 65536;
+        Assert.Equal(0, m.Call("load", new Value(Size - 16)));
+        m.Traps("load", new Value(Size - 15));
+        m.Traps("load", new Value(-8L));
+        m.Traps("load", new Value(long.MaxValue));
+        // After a grow the same code takes the larger size.
+        Assert.Equal(1, m.Call("grow"));
+        Assert.Equal(0, m.Call("load", new Value(2 * Size - 16)));
+        m.Traps("load", new Value(2 * Size - 15));
+    }
+
+    [Fact]
+    public void AroundTheCachedLimit_AccessesAreDecidedExactly()
+    {
+        // Four pages, then five: the compiled check compares the index with the size less
+        // 64 KiB, and the runtime decides the last 64 KiB exactly.
+        var b = new WasmBuilder().Memory(0x05, 4, 5);
+        byte[] i64 = [WasmBuilder.I64];
+        b.Func("load", i64, i64, [0x20, 0x00, 0x29, 0x03, .. WasmBuilder.Uleb(8)]);
+        b.Func("grow", [], i64, [0x42, 0x01, 0x40, 0x00]);
+        var m = new CompiledModule(b.Build());
+        const long Size = 4 * 65536, Slack = 65536;
+        foreach (long p in new[] { 0L, Size - Slack - 16, Size - Slack - 15, Size - Slack, Size - 16 })
+            Assert.Equal(0, m.Call("load", new Value(p)));
+        m.Traps("load", new Value(Size - 15));
+        m.Traps("load", new Value(Size));
+        m.Traps("load", new Value(-16L));
+        Assert.Equal(4, m.Call("grow"));
+        Assert.Equal(0, m.Call("load", new Value(Size + 65536 - 16)));
+        m.Traps("load", new Value(Size + 65536 - 15));
+    }
+
+    [Fact]
+    public void AnOffsetPastTheDeclaredMinimum_IsCheckedAgainstTheSize()
+    {
+        var m = new CompiledModule(Module());
+        m.Traps("far", new Value(0L));
+        Assert.Equal(1, m.Call("grow"));
+        Assert.Equal(0, m.Call("far", new Value(2 * 65536 - 70008)));
+        m.Traps("far", new Value(2 * 65536 - 70007));
+    }
+}
+
+/// <summary>
+/// WasmSharedCode.MinimumMemoryBytes: the sharer vouches for a memory size, the compiler shortens
+/// bounds checks that fit in it, accesses past the memory's real end still trap, and an instance
+/// whose memory is smaller is refused.
+/// </summary>
+public class MemoryFloorTests
+{
+    // Imports a memory64 of one page at least; load(p) = i64.load offset=8 (p).
+    static byte[] Module()
+    {
+        var b = new WasmBuilder().ImportMemory(0x05, 1, 64);
+        byte[] i64 = [WasmBuilder.I64];
+        b.Func("load", i64, i64, [0x20, 0x00, 0x29, 0x03, .. WasmBuilder.Uleb(8)]);
+        return b.Build();
+    }
+
+    static (WasmRuntime, FuncAddr) Instantiate(int pages, long floor)
+    {
+        byte[] wasm = Module();
+        var runtime = new WasmRuntime();
+        var mem = new MemoryInstance(new Wacs.Core.Types.MemoryType(new Wacs.Core.Types.Limits(Wacs.Core.Types.Defs.AddrType.I64, pages, 64)));
+        MemAddr memAddr = runtime.AddMemory(mem);
+        WasmModule module = BinaryModuleParser.ParseWasm(wasm, lazyFunctionBodies: true);
+        ModuleInstance instance = runtime.InstantiateModule(module, [memAddr], new RuntimeOptions());
+        WasmEngine engine = WasmEngine.Get(runtime);
+        engine.Attach(instance, wasm, new WasmSharedCode { MinimumMemoryBytes = floor });
+        FuncAddr f = instance.Exports.First(e => e.Name == "load").Value is ExternalValue.Function fn ? fn.Address : default;
+        Assert.True(engine.CompileNow(f));
+        return (runtime, f);
+    }
+
+    [Fact]
+    public void Accesses_trap_at_the_real_end_of_a_memory_larger_than_the_floor()
+    {
+        const long Size = 4 * 65536;
+        (WasmRuntime runtime, FuncAddr load) = Instantiate(4, 2 * 65536);
+        Assert.Equal(0, runtime.Invoke(load, [new Value(Size - 16)])[0].Data.Int64);
+        Assert.ThrowsAny<TrapException>(() => runtime.Invoke(load, [new Value(Size - 15)]));
+        Assert.ThrowsAny<TrapException>(() => runtime.Invoke(load, [new Value(-8L)]));
+    }
+
+    [Fact]
+    public void A_memory_smaller_than_the_floor_is_refused()
+    {
+        Assert.Throws<ArgumentException>(() => Instantiate(1, 2 * 65536));
+    }
+}
+
 /// <summary>A module compiled by the IL compiler, every export compiled before it runs.</summary>
 internal sealed class CompiledModule
 {
@@ -399,5 +512,199 @@ public class DataCountTests
     {
         Assert.Throws<FormatException>(() => BinaryModuleParser.ParseWasm(Module(false), lazy));
         Assert.NotNull(BinaryModuleParser.ParseWasm(Module(true), lazy));
+    }
+}
+
+/// <summary>Wide arithmetic (i64.add128, sub128, mul_wide_s/u): compiled, and interpreted, against UInt128 and Math.BigMul.</summary>
+public class WideArithmeticTests
+{
+    static byte[] Module()
+    {
+        var b = new WasmBuilder();
+        byte I = WasmBuilder.I64;
+        byte[] two = [I, I], four = [I, I, I, I], one = [I];
+        // lo: op, drop the high half; hi: op, keep the high half (the local after the parameters), drop the low.
+        foreach ((string name, byte op, byte[] ps) in new[] { ("mul_s", (byte)0x15, two), ("mul_u", (byte)0x16, two), ("add", (byte)0x13, four), ("sub", (byte)0x14, four) })
+        {
+            var gets = new List<byte>();
+            for (int i = 0; i < ps.Length; i++) gets.AddRange(new byte[] { 0x20, (byte)i });
+            b.Func(name + "_lo", ps, one, [.. gets, 0xfc, op, 0x1a], (1, I));
+            b.Func(name + "_hi", ps, one, [.. gets, 0xfc, op, 0x21, (byte)ps.Length, 0x1a, 0x20, (byte)ps.Length], (1, I));
+        }
+        return b.Build();
+    }
+
+    static readonly long[] Samples = [0, 1, -1, 2, long.MaxValue, long.MinValue, 0x1234_5678_9abc_def0, -0x0fed_cba9_8765_4321, 3_000_000_007];
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void Matches_the_reference(bool compiled)
+    {
+        byte[] wasm = Module();
+        var runtime = new WasmRuntime();
+        ModuleInstance instance = runtime.InstantiateModule(BinaryModuleParser.ParseWasm(wasm, lazyFunctionBodies: !compiled ? false : true), [], new RuntimeOptions());
+        var fns = new Dictionary<string, FuncAddr>();
+        WasmEngine? engine = null;
+        if (compiled)
+        {
+            engine = WasmEngine.Get(runtime);
+            engine.Attach(instance, wasm);
+        }
+        foreach (ExportInstance e in instance.Exports)
+        {
+            if (e.Value is not ExternalValue.Function f) continue;
+            fns[e.Name] = f.Address;
+            if (engine is not null) Assert.True(engine.CompileNow(f.Address), e.Name);
+        }
+        long Call(string name, params long[] args) => runtime.Invoke(fns[name], args.Select(a => new Value(a)).ToArray())[0].Data.Int64;
+
+        foreach (long a in Samples)
+        foreach (long c in Samples)
+        {
+            long hs = Math.BigMul(a, c, out long ls);
+            Assert.Equal(ls, Call("mul_s_lo", a, c));
+            Assert.Equal(hs, Call("mul_s_hi", a, c));
+            ulong hu = Math.BigMul((ulong)a, (ulong)c, out ulong lu);
+            Assert.Equal((long)lu, Call("mul_u_lo", a, c));
+            Assert.Equal((long)hu, Call("mul_u_hi", a, c));
+            UInt128 x = new((ulong)c, (ulong)a), y = new((ulong)a, (ulong)c);
+            UInt128 sum = x + y, diff = x - y;
+            Assert.Equal((long)(ulong)sum, Call("add_lo", a, c, c, a));
+            Assert.Equal((long)(ulong)(sum >> 64), Call("add_hi", a, c, c, a));
+            Assert.Equal((long)(ulong)diff, Call("sub_lo", a, c, c, a));
+            Assert.Equal((long)(ulong)(diff >> 64), Call("sub_hi", a, c, c, a));
+        }
+    }
+}
+
+/// <summary>Opt-in wrapping accesses (WasmSharedCode.WrapMask): masked into the memory's own mapping, never trapping, never outside it.</summary>
+public class WrappedMemoryTests
+{
+    const long Size = 3 * 65536; // not a power of two: the mask reaches past the end
+    static readonly long Mask = WasmSharedCode.WrapMaskFor(Size);
+
+    // load(p) = i64.load offset=8 (p); store(p, v) = i64.store offset=8 (p, v); far(p) = i64.load offset=2 MiB (p)
+    static byte[] Module()
+    {
+        var b = new WasmBuilder().ImportMemory(0x05, 1, 64);
+        byte[] i64 = [WasmBuilder.I64], two = [WasmBuilder.I64, WasmBuilder.I64];
+        b.Func("load", i64, i64, [0x20, 0x00, 0x29, 0x03, .. WasmBuilder.Uleb(8)]);
+        b.Func("store", two, i64, [0x20, 0x00, 0x20, 0x01, 0x37, 0x03, .. WasmBuilder.Uleb(8), 0x42, 0x00]);
+        b.Func("far", i64, i64, [0x20, 0x00, 0x29, 0x03, .. WasmBuilder.Uleb(2 << 20)]);
+        return b.Build();
+    }
+
+    static (WasmRuntime, Dictionary<string, FuncAddr>, MemoryInstance) Instantiate(long capacity, long mask)
+    {
+        byte[] wasm = Module();
+        var runtime = new WasmRuntime();
+        var type = new Wacs.Core.Types.MemoryType(new Wacs.Core.Types.Limits(Wacs.Core.Types.Defs.AddrType.I64, Size / 65536, Size / 65536));
+        var mem = new MemoryInstance(type, MappedMemory.Create(capacity));
+        MemAddr memAddr = runtime.AddMemory(mem);
+        ModuleInstance instance = runtime.InstantiateModule(BinaryModuleParser.ParseWasm(wasm, lazyFunctionBodies: true), [memAddr], new RuntimeOptions());
+        WasmEngine engine = WasmEngine.Get(runtime);
+        engine.Attach(instance, wasm, new WasmSharedCode { WrapMask = mask });
+        var fns = new Dictionary<string, FuncAddr>();
+        foreach (ExportInstance e in instance.Exports)
+        {
+            if (e.Value is not ExternalValue.Function f) continue;
+            fns[e.Name] = f.Address;
+            Assert.True(engine.CompileNow(f.Address), e.Name);
+        }
+        return (runtime, fns, mem);
+    }
+
+    [Fact]
+    public void Accesses_are_masked_into_the_mapping_and_do_not_trap()
+    {
+        (WasmRuntime rt, Dictionary<string, FuncAddr> f, MemoryInstance mem) = Instantiate(WasmSharedCode.WrapCapacity(Size), Mask);
+        rt.Invoke(f["store"], [new Value(100L), new Value(0x1122334455667788L)]);
+        Assert.Equal(0x1122334455667788L, rt.Invoke(f["load"], [new Value(100L)])[0].Data.Int64);
+        // An index past the end wraps onto the same bytes as index & mask: no trap.
+        Assert.Equal(0x1122334455667788L, rt.Invoke(f["load"], [new Value(100L + Mask + 1)])[0].Data.Int64);
+        Assert.Equal(0x1122334455667788L, rt.Invoke(f["load"], [new Value(unchecked(100L + (long)0x8000_0000_0000_0000UL))])[0].Data.Int64);
+        // Between the memory's end and the mask: the reservation, not trapped, not part of the memory.
+        rt.Invoke(f["store"], [new Value(Size + 16), new Value(7L)]);
+        Assert.Equal(7L, rt.Invoke(f["load"], [new Value(Size + 16)])[0].Data.Int64);
+        Assert.Equal(Size, (long)mem.ByteLength);
+    }
+
+    [Fact]
+    public void An_offset_past_the_tail_is_checked_as_always()
+    {
+        (WasmRuntime rt, Dictionary<string, FuncAddr> f, _) = Instantiate(WasmSharedCode.WrapCapacity(Size), Mask);
+        Assert.ThrowsAny<TrapException>(() => rt.Invoke(f["far"], [new Value(0L)]));
+    }
+
+    [Fact]
+    public void A_mapping_that_does_not_cover_the_mask_and_tail_is_refused()
+    {
+        Assert.Throws<ArgumentException>(() => Instantiate(Mask + 1, Mask));
+        Assert.Throws<ArgumentException>(() => Instantiate(WasmSharedCode.WrapCapacity(Size), Mask - 1));
+    }
+}
+
+/// <summary>
+/// WasmSharedCode.FixedMemory0: code compiled for a memory that never changes size or moves
+/// re-reads its base and size from the instance data after a call. A host call that writes the
+/// memory is seen, memory.grow fails, the bounds stay exact, and an instance whose memory could
+/// grow or is not mapped is refused.
+/// </summary>
+public class FixedMemoryTests
+{
+    const long Pages = 2;
+
+    // pokeThenLoad(p) = poke(p); i32.load8_u (p)   grow() = memory.grow 1   load(p) = i32.load8_u (p)
+    static byte[] Module()
+    {
+        var b = new WasmBuilder().ImportMemory(0x01, 1, 4);
+        int poke = b.ImportFunc("env", "poke", [WasmBuilder.I32], []);
+        b.Func("pokeThenLoad", [WasmBuilder.I32], [WasmBuilder.I32], [0x20, 0x00, 0x10, (byte)poke, 0x20, 0x00, 0x2d, 0x00, 0x00]);
+        b.Func("grow", [], [WasmBuilder.I32], [0x41, 0x01, 0x40, 0x00]);
+        b.Func("load", [WasmBuilder.I32], [WasmBuilder.I32], [0x20, 0x00, 0x2d, 0x00, 0x00]);
+        return b.Build();
+    }
+
+    static (WasmRuntime, Dictionary<string, FuncAddr>) Instantiate(MemoryInstance mem)
+    {
+        byte[] wasm = Module();
+        var runtime = new WasmRuntime();
+        MemAddr memAddr = runtime.AddMemory(mem);
+        FuncAddr poke = runtime.AllocateSpanHostFunction("env", "poke",
+            new Wacs.Core.Types.FunctionType(new Wacs.Core.Types.ResultType([Wacs.Core.Types.Defs.ValType.I32]), new Wacs.Core.Types.ResultType(Array.Empty<Wacs.Core.Types.Defs.ValType>())),
+            (_, a, _) => mem.Span(a[0].Data.Int32, 1)[0] = 0x5a);
+        ModuleInstance instance = runtime.InstantiateModule(BinaryModuleParser.ParseWasm(wasm, lazyFunctionBodies: true), [memAddr, poke], new RuntimeOptions());
+        WasmEngine engine = WasmEngine.Get(runtime);
+        engine.Attach(instance, wasm, new WasmSharedCode { FixedMemory0 = true });
+        var fns = new Dictionary<string, FuncAddr>();
+        foreach (ExportInstance e in instance.Exports)
+        {
+            if (e.Value is not ExternalValue.Function f) continue;
+            fns[e.Name] = f.Address;
+            Assert.True(engine.CompileNow(f.Address), e.Name);
+        }
+        return (runtime, fns);
+    }
+
+    static Wacs.Core.Types.MemoryType Type(long min, long max) =>
+        new(new Wacs.Core.Types.Limits(Wacs.Core.Types.Defs.AddrType.I32, min, max));
+
+    [Fact]
+    public void A_write_by_a_callee_is_seen_and_the_bounds_stay_exact()
+    {
+        var mem = new MemoryInstance(Type(Pages, Pages), MappedMemory.Create(Pages * 65536));
+        (WasmRuntime rt, Dictionary<string, FuncAddr> f) = Instantiate(mem);
+        Assert.Equal(0x5a, rt.Invoke(f["pokeThenLoad"], [new Value(1000)])[0].Data.Int32);
+        Assert.Equal(-1, rt.Invoke(f["grow"], [])[0].Data.Int32);
+        Assert.Equal(0, rt.Invoke(f["load"], [new Value((int)(Pages * 65536 - 1))])[0].Data.Int32);
+        Assert.ThrowsAny<TrapException>(() => rt.Invoke(f["load"], [new Value((int)(Pages * 65536))]));
+    }
+
+    [Fact]
+    public void A_memory_that_could_grow_or_is_not_mapped_is_refused()
+    {
+        Assert.Throws<ArgumentException>(() => Instantiate(new MemoryInstance(Type(Pages, 4), MappedMemory.Create(4 * 65536))));
+        Assert.Throws<ArgumentException>(() => Instantiate(new MemoryInstance(Type(Pages, Pages))));
     }
 }

@@ -358,8 +358,12 @@ distro_ext4() {
 	# Blocks: a first image with plenty of room tells how many the tree
 	# takes (mke2fs -d leaves all-zero blocks out, so the tree's own size
 	# says little), the second has that many plus $KW_EXT4_SLACK percent;
-	# should it not fit after all, a little more.
-	blocks=$(du -s -B4096 "$stage" | cut -f1)
+	# should it not fit after all, a little more. du counts the blocks the
+	# build's file system allocated, which compression (ZFS, btrfs) makes
+	# fewer, so the files' own sizes bound the first guess too.
+	blocks=$( { du -s -B4096 "$stage" | cut -f1
+		find "$stage" -type f -printf '%s\n' | awk '{ b += int(($1 + 4095) / 4096) } END { print b + 0 }'
+	} | sort -n | tail -1)
 	blocks=$((blocks + blocks / 4 + inodes / 16 + 4096))
 	distro_mke2fs "$stage" "$img" "$blocks" "$inodes" "$uuid" "$epoch" || exit 1
 	blocks=$(dumpe2fs -h "$img" 2>/dev/null | awk -F: '/^Block count/ { n = $2 } /^Free blocks/ { f = $2 } END { print n - f }')

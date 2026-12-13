@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- What the engine's package sets for an application (a project reference does not import it). -->
+  <Import Project="../../src/Computerwelt.WebAssembly/buildTransitive/Computerwelt.WebAssembly.props" />
+
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <NoWarn>$(NoWarn);CS1591;CA1515;CA1303;CA1305;CA1852;CA2007</NoWarn>
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../../src/Computerwelt.WebAssembly/Computerwelt.WebAssembly.csproj" />
+    <None Include="node/run.mjs" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+</Project>

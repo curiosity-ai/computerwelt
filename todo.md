@@ -537,7 +537,8 @@ matching any value; an absent attribute has no value to match and still fails.
 ## The Linux sandbox  (`src/Computerwelt.Unkernel/`, `src/Computerwelt.WebAssembly/`)
 
 Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
-`.reference/unkernel/` (commit `8d0d14a`; `VENDORED.md` says what was kept). Its
+`.reference/unkernel/` (commit `60e46a0`, curiosity-ai/unkernel PR #1 on top of `8d0d14a`;
+`VENDORED.md` says what was kept). Its
 `js/core/` is the specification for the host.
 
 ### Done
@@ -637,6 +638,45 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
       else the committed kernel/unkernel.wasm, SHA-256 checked). The from-source build runs on
       a developer machine and its bundle is committed; no pipeline builds the kernel.
 
+### Re-vendored to `60e46a0` (upstream PR #1, twelve commits on `8d0d14a`)
+
+The committed `kernel/unkernel.wasm` (and the code images built from it) predates this: it
+was built from `8d0d14a`, and its pinned SHA-256 is unchanged. The kwemu, guest and kernel
+commits below arrive only when `build/build-kernel.sh` (then `build/build-image.sh`) is
+run again. `build/kernel-patches/` still applies: `kwemu-larger-op-arena.patch` was
+regenerated for one moved context line (`abi_version` is 7 now), with the same change;
+`kwemu-keep-jit-across-restore.patch` applies as it was (offset only).
+
+- [x] `9ee2bda` mounts `inodes: "path"` (#164): nothing to add to `MountOptions`, because
+      this host has only that mode: an `IFileSystem` has no inode numbers, so qid.path has
+      always been the hash of the path, and a restore has always reopened files by path
+      alone. What changed: each saved mount now carries `inodes: "path"` in upstream's
+      JSON, as mounts.ts writes it for such an export (read back leniently: a mount without
+      it is a snapshot of this host from before, numbered the same way; any other value is
+      malformed), and a restore onto a copy of the tree is tested (a 9p session restored
+      onto another file system keeps its inode numbers; a guest process whose current
+      directory is on the mount goes on in a machine restored with a copy). Not
+      detectable: a snapshot of the Node host with its default (`backend`) numbering
+      restored here gives the guest new inode numbers, so its directories answer ESTALE.
+- Not applicable: `88d94a0` FCVT from half inline (#318), `ca24925` page-straddling
+      vector loads (#319), `c62cd44` TBI0 branch targets and the `kw_run` entry pc (#316,
+      KW_ABI_VERSION 7): kwemu, in the kernel. The host protocol is unchanged: the straddling
+      loads call `Cpu.jitLoadSplit` through `env.table`, which `JitHost` already offers
+      (caps bit 4), and the new SIMD ops (`i32x4.extend_{low,high}_i16x8_u`) are ones the
+      engine compiles already. This host does not check KW_ABI_VERSION.
+- Not applicable: `8c60aa6` mkfs.erofs at exit with `-Efragments` (a guest build tool's
+      patch), and the pins it brought (busybox-static r32, erofs-utils from GitHub, the ext4
+      size guess): the kernel build.
+- Not applicable: `8f60041` small console chunks copied into blocks in the output
+      backlog (#315): `KernelConsole` keeps no backlog; output goes to `Output` handlers
+      as it comes.
+- Not applicable: `5e3c87b` `HttpBase` cache turns (#271): browser HTTP-cache
+      behaviour of HTTP disks, which this host does not have (no `HttpBase`).
+- Not applicable: `6bddc48` FileDisk flushes off the kernel's thread (#236) and its
+      revert `3eabe4d`: no net change.
+- Not applicable: `82fd4ee` Node 24.20 (#324), `999a157` wterm's WebGL renderer (#326),
+      `60e46a0` Hex in the web page's Tools: Node and browser only (`web/` is not vendored).
+
 ### kwtty: left
 
 - [ ] CONNECT (connectGuest: a raw stream to a TCP port on the guest's loopback) and the
@@ -649,7 +689,7 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
 - [ ] Requests of one connection run one at a time (9p.ts runs 16 behind a path gate);
       fids are found by path only (an `IFileSystem` has no inode numbers, so 9p.ts's
       lookup by directory identity has nothing to key on, and a restore takes a file at
-      the same path as the same file).
+      the same path as the same file: upstream's `inodes: "path"`, always).
 - [ ] An open file is a path: once the guest unlinks or replaces its name, its reads and
       writes answer ESTALE (upstream's MemoryFs keeps the orphaned node).
 - [ ] Owners are not kept (uid/gid 1000, chown accepted and ignored, as nodeFs); hard
@@ -940,6 +980,46 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
   the one its name binds to (`WasmCodeSpace.CanCallDirectly`): a test loads a second
   image from bytes, whose calls by name reached the first one's methods.
 
+### Allocations on the engine's per-call paths
+
+Measured with `GC.GetAllocatedBytesForCurrentThread` around small exported functions,
+compiled and with `COMPUTERWELT_WASM_INTERPRETER=1` (bytes per operation, before → after):
+
+| Path | Before | After | What it was |
+|---|---|---|---|
+| a host import called by wasm (2 args, 1 result) | 144 | 0 | an argument array and a result array per call, in the interpreter (`HostFunction.Invoke`) and from compiled code (the value stub) |
+| `WasmRuntime.Invoke` of a 2-arg, 1-result function | 112 | 56 | `GetExecContext`'s `GetOrAdd` lambda captured `this`: a closure and a delegate per call (the 56 left is the result array the API returns) |
+| `call_indirect` in the interpreter | 32 | 0 | `DefType.Matches` used `SuperTypes.Any(lambda)`: its closure was allocated on entry, the equal-hash fast path included |
+| a `CreateInvokerFunc` delegate's call | 600 | 256 | the invoker was created (validated and wrapped) on every call; now at the first call, and kept |
+
+The host-call change is a new calling convention rather than pooling of the old one:
+`HostFunction.SpanHostFunc` (`WasmRuntime.AllocateSpanHostFunction`) takes
+`ReadOnlySpan<Value>` arguments and a `Span<Value>` of results, slices of the calling
+thread's `ExecContext.HostScratch`: a bump-allocated stack, rented and released (and
+cleared) in a `finally`, so nested calls (a host function re-entering wasm) take the slice
+above, and a span cannot be kept past the call. The array convention (`RawHostFunc`) is
+unchanged and still allocates, because its arrays are the host's to keep. The kernel's
+imports (`HostImports`) use spans. `WasmRuntime.Invoke(addr, args, results)` writes results
+to a span; compiled code calling a function the compiler left to the interpreter uses it.
+`HostCallTests` covers both tiers, nesting across a growing buffer, a throwing host and
+the zero-allocation call.
+
+In the Linux sandbox, all allocations of the process per exec: `true` 139 → 117 KiB,
+`dd` of 4 MiB 323 → 294 KiB, the shell loop of 3,000 iterations 58.0 → 56.3 MiB (that one
+is noise around what the JIT allocates, below). Left, and why:
+
+- [ ] The shell loop's ~24 MiB per run is kwemu's JIT: about 11 blocks compiled per run even
+      warm (each a parse, an instantiation of ~8 KiB and a RyuJIT compile through
+      Reflection.Emit). The compiler's own allocations belong to the IL compiler, not here.
+- [ ] A new thread's `ExecContext` costs ~430 KiB (the compiled frames' two 32,769-entry
+      arrays, a 2,048-value operand stack, 512 primed frames). Kernel stack threads are
+      kept (`MaxIdleThreads`), so this is paid per burst, not per fork; shrinking the frame
+      arrays means growing them from compiled code, which the IL compiler indexes directly.
+- [ ] V128 values in the interpreter box into a `VecRef` per push: changing that is
+      changing `Value`'s layout. The compiled tier keeps them in registers.
+- [ ] `WasmRuntime.Invoke` still returns a fresh `Value[]` (its contract); the span overload
+      is the allocation-free route.
+
 ### Not yet
 
 - [x] kwemu's JIT (`kw_host_jit_*`): the kernel emits wasm for hot aarch64 code, compiled
@@ -1059,8 +1139,60 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
 - [ ] Not ported: sound (kwsnd: playback, capture, the PCM rings) and the camera (kwcam:
       raw formats, the test pattern, H.264 chunks): the bundled kernel has both drivers
       (its imports include wasm_driver_sound_* and wasm_driver_camera_*), and their probes
-      answer -ENODEV here. The virtio-gpu scanout (`setScanout`), GL, Vulkan and VA are
-      browser renderers, not ported. A display in `Computerwelt.Cli`: none.
+      answer -ENODEV here. VA (kw VA-API on WebCodecs) is a browser codec path, not ported.
+      A display in `Computerwelt.Cli`: none.
+
+### GPU  (`Devices/`: virtio.ts, virtio-gpu.ts, gl.ts, gl-stream.ts, vk.ts; `src/Computerwelt.Unkernel.Gpu/`)
+
+- [x] kwvirtio (`VirtioHost`, `Virtqueue`): the nine `wasm_driver_virtio_*` imports, IRQ 10,
+      split rings read and written in guest memory (indices with acquire/release), malformed
+      chains break the device until a reset, late answers serialized by one lock and dropped
+      after a reset or the exit. The bundled kernel has kwvirtio and `virtio_gpu` built in.
+- [x] virtio-gpu 2D (`VirtioGpu`, `WithGpu`): display info, EDID (`FitSize`, `MakeEdid`, as
+      upstream's), 2D resources with scattered backing, scanout into a host copy (format
+      conversion), transfers, flushes (`OnFlush`), cursor queue; the scanout takes
+      `Kernel.Display` over (`Display.SetScanout`; a display with kwfb off when the gpu comes
+      alone); `Display.SetSize` is a hotplug (config interrupt); `devices.gpu` in snapshots,
+      refused while resources are held; `DisplayChanged(force)` after a restore.
+      `IGpuBackend` for 3D: features, capsets, commands with `GpuBackendContext` (guest
+      memory checked, refused after the exit), late answers (fenced in order, unfenced
+      holding the queue), `ReadScanout` for a backend's picture.
+- [x] Guest GL link (`GlHost`, `VtestStreamHost`, `IVtestRenderer`, `WithGl`): vsock 1019,
+      upstream's mux framing and back pressure, the forwarder started after boot
+      (`kwbox vtest bridge --link vsock:2:1019 --daemon`), `kw.gl=1`.
+- [x] Guest Vulkan link (`VulkanHost`, `IVulkanRenderer`, `WithVulkan`): vsock 1018, a renderer
+      connection per stream, a renderer-side close after its last replies.
+- [x] 16 tests: `GpuDeviceTests` (a driver written in the test drives the rings: probe, EDID,
+      a dumb buffer on the scanout read by the display, conversion, errors and fences, a
+      malformed chain, late fenced/unfenced answers and a reset, transport save/restore),
+      `VtestStreamTests` (framing, back pressure, a broken frame), `GpuGuestTests` on a booted
+      kernel (card0 + renderD128, connector "connected 800x600" and its EDID byte for byte,
+      the forwarder linked with /tmp/.virgl_test, a Vulkan stream through `kwbox vsock connect
+      1018`, a snapshot's `devices.gpu` and the restore check).
+- [x] `Computerwelt.Unkernel.Gpu` (optional package, Silk.NET.OpenGLES / Silk.NET.WebGPU):
+      `HeadlessGles` (EGL surfaceless, GLES 3.2 on llvmpipe here, its own thread),
+      `WebGpuProbe` (wgpu-native: llvmpipe through lavapipe here), `VirglImports`
+      (virgl.wasm's 166 GL imports: 158 core in Silk.NET.OpenGLES, 4 EXT/OES, 4 not in GLES).
+      3 tests (`HostGpuTests`), each passing with a reason when the native library is absent.
+      The evaluation is in its README.
+- [ ] A renderer. Upstream's are browser ones, none ported: (1) virgl.wasm in
+      `Computerwelt.WebAssembly` with its GL imports on `HeadlessGles` + Silk.NET, plus
+      virgl.mjs's `Renderer` (vtest) and gl-gpu.ts's `VirglGpuBackend` (virtio-gpu 3D) — needs
+      the module vendored or built (gl/wasm and its virglrenderer are not in `.reference`);
+      (2) vk-host.ts/vk-exec.ts (~4,100 lines) on Silk.NET.WebGPU with kwvk-naga.wasm in the
+      engine (it has no imports) — needs vk/PROTOCOL.md and only matters with the guest ICD.
+      A native libvirglrenderer by P/Invoke is the shortcut, but parses guest command streams
+      in native host code.
+- [ ] Guest side, needs a kernel/initramfs rebuild (not done: the committed kernel is pinned):
+      `KW_VK=1` puts `/usr/lib/kw/libvulkan_kw.so` and `/usr/share/vulkan/icd.d/kw_icd.json`
+      into the base's kw layer (built by upstream's vk/icd/build.sh, which needs the Vulkan
+      headers on the build host; vk/ is not vendored either), `KW_VA=1` puts
+      `usr/lib/aarch64-linux-gnu/dri/kw_drv_video.so` (and the `virtio_gpu_drv_video.so` link)
+      there. No kernel config change: kw_defconfig already has `CONFIG_KWVIRTIO`,
+      `CONFIG_DRM_VIRTIO_GPU(_KMS)`, and kwbox links vtest-bridge. Mesa itself is in no image
+      (a distro's `apt-get install mesa-utils`).
+- [ ] A KMS scenario on a booted kernel that draws (a dumb buffer through the DRM ioctls): the
+      base has no such program; the device path is covered by `GpuDeviceTests` instead.
 
 ### Network  (`Network/`: net.ts, net-policy.ts, net-fetch.ts, js/node/net.ts)
 
@@ -1264,6 +1396,400 @@ What a kernel costs before it runs, and what is reused (`--rounds 3`, ms):
       store's client, so tenants with different credentials need a store (or client) each.
 - [ ] `ImageStoreMemoryTests.AFreedImage_IsBuiltAgainFromItsLayers` depends on a GC collecting
       a weakly held root and fails now and then.
+
+### Compiling C# in a container  (`bench/Computerwelt.Unkernel.DotnetBuild/`)
+
+`mcr.microsoft.com/dotnet/sdk:11.0` (Ubuntu 26.04, SDK 11.0.101) runs unmodified: `dotnet new
+console`, `restore` and `build` all work offline (no package outside the SDK). The benchmark
+prepares the container once, snapshots it (`Container.SnapshotAsync`, 370 – 530 MiB) and
+resumes it per round; `linux` mode runs the same steps on a bare `LinuxSandbox` with the
+image's files from a host directory, which `node/dotnet-build.mjs` runs on upstream's npm SDK.
+
+- [x] `Container.SnapshotAsync` / `ContainerBuilder.FromSnapshot` / `ContainerSnapshot.Encode`:
+      a container's machine (writable layer and running processes included) and the host's
+      state for it; resumed with the same image, layers and volume paths
+      (`A_snapshot_resumes_with_its_writable_layer_and_volumes`).
+- [x] **The build servers could not start.** The image's files showed as uid 1000, and .NET's
+      named mutexes refuse a shared-memory directory the user does not own
+      (`/root/.dotnet/corefx/Runtime/SharedMemory`: "does not have the expected owner"), so
+      the MSBuild server ("the current server state could not be determined") and Roslyn's
+      `VBCSCompiler` ("cannot connect to the server") never ran and every build started a cold
+      `csc`. Image layers are now mounted owned by the container's user
+      (`MountOptions.Owner`; root for most images, as Docker shows them), and both servers run
+      and are in the snapshot, warm.
+- [x] `Mount.RequestStats`: per 9P message type, how many, latency (queueing included) and
+      handler time.
+
+Measured (4 vCPU, 1 guest CPU, code image, seconds):
+
+| step | Node, npm 0.3.0 (32-bit kernel) | Node, `kernel/unkernel.wasm` | C#, before | C#, warm servers from the snapshot |
+|---|---|---|---|---|
+| `dotnet new console` | 20.0 | 21.7 | 33.0 | |
+| `dotnet restore` | 28.2 | 32.2 | 45.0 | |
+| first `dotnet build` | 82.8 | 102.0 | 149.1 (Csc ~66) | 242 once, before the snapshot (both servers start and JIT on one CPU) |
+| no-op build | 23.5 | 25.6 | 34.0 | 32.1 (MSBuild 10.6; first after a resume 53.4) |
+| build after an edit | 84.6 (Csc 58.8) | 87.1 (Csc 61.9) | 100.2 (Csc 65.4) | **46.0 – 47.0 (Csc 10.5 – 12.5)** |
+
+Where the time goes (an edit build from the snapshot, before the fix: 104 s):
+
+- **Not file access.** Guest `/proc/stat`: 99.6 s user, 0.3 s system, 2.8 s iowait. The 9p
+  mount answered 4,000 requests (getattr, walk, lopen, clunk) in under 0.1 s of handler time;
+  no major faults (the page cache is warm in the snapshot).
+- **Emulated CPU.** `perf` (`DOTNET_PerfMapEnabled=1`) of the kernel's thread: 51 % in kernel
+  wasm (the code image), of which kwemu's pre-decoded interpreter `a64.opexec.runOps` 24 %,
+  `kw_run` 10 %, `a64.tier.Blocks.decode` + `validate` 10 % (re-decoding guest code);
+  16 % in compiled kwemu blocks. Most of the guest's code runs interpreted.
+- **Compiling more of it is slower here.** kwemu compiles a block after 131,072 retired
+  instructions (`-Dkwemu-jit-threshold`; doubled while this host reports compiles as slow).
+  Each compile costs ~1.5 ms of decode and instantiate on the kernel's thread and ~18 ms of
+  RyuJIT on a background thread (V8's Liftoff: ~1 ms in all), and blocks are freed about as
+  often as they are compiled (each `dotnet` process has new address spaces). Measured with
+  the guest's `linux` steps: the threshold a quarter (kernel patched in four places) compiled
+  6.4x the blocks, 35 s of instantiate on the kernel's thread, and every step got slower
+  (first build 139 -> 171 s, edit 100 -> 119 s); the "normal" cost (`KW_JIT_COST=1`, half
+  the threshold) 104 -> 108 s. Three background compile threads instead of one changed
+  nothing (139 vs 144 s, 100 vs 103 s), so it was not kept.
+- Guest knobs that changed nothing: `DOTNET_EnableWriteXorExecute=0` (102 s),
+  `DOTNET_TieredPGO=0` (99.5 s). A second edit build in the same machine: 100 s.
+
+Second round (the kernel rebuilt here from `.reference/unkernel` with two patches under
+`build/kernel-patches/`; the committed `kernel/unkernel.wasm` is unchanged):
+
+- **Guest ASLR off** (`--no-aslr`): no help. The in-process block cache hit 16 – 20 % of the
+  blocks a build compiles with it off, 13 – 21 % with it on.
+- **Compiled blocks kept across a restore** (`kwemu-keep-jit-across-restore.patch`, caps bit
+  2048; the snapshot carries each slot's module, `jitBytes`, and the host reinstalls them on a
+  thread pool): works (a hot loop after a restore compiles 21 blocks instead of 97, a test),
+  but a `dotnet build` is no faster: the first after a resume ~39 – 40 s no-op and ~50 s edit
+  either way. ~130 compiles instead of ~420, and they were never the cost.
+- **A larger op arena** (`kwemu-larger-op-arena.patch`: 2.3 M ops, 512 K tenured; the CPU block
+  40 MiB): block decode + validate fell from ~23 % to ~14 % of the kernel's time, and a warm
+  no-op build used 21 s of kernel CPU instead of ~31 s (33 s wall). The first build before the
+  snapshot: 231 s instead of 262 – 268 s.
+- **Allocations** (`--profile`, Memory.Introspect's EventPipe allocation tracing): 1.07 GiB in
+  a resumed no-op build, nearly all on the compile threads (IL buffers, liveness bit sets,
+  region planning) and module validation; GC pauses 0.4 – 0.5 s. Not the bottleneck.
+- **Scheduling**: wall time is emulated CPU time. The guest's `/proc/stat` shows 56.7 s user in
+  a 57.4 s edit build; task-switch handoffs (`KernelStats.HandoffTicks`, now in the bench's
+  output) cost 0.1 – 0.2 s a build, and the machine was 74 % idle. Without switch affinity,
+  with one restore thread, or with the compile threads at nice 10, builds took the same time.
+  (The per-thread run-queue wait the bench prints is not a cost: it vanishes without affinity
+  and the wall time does not move.)
+- **RyuJIT compiles in parallel**: different methods concurrently; the engine holds a lock only
+  to register finished code. A restore compiles its modules on `ProcessorCount - 1` threads
+  (`COMPUTERWELT_JIT_RESTORE_THREADS`). Ordinary block compiles stay on one thread: their queue
+  is rarely deeper than one, and more threads changed nothing.
+
+Where an edit build's time goes now (steady state, the second edit after a resume, 46.7 s;
+`perf` of the whole process, kernel functions named from `vmlinux64.wasm`):
+
+| | % |
+|---|---|
+| `a64.opexec.runOps` (the decoded-op interpreter) and its outlined regions | 37 |
+| compiled kwemu blocks | 18 |
+| `a64.tier.Blocks.decode` + `validate` + `Cpu.markChunks` + `Cpu.lookupSlow` | 16 |
+| `kw_run` (the dispatch loop: block lookup, budget, JIT entry) | 13 |
+| other kwemu (`decode.exec`, `translate`, `execGeneric`, `loadAtomic`, ...) | ~5 |
+| RyuJIT on the background thread | 3.5 |
+| everything else | ~7 |
+
+So 92 % of the CPU is the kernel's own code running in the engine: what remains is kwemu's
+efficiency as wasm (its interpreter and per-block dispatch) and this engine's code for it
+(`runOps` is split into regions to stay under RyuJIT's MinOpts limits, and a region takes the
+locals it writes by reference), not file access, allocation or scheduling.
+
+Third round: kwemu's own counters, and the two changes that moved the build.
+
+- **Counters.** `kernel/build.sh stats` builds kwemu with -Dkwemu-stats; bundled as wasm64
+  (`bundle.mjs` on its `vmlinux`) and given with the bench's `--kernel`, `JitStats.Kwemu` reads
+  `kw_debug_stats` at each compile and the bench prints per-command deltas (`kwemu`): an edit
+  build interpreted **77 %** of its guest instructions (9.4 G against 2.9 G compiled), ran
+  468 M interpreted blocks of ~20 instructions, decoded 16.3 M blocks (each ran ~29 times
+  before it was thrown away), revalidated 34 M (every `kw_set_pgd`, ~1,360 blocks a switch)
+  and reset the nursery 222 times. A warm no-op build runs ~11 G guest instructions.
+- **The block table was the limit, not the arena** (`kwemu-wider-block-table.patch`): 32 K
+  blocks against a nursery with room for ~90 K, and an evicted block loses its compile
+  countdown. 128 K blocks (members widened to u32, the CPU block 48 MiB): decodes a quarter,
+  nursery resets a quarter, 3-4x the blocks compiled. On the real kernel 4-9 % (edits 45.3 to
+  41.3 s on average, same engine); the stats kernel, where decoding costs more, halved.
+  The kernel boots in 88 MiB or more.
+- **Compiled blocks cost as much as interpreting.** Per guest instruction the kernel thread
+  spent the same in kwemu's compiled code as in its interpreter (shares over the counters'
+  instructions, before and after the wider table), so compiling more did not shorten a
+  build. ~30 % of compiled-code time is a block's entry: the method prologue (the frames
+  lookup, the frame push, the memories) and loading guest registers that RyuJIT then
+  spills. Against Node (`compare.sh`, steady state): with the JIT tier 1.3x (sha256) to
+  2.4x (shell loop) slower; without it 1.4x - 2.1x.
+- **Bounds checks were most of the interpreter's gap to V8.** kwemu's interpreter alone
+  (`seq | sort | md5sum`, `--no-jit`): 8.0 s here, 4.3 s on Node, 5.6 s with the checks
+  dropped (an experiment). A memory64 check now skips the clamp where the module's declared
+  minimum covers offset + size (the kernel declares 50 MiB): 6.8 s, traps unchanged
+  (`Memory64BoundsCheckTests`). `dotnet build` edits 50-56 s to 35-43.5 s.
+- Measured and not kept: the frames bound to the running thread instead of a thread-static
+  lookup per call, unchecked frame stores, the loop interrupt check through a hoisted
+  reference, three block-compile threads, compile threads at nice 10 (all within noise);
+  outline budgets 2000-6000 (6000: 4 % on the interpreter, the rest slower).
+
+| step (seconds) | the committed kernel before | + wider table + bounds checks |
+|---|---|---|
+| first no-op after a resume | 47 - 49 | 44 |
+| edit build | 49 - 56 | 35 - 43.5 |
+| warm no-op | 32 - 35 | 30 - 32 |
+
+Fourth round, on the bounds checks and a compiled block's entry (all measured with the
+code image, interleaved A/B; none kept):
+
+- A cached limit (size less 64 KiB, kept with the size) and one compare per access, the
+  last 64 KiB checked exactly out of line: 10.7 s against 6.8 s with the check out of line
+  as a runtime call (a call there costs every access the registers it clobbers), 9.5 s with
+  it inline (one more live local, recomputed after every call). The near-end path ran 0.6 M
+  times in the run, so it was the code, not the path.
+- Frameless compiled blocks (no frames lookup, stack check or frame record for a function
+  that calls nothing but in tail position, 280 of 315 of kwemu's modules; the runtime gave
+  them a frame when reporting a trap): within noise on the shell loop, `seq | sort` and
+  4x sha256. What the annotation showed at a block's entry is mostly the indirect call
+  landing there.
+- Tiered block methods (a quick Tier0 compile, Tier1 when hot) instead of optimized
+  DynamicMethods: within noise, as three compile threads were. Compile latency is not
+  what limits these workloads.
+- Profiling note: a profile is only valid with the code image in use (`boot to first exec`
+  says "image N functions"; any rebuild of Computerwelt.WebAssembly after
+  build/build-image.sh makes it stale, and the kernel's functions are then compiled on the
+  kernel's thread) and with `DOTNET_EnableWriteXorExecute=0` (otherwise compiled code is in
+  `memfd:doublemapper` and unresolved). Compiled blocks now carry their store address in
+  their name only in a profiling build, not committed.
+
+Fifth round: more guest CPUs, the largest gain of all (the SMP kernel, a host thread per
+CPU; 4 vCPU host; snapshots prepared with `prepare --cpus N`):
+
+| step (seconds) | 1 CPU | 2 CPUs | 4 CPUs |
+|---|---|---|---|
+| first build, before the snapshot | 231 - 312 | 132 | 95 |
+| resume | 8 | 10 | 13 - 14 |
+| first no-op after a resume | 44 | 31.5 | 40 - 47 |
+| edit build | 35 - 43.5 | 21 - 31 | 20 - 32 |
+| warm no-op | 30 - 32 | 20 | 18 |
+
+A build is several processes at once (the CLI, the MSBuild and compiler servers), and the
+kernel's work spreads over its CPUs. Two CPUs on a four-core host give most of it; with
+four, a restore's compiles (every CPU's modules) compete with the CPUs for the host's cores.
+`ContainerBuilder.WithCpus` and `AgentEnvironmentBuilder.WithCpus` now offer it (default 1;
+a container's memory is at least 96 MiB, the kernel booting in 88).
+
+Guest runtime knobs for the CLI process (2 CPUs): `DOTNET_TieredCompilation=0` slower (warm
+no-op 27-29 s against 21-22: every method optimized at once costs more than re-tiering
+saves); `DOTNET_TC_CallCountThreshold=100000 DOTNET_TieredPGO=0` within noise.
+
+Sixth round: micro-benchmarks, and code changes from them.
+
+`bench/Computerwelt.Unkernel.KwemuBench` runs kwemu's own micro-benchmarks (kbench: fib, sha,
+interp, mem, fp) under kwemu's wasm64 test harness on the engine alone, and the same module on
+Node; `kbench.json` runs them inside the kernel on both hosts. What they showed:
+
+- **On the engine alone kwemu is about as fast as on V8**, interpreted and compiled, except in
+  floating point. So most of the gap the kernel showed is the kernel's context, and FP.
+- **Fused multiply-adds** (`FmaProbe`, caps bit 64): kwemu handed every FMADD to its interpreter
+  because this host did not offer them; relaxed_madd / relaxed_nmadd are now compiled
+  (`WasmSimd.F64x2Qfma` and friends, `Vector128.FusedMultiplyAdd`) and offered where the probe
+  finds them fused, as upstream's hosts do: fp 10 1050 -> 780 ms.
+- **Lane access as intrinsics**: `WasmSimd`'s wrappers depend on RyuJIT inlining them, and in a
+  large method (a kwemu region) its inlining budget runs out, leaving a call that passes the
+  vector through memory; extract/replace lane now emit `Vector128.As/GetElement/WithElement`
+  directly: fp 60 1565 -> 1340 ms.
+- **A memory floor for kwemu's blocks** (`WasmSharedCode.MinimumMemoryBytes`): a block imports
+  the kernel's memory with a one-page minimum, so every bounds check kept its clamp; the
+  kernel's JitCodeCache vouches for the kernel's declared minimum (about 50 MiB; instantiation
+  ensures it, Attach refuses a smaller memory): sha -7 %, fib -9 %, interp -13 %, mem -20 %.
+- Inside the kernel, against Node (ms, C# / Node): fib 34 115 / 97, sha 60 1292 / 1147,
+  interp 20 270 / 229, mem 30 217-349 / 170, fp 60 705-862 / 531. `dotnet build` on 2 CPUs:
+  edits 27-28 then 20.5-23.5 s (from 31.5-32.7), warm no-op 18.7-22.8 s.
+- Compiled blocks are named with their store address (`wasm-function[0]@N`), so a profile
+  tells them apart.
+- Workflow: an image is accepted only by the engine build the image builder loaded; build the
+  solution, then `build/build-image.sh`, then build nothing (copy `artifacts/image` into a
+  bench's or test's output if it was built before).
+
+Seventh round: what the engine did not handle, and what a block's entry cost.
+
+- **Wide multiply** (caps bit 10): like the FMA, a capability upstream's hosts offer and this one
+  did not, so kwemu emitted UMULH and SMULH as four 32-bit multiplies and their carries. The
+  engine had no wide arithmetic at all; it now parses, validates, interprets and compiles
+  i64.add128, sub128, mul_wide_s and mul_wide_u (`Math.BigMul`, one 64x64->128 multiply), and
+  JitHost offers it (`KW_JIT_WIDE_MUL=0` turns it off). `WideArithmeticTests`.
+- **The SIMD census** (`COMPUTERWELT_WASM_CENSUS=FILE`, `CompileCensus`): how the IL compiler
+  lowered each instruction it compiled. Over kbench and a resumed `dotnet build` no instruction
+  took the generic (interpreted) path and every SIMD method but three rare ones (popcnt, two
+  extending multiplies) was inlined: SIMD coverage is not where the time goes.
+- **Tier0 helpers**: where RyuJIT's inline budget runs out in a large block it calls the WasmSimd
+  method instead, and that method ran its Tier0 code (WasmSimd.B, I64x2Splat, F64x2Qfma were
+  in profiles, QuickJitted). Every WasmSimd method is now AggressiveOptimization as well, which
+  still inlines (checked) and compiles any left call optimized at once.
+- **Call sites loaded at every entry**: the prologue loaded each call_indirect/call_ref site
+  object (a load, a type check, a spill) into a local; a kwemu block with chaining has a site
+  per exit (98 in one fp block), all loaded at every entry. Each is now loaded at its call:
+  kbench fp 200 in the kernel 2400 -> 2180-2260 ms; cold `csc` in the SDK container (2 CPUs,
+  medians of four) 50.0 -> 45.1 s; the no-op build unchanged within its noise.
+- **Typed, not stringly**: the compiler decided fp16, lane kinds and operand kinds of SIMD
+  instructions from their names ("f16", "extract_lane", "i8x16"...) and signature strings,
+  and found each WasmSimd method by reflection per instruction compiled; `SimdOpcodes` is a
+  table by opcode built once (`SimdOpcodeTableTests` checks it against the names). The
+  WasmSignature cache's key was a string of the kinds' letters built at every lookup; it is
+  the kinds now.
+
+Measured and not kept:
+
+- Bounds checks are the whole kbench mem gap inside the kernel: without them (measurement only)
+  mem 150 is 843-861 ms, Node's 815-838 (ours 1010-1040). kwemu's TLB makes every guest access
+  three wasm accesses, each checked. A constant-limit check (the memory's size at compile time
+  as an immediate, an exact check out of line) was no faster with the slow path inline and 20%
+  slower as a call: the branches, not the register or the subtraction, cost. Merging the TLB
+  accesses' checks is not exact (the tag load's branch to the miss path comes between them).
+- A process-wide "interrupt pending" flag for the back-edge check (one compare instead of two
+  dependent loads) would make one tenant's pending interrupt every tenant's slow path: not done.
+
+Workloads from the build (`DotnetBuild run --cmd`): `dotnet --version` (2.4-3 s), the built
+program (2.4-2.6 s), cold `csc` of the project (42-52 s), the no-op build (18-24 s); the first
+round after a resume is slower (blocks compiled afresh). Rounds vary by 10 %.
+
+Left:
+
+- [ ] Every compiled function's entry looks up its thread's frames through a thread-static
+  (a helper call, not inlined, in every kwemu block's prologue); outlined regions take them as
+  a parameter already. Passing them to every function needs a parameter in every signature.
+- [x] Bounds checks inside the kernel: `GuestMemoryAccess.Wrapped` (eighth round).
+- [x] kwemu's FMA through i64s: `kwemu-fma-in-vector-registers.patch` (eighth round). The other
+  scalar FP operations still read their operands through i64 locals (their fast-path checks
+  work on the bits); setScalar's write is now one register move here (below).
+
+Eighth round: the FP patch, opt-in wrapping memory, and strings and reflection.
+
+- **kwemu's FMA on the vector registers** (`build/kernel-patches/kwemu-fma-in-vector-registers.patch`,
+  the kernel rebuilt): fmaFused extracted lane 0 of each operand into an i64 and splatted it
+  back before relaxed_madd, and did the same with the result: four moves between the vector and
+  integer register files per FMADD. The registers now go in whole (only lane 0 of the result is
+  used; lanes do not trap) and the destination is written from the result vector, masked.
+  Bit-exact (kwemu's unit tests pass in every configuration: FMA, no FMA, no SIMD, chaining, v2).
+  kbench fp 200 in the kernel 2218-2235 -> 2060-2120 ms; V8 under kwemu's harness 1.75-2.5 ->
+  1.57-2.04 s. The arena patch's tier test of arena resets now fills the larger arena (it failed
+  since that patch: 12000 blocks no longer reset it).
+- **setScalar's write** (i64x2.splat, then replace_lane 1 with 0, for every scalar FP result):
+  the engine compiles replace_lane 1 with a constant 0 as CreateScalar of lane 0 as a double, one
+  register move (vmovq xmm, xmm) where it was an integer zero and an insert.
+  `ReplaceLaneWithZeroTests` (a signalling NaN's bits survive).
+- **`GuestMemoryAccess.Wrapped`** (opt-in; `LinuxSandboxBuilder`/`ContainerBuilder.WithMemoryAccess`,
+  `KernelOptions.MemoryAccess`): kwemu's blocks mask an address into the next power of two of
+  the memory's size and add the offset (`WasmSharedCode.WrapMask`), with no check and no branch.
+  The mapping is reserved to the power of two plus 1 MiB and Attach refuses a smaller one, so
+  every address stays in the guest's own region; an access past the end, a kernel or kwemu bug,
+  reads or writes the guest's own bytes or the unused reservation instead of trapping. The
+  kernel's memory never grows; its image stays checked; wrapped code has its own JIT cache; a
+  restore maps the snapshot's template at the larger size. kbench in the kernel (new kernel):
+  mem 150 1041-1081 -> 868-971 ms (V8 815-838), fp 200 2060-2120 -> 1944-1982 (V8 ~1680).
+  `WrappedMemoryTests`, `WrappedGuestMemoryTests`.
+- **Strings and reflection**: the IL compiler's runtime helpers were looked up by name in a
+  dictionary built by reflection (the atomics built the name by concatenation); they are method
+  groups the C# compiler binds now. Lane intrinsics came from MakeGenericMethod at every lane
+  instruction; the background compiler invoked a private runtime method through MethodInfo.Invoke
+  (an UnsafeAccessor now). What reflection remains is one-time MethodInfo lookups by nameof for
+  IL emission, and WACS's general host-binding API (arbitrary user delegates), off our paths.
+- On the `dotnet build` workloads neither change shows (medians of four, 2 CPUs; old kernel on
+  its own snapshot, new kernel on a fresh one): cold csc 44.0 / 46.8 / 47.5 s (old, new,
+  new wrapped; ranges 42-48, 45-51, 44-48), no-op build 20.1 / 21.9 / 22.1 s, the built program
+  2.4 / 2.7 / 2.6 s. The guest code a build runs is integer and branch code, most of it
+  interpreted by kwemu, not kwemu's compiled memory or FP code; the differences are inside the
+  spread, and the two kernels ran from different snapshots.
+
+Ninth round: the rest of the FP gap.
+
+- V8's code for kbench fp's hot block (node --perf-prof, perf inject) is the same shape as ours:
+  it bounds-checks memory64 accesses too (against code constants), spills vectors around the
+  TLB-miss calls, and runs kwemu's flag and range checks. Its hot path is 129 instructions per
+  iteration against our 146: 13 more `lea` (our checks compute limit - offset from the length
+  register; wrapping memory removes them), 3 more unconditional jumps (RyuJIT lays the TLB-miss
+  arm in line, V8 defers it) and a few more spills. The FP instructions themselves match or beat
+  V8's (one broadcast load where V8 does mov, vmovq, vmovddup, vpinsrq).
+- Tried and not kept: (1) saving only the vectors live across each call (liveness from the
+  outliner's analysis) into an address-taken area, so RyuJIT keeps them in registers through the
+  loop; it did (xmm28-31, no reloads), and kbench fp got 5 % slower in the kernel and no faster
+  under the harness: the stack round trip was not what bounded the loop. Plain local copies are
+  undone by RyuJIT's copy propagation, a save area through ldloca by its promotion; only
+  volatile accesses survive. (2) kwemu's cached blocks as tiered methods (WasmSharedCode.TieredJit:
+  Tier0 with instrumentation, then Tier1 with the real profile): 8 % slower over 2 s and still
+  4 % slower over 5 s. (3) A larger outlining budget (30000, 60000): within noise.
+- Kept: vector locals are zeroed with Vector128.Zero, not ldloca + initobj (an address-taken
+  local is not enregistered); neutral on kbench.
+- Where fp stands in the kernel: 2060-2120 ms checked, 1944-1982 wrapped, V8 about 1680.
+
+- [x] Containers (and agent environments, and `docker run`) default to two CPUs where the
+      host has four or more cores (`ContainerBuilder.DefaultCpus`); two boot in 96 MiB.
+- [x] With four CPUs a restore was slower (13 s, and its first build 40-47 s): the snapshot's
+      compiled blocks, put back at once, compete with the CPUs for the host's cores. Without
+      them (`COMPUTERWELT_JIT_RESTORE=0` then): 4 CPUs resume 14 -> 6 s, first no-op 42-45 ->
+      24-27 s; 2 CPUs resume 10.4 -> 6.1 s, builds equal or a little faster; 1 CPU resume
+      9.5 -> 5.6 s, builds a few seconds faster. So it is now opt-in
+      (`FromSnapshot(snapshot, restoreCompiledCode: true)`, `KernelOptions.RestoreCompiledCode`);
+      snapshots still carry the blocks.
+- [ ] The rest of the bounds checks (6.8 against 5.6 s): what is left per access is a
+      subtraction, a compare and a branch. Guard pages are not available for a memory64
+      (any 64-bit index), and masking would replace the trap with a wrap.
+- [ ] A compiled block's entry: the prologue and the register loads, ~30 % of compiled time.
+- [ ] Revalidation after every address-space switch (`kw_set_pgd` retires every block):
+      ASID-tagged generations in kwemu and the kernel's TLB code.
+- [ ] Make a block compile cheap enough that a lower threshold pays: the synchronous
+      instantiate (1.5 ms a block on the kernel's thread) and RyuJIT's 18 ms. A cheaper tier
+      (a baseline IL emitter that skips the optimizer for blocks, or the interpreter's form
+      for cold ones) would let kwemu compile far more of a JIT-heavy guest.
+- [ ] `dotnet build` spends ~21 s outside MSBuild with the servers warm: the CLI client, a
+      new process each time. More guest CPUs (`--cpus`) would let the servers' first start
+      overlap the build.
+
+Tenth round: the code itself, against V8's, block by block (`bench/codegen-compare/`).
+
+`codegen_compare.py run --workload harness|kernel --bench fp:60 ...` profiles a kbench run on
+both engines with perf (cpu-clock, only inside the measured run), pairs the code both generated
+for the same wasm (kwemu blocks by the SHA-256 of their bytes, the kernel's or harness's
+functions by index: V8 runs this repository's kernel through `bench.mjs --kernel`), and writes
+per pair both disassemblies with per-instruction samples, hot-path instruction counts, a
+histogram of instruction kinds, and a ranking by excess time. Hooks, opt-in: the engine's
+`COMPUTERWELT_WASM_MODULE_LOG=DIR` (`ModuleLog`), regions named with their store address
+(`wasm-function[N]-region[K]@ADDR`), `BENCH_WINDOW_LOG` in the four bench programs, and a
+preloaded `v8-names.mjs` that names V8's blocks by hash. First run (4 vCPU, shared):
+
+| bench | wall ours / V8 ms | compiled wasm, paired: ours / V8 ms | of which kwemu blocks | the module's own functions |
+|---|---|---|---|---|
+| harness fp 30 | 2663 / 359 | 367 / 295 | 242 / 232 | 125 / 64 |
+| harness mem 15 | 1280 / 151 | 157 / 111 | 142 / 102 | 15 / 8 |
+| kernel fp 60 | 1113 / 559 | 810 / 531 | 501 / 466 | 309 / 65 |
+| kernel mem 120 | 868 / 941 | 834 / 904 | 810 / 887 | 24 / 17 |
+
+- **The blocks are close to V8's**: kbench fp's hottest block 332 / 335 ms in the kernel and
+  158 / 169 under the harness; mem's blocks are faster than V8's in the kernel (440 / 469,
+  291 / 312). What remains in a block is its entry: the thread-static frames lookup
+  (`WasmInstanceData.get_Frames`, 80 ms of the fp run outside any unit), the frame record and
+  the guest registers stored to stack slots, where V8's prologue is six instructions (block
+  3a267f5c: 46.5 / 29.2 ms, +94 stack loads, +64 stack stores on the hot path).
+- **The kernel's own functions are 4-8x V8's** in fp: `.La64.fp.exec` 48 / 12, `runOps`
+  38 / 8, `fp.dp2` 35 / 4.8, `decode.exec` 27 / 3.2, `fparith.mulAdd` 23.5 / 3.8,
+  `execGeneric` 19.8 / 1.2 ms. All of them ran the code image's ReadyToRun code (292 ms
+  `[PreJIT]` against 2 ms of Tier1 rejits): the image is compiled outside the engine's version
+  bubble, so every field offset of an engine type is loaded from an indirection cell
+  (`mov rcx,[rip+X]; mov r8d,[rax+rcx]`) and accessors are calls through cells, not inlined
+  (`MemoryInstance.BaseOf` 26 ms, `ReportStubBlock<MethodCallThunk>` 63 ms, `__tls_get_addr`
+  29 ms). Hot-path kinds summed over the top units: +689 stack loads, +474 stack stores,
+  +462 lea, +482 mov-imm, +151 indirect calls.
+- **The runtime's tiered JIT is busy throughout**: the `.NET Tiered JIT` thread took 1.1 s of
+  CPU in the 1.1 s fp run (477 image methods rejitted at Tier1 inside it) and 0.87 s in mem's
+  0.87 s, a core of a four-core host, and the hot kwemu functions were still on their
+  ReadyToRun code at the end. `DOTNET_TieredCompilation=0` (image code kept, never rejitted):
+  fp 60 within noise (985-1116 against 1092-1170 ms).
+- Under the harness most of our time is RyuJIT compiling (2.46 s CPU in fp 30's 2.66 s run):
+  the harness compiles every block inside the run; V8's Liftoff does it in a millisecond.
+
+- [ ] Compile the code image inside the engine's version bubble (crossgen2 `--inputbubble`
+      with Computerwelt.WebAssembly.dll as an input): `KernelImage` already refuses every
+      other engine build, so it costs no compatibility, and the image's field accesses and
+      small accessors would compile as the JIT's do. Then measure the tiered JIT's rejits again.
+- [ ] A compiled block's entry (above, and the ninth round's item).
 
 ## Known divergences
 
@@ -1926,3 +2452,61 @@ inside a script: host code is registered by the host, before the session is buil
 | `Computerwelt.Playwright.Tests` | 57 — the navigation policy on its own, 22 browser scenarios written as Python, 5 on what happens to a context when the script that opened it stops caring, 11 on scopes, resolvers, captures and the installer, and 6 on the Landlock sandbox |
 
 `samples/Computerwelt.Sample.Extensibility/` is every point in one runnable program.
+
+Eleventh round: where a build's guest time goes, and the kernel image.
+
+- A no-op build's guest threads (2 CPUs, by kernel function, names from the module's name
+  section): kwemu's interpreter runOps ~30 %, compiled blocks 23 %, kw_run 14 %, decoding
+  (Blocks.validate, decode, markChunks, lookupSlow) ~13 %, the kernel's task switch 6 %. The
+  background compilers used as much CPU as a guest CPU (1300 blocks in the first build).
+- runOps' dispatch per guest instruction, as compiled: the op load's bounds check, the kind byte,
+  a jump table, the op pointer spilled, and the interrupt check at the loop's back edge (~5.5 %
+  of runOps: the spilled instance pointer reloaded, then two dependent loads). A function with a
+  loop now keeps its stack guard in a local (one load).
+- The image is compiled with the engine in its version bubble (build-image.sh, --inputbubble):
+  outside it every engine field offset was an indirection cell and every accessor a call, and the
+  kernel's functions ran 4-8x V8's until Tier1 replaced them (bench/codegen-compare). Boot to
+  first exec 653-696 -> 536-623 ms; kbench fp 60 in the kernel 1081-1089 -> 853-886 ms (JIT on),
+  7182-7591 -> 6573-6594 (interpreted); long interpreted runs unchanged (runOps reaches Tier1
+  either way). `--opt-cross-module` alone measured no gain.
+- The dotnet build workloads, this round against the round before (2 CPUs, medians of four):
+  csc 48.7 -> 44.8 s (ranges 43-54, 43-50), no-op build 21.7 -> 21.2 s, the built program 2.7 ->
+  2.6 s: inside the spread.
+
+Left:
+
+- [x] runOps against V8's code for it (bench/codegen-compare, kernel workload with kwemu's JIT off).
+- [x] The Tier1 rejits of image methods take a core during a run; with the bubble image they may
+  matter less: measure a build with DOTNET_TieredCompilation settings for the host.
+- [x] A block's entry looks up its thread's frames through a thread-static (a helper call).
+
+Twelfth round: the interpreter against V8, and memory 0 after a call.
+
+- bench/codegen-compare `--no-jit` (kwemu's JIT off on both sides), kbench sha and interp in the
+  kernel: runOps is at V8's speed (765 ms against 775 for sha 5; hot path 846 instructions against
+  835). What is left is kw_run (1.3-1.5x V8), and in it the reload of memory 0's base and size
+  after each call to runOps: five dependent loads (the memories array, its bounds, the instance,
+  its mapping, the length).
+- WasmSharedCode.FixedMemory0: memory 0 never changes size or moves (mapped, maximum = size;
+  Attach refuses anything else). Its base and size are re-read after a call from two fields of
+  WasmInstanceData. Keeping them from entry instead, live across calls, measured 1-5 % slower:
+  RyuJIT spills such a value at its definition, and runOps' hot loop then reloads it from the
+  stack. The kernel, its image and kwemu's block cache set it (an image compiled with it loads
+  only into shared code with it). Interpreted kbench in the kernel: interp 20 1392-1481 ->
+  1328-1378 ms, sha 30 4867-4965 -> 4694-4924; with kwemu's JIT, neutral to a few % better.
+  dotnet build workloads (2 CPUs, six each): csc median 48.4 -> 46.3 s, no-op 20.4 -> 19.2 s.
+- Loading a bubble image against another build of the engine is a fail-fast (MVID mismatch), not
+  the refusal it was: the test host died on a stale image. KernelImage now reads the image's
+  engine id from the file before loading it (WasmCodeImage.MatchesEngine).
+- Host tiering, same tree, six runs each (csc / no-op medians): default 43.9 / 18.4 s;
+  DOTNET_TieredCompilation=0 48.0 / 21.0 s; DOTNET_TieredPGO=0 44.4 / 18.9 s. The Tier1 rejits pay
+  for the core they take: the default stays.
+- The thread-static frames lookup at a function's entry is under 0.1 % of a build's profile: left.
+
+Left:
+
+- [ ] kw_run's remaining excess over V8 (1.3x): spills around the call to runOps.
+- [ ] The interpreter now matches V8; what separates a build from Node is kwemu itself running
+  77 % of guest instructions interpreted: any further large gain is in kwemu (its decoder, its
+  promotion of hot code), a kernel patch and rebuild.
+

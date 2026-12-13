@@ -5,7 +5,9 @@
 //
 // What an IFileSystem has not, and how it is answered:
 // - inode numbers: none; qid.path is 9p.ts's hash of the path (as for any
-//   backend without them), so a renamed file is a new inode to the guest.
+//   backend without them, and for every backend with `inodes: "path"`), so
+//   a renamed file is a new inode to the guest, and a snapshot restores onto
+//   a copy of the tree (MountSnapshots.cs).
 // - owners: none; every file shows uid and gid 1000, and chown is accepted
 //   and ignored, as upstream's nodeFs does.
 // - hard links (Tlink): EPERM, fs.ts's answer for a backend without link().

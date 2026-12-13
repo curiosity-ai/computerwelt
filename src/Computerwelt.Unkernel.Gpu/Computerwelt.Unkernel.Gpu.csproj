@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <RootNamespace>Computerwelt.Unkernel.Gpu</RootNamespace>
+    <AssemblyName>Computerwelt.Unkernel.Gpu</AssemblyName>
+    <PackageId>Computerwelt.Unkernel.Gpu</PackageId>
+    <Description>Optional host GPU for the Computerwelt Linux sandbox: a headless OpenGL ES context (EGL, surfaceless) and WebGPU through Silk.NET, for host-supplied renderers behind the sandbox's virtio-gpu, vtest and Vulkan links. Native libraries are the host's: libEGL/libGLESv2 (Mesa) and wgpu-native.</Description>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="../Computerwelt.Unkernel/Computerwelt.Unkernel.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Silk.NET.OpenGLES" />
+    <PackageReference Include="Silk.NET.WebGPU" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Computerwelt.Unkernel.Tests" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" Condition="Exists('README.md')" />
+  </ItemGroup>
+
+</Project>

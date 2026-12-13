@@ -81,9 +81,37 @@ internal sealed class WasmModuleCompiler
     public static void Attach(WasmEngine engine, ModuleInstance module, byte[] wireBytes, WasmSharedCode? sharedCode = null)
     {
         if (!IsEnabled(engine)) return;
+        if (sharedCode is { MinimumMemoryBytes: > 0 } floor && module.MemAddrs.Count > 0 &&
+            (long)engine.Store[module.MemAddrs[(Wacs.Core.Types.MemIdx)0]].ByteLength < floor.MinimumMemoryBytes)
+        {
+            throw new ArgumentException($"memory 0 is smaller than the {floor.MinimumMemoryBytes} bytes the shared code takes for granted", nameof(module));
+        }
+        if (sharedCode is { FixedMemory0: true } &&
+            (module.MemAddrs.Count == 0 ||
+             engine.Store[module.MemAddrs[(Wacs.Core.Types.MemIdx)0]] is not { Mapping: not null } fixed0 ||
+             fixed0.Type.Limits.Maximum is not long fixedMax ||
+             fixedMax * Wacs.Core.Utilities.Constants.PageSize != (long)fixed0.ByteLength))
+        {
+            throw new ArgumentException("the shared code takes memory 0 to never change size or move: it must be mapped, and its maximum must be its size", nameof(module));
+        }
+        if (sharedCode is { WrapMask: not 0 } wrap)
+        {
+            // Every wrapped address must stay inside memory 0's own mapping (WasmSharedCode.WrapMask).
+            long mask = wrap.WrapMask;
+            if (mask < 0 || (mask & (mask + 1)) != 0)
+                throw new ArgumentException("WrapMask must be 2^k - 1", nameof(sharedCode));
+            if (module.MemAddrs.Count == 0 ||
+                engine.Store[module.MemAddrs[(Wacs.Core.Types.MemIdx)0]] is not { Mapping: { } mapping } memory0 ||
+                memory0.Type.Limits.AddressType != Wacs.Core.Types.Defs.AddrType.I64 ||
+                mapping.Capacity < mask + 1 + WasmSharedCode.WrapTailBytes)
+            {
+                throw new ArgumentException("wrapping accesses need memory 0 to be a memory64 in a mapping of mask + 1 + WrapTailBytes bytes or more", nameof(module));
+            }
+        }
         var data = new WasmInstanceData(engine, module, wireBytes, new WasmModuleCompiler(engine), sharedCode ?? new WasmSharedCode());
         module.Compiler = data;
         data.SharedCode.InstallInto(data);
+        if (ModuleLog.Enabled) ModuleLog.Attached(data);
         if (!engine.Flags.wasm_lazy_compilation)
         {
             // CompileNativeModule: every function, eagerly.

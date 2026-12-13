@@ -11,7 +11,8 @@
 # erofs-utils-patches/*.patch are applied in name order (patch -p1; one that
 # does not apply fails the build): file data in tar stream order and the
 # metadata zone at the front (--sort=tar, --nofrag-first, --MZ-front; see
-# the patch).
+# the patch), and a fix for a crash at exit with -Efragments and several
+# workers (a fragment worker used its slot after it was freed).
 #
 #   guest/tools/erofs-utils.sh    builds unless the stamp is current (this
 #                                 script without its comments, the patches,

@@ -44,7 +44,9 @@ code 124, a missing program 127).
 | `LinuxSandboxBuilder.WithNetwork(NetworkOptions)` | eth0 for the guest, reaching only the hosts it allows |
 | `LinuxSandboxBuilder.WithMount(path, IFileSystem, readOnly)`, `MountAsync(...)` | a Computerwelt file system mounted in the guest, live: `Mount` |
 | `LinuxSandboxBuilder.WithDisplay(DisplayOptions)`, `WithInput()` | `/dev/fb0` read by the host, and `/dev/input/event0..2` fed by it: `Kernel.Display`, `Kernel.Input` |
+| `LinuxSandboxBuilder.WithGpu(GpuOptions)`, `WithGl(GlOptions)`, `WithVulkan(VulkanOptions)` | a virtio-gpu (`/dev/dri/card0`, KMS, shown on `Kernel.Display`), and guest GL / Vulkan links to renderers the host supplies: `Kernel.Gpu`, `Kernel.Gl`, `Kernel.Vulkan` |
 | `LinuxSandboxBuilder.WithCpus(n)` | several CPUs: the SMP kernel, a host thread per CPU (below) |
+| `LinuxSandboxBuilder.WithMemoryAccess(GuestMemoryAccess.Wrapped)` | opt-in: the guest's compiled code reaches its memory without bounds checks, wrapping inside its own reservation (below, "Guest memory") |
 | `Kernel` | the low level: console, vsock (`Kernel.Vsock`: connect, listen), exit status, stats |
 
 ## Terminals and streaming programs
@@ -126,6 +128,16 @@ that the guest keeps detachable terminals for an attach.
 
 `Encode` writes upstream's format (`KWSNAP1`), byte for byte: a snapshot the Node
 host saved restores here, and one saved here restores there, with the same kernel.
+One addition, which upstream's decoder skips: the modules kwemu's JIT had compiled into
+each table slot, after the memory (`jitBytes` in the header; `KernelSnapshot.JitModules`).
+A restore asked to (`FromSnapshot(snapshot, restoreCompiledCode: true)`,
+`KernelOptions.RestoreCompiledCode`) installs them again (compiled on background threads,
+all cores but one) and tells kwemu so (caps bit 11,
+`build/kernel-patches/kwemu-keep-jit-across-restore.patch`), which then keeps its compiled
+and decoded code instead of starting over: a hot loop compiled 21 blocks after a restore
+instead of 97. It is off by default: for a `dotnet build` the compiles it does at once
+made a resume slower (more so with more CPUs) and the builds after it no faster. A kernel
+without the patch ignores the bit and starts over, as upstream.
 
 Disks are not in the encoding, as upstream: the snapshot records each disk's identity
 and write generation (`ISnapshotDisk`). In this process it also keeps a read-only view
@@ -596,8 +608,9 @@ put host files in front of the guest: it resolves every name itself, one compone
 a time, so a link on the host that points outside the folder resolves inside it, and
 it refuses to create a link that could lead out.
 
-Owners are not kept (an `IFileSystem` has none): files show as uid/gid 1000 and
-`chown` is accepted and ignored, as upstream's Node backend. Hard links answer `EPERM`,
+Owners are not kept (an `IFileSystem` has none): files show as uid/gid 1000 (or
+`MountOptions.Owner`, which a restore must be given again) and `chown` is accepted and
+ignored, as upstream's Node backend. Hard links answer `EPERM`,
 extended attributes and device nodes `EOPNOTSUPP`. An open file is a path: it follows
 the guest's renames, but once the guest unlinks or replaces its name its reads and
 writes answer `ESTALE` (upstream's in-memory backend keeps the orphaned node).
@@ -609,6 +622,17 @@ be given a file system at each saved path, read-only as it was, or it is refused
 files themselves are not in the snapshot: the restore serves whatever the given file
 system holds, and opens the open files again by path (one that is gone answers
 `ESTALE`). Builder mounts that were not in the snapshot are mounted as at boot.
+
+Inode numbers are the hash of each path (an `IFileSystem` has none), which upstream
+offers as the opt-in `inodes: "path"` and this host always is; each saved mount says so
+in the JSON. So a restore may be given a copy of the tree rather than the same file
+system (another `InMemoryFileSystem` with the same files, a folder deleted and created
+again under a `RealFileSystem`, a copy on another host): the restored guest's current
+directories and open files go on wherever the same path holds the same kind of file,
+where upstream's default (the backend's own inode numbers) answers `ESTALE`. The cost is
+upstream's for that option: a rename gives the file, or everything below a renamed
+directory, new numbers, so once the guest's 1 s attribute cache expires a process whose
+current directory was renamed gets `ESTALE` for `.` until it changes directory by path.
 
 Reading a 16 MB file through the mount runs at 130 – 210 MB/s, writing one at
 75 – 180 MB/s (an `InMemoryFileSystem`, two runs under the bench lock, 2026-12-10).
@@ -659,10 +683,59 @@ or none, as the snapshot had (and here input alone too, which upstream cannot gi
 Copying a 1280x720 frame takes 0.26 ms, converting it to RGBA 0.9 ms; a key reaches the
 kernel's buffer in 0.04 ms (median; the bench lock, 2026-12-11).
 
-The virtio-gpu scanout, GL, Vulkan and video (`virtio-gpu.ts`, `gl*.ts`, `vk*.ts`,
-`va*.ts`) are browser renderers and are not ported. Sound (kwsnd) and the camera
+Sound (kwsnd) and the camera
 (kwcam) are not ported yet: the bundled kernel has both drivers, and their probes
 answer that there is no device.
+
+## GPU: virtio-gpu, guest GL, guest Vulkan
+
+```csharp
+LinuxSandbox linux = LinuxSandbox.CreateBuilder()
+    .WithDisplay(new DisplayOptions { Size = new DisplaySize(1280, 720, 96) })
+    .WithGpu()                                                // /dev/dri/card0 + renderD128, 2D KMS
+    .WithGl(new GlOptions { Renderer = myVtestRenderer })    // vsock 1019: Mesa virpipe over vtest
+    .WithVulkan(new VulkanOptions { Renderer = myVkRenderer })// vsock 1018: the kw ICD's streams
+    .Build();
+DisplayFrame? f = linux.Kernel!.Display!.ReadFrame();        // the KMS scanout while a client shows one
+```
+
+Three upstream pieces, each off by default:
+
+- **virtio-gpu** (`js/core/virtio.ts`, `virtio-gpu.ts`: `Devices/Virtio.cs`, `VirtioGpu.cs`). kwvirtio
+  is a virtio transport whose registers are host imports (`wasm_driver_virtio_*`, IRQ 10), with
+  split rings the host reads in guest memory; the bundled kernel has it and the stock
+  `virtio_gpu` DRM driver (`CONFIG_DRM_VIRTIO_GPU=y`), so `WithGpu` gives the guest
+  `/dev/dri/card0` and `renderD128`. The device is upstream's 2D model: display info and an
+  EDID of the display's size (`VirtioGpu.FitSize`, `MakeEdid`; `Display.SetSize` is a
+  hotplug), 2D resources with scattered backing, `SET_SCANOUT`, `TRANSFER_TO_HOST_2D` into a host
+  copy (converted to XRGB8888), `RESOURCE_FLUSH` (`GpuOptions.OnFlush`), and the cursor queue.
+  While a KMS client (Xorg's modesetting, Weston, SDL kmsdrm, Mesa's llvmpipe on dumb buffers)
+  shows a framebuffer, `Kernel.Display` shows that picture instead of kwfb's; without
+  `WithDisplay` the display has no `/dev/fb0`. Everything 3D goes to an `IGpuBackend` if the host
+  gives one (`GpuOptions.Backend`: features, capsets, commands with the guest memory they may
+  touch, answered now or later; fenced answers in order, an unfenced one holds the queue), else
+  `ERR_UNSPEC`, and Mesa renders in software. A snapshot keeps the transport (`devices.gpu`, the
+  rings and status), and is refused while a program holds resources (`virtio-gpu resources`),
+  as upstream's.
+- **Guest GL** (`js/core/gl.ts`, `gl-stream.ts`: `Devices/Gl.cs`). The guest's forwarder
+  (`kwbox vtest`, vtest-bridge.c, in the base) carries Mesa's virpipe clients
+  (`/tmp/.virgl_test`) over one vsock stream to port 1019; `VtestStreamHost` demultiplexes it
+  (u32 length, u32 client, u8 OPEN/DATA/CLOSE/READY/LOG) to an `IVtestRenderer`, with upstream's
+  back pressure (a busy renderer stops the reads). `LinuxSandbox` starts the forwarder after the
+  boot and adds `kw.gl=1` (the guest's profile then points Mesa at virpipe when there is no render
+  node). Renderer state is not in a snapshot; the forwarder relinks by itself after a restore.
+- **Guest Vulkan** (`js/core/vk.ts`: `Devices/Vulkan.cs`). Port 1018, a renderer connection per
+  guest stream (`IVulkanRenderer`). The guest side is the ICD `libvulkan_kw.so`, which the
+  embedded kernel's base does not carry (built with `KW_VK=0`).
+
+Upstream's renderers are browser ones: virglrenderer compiled to wasm on WebGL2 (`virgl.wasm`,
+`gl-gpu.ts`), and a WebGPU replay of the Vulkan subset with a SPIR-V to WGSL translator
+(`vk-host.ts`, `vk-exec.ts`, `kwvk-naga.wasm`). None of them is ported: this host has no WebGL2
+or WebGPU, so the renderer is the host's to supply, behind the interfaces above. The optional
+package `Computerwelt.Unkernel.Gpu` (Silk.NET) gives a host the native ground for one: a headless
+OpenGL ES 3.2 context (EGL surfaceless, Mesa llvmpipe with no GPU) and a WebGPU adapter
+(wgpu-native over Vulkan/lavapipe); its README has the evaluation. Video (`va*.ts`, kw VA-API
+on WebCodecs) is not ported either.
 
 ## What the guest can reach
 
@@ -675,7 +748,10 @@ names the host registered, and the kwwasi file servers the host starts for them,
 the guest runs and the host only sends requests to; and the network only when the host
 adds one (above), and then only the hosts it allows; HTTP interception changes what an
 allowed request carries, never what is allowed. A display and input add nothing the guest
-reaches: the host reads the guest's pixels and queues events for it. No other host file system and no
+reaches: the host reads the guest's pixels and queues events for it. A virtio-gpu adds the
+device's queues, which the host reads in guest memory; its 3D commands, and the guest GL and
+Vulkan links, reach exactly the renderer the host registered, which sees the guest memory a
+command names and nothing else. No other host file system and no
 host process. Two sandboxes share nothing mutable; compiled code is shared
 between kernels of one module, and holds no state of either.
 
@@ -697,6 +773,8 @@ between kernels of one module, and holds no state of either.
 | `js/core/9p.ts`, `mounts.ts` | `P9Server` (`NineP/`), `MountTable`, `Mount` |
 | `js/core/commands.ts` | `HostCommandTable`, `HostCommand`, `HostCommandContext`; `HostCommands.FromBuiltin` for the Bash half's `IBuiltin` |
 | `js/core/display.ts`, `input.ts` | `Display`, `InputDevices`, `LinuxKeys` (`Devices/`) |
+| `js/core/virtio.ts`, `virtio-gpu.ts` | `VirtioHost`, `Virtqueue`, `VirtioGpu`, `IGpuBackend` (`Devices/`) |
+| `js/core/gl.ts`, `gl-stream.ts`, `vk.ts` | `GlHost`, `VtestStreamHost`, `IVtestRenderer`; `VulkanHost`, `IVulkanRenderer` (`Devices/`) |
 | V8 (Liftoff, TurboFan) | the WACS interpreter and the Liftoff IL compiler |
 
 kwemu's JIT tier is the host's (`JitHost`, js/core/jit.ts): kwemu hands over a
@@ -781,6 +859,22 @@ The bundled kernel is the wasm64 one (`vmlinux`, memory64 and table64), so a gue
 more than 4 GiB, on one CPU or several. A 32-bit kernel (upstream's `vmlinux32.wasm`, the same
 kernel lowered to a 32-bit memory) still runs when given as `KernelOptions.Module`, up to
 4 GiB; a snapshot of one restores only on a kernel of the same kind.
+
+`WithMemoryAccess(GuestMemoryAccess.Wrapped)` (`KernelOptions.MemoryAccess`; `ContainerBuilder`
+has it too) is an opt-in for speed. kwemu's compiled blocks then reach the guest's memory with
+no bounds check and no branch: an address is masked into the next power of two of the memory's
+size, and an offset of up to 1 MiB added (`WasmSharedCode.WrapMask`). The mapping is reserved
+that large (the power of two plus 1 MiB, address space only, committed where touched), and the
+engine refuses the code for a memory whose mapping is smaller, so every address the masking can
+make is inside this guest's own region: the sandbox is exactly as contained. What changes is
+the answer to an access past the end of the memory, which only a bug in the kernel or kwemu
+makes: another byte of the guest's own memory, or of the unused reservation beyond it, instead
+of a trap that stops the machine. The kernel's memory never grows, so nothing written beyond its
+end ever becomes part of it. The kernel's own code (the image) stays checked either way, and
+code compiled to wrap is cached apart from code compiled checked. kwemu's guest accesses go
+through its software TLB, three wasm accesses each, and those checks were all of its memory
+benchmark's gap to V8, which checks none (its guard regions): kbench mem in the kernel
+1041-1081 ms checked, 868-971 wrapped, V8 815-838 (`todo.md`).
 
 ## Speed
 

@@ -105,6 +105,8 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
         if (first == exited)
             throw new InvalidOperationException($"the kernel exited while booting: {exited.Result.Reason} (code {exited.Result.Code})", exited.Result.Error);
         await ready.ConfigureAwait(false);
+        // Guest GL: the guest's vtest forwarder (gl.ts GlHost: right after the boot, and after a restore, where it exits at once if one runs).
+        if (_kernelOptions.Gl is { Forwarder: true } && k.Gl is { } gl) await gl.StartForwarderAsync().ConfigureAwait(false);
         if (_kernelOptions.Network?.HttpInterception is { } http)
         {
             var env = new Dictionary<string, string>(StringComparer.Ordinal);
@@ -439,6 +441,9 @@ public sealed class LinuxSandboxBuilder
     NetworkOptions? _network;
     Devices.DisplayOptions? _display;
     Devices.InputOptions? _input;
+    Devices.GpuOptions? _gpu;
+    Devices.GlOptions? _gl;
+    Devices.VulkanOptions? _vulkan;
     readonly List<(IFileSystem, VPath, string)> _imports = [];
     readonly List<MountSpec> _mounts = [];
     readonly Dictionary<string, IBuiltin> _builtins = new(StringComparer.Ordinal);
@@ -455,12 +460,16 @@ public sealed class LinuxSandboxBuilder
     /// disks of its own over the snapshot's (<see cref="KernelSnapshot.ForkDisks"/>),
     /// so one builder makes any number of forks; with it, the disks given must
     /// be the snapshot's, unchanged. The kernel must be the one it was saved by.
+    /// <paramref name="restoreCompiledCode"/>: <see cref="KernelOptions.RestoreCompiledCode"/>.
     /// </summary>
-    public LinuxSandboxBuilder FromSnapshot(KernelSnapshot snapshot)
+    public LinuxSandboxBuilder FromSnapshot(KernelSnapshot snapshot, bool restoreCompiledCode = false)
     {
         _restore = snapshot ?? throw new ArgumentNullException(nameof(snapshot));
+        _restoreCompiledCode = restoreCompiledCode;
         return this;
     }
+
+    bool _restoreCompiledCode;
 
     /// <summary>The kernel to run; default the bundled one.</summary>
     public LinuxSandboxBuilder WithKernel(KernelModule module)
@@ -481,8 +490,25 @@ public sealed class LinuxSandboxBuilder
     }
 
     /// <summary>
+    /// How the guest's compiled code reaches its memory (<see cref="KernelOptions.MemoryAccess"/>):
+    /// <see cref="GuestMemoryAccess.Wrapped"/> drops the bounds checks of kwemu's blocks for
+    /// accesses that wrap inside the guest's own memory. A host choice, not the machine's: it
+    /// applies to a restore as to a boot.
+    /// </summary>
+    public LinuxSandboxBuilder WithMemoryAccess(GuestMemoryAccess access)
+    {
+        _memoryAccess = access;
+        return this;
+    }
+
+    GuestMemoryAccess _memoryAccess;
+
+    /// <summary>
     /// Guest RAM in MiB: 16 to 16384 with the bundled kernel, the wasm64 one (guest memory is
-    /// mapped, not a managed array); at most 4096 with a 32-bit kernel. Default 256.
+    /// mapped, not a managed array); at most 4096 with a 32-bit kernel. Default 256. The bundled
+    /// kernel boots in 88 MiB or more: each guest CPU's emulator takes 48 MiB of it for its
+    /// decoded-code arena and block table (build/kernel-patches/kwemu-larger-op-arena.patch,
+    /// kwemu-wider-block-table.patch).
     /// </summary>
     public LinuxSandboxBuilder WithMemory(int mebibytes)
     {
@@ -560,10 +586,18 @@ public sealed class LinuxSandboxBuilder
     /// (served over 9p, not copied); the first exec waits for it. <paramref name="readOnly"/>:
     /// every change is refused with EROFS.
     /// </summary>
-    public LinuxSandboxBuilder WithMount(string guestPath, IFileSystem fileSystem, bool readOnly = false)
+    public LinuxSandboxBuilder WithMount(string guestPath, IFileSystem fileSystem, bool readOnly = false) =>
+        WithMount(guestPath, fileSystem, new MountOptions { ReadOnly = readOnly });
+
+    /// <summary>
+    /// Mounts <paramref name="fileSystem"/> at <paramref name="guestPath"/> with
+    /// <paramref name="options"/> (read-only, timeouts, the owner its files show).
+    /// </summary>
+    public LinuxSandboxBuilder WithMount(string guestPath, IFileSystem fileSystem, MountOptions options)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
-        _mounts.Add(new MountSpec(MountTable.NormalizeMountPath(guestPath), fileSystem, new MountOptions { ReadOnly = readOnly }));
+        ArgumentNullException.ThrowIfNull(options);
+        _mounts.Add(new MountSpec(MountTable.NormalizeMountPath(guestPath), fileSystem, options));
         return this;
     }
 
@@ -721,6 +755,43 @@ public sealed class LinuxSandboxBuilder
         return this;
     }
 
+    /// <summary>
+    /// Gives the guest a virtio-gpu (/dev/dri/card0: KMS on one scanout), whose picture the host
+    /// reads through <see cref="Kernel.Display"/> while a KMS client shows a framebuffer; 2D unless
+    /// <paramref name="options"/> gives a 3D backend (<see cref="Devices.IGpuBackend"/>). Without
+    /// <see cref="WithDisplay"/> the display has no /dev/fb0.
+    /// </summary>
+    public LinuxSandboxBuilder WithGpu(Devices.GpuOptions? options = null)
+    {
+        _gpu = options ?? new Devices.GpuOptions();
+        return this;
+    }
+
+    /// <summary>
+    /// Guest GL through the host's vtest renderer (vsock port 1019): the guest's forwarder is started
+    /// after the boot, and <c>kw.gl=1</c> on the command line makes the guest's profile point Mesa at
+    /// it (GALLIUM_DRIVER=virpipe when there is no render node), as upstream's page does.
+    /// </summary>
+    public LinuxSandboxBuilder WithGl(Devices.GlOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(options.Renderer);
+        _gl = options;
+        return this;
+    }
+
+    /// <summary>
+    /// Guest Vulkan through the host's renderer (vsock port 1018). The guest needs the kw ICD
+    /// (libvulkan_kw.so), which the embedded kernel's base does not carry (built with KW_VK=0).
+    /// </summary>
+    public LinuxSandboxBuilder WithVulkan(Devices.VulkanOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(options.Renderer);
+        _vulkan = options;
+        return this;
+    }
+
     /// <summary>Interpret every kernel function rather than compile them to IL (slow; for diagnosis).</summary>
     public LinuxSandboxBuilder WithoutCompilation()
     {
@@ -758,15 +829,20 @@ public sealed class LinuxSandboxBuilder
             Module = _module,
             MemoryMiB = _memoryMiB,
             Cpus = _cpus > 0 ? _cpus : _restore is null ? 1 : 0,
-            AppendCmdline = _appendCmdline,
+            AppendCmdline = _gl is null ? _appendCmdline : string.IsNullOrEmpty(_appendCmdline) ? "kw.gl=1" : _appendCmdline + " kw.gl=1",
             Disks = _restore is not null && _disks.Count == 0 && _distro is null ? _restore.ForkDisks() : _distro is null ? [.. _disks] : [_distro, .. _disks],
             Restore = _restore,
+            RestoreCompiledCode = _restoreCompiledCode,
+            MemoryAccess = _memoryAccess,
             Log = _log,
             Compile = _compile,
             ConsoleOutput = console,
             Network = _network,
             Display = _display,
             Input = _input,
+            Gpu = _gpu,
+            Gl = _gl,
+            Vulkan = _vulkan,
             Mounts = [.. _mounts],
             Commands = commands,
             RootFileSystem = root,

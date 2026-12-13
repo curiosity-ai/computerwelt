@@ -762,7 +762,7 @@ test("HttpBase keeps a range only if its Content-Range is the interval it asked 
 // that answers single Range requests from a pattern image and records them.
 const KiB = 1024, CS = 256 * KiB;
 
-async function rangeServer(size: number, { fail, hold, etag = () => '"img"', total = () => size }: { fail?: (start: number, end: number) => boolean; hold?: (start: number, end: number) => Promise<void> | undefined; etag?: () => string; total?: () => number } = {}) {
+async function rangeServer(size: number, { fail, hold, holdEnd, cut, etag = () => '"img"', total = () => size }: { fail?: (start: number, end: number) => boolean; hold?: (start: number, end: number) => Promise<void> | undefined; holdEnd?: (start: number, end: number) => Promise<void> | undefined; cut?: (start: number, end: number) => boolean; etag?: () => string; total?: () => number } = {}) {
 	const img = new Uint8Array(size);
 	for (let i = 0; i < size; i++) img[i] = (i * 7 + (i >> 12)) & 255;
 	const ranges: Array<[number, number]> = [];
@@ -772,9 +772,21 @@ async function rangeServer(size: number, { fail, hold, etag = () => '"img"', tot
 		const start = Number(m[1]), end = Math.min(size - 1, Number(m[2]));
 		ranges.push([start, end + 1]);
 		if (fail?.(start, end + 1)) { res.writeHead(500); res.end(); return; }
+		const tail = holdEnd?.(start, end + 1);
+		if (tail) {
+			// Every byte, then the chunked body's end only later.
+			res.writeHead(206, { "content-range": `bytes ${start}-${end}/${total()}`, etag: etag() });
+			res.write(img.subarray(start, end + 1));
+			await tail;
+			res.end();
+			return;
+		}
 		res.writeHead(206, { "content-range": `bytes ${start}-${end}/${total()}`, "content-length": end - start + 1, etag: etag() });
 		const wait = hold?.(start, end + 1);
-		if (wait) {
+		if (cut?.(start, end + 1)) {
+			// The first chunk, then the connection drops: a body cut mid-stream.
+			res.write(img.subarray(start, start + CS), () => res.destroy());
+		} else if (wait) {
 			res.write(img.subarray(start, start + CS));
 			await wait;
 			res.end(img.subarray(start + CS, end + 1));
@@ -865,6 +877,27 @@ test("HttpBase read-ahead: chunks arrive streamed, so a read waits only for its 
 		assert.ok(r7 instanceof Promise);
 		gate.resolve();
 		assert.deepEqual(await r7, s.img.subarray(7 * CS, 7 * CS + 4096));
+		await settled(b);
+	} finally {
+		gate.resolve();
+		await s.close();
+	}
+});
+
+test("HttpBase: without cacheTurns a chunk's readers resume when its bytes are in, not at the end of the response", async () => {
+	const MiB = 1024 * KiB;
+	const gate = deferred();
+	const s = await rangeServer(8 * MiB, { holdEnd: (a, e) => (e - a > CS ? gate.promise : undefined) });
+	const late = (p: unknown) => Promise.race([Promise.resolve(p), new Promise((r) => setTimeout(() => r("timeout"), 2000))]);
+	try {
+		// The prefetch [256 KiB, 1 MiB): a read of its last chunk.
+		const b = await HttpBase.open(s.url, { prefetch: MiB });
+		assert.deepEqual(await late(b.read(MiB - 4096, 4096)), s.img.subarray(MiB - 4096, MiB));
+		// Chunk 4, right after the prefetch, and its read-ahead window, chunks 5-8: a read of its last chunk.
+		await b.read(4 * CS, 4096);
+		while (!s.ranges.some(([a, e]) => a === 5 * CS && e === 9 * CS)) await new Promise((r) => setTimeout(r, 5));
+		assert.deepEqual(await late(b.read(8 * CS, 4096)), s.img.subarray(8 * CS, 8 * CS + 4096));
+		gate.resolve();
 		await settled(b);
 	} finally {
 		gate.resolve();
@@ -988,6 +1021,273 @@ test("HttpBase background: a read in it before the prefetch settled starts it af
 		assert.deepEqual(b.read(4 * MiB - 4096, 4096), s.img.subarray(4 * MiB - 4096, 4 * MiB));
 	} finally {
 		release();
+		await s.close();
+	}
+});
+
+// The browser's HTTP cache (HttpBase #get, cacheTurns): Chrome lets one request
+// at a time use a URL's cache entry. Node has no HTTP cache: this pins the URLs
+// and the cache modes.
+test("HttpBase cacheTurns: each maxRequest block has a URL of its own; one request at a time uses each, another skips the cache, a stream waits; the ETag check stays", async (t) => {
+	const MiB = 1024 * KiB;
+	let gate = deferred(), etag = '"img"';
+	const holds = new Set([MiB, 6 * MiB]);
+	const s = await rangeServer(8 * MiB, { hold: (a) => (holds.has(a) ? gate.promise : undefined), etag: () => etag });
+	const real = globalThis.fetch;
+	const asked: string[] = [];
+	t.mock.method(globalThis, "fetch", (url: string, init?: RequestInit) => {
+		asked.push(`${url.slice(s.url.length) || "-"} ${new Headers(init?.headers).get("range")} ${init?.cache}`);
+		return real(url, init);
+	});
+	const range = (a: number, e: number) => `bytes=${a}-${e - 1}`;
+	try {
+		// Blocks of 2 MiB: the prefetch [0, 1 MiB) is the image's URL, then ?kwb=0 to ?kwb=3.
+		const b = await HttpBase.open(s.url, { prefetch: MiB, background: 4 * MiB, maxRequest: 2 * MiB, readAhead: false, strict: true, cacheTurns: true });
+		while (b.stats.prefetchState === "running") await new Promise((r) => setTimeout(r, 20));
+		// A range held in block 3 keeps its entry: block 2 uses its own, block 3 skips the
+		// cache; a held read in block 0 starts the background tier, whose piece there waits.
+		const held = b.read(6 * MiB, 2 * CS);
+		assert.deepEqual(await b.read(4 * MiB, 4096), s.img.subarray(4 * MiB, 4 * MiB + 4096));
+		assert.deepEqual(await b.read(7 * MiB, 4096), s.img.subarray(7 * MiB, 7 * MiB + 4096));
+		const trigger = b.read(MiB, 2 * CS);
+		await new Promise((r) => setTimeout(r, 200));
+		assert.equal(b.stats.backgroundState, "running");
+		assert.deepEqual(asked, [`- ${range(0, CS)} no-cache`, `- ${range(CS, MiB)} force-cache`, `?kwb=3 ${range(6 * MiB, 6 * MiB + 2 * CS)} force-cache`,
+			`?kwb=2 ${range(4 * MiB, 4 * MiB + CS)} force-cache`, `?kwb=3 ${range(7 * MiB, 7 * MiB + CS)} no-store`, `?kwb=0 ${range(MiB, MiB + 2 * CS)} force-cache`]);
+		gate.resolve();
+		assert.deepEqual(await held, s.img.subarray(6 * MiB, 6 * MiB + 2 * CS));
+		assert.deepEqual(await trigger, s.img.subarray(MiB, MiB + 2 * CS));
+		while (b.stats.backgroundState === "running") await new Promise((r) => setTimeout(r, 20));
+		assert.equal(b.stats.backgroundState, "done");
+		// The pieces end at block ends.
+		assert.deepEqual(asked.slice(6), [`?kwb=0 ${range(MiB + 2 * CS, 2 * MiB)} force-cache`, `?kwb=1 ${range(2 * MiB, 4 * MiB)} force-cache`]);
+		// A range that skips the cache is still held to the ETag open() saw.
+		holds.add(7 * MiB + CS);
+		gate = deferred();
+		const held2 = b.read(7 * MiB + CS, 2 * CS);
+		while (!s.ranges.some(([a]) => a === 7 * MiB + CS)) await new Promise((r) => setTimeout(r, 5));
+		etag = '"another build"';
+		await assert.rejects(async () => b.read(7 * MiB + 3 * CS, 4096), /changed since it was opened/);
+		assert.equal(asked.at(-1), `?kwb=3 ${range(7 * MiB + 3 * CS, 8 * MiB)} no-store`);
+		gate.resolve();
+		assert.deepEqual(await held2, s.img.subarray(7 * MiB + CS, 7 * MiB + 3 * CS));
+		// A URL with a query of its own (a signed one) is fetched as it is: one entry, one request at a time.
+		etag = '"img"';
+		gate = deferred();
+		const q = await HttpBase.open(`${s.url}?sig=1`, { prefetch: false, maxRequest: 2 * MiB, readAhead: false, cacheTurns: true });
+		asked.length = 0;
+		const held3 = q.read(6 * MiB, 2 * CS);
+		await q.read(2 * MiB, 4096);
+		assert.deepEqual(asked, [`?sig=1 ${range(6 * MiB, 6 * MiB + 2 * CS)} force-cache`, `?sig=1 ${range(2 * MiB, 2 * MiB + CS)} no-store`]);
+		gate.resolve();
+		await held3;
+		// A fragment stays after the query.
+		const f = await HttpBase.open(`${s.url}#disk`, { prefetch: false, maxRequest: 2 * MiB, readAhead: false, cacheTurns: true });
+		asked.length = 0;
+		await f.read(2 * MiB, 4096);
+		assert.deepEqual(asked, [`?kwb=1#disk ${range(2 * MiB, 2 * MiB + CS)} force-cache`]);
+		// Without cacheTurns (the default, Node): the image's URL, every request through the cache, as many at once as asked.
+		gate = deferred();
+		const off = await HttpBase.open(s.url, { prefetch: false, maxRequest: 2 * MiB, readAhead: false });
+		asked.length = 0;
+		const held4 = off.read(6 * MiB, 2 * CS);
+		await off.read(7 * MiB, 4096);
+		assert.deepEqual(asked, [`- ${range(6 * MiB, 6 * MiB + 2 * CS)} force-cache`, `- ${range(7 * MiB, 7 * MiB + CS)} force-cache`]);
+		gate.resolve();
+		await held4;
+	} finally {
+		gate.resolve();
+		await s.close();
+	}
+});
+
+// A URL that is not http(s) (blob:, data:) has one entry: no block URLs.
+test("HttpBase cacheTurns: a blob: URL is fetched as it is", async (t) => {
+	const MiB = 1024 * KiB;
+	const s = await rangeServer(8 * MiB);
+	const real = globalThis.fetch;
+	const asked: string[] = [];
+	t.mock.method(globalThis, "fetch", (url: string, init?: RequestInit) => {
+		asked.push(url);
+		return real(s.url, init);
+	});
+	try {
+		const url = "blob:http://127.0.0.1/0b5c6c3e-4f9a-4c43-9d7e-1f0c1c3a8f00";
+		const b = await HttpBase.open(url, { prefetch: false, cacheTurns: true });
+		await readSeq(b, s.img, 0, 6 * MiB, 512 * KiB);
+		await settled(b);
+		assert.ok(asked.length > 2 && asked.every((u) => u === url), asked.join("\n"));
+	} finally {
+		await s.close();
+	}
+});
+
+// cacheTurns' blocks: a read-ahead window cut at the end of its block is a
+// short one, so the next window is asked for halfway into what it got.
+test("HttpBase cacheTurns: read-ahead windows stop at block ends, and the next one comes halfway into the cut one", async (t) => {
+	const MiB = 1024 * KiB;
+	const s = await rangeServer(16 * MiB);
+	const real = globalThis.fetch;
+	let at = 0;
+	const asked: string[] = [];
+	t.mock.method(globalThis, "fetch", (url: string, init?: RequestInit) => {
+		const m = /bytes=(\d+)-(\d+)/.exec(new Headers(init?.headers).get("range") ?? "");
+		if (m) asked.push(`${url.slice(s.url.length) || "-"} [${Number(m[1]) / CS}, ${(Number(m[2]) + 1) / CS}) at ${at}`);
+		return real(url, init);
+	});
+	try {
+		const b = await HttpBase.open(s.url, { prefetch: false, cacheTurns: true });
+		for (let off = 0; off < 12 * MiB; off += 64 * KiB) {
+			at = Math.floor(off / CS);
+			assert.deepEqual(await b.read(off, 64 * KiB), s.img.subarray(off, off + 64 * KiB));
+		}
+		await settled(b);
+		// Chunk 1 with the first window; [14, 16) is cut at the block's end, so [16, 32) waits for chunk 15.
+		assert.deepEqual(asked, ["- [0, 1) at 0", "?kwb=0 [1, 6) at 1", "?kwb=0 [6, 14) at 4", "?kwb=0 [14, 16) at 10",
+			"?kwb=1 [16, 32) at 15", "?kwb=2 [32, 48) at 24", "?kwb=3 [48, 64) at 40"]);
+	} finally {
+		await s.close();
+	}
+});
+
+test("HttpBase cacheTurns: a read across two blocks gets the right bytes from both URLs", async (t) => {
+	const MiB = 1024 * KiB;
+	const s = await rangeServer(8 * MiB);
+	const real = globalThis.fetch;
+	const asked: string[] = [];
+	t.mock.method(globalThis, "fetch", (url: string, init?: RequestInit) => {
+		asked.push(`${url.slice(s.url.length) || "-"} ${new Headers(init?.headers).get("range")}`);
+		return real(url, init);
+	});
+	try {
+		const b = await HttpBase.open(s.url, { prefetch: false, readAhead: false, cacheTurns: true });
+		assert.deepEqual(await b.read(4 * MiB - CS - 100, 2 * CS), s.img.subarray(4 * MiB - CS - 100, 4 * MiB + CS - 100));
+		assert.deepEqual(asked.slice(1).sort(), [`?kwb=0 bytes=${4 * MiB - 2 * CS}-${4 * MiB - 1}`, `?kwb=1 bytes=${4 * MiB}-${4 * MiB + CS - 1}`]);
+	} finally {
+		await s.close();
+	}
+});
+
+// A failed range ends its turn: the block's background piece still runs.
+test("HttpBase cacheTurns: after a failed range in a block (an error, a cut body, a stale cached copy), the background piece there runs", async (t) => {
+	const MiB = 1024 * KiB;
+	let kind = "";
+	const bad = (a: number) => a === 2 * MiB;
+	const s = await rangeServer(8 * MiB, { fail: (a) => kind === "500" && bad(a), cut: (a) => kind === "cut" && bad(a) });
+	const real = globalThis.fetch;
+	const asked: string[] = [];
+	t.mock.method(globalThis, "fetch", (url: string, init?: RequestInit) => {
+		const m = /bytes=(\d+)-(\d+)/.exec(new Headers(init?.headers).get("range") ?? "");
+		asked.push(`${m?.[1]} ${init?.cache}`);
+		if (kind === "stale" && m && bad(Number(m[1])) && init?.cache === "force-cache") {
+			const a = Number(m[1]), e = Number(m[2]) + 1;
+			return Promise.resolve(new Response(s.img.slice(a, e), { status: 206, headers: { "content-range": `bytes ${a}-${e - 1}/${8 * MiB}`, etag: '"an older build"' } }));
+		}
+		return real(url, init);
+	});
+	try {
+		for (kind of ["500", "cut", "stale"]) {
+			const b = await HttpBase.open(s.url, { prefetch: MiB, background: 4 * MiB, readAhead: false, strict: true, cacheTurns: true });
+			while (b.stats.prefetchState === "running") await new Promise((r) => setTimeout(r, 20));
+			asked.length = 0;
+			// The read in block 0 starts the tier; its piece there waits for the read's turn.
+			const r = Promise.resolve(b.read(2 * MiB, 2 * CS));
+			if (kind === "stale") assert.deepEqual(await r, s.img.subarray(2 * MiB, 2 * MiB + 2 * CS));
+			else await assert.rejects(r, kind === "500" ? /HTTP 500/ : /short range read|terminated|fetch failed/);
+			const t0 = Date.now();
+			while (b.stats.backgroundState !== "done") {
+				assert.ok(b.stats.backgroundState === "running" && Date.now() - t0 < 5000, `${kind}: background ${b.stats.backgroundState}`);
+				await new Promise((r) => setTimeout(r, 20));
+			}
+			assert.deepEqual(b.read(2 * MiB, 2 * CS), s.img.subarray(2 * MiB, 2 * MiB + 2 * CS));
+			if (kind === "stale") assert.deepEqual(asked.slice(0, 2), [`${2 * MiB} force-cache`, `${2 * MiB} reload`]);
+		}
+	} finally {
+		await s.close();
+	}
+});
+
+// cacheTurns: a stream (prefetch, background piece) takes its turn before it
+// marks its chunks pending, so a read meanwhile never waits for another
+// request's body, however long that takes.
+test("HttpBase cacheTurns: a background piece waiting for its turn leaves reads in it to their own requests, then asks only for what is missing", async (t) => {
+	const MiB = 1024 * KiB;
+	const gate = deferred();
+	const s = await rangeServer(8 * MiB, { hold: (a) => (a === MiB ? gate.promise : undefined) });
+	const real = globalThis.fetch;
+	const asked: string[] = [];
+	t.mock.method(globalThis, "fetch", (url: string, init?: RequestInit) => {
+		asked.push(`${new Headers(init?.headers).get("range")} ${init?.cache}`);
+		return real(url, init);
+	});
+	const range = (a: number, e: number) => `bytes=${a}-${e - 1}`;
+	try {
+		const b = await HttpBase.open(s.url, { prefetch: MiB, background: 4 * MiB, readAhead: false, cacheTurns: true });
+		while (b.stats.prefetchState === "running") await new Promise((r) => setTimeout(r, 20));
+		// A lazy range whose body stalls after its first chunk holds the turn; the read starts the tier.
+		const held = b.read(MiB, 2 * CS);
+		await new Promise((r) => setTimeout(r, 100));
+		assert.equal(b.stats.backgroundState, "running");
+		const r = await Promise.race([Promise.resolve(b.read(3 * MiB, 4096)), new Promise((r) => setTimeout(() => r("timeout"), 2000))]);
+		assert.deepEqual(r, s.img.subarray(3 * MiB, 3 * MiB + 4096));
+		assert.deepEqual(asked.slice(2), [`${range(MiB, MiB + 2 * CS)} force-cache`, `${range(3 * MiB, 3 * MiB + CS)} no-store`]);
+		gate.resolve();
+		assert.deepEqual(await held, s.img.subarray(MiB, MiB + 2 * CS));
+		while (b.stats.backgroundState === "running") await new Promise((r) => setTimeout(r, 20));
+		assert.equal(b.stats.backgroundState, "done");
+		// From the first chunk still missing to the last; chunk 12 in between is left as it is.
+		assert.deepEqual(asked.slice(4), [`${range(MiB + 2 * CS, 4 * MiB)} force-cache`]);
+	} finally {
+		gate.resolve();
+		await s.close();
+	}
+});
+
+// cacheTurns: the first read-ahead window right after a lazy run comes in the
+// run's request, so it does not go around the cache while the run has the turn.
+test("HttpBase cacheTurns: a read-ahead window right after a read comes in its request; the read waits only for its own chunks", async () => {
+	const gate = deferred();
+	const s = await rangeServer(8 * 1024 * KiB, { hold: (a) => (a === 5 * CS ? gate.promise : undefined) });
+	try {
+		const b = await HttpBase.open(s.url, { prefetch: false, cacheTurns: true });
+		await b.read(4 * CS, 4096);   // chunk 4: lazy (chunk 3 is not here)
+		// Chunk 5, after chunk 4: the window of chunks 6-9 comes in the same request, held after chunk 5.
+		const r5 = await Promise.race([Promise.resolve(b.read(5 * CS, 4096)), new Promise((r) => setTimeout(() => r("timeout"), 2000))]);
+		assert.deepEqual(r5, s.img.subarray(5 * CS, 5 * CS + 4096));
+		assert.deepEqual(s.ranges, [[0, CS], [4 * CS, 5 * CS], [5 * CS, 10 * CS]]);
+		assert.equal(b.stats.lazyRequests, 2);
+		assert.equal(b.stats.aheadRequests, 1);
+		const r7 = b.read(7 * CS, 4096);
+		assert.ok(r7 instanceof Promise);
+		gate.resolve();
+		assert.deepEqual(await r7, s.img.subarray(7 * CS, 7 * CS + 4096));
+		await settled(b);
+		assert.equal(b.stats.aheadBytes, 4 * CS);
+	} finally {
+		gate.resolve();
+		await s.close();
+	}
+});
+
+test("HttpBase cacheTurns: a folded request that fails fails the read's own chunks and leaves the window's to lazy reads", async () => {
+	const s = await rangeServer(8 * 1024 * KiB, { cut: (a) => a === 5 * CS || a === 20 * CS });
+	try {
+		const logs: string[] = [];
+		const b = await HttpBase.open(s.url, { prefetch: false, cacheTurns: true, log: (m) => logs.push(m) });
+		await b.read(4 * CS, 4096);
+		// Chunks 6-9 ride with chunk 5; the body stops after chunk 5: the read has its bytes.
+		assert.deepEqual(await b.read(5 * CS, 4096), s.img.subarray(5 * CS, 5 * CS + 4096));
+		assert.deepEqual(s.ranges.at(-1), [5 * CS, 10 * CS]);
+		await settled(b);
+		assert.ok(logs.some((m) => /range 1310720-2621439 failed .* reading its read-ahead part lazily/.test(m)), logs.join("\n"));
+		assert.ok(!b.chunks.has(6));
+		assert.deepEqual(await b.read(6 * CS + 100, 4096), s.img.subarray(6 * CS + 100, 6 * CS + 4196));
+		assert.deepEqual(s.ranges.at(-1)?.[0], 6 * CS);
+		// A read of two chunks, 20 and 21, with its window: cut after chunk 20, so the read fails.
+		await b.read(19 * CS, 4096);
+		await assert.rejects(async () => b.read(20 * CS, 2 * CS), /short range read|terminated|fetch failed/);
+		assert.deepEqual(s.ranges.at(-1), [20 * CS, 26 * CS]);
+	} finally {
 		await s.close();
 	}
 });

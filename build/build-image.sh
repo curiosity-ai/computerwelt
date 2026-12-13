@@ -66,7 +66,16 @@ for image in Computerwelt.Unkernel.Image Computerwelt.Unkernel.Image.Smp; do
 	smp=()
 	[ "$image" = Computerwelt.Unkernel.Image.Smp ] && smp=(--smp)
 	dotnet "$tool/bin/$config/net11.0/Computerwelt.Unkernel.ImageBuilder.dll" "$il" "${smp[@]}"
-	run_crossgen "$il" -o "$out.tmp" -r "$framework/*.dll" -r "$engine" --targetos "$os" --targetarch "$arch" -O
+	# The engine in the image's version bubble (--inputbubble, --inputbubbleref): its field offsets
+	# become constants and its small accessors inline, where outside the bubble every engine field
+	# was read through an indirection cell and every accessor was a call (the kernel's own functions
+	# ran 4-8x V8's until the runtime's Tier1 replaced them; boot 15 % and kbench fp 20 % faster
+	# with it). crossgen2 calls --inputbubbleref unsupported: the condition it guards, the image
+	# running against a different engine build, is what KernelImage refuses already (the engine's
+	# MVID). IMAGE_CROSSGEN_ARGS replaces these arguments.
+	bubble=(--inputbubble "--inputbubbleref:$engine")
+	# shellcheck disable=SC2086
+	run_crossgen "$il" -o "$out.tmp" -r "$framework/*.dll" -r "$engine" --targetos "$os" --targetarch "$arch" -O ${IMAGE_CROSSGEN_ARGS-${bubble[*]}}
 	mv "$out.tmp" "$out"
 	ls -la "$il" "$out"
 done

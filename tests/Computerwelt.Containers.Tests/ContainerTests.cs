@@ -21,6 +21,25 @@ public class ContainerTests
     }
 
     [Fact]
+    public void Memory_and_cpus_are_checked_when_given()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => Container.Create("alpine:3.22").WithMemory(64));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Container.Create("alpine:3.22").WithCpus(0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => Container.Create("alpine:3.22").WithCpus(17));
+        Container.Create("alpine:3.22").WithMemory(96).WithCpus(2);
+    }
+
+    [Fact]
+    public async Task A_container_with_two_cpus_sees_two()
+    {
+        if (!Enabled) return;
+        await using Container c = await Alpine().WithCpus(2).StartAsync();
+        ExecResult r = await c.ExecAsync("nproc");
+        Assert.Equal(0, r.ExitCode);
+        Assert.Equal("2", r.Stdout.ToString().Trim());
+    }
+
+    [Fact]
     public async Task Runs_a_command_in_the_image_with_its_own_pid_namespace()
     {
         if (!Enabled) return;
@@ -54,6 +73,40 @@ public class ContainerTests
         await using Container c = await Alpine().WithUser("nobody").StartAsync();
         Assert.Equal("65534\n", (await c.ExecAsync("id -u")).Stdout.ToString());
         Assert.Equal("0\n", (await c.ExecAsync("id -u", new ContainerExecOptions { User = "root" })).Stdout.ToString());
+    }
+
+    [Fact]
+    public async Task A_snapshot_resumes_with_its_writable_layer_and_volumes()
+    {
+        if (!Enabled) return;
+        var volume = new InMemoryFileSystem();
+        ContainerSnapshot snap;
+        string id;
+        await using (Container c = await Alpine().WithVolume("/data", volume).WithEnvironmentVariable("MODE", "saved").StartAsync())
+        {
+            Assert.Equal(0, (await c.ExecAsync("echo kept > /etc/motd && echo out > /data/f")).ExitCode);
+            id = c.Id;
+            snap = await c.SnapshotAsync();
+        }
+        using var encoded = new MemoryStream();
+        snap.Encode(encoded);
+        encoded.Position = 0;
+        ContainerSnapshot decoded = ContainerSnapshot.Decode(encoded);
+        Assert.Equal(id, decoded.Id);
+        Assert.Equal(["/data"], decoded.VolumePaths);
+        for (int i = 0; i < 2; i++)
+        {
+            await using Container r = await Alpine().WithVolume("/data", volume).FromSnapshot(decoded).StartAsync();
+            Assert.Equal(id, r.Id);
+            ExecResult x = await r.ExecAsync("cat /etc/motd /data/f; echo $MODE; ps -o pid= | head -1 | tr -d ' '");
+            Assert.Equal(0, x.ExitCode);
+            Assert.Equal("kept\nout\nsaved\n1\n", x.Stdout.ToString());
+            Assert.Equal(0, (await r.ExecAsync("echo changed > /etc/motd")).ExitCode);
+        }
+        await Assert.ThrowsAsync<ArgumentException>(async () =>
+        {
+            await using Container bad = await Alpine().FromSnapshot(decoded).StartAsync();
+        });
     }
 
     [Fact]

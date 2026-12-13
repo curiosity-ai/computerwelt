@@ -30,10 +30,18 @@ public sealed class ContainerBuilder
     string? _user;
     string? _hostname;
     int _memory = 1024;
+    int _cpus = DefaultCpus;
+
+    /// <summary>
+    /// A container's CPUs when not given: two where the host has four or more cores (a build's
+    /// processes, the CLI and its servers, run side by side; todo.md), else one.
+    /// </summary>
+    public static int DefaultCpus => Environment.ProcessorCount >= 4 ? 2 : 1;
     int? _writableMiB;
     ExecutionLimits _limits = new() { Timeout = TimeSpan.FromMinutes(10), MaxOutputBytes = 64_000_000 };
     NetworkOptions? _network;
     readonly List<string> _trusted = [];
+    ContainerSnapshot? _restore;
 
     internal ContainerBuilder(string reference) => _reference = reference;
 
@@ -154,13 +162,44 @@ public sealed class ContainerBuilder
         return this;
     }
 
-    /// <summary>Guest memory in MiB; default 1024 (see <see cref="LinuxSandboxBuilder.WithMemory(int)"/> for the range).</summary>
+    /// <summary>
+    /// Guest memory in MiB; default 1024, at least 96 (the bundled kernel boots in 88 MiB or
+    /// more; see <see cref="LinuxSandboxBuilder.WithMemory(int)"/> for the range).
+    /// </summary>
     public ContainerBuilder WithMemory(int mebibytes)
     {
-        ArgumentOutOfRangeException.ThrowIfLessThan(mebibytes, 64);
+        ArgumentOutOfRangeException.ThrowIfLessThan(mebibytes, 96);
         _memory = mebibytes;
         return this;
     }
+
+    /// <summary>
+    /// Guest CPUs (<see cref="LinuxSandboxBuilder.WithCpus(int)"/>), 1 to
+    /// <see cref="Kernel.MaxCpus"/>; default <see cref="DefaultCpus"/>. A build of several processes (the .NET SDK's
+    /// CLI, its MSBuild and compiler servers) runs much faster on two: a `dotnet build` of a
+    /// console project, 35-43 s on one, 21-31 s on two (todo.md). A container restored from
+    /// a snapshot has the snapshot's.
+    /// </summary>
+    public ContainerBuilder WithCpus(int cpus)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(cpus, 1);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(cpus, Kernel.MaxCpus);
+        _cpus = cpus;
+        return this;
+    }
+
+    /// <summary>
+    /// How the guest's compiled code reaches its memory
+    /// (<see cref="LinuxSandboxBuilder.WithMemoryAccess(GuestMemoryAccess)"/>); default checked.
+    /// Applies to a container restored from a snapshot too.
+    /// </summary>
+    public ContainerBuilder WithMemoryAccess(GuestMemoryAccess access)
+    {
+        _memoryAccess = access;
+        return this;
+    }
+
+    GuestMemoryAccess _memoryAccess;
 
     /// <summary>The size of the writable layer (a tmpfs in guest memory) in MiB; default half the memory.</summary>
     public ContainerBuilder WithWritableLayerSize(int mebibytes)
@@ -218,6 +257,19 @@ public sealed class ContainerBuilder
         return this;
     }
 
+    /// <summary>
+    /// Resume <paramref name="snapshot"/> (<see cref="Container.SnapshotAsync"/>) instead of
+    /// starting a new container. The builder must be given what the snapshot's container was:
+    /// the same image, the same layers (and trusted certificates), and volumes at the same paths,
+    /// whose file systems are served again. Its environment, working directory, user and host
+    /// name are the snapshot's; memory is the machine's.
+    /// </summary>
+    public ContainerBuilder FromSnapshot(ContainerSnapshot snapshot)
+    {
+        _restore = snapshot ?? throw new ArgumentNullException(nameof(snapshot));
+        return this;
+    }
+
     /// <summary>Pulls the image when needed, boots the sandbox, and starts the container.</summary>
     public async Task<Container> StartAsync(CancellationToken cancellationToken = default)
     {
@@ -242,19 +294,41 @@ public sealed class ContainerBuilder
         if (_trusted.Count > 0) extra.Add(await TrustLayerAsync(root, env, cancellationToken).ConfigureAwait(false));
         IReadOnlyList<IFileSystem> lowers = [root, .. extra];
         foreach (ContainerVolume v in _volumes) await Container.CheckNoSymlinkAsync(lowers, v.ContainerPath, cancellationToken).ConfigureAwait(false);
+        if (_restore is { } s)
+        {
+            if (s.ImageConfigDigest != image.ConfigDigest)
+                throw new ArgumentException($"the snapshot is of image {s.ImageConfigDigest}, not {image.ConfigDigest}");
+            if (s.Lowers != lowers.Count)
+                throw new ArgumentException($"the snapshot's container has {s.Lowers} read-only layers, this one {lowers.Count}");
+            if (!s.VolumePaths.SequenceEqual(_volumes.Select(v => v.ContainerPath)))
+                throw new ArgumentException($"the snapshot's container has volumes at [{string.Join(", ", s.VolumePaths)}]; give the same");
+            env = new Dictionary<string, string>(s.Environment, StringComparer.Ordinal);
+        }
 
         var b = LinuxSandbox.CreateBuilder().WithMemory(_memory).WithLimits(_limits).WithUsername("root");
+        if (_cpus > 1 && _restore is null) b.WithCpus(_cpus);
+        b.WithMemoryAccess(_memoryAccess);
         if (_log is not null) b.WithLog(_log);
-        for (int i = 0; i < lowers.Count; i++) b.WithMount($"{Container.LayersPath}/{i}", lowers[i], readOnly: true);
+        // The layers' files show as the container's user's (an IFileSystem keeps no owners): root
+        // for most images, as Docker shows them. Programs that trust a directory only when it is
+        // their own (.NET's named mutexes, under ~/.dotnet: the MSBuild and compiler servers) need it.
+        string? owner = _restore is { } saved ? saved.User : _user ?? image.Config.User;
+        (int ownerUid, _, _) = await Container.ResolveUserAsync(lowers, image, owner, cancellationToken).ConfigureAwait(false);
+        var layerOptions = new MountOptions { ReadOnly = true, Owner = (uint)ownerUid };
+        for (int i = 0; i < lowers.Count; i++) b.WithMount($"{Container.LayersPath}/{i}", lowers[i], layerOptions);
         for (int i = 0; i < _volumes.Count; i++) b.WithMount($"{Container.VolumesPath}/{i}", _volumes[i].FileSystem, _volumes[i].ReadOnly);
         if (_network is not null) b.WithNetwork(_network);
         foreach (Action<LinuxSandboxBuilder> c in _configure) c(b);
+        if (_restore is not null) b.FromSnapshot(_restore.Kernel);
         LinuxSandbox sandbox = b.Build();
-        var container = new Container(image, sandbox, lowers, [.. _volumes], env,
-            _workdir ?? image.Config.WorkingDir ?? "/", _user ?? image.Config.User, _hostname, _writableMiB ?? Math.Max(64, _memory / 2), owned);
+        var container = _restore is { } r
+            ? new Container(image, sandbox, lowers, [.. _volumes], env, r.WorkingDirectory, r.User, r.Hostname, _writableMiB ?? Math.Max(64, _memory / 2), owned, r)
+            : new Container(image, sandbox, lowers, [.. _volumes], env,
+                _workdir ?? image.Config.WorkingDir ?? "/", _user ?? image.Config.User, _hostname, _writableMiB ?? Math.Max(64, _memory / 2), owned);
         try
         {
-            await container.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            if (_restore is null) await container.InitializeAsync(cancellationToken).ConfigureAwait(false);
+            else await sandbox.StartAsync(cancellationToken).ConfigureAwait(false);
         }
         catch
         {

@@ -428,6 +428,11 @@ namespace Wacs.Core.Compilation
                 case ExtCode.I64TruncSatF32U:
                 case ExtCode.I64TruncSatF64S:
                 case ExtCode.I64TruncSatF64U:
+                // ---- Wide arithmetic (0xFC 0x13..0x16): no immediates. ----
+                case ExtCode.I64Add128:
+                case ExtCode.I64Sub128:
+                case ExtCode.I64MulWideS:
+                case ExtCode.I64MulWideU:
                     break;
                 default:
                     throw new NotSupportedException(

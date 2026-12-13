@@ -67,6 +67,9 @@ public sealed partial class Kernel
     /// </summary>
     static readonly bool s_arrayMemory = Environment.GetEnvironmentVariable("COMPUTERWELT_UNKERNEL_MEMORY") == "array";
 
+    /// <summary>Whether guest memory is a managed array (COMPUTERWELT_UNKERNEL_MEMORY=array) rather than a mapping.</summary>
+    internal static bool ArrayMemory => s_arrayMemory;
+
     /// <summary>Every CPU started, CPU 0 first (grows as the kernel brings CPUs up).</summary>
     readonly List<KernelCpu> _cpus;
     readonly object _cpusLock = new();
@@ -184,7 +187,7 @@ public sealed partial class Kernel
                 throw new StackDroppedException();
             };
         }
-        cpu.Jit.Attach(cpu.Runtime, cpu.Instance, memAddr, kmod.JitCache);
+        cpu.Jit.Attach(cpu.Runtime, cpu.Instance, memAddr, kmod.JitCacheFor(_wrapMask));
     }
 
     /// <summary>The exit, on every CPU: waits end and running code stops at its next check.</summary>
@@ -216,9 +219,21 @@ public sealed partial class Kernel
                 throw new ArgumentOutOfRangeException(nameof(KernelOptions.MemoryMiB), mib, "guest memory in a managed array (COMPUTERWELT_UNKERNEL_MEMORY=array): at most 2047 MiB");
             return new MemoryInstance(type);
         }
-        Mapping = _opts.Restore?.CopyOnWriteMemory() ?? MappedMemory.Create(bytes);
+        long capacity = bytes;
+        if (_opts.MemoryAccess == GuestMemoryAccess.Wrapped)
+        {
+            if (!kmod.IsMemory64)
+                throw new ArgumentException("GuestMemoryAccess.Wrapped needs the wasm64 kernel", nameof(KernelOptions.MemoryAccess));
+            // The mask's reach and the tail of offsets past it, all in this memory's own mapping.
+            capacity = WasmSharedCode.WrapCapacity(bytes);
+            _wrapMask = WasmSharedCode.WrapMaskFor(bytes);
+        }
+        Mapping = _opts.Restore?.CopyOnWriteMemory(capacity) ?? MappedMemory.Create(capacity);
         return new MemoryInstance(type, Mapping);
     }
+
+    /// <summary>The wrap mask of this kernel's memory (GuestMemoryAccess.Wrapped), or 0.</summary>
+    long _wrapMask;
 
     /// <summary>
     /// wasm_cpu_start(cpu, idle): start CPU <paramref name="index"/> on its idle task (startCpu).
@@ -299,6 +314,7 @@ public sealed partial class Kernel
         if (_initFlag == 0 || Memory.LoadU32(_initFlag) != 2)
             throw new InvalidOperationException($"the data-segment flag at {_initFlag} is not 2: a new instance would initialise the memory again");
         var cpu = new KernelCpu(index, new JitHost(this, _opts.Jit));
+        if (_opts.RestoreCompiledCode && _opts.Restore?.JitSlots is { } js && index < js.Length && js[index] is { } slots) cpu.Jit.Restore(slots);
         cpu.Runtime = NewCpuRuntime();
         MemAddr mem = cpu.Runtime.AddMemory(Memory.Instance);
         var imports = new HostImports();

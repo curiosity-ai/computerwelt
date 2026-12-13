@@ -69,7 +69,7 @@ internal sealed partial class LiftoffCompiler
         _il.Emit(OpCodes.Ldc_I4, c.TryId);
         if (_tailCallFlag != null) _il.Emit(OpCodes.Ldloc, _tailCallFlag);
         else _il.Emit(OpCodes.Ldc_I4_0);
-        _il.Emit(OpCodes.Call, RuntimeWasm.Method(nameof(RuntimeWasm.HandlerFilter)));
+        _il.Emit(OpCodes.Call, RuntimeWasm.Method(RuntimeWasm.HandlerFilter));
         _il.BeginCatchBlock(null!);
         LocalBuilder exception = _il.DeclareLocal(typeof(WasmHostException));
         _il.Emit(OpCodes.Castclass, typeof(WasmHostException));
@@ -88,7 +88,7 @@ internal sealed partial class LiftoffCompiler
         _il.Emit(OpCodes.Ldloc, exception);
         _il.Emit(OpCodes.Ldloc, _dataLocal);
         _il.Emit(OpCodes.Ldc_I4, tag);
-        _il.Emit(OpCodes.Call, RuntimeWasm.Method(nameof(RuntimeWasm.ExnTagIs)));
+        _il.Emit(OpCodes.Call, RuntimeWasm.Method(RuntimeWasm.ExnTagIs));
     }
 
     /// <summary>Stores the exception's payload field <paramref name="index"/> in the slot at <paramref name="depth"/>.</summary>
@@ -96,7 +96,7 @@ internal sealed partial class LiftoffCompiler
     {
         _il.Emit(OpCodes.Ldloc, exception);
         _il.Emit(OpCodes.Ldc_I4, index);
-        _il.Emit(OpCodes.Call, RuntimeWasm.Method(nameof(RuntimeWasm.ExnField)));
+        _il.Emit(OpCodes.Call, RuntimeWasm.Method(RuntimeWasm.ExnField));
         WasmValues.EmitFromValue(_il, kind);
         _il.Emit(OpCodes.Stloc, _asm.Slot(depth, kind));
     }
@@ -168,7 +168,7 @@ internal sealed partial class LiftoffCompiler
             if (clause.Kind is 1 or 3)
             {
                 _il.Emit(OpCodes.Ldloc, exception);
-                _il.Emit(OpCodes.Call, RuntimeWasm.Method(nameof(RuntimeWasm.ExnRefOf)));
+                _il.Emit(OpCodes.Call, RuntimeWasm.Method(RuntimeWasm.ExnRefOf));
                 _il.Emit(OpCodes.Stloc, _asm.Slot(target.Base + kinds.Length - 1, WasmKind.Ref));
             }
             if (target.Kind == ControlKind.Function)
@@ -288,7 +288,7 @@ internal sealed partial class LiftoffCompiler
         _il.BeginExceptFilterBlock();
         _il.Emit(OpCodes.Ldloc, _spLocal);
         _il.Emit(OpCodes.Ldc_I4, targetId);
-        _il.Emit(OpCodes.Call, RuntimeWasm.Method(nameof(RuntimeWasm.DelegateFilter)));
+        _il.Emit(OpCodes.Call, RuntimeWasm.Method(RuntimeWasm.DelegateFilter));
         _il.BeginCatchBlock(null!);
         _il.Emit(OpCodes.Rethrow);
         _il.EndExceptionBlock();
@@ -306,7 +306,7 @@ internal sealed partial class LiftoffCompiler
         Control c = ControlAt(depth);
         if (c.Exception is null) Unsupported("rethrow outside a catch");
         _il.Emit(OpCodes.Ldloc, c.Exception!);
-        EmitTrapCall(nameof(RuntimeWasm.Rethrow));
+        EmitTrapCall(RuntimeWasm.Rethrow);
         _reachable = false;
     }
 
@@ -329,7 +329,7 @@ internal sealed partial class LiftoffCompiler
         }
         _asm.Drop(n);
         _il.Emit(OpCodes.Ldc_I4, tag);
-        EmitTrapCall(nameof(RuntimeWasm.Throw));
+        EmitTrapCall(RuntimeWasm.Throw);
         _reachable = false;
     }
 
@@ -337,7 +337,7 @@ internal sealed partial class LiftoffCompiler
     {
         if (!_reachable) return;
         _asm.PopToStack(1);
-        EmitTrapCall(nameof(RuntimeWasm.ThrowRef));
+        EmitTrapCall(RuntimeWasm.ThrowRef);
         _reachable = false;
     }
 }

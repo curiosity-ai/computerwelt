@@ -6,8 +6,11 @@ using WasmModule = Wacs.Core.Module;
 
 namespace Computerwelt.Unkernel;
 
-/// <summary>A host function: arguments in, results out (the engine's raw calling convention).</summary>
-internal delegate void HostFunc(Value[] args, Value[] results);
+/// <summary>
+/// A host function: arguments in, results out (the engine's span calling
+/// convention: slices of the calling thread's scratch, valid for the call only).
+/// </summary>
+internal delegate void HostFunc(ReadOnlySpan<Value> args, Span<Value> results);
 
 /// <summary>The host functions a kernel instance imports, by module and name.</summary>
 internal sealed class HostImports
@@ -53,7 +56,7 @@ internal sealed class HostImports
                             : (_, _) => throw new InvalidOperationException($"unresolved kernel import {import.ModuleName}.{name} called");
                     }
                     HostFunc func = f;
-                    result[i] = runtime.AllocateHostFunction(import.ModuleName, import.Name, type, (_, a, r) => func(a, r));
+                    result[i] = runtime.AllocateSpanHostFunction(import.ModuleName, import.Name, type, (_, a, r) => func(a, r));
                     break;
                 }
                 default:

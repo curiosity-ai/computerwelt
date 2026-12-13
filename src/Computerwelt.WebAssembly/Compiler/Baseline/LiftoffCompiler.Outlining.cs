@@ -714,7 +714,10 @@ internal sealed partial class LiftoffCompiler
         }
         else
         {
-            var method = new DynamicMethod(name, typeof(int), [.. types], typeof(LiftoffCompiler).Module, skipVisibility: true)
+            // The function's store address, as its own method's name carries it: a profiler
+            // tells apart the regions of the many modules whose function 0 this is.
+            var method = new DynamicMethod(name + "@" + _code.Address.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                typeof(int), [.. types], typeof(LiftoffCompiler).Module, skipVisibility: true)
             {
                 InitLocals = false,
             };
@@ -816,7 +819,7 @@ internal sealed partial class LiftoffCompiler
                 ReadLeb(ref p);
                 EnsureTableElements((int)ReadLeb(ref p));
             }
-            _callSites[(functionIndex, i)] = (EmitLoadCallSite(k), (WasmCallSite)_constants[k]);
+            _callSites[(functionIndex, i)] = (k, (WasmCallSite)_constants[k]);
         }
         _callIndex = r.CallsBefore;
 

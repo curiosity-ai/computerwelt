@@ -159,6 +159,14 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
             jit.sync(e);
             // The target first: BLR X30 jumps to the old x30.
             cm.get(e, o.b);
+            // c.untag: the target and its bit 55 copied over the top byte.
+            e.tee(cm.l_npc);
+            e.k64(8);
+            e.op(W.i64_shl);
+            e.k64(8);
+            e.op(W.i64_shr_s);
+            e.get(cm.l_npc);
+            e.op(W.i64_and);
             e.set(cm.l_npc);
             if (o.h == .blr) {
                 e.k64(at.b.end_pc);
@@ -418,7 +426,14 @@ fn indTarget(r: std.Random, pc: u64) u64 {
         else => if (pc >= kt.code_va + 16) pc - 4 * (1 + r.uintLessThan(u64, 4)) else pc + 8,
     };
 }
-/// `adr xN, T; br/blr xN` (x16, or x30: BLR X30 jumps to the old x30), RET
+/// `orr xN, xN, #M` with M one of bit 60 (OCaml 5's mark of a scanned
+/// return address), the whole top byte, or bit 55, which keeps the top
+/// byte and faults.
+fn encTag(r: std.Random, rn: u32) u32 {
+    const masks = [_]u32{ 0xb244_0000, 0xb248_1c00, 0xb249_0000 };
+    return masks[r.uintLessThan(usize, masks.len)] | (rn << 5) | rn;
+}
+/// `adr xN, T; [orr xN, xN, #tag;] br/blr xN` (x16, or x30: BLR X30 jumps to the old x30), RET
 /// (x30 random or a link), BR to an unmapped page (x23) or to XZR, else
 /// filler (which has followed BLs, so RET also returns to links).
 fn genIndirect(r: std.Random, out: []u32, pc: u64) usize {
@@ -426,8 +441,13 @@ fn genIndirect(r: std.Random, out: []u32, pc: u64) usize {
         0...3 => {
             const rn: u32 = if (r.boolean()) 16 else 30;
             out[0] = encAdr(rn, pc, indTarget(r, pc));
-            out[1] = if (r.boolean()) encBr(rn) else encBlr(rn);
-            return 2;
+            var n: usize = 1;
+            if (r.boolean()) {
+                out[n] = encTag(r, rn);
+                n += 1;
+            }
+            out[n] = if (r.boolean()) encBr(rn) else encBlr(rn);
+            return n + 1;
         },
         4 => out[0] = encRet(30),
         5 => out[0] = if (r.boolean()) encBr(23) else encBlr(31),
@@ -593,6 +613,59 @@ fn forms(p: *Pair, c: CondB, regs0: Regs, is_taken: bool) !void {
     p.load(&big, &.{});
     try tt.expectEqual(@as(u32, if (is_taken) mach.EV_BUDGET else mach.EV_SYSCALL), try p.go(regs, 1001));
     if (is_taken and jc.enabled) try tt.expect(regionFormed(&p.m[0]));
+}
+
+test "a64 jit branch: indirect targets ignore their top byte" {
+    var p = try Pair.init();
+    defer p.deinit();
+    // BR, BLR and RET to 0x20010 with a tag in the top byte, as OCaml 5
+    // marks a scanned return address with bit 60; SVC there.
+    for ([_]u32{ encBr(20), encBlr(20), encRet(20), encBlr(30) }) |inst| {
+        p.load(&.{inst}, &.{});
+        for ([_]u64{ 0x1000_0000_0002_0010, 0xff00_0000_0002_0010 }) |t| {
+            var regs: Regs = .{};
+            regs.pc = 0x10000;
+            regs.x[20] = t;
+            regs.x[30] = t;
+            try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(regs, 1000));
+            try tt.expectEqual(@as(u64, 0x20014), p.m[0].regs.pc);
+        }
+        // Bit 55 set: the address is kept whole (TBI1 is clear) and faults,
+        // or is misaligned, there.
+        for ([_]u64{ 0x1080_0000_0002_0010, 0x0080_0000_0002_0010, 0x0080_0000_0002_0012 }) |t| {
+            var regs: Regs = .{};
+            regs.pc = 0x10000;
+            regs.x[20] = t;
+            regs.x[30] = t;
+            _ = try p.go(regs, 1000);
+            try tt.expectEqual(t, p.m[0].regs.pc);
+            try tt.expectEqual(t, p.m[0].cpu.ev.addr);
+        }
+    }
+}
+
+test "a64 jit branch: tagged returns and branches inside a compiled region" {
+    var p = try Pair.init();
+    defer p.deinit();
+    // As OCaml 5 code runs after a minor GC: A calls B, which marks its
+    // return address with bit 60 and returns through it; A then loops
+    // through a tagged BR in x20 until x1 is 0.
+    //   A: 0x10000 subs x1, x1, #1; b.eq C; bl B; br x20     C: svc
+    //   B: 0x20000 orr x30, x30, #1 << 60; ret
+    const a = [_]u32{
+        0xf100_0421, // subs x1, x1, #1
+        encBcond(0, 0x10004, 0x10010), // b.eq C
+        encBl(0x10008, 0x20000),
+        encBr(20),
+    };
+    p.load(&a, &.{ 0xb244_03de, encRet(30) });
+    var regs: Regs = .{};
+    regs.pc = 0x10000;
+    regs.x[1] = 2000;
+    regs.x[20] = 0x0100_0000_0001_0000;
+    try tt.expectEqual(@as(u32, mach.EV_SYSCALL), try p.go(regs, 100_000));
+    try tt.expectEqual(@as(u64, 0x10014), p.m[0].regs.pc);
+    if (jc.enabled) try tt.expect(regionFormed(&p.m[0]));
 }
 
 test "a64 jit branch: B.cond, every condition against every NZCV value" {

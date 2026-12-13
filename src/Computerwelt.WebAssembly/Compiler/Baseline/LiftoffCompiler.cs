@@ -158,7 +158,12 @@ internal sealed partial class LiftoffCompiler
     // inlined callees', by function and instruction index), each held in an
     // IL local loaded on entry: RyuJIT cannot know the constants do not
     // change, so it would load and cast them at every use in a loop.
-    Dictionary<(int Function, int Inst), (LocalBuilder Local, WasmCallSite Site)> _callSites = [];
+    // Computerwelt: the constant each site is in, not an IL local the prologue loaded it into.
+    // A kwemu block with chaining has a site per exit (98 in one fp block), and loading every
+    // one at every entry (a load, a type check and a spill each) cost more than the block's
+    // own work when it ran a few instructions and left by one exit. A site is now loaded
+    // where its call is made (EmitLoadCallSite), only when that call is.
+    Dictionary<(int Function, int Inst), (int Constant, WasmCallSite Site)> _callSites = [];
     // The elements of the tables call_indirect reads, by table (the
     // instance's: the code serves every instance).
     Dictionary<int, LocalBuilder> _tableElements = [];
@@ -193,7 +198,11 @@ internal sealed partial class LiftoffCompiler
         }
         else
         {
-            var method = new DynamicMethod(name, sig.ReturnType, sig.MethodParameterTypes, typeof(LiftoffCompiler).Module, skipVisibility: true)
+            // The function's store address in the name: a profiler (perf with
+            // DOTNET_PerfMapEnabled) tells apart the many modules whose function 0 this is
+            // (kwemu's compiled blocks).
+            var method = new DynamicMethod(name + "@" + code.Address.Value.ToString(System.Globalization.CultureInfo.InvariantCulture),
+                sig.ReturnType, sig.MethodParameterTypes, typeof(LiftoffCompiler).Module, skipVisibility: true)
             {
                 InitLocals = false,
             };
@@ -667,13 +676,15 @@ internal sealed partial class LiftoffCompiler
     static readonly MethodInfo s_dataFrames = typeof(WasmInstanceData).GetProperty(nameof(WasmInstanceData.Frames))!.GetMethod!;
     static readonly FieldInfo s_dataStackGuard = typeof(WasmInstanceData).GetField(nameof(WasmInstanceData.StackGuard))!;
     static readonly FieldInfo s_dataMemories = typeof(WasmInstanceData).GetField(nameof(WasmInstanceData.Memories))!;
+    static readonly FieldInfo s_dataMemory0Address = typeof(WasmInstanceData).GetField(nameof(WasmInstanceData.Memory0Address))!;
+    static readonly FieldInfo s_dataMemory0Length = typeof(WasmInstanceData).GetField(nameof(WasmInstanceData.Memory0Length))!;
     static readonly FieldInfo s_dataFunctions = typeof(WasmInstanceData).GetField(nameof(WasmInstanceData.Functions))!;
     static readonly FieldInfo s_dataCode = typeof(WasmInstanceData).GetField(nameof(WasmInstanceData.Code))!;
     static readonly FieldInfo s_dataGlobals = typeof(WasmInstanceData).GetField(nameof(WasmInstanceData.Globals))!;
     static readonly FieldInfo s_framesSp = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Sp))!;
     static readonly FieldInfo s_framesLimit = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Limit))!;
     static readonly FieldInfo s_framesStackLimit = typeof(CompiledFrames).GetField(nameof(CompiledFrames.StackLimit))!;
-    static readonly MethodInfo s_stackCheck = typeof(RuntimeWasm).GetMethod(nameof(RuntimeWasm.StackCheck), [typeof(WasmCode), typeof(int), typeof(nuint)])!;
+    static readonly MethodInfo s_stackCheck = RuntimeWasm.Method(RuntimeWasm.StackCheck);
     static readonly FieldInfo s_framesFunc = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Func))!;
     static readonly FieldInfo s_framesPc = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Pc))!;
     static readonly FieldInfo s_framesReturns = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Returns))!;
@@ -695,6 +706,17 @@ internal sealed partial class LiftoffCompiler
         il.Emit(OpCodes.Ldarg_0);
         il.Emit(OpCodes.Ldfld, s_codeInstance);
         il.Emit(OpCodes.Stloc, _dataLocal);
+        // Computerwelt: the stack guard in a local of its own, for the interrupt check at every
+        // loop's back edge (EmitInterruptCheck): one load there instead of two through the
+        // instance data (which in kwemu's interpreter, runOps, is spilled: three loads per guest
+        // instruction). Only a function with a loop pays for the load here.
+        if (Array.Exists(_offsets, o => _bytes[o] == 0x03))
+        {
+            _guardLocal = il.DeclareLocal(typeof(StackGuard));
+            il.Emit(OpCodes.Ldloc, _dataLocal);
+            il.Emit(OpCodes.Ldfld, s_dataStackGuard);
+            il.Emit(OpCodes.Stloc, _guardLocal);
+        }
         il.Emit(OpCodes.Ldloc, _dataLocal);
         il.Emit(OpCodes.Call, s_dataFrames);
         il.Emit(OpCodes.Stloc, _framesLocal);
@@ -794,9 +816,10 @@ internal sealed partial class LiftoffCompiler
                     il.Emit(OpCodes.Ldc_R8, 0d);
                     break;
                 case WasmKind.S128:
-                    il.Emit(OpCodes.Ldloca, local);
-                    il.Emit(OpCodes.Initobj, WasmKinds.ClrType(WasmKind.S128));
-                    continue;
+                    // Computerwelt: Vector128<byte>.Zero stored, not ldloca + initobj: a local whose
+                    // address is taken is not enregistered.
+                    il.Emit(OpCodes.Call, s_vectorZero);
+                    break;
                 default:
                     EmitLoadConstantValue(AddConstant(new Value(_function.Locals[i])));
                     break;
@@ -816,6 +839,8 @@ internal sealed partial class LiftoffCompiler
         }
     }
 
+    static readonly MethodInfo s_vectorZero = typeof(System.Runtime.Intrinsics.Vector128<byte>).GetProperty(nameof(System.Runtime.Intrinsics.Vector128<byte>.Zero))!.GetMethod!;
+
     /// <summary>Loads constants[k], a boxed <see cref="Value"/>.</summary>
     void EmitLoadConstantValue(int k)
     {
@@ -828,8 +853,8 @@ internal sealed partial class LiftoffCompiler
 
     /// <summary>
     /// Creates the call sites of the method's call_indirect and call_ref
-    /// instructions (in the function and in the callees inlined into it) and
-    /// loads them into IL locals (part of the prologue).
+    /// instructions (in the function and in the callees inlined into it), each in
+    /// a constant its call loads it from.
     /// </summary>
     void PrepareCallSites()
     {
@@ -877,22 +902,19 @@ internal sealed partial class LiftoffCompiler
                     _siteConstants[i] = siteConstant;
                     if (IsOutlined(i)) continue;
                 }
-                _callSites[(functionIndex, i)] = (EmitLoadCallSite(siteConstant), site);
+                _callSites[(functionIndex, i)] = (siteConstant, site);
             }
         }
     }
 
-    /// <summary>Loads the call site in constants[<paramref name="siteConstant"/>] into a new IL local.</summary>
-    LocalBuilder EmitLoadCallSite(int siteConstant)
+    /// <summary>Pushes the call site in constants[<paramref name="siteConstant"/>].</summary>
+    void EmitLoadCallSite(int siteConstant)
     {
-        LocalBuilder local = _il.DeclareLocal(typeof(WasmCallSite));
         _il.Emit(OpCodes.Ldarg_0);
         _il.Emit(OpCodes.Ldfld, s_codeConstants);
         _il.Emit(OpCodes.Ldc_I4, siteConstant);
         _il.Emit(OpCodes.Ldelem_Ref);
         _il.Emit(OpCodes.Castclass, typeof(WasmCallSite));
-        _il.Emit(OpCodes.Stloc, local);
-        return local;
     }
 
     /// <summary>Loads table <paramref name="table"/>'s elements into an IL local (once per method).</summary>
@@ -935,14 +957,13 @@ internal sealed partial class LiftoffCompiler
         }
     }
 
-    /// <summary>The call site of the current instruction and the IL local holding it.</summary>
-    (LocalBuilder Local, WasmCallSite Site) CallSite()
+    /// <summary>The call site of the current instruction and the constant holding it.</summary>
+    (int Constant, WasmCallSite Site) CallSite()
     {
         if (_callSites.TryGetValue(((int)_function.Index.Value, _instIndex), out var site)) return site;
-        // A site in a region that was decoded here after all (a tail whose
-        // block's stack was not empty): loaded where it is used.
+        // A site in a region that was decoded here after all (a tail whose block's stack was not empty).
         int k = _siteConstants[_instIndex];
-        return (EmitLoadCallSite(k), (WasmCallSite)_constants[k]);
+        return (k, (WasmCallSite)_constants[k]);
     }
 
     /// <summary>The IL local holding table <paramref name="table"/>'s elements (loaded here if the prologue did not).</summary>
@@ -966,6 +987,20 @@ internal sealed partial class LiftoffCompiler
         for (int m = 0; m < _memBase.Length; m++)
         {
             if (_memBase[m] is not { } memBase) continue;
+            if (m == 0 && _data.SharedCode.FixedMemory0)
+            {
+                // A memory that never changes size or moves (WasmSharedCode.FixedMemory0): two
+                // loads of the instance data. Re-read after a call, not kept from entry: a value
+                // live across calls takes a callee-saved register or a stack slot RyuJIT spills to
+                // at its definition, which costs the hot loops (kwemu's runOps) more than this does.
+                _il.Emit(OpCodes.Ldloc, _dataLocal);
+                _il.Emit(OpCodes.Ldfld, s_dataMemory0Address);
+                _il.Emit(OpCodes.Stloc, memBase);
+                _il.Emit(OpCodes.Ldloc, _dataLocal);
+                _il.Emit(OpCodes.Ldfld, s_dataMemory0Length);
+                _il.Emit(OpCodes.Stloc, _memSize[m]!);
+                continue;
+            }
             _il.Emit(OpCodes.Ldloc, _dataLocal);
             _il.Emit(OpCodes.Ldfld, s_dataMemories);
             _il.Emit(OpCodes.Ldc_I4, m);
@@ -1006,7 +1041,7 @@ internal sealed partial class LiftoffCompiler
     }
 
     /// <summary>Emits a call to a runtime function that takes (code, pc) last and never returns.</summary>
-    void EmitTrapCall(string runtimeFunction)
+    void EmitTrapCall(Delegate runtimeFunction)
     {
         _il.Emit(OpCodes.Ldarg_0);
         _il.Emit(OpCodes.Ldc_I4, _pc);
@@ -1030,29 +1065,39 @@ internal sealed partial class LiftoffCompiler
         _il.Emit(OpCodes.Ldc_I4, (int)template);
         _il.Emit(OpCodes.Ldarg_0);
         _il.Emit(OpCodes.Ldc_I4, _pc);
-        _il.Emit(OpCodes.Call, RuntimeWasm.Method(nameof(RuntimeWasm.ThrowTrap)));
+        _il.Emit(OpCodes.Call, RuntimeWasm.Method(RuntimeWasm.ThrowTrap));
         _il.Emit(OpCodes.Ldnull);
         _il.Emit(OpCodes.Throw);
     }
 
     /// <summary>Calls a runtime helper whose last two parameters are (code, pc).</summary>
-    void EmitRuntimeCall(string name)
+    void EmitRuntimeCall(Delegate helper)
     {
+        CompileCensus.Count("runtime:" + helper.Method.Name);
         _il.Emit(OpCodes.Ldarg_0);
         _il.Emit(OpCodes.Ldc_I4, _pc);
-        _il.Emit(OpCodes.Call, RuntimeWasm.Method(name));
+        _il.Emit(OpCodes.Call, helper.Method);
     }
+
+    LocalBuilder? _guardLocal;
 
     void EmitInterruptCheck()
     {
         Label skip = _il.DefineLabel();
-        _il.Emit(OpCodes.Ldloc, _dataLocal);
-        _il.Emit(OpCodes.Ldfld, s_dataStackGuard);
+        if (_guardLocal is { } guard)
+        {
+            _il.Emit(OpCodes.Ldloc, guard);
+        }
+        else
+        {
+            _il.Emit(OpCodes.Ldloc, _dataLocal);
+            _il.Emit(OpCodes.Ldfld, s_dataStackGuard);
+        }
         // StackGuard.HasPendingInterrupts, inline.
         _il.Emit(OpCodes.Volatile);
         _il.Emit(OpCodes.Ldfld, s_stackGuardPending);
         _il.Emit(OpCodes.Brfalse, skip);
-        EmitRuntimeCall(nameof(RuntimeWasm.HandleInterrupts));
+        EmitRuntimeCall(RuntimeWasm.HandleInterrupts);
         ReloadMemories();
         _il.MarkLabel(skip);
     }
@@ -1564,7 +1609,7 @@ internal sealed partial class LiftoffCompiler
             case 0xd1:
                 if (!_reachable) return;
                 _asm.PopToStack(1);
-                _il.Emit(OpCodes.Call, RuntimeWasm.Method(nameof(RuntimeWasm.RefIsNull)));
+                _il.Emit(OpCodes.Call, RuntimeWasm.Method(RuntimeWasm.RefIsNull));
                 _asm.PushStack(WasmKind.I32);
                 return;
             case 0xd2:
@@ -1577,7 +1622,7 @@ internal sealed partial class LiftoffCompiler
             case 0xd4:
                 if (!_reachable) return;
                 _asm.PopToStack(1);
-                EmitRuntimeCall(nameof(RuntimeWasm.RefAsNonNull));
+                EmitRuntimeCall(RuntimeWasm.RefAsNonNull);
                 _asm.PushStack(WasmKind.Ref);
                 return;
             case 0xd5:
@@ -1673,7 +1718,7 @@ internal sealed partial class LiftoffCompiler
         _asm.SpillAll(_asm.Height - 1);
         // The reference is in its slot now; test it.
         _asm.LoadSettled(_asm.Height - 1);
-        _il.Emit(OpCodes.Call, RuntimeWasm.Method(nameof(RuntimeWasm.RefIsNullBool)));
+        _il.Emit(OpCodes.Call, RuntimeWasm.Method(RuntimeWasm.RefIsNullBool));
         Label fallThrough = _il.DefineLabel();
         _il.Emit(onNull ? OpCodes.Brfalse : OpCodes.Brtrue, fallThrough);
         if (onNull)

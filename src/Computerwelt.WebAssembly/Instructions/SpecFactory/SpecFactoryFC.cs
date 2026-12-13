@@ -45,6 +45,12 @@ namespace Wacs.Core.Instructions
             ExtCode.TableGrow         => new InstTableGrow(),
             ExtCode.TableSize         => new InstTableSize(),
             ExtCode.TableFill         => new InstTableFill(),
+
+            //Wide arithmetic
+            ExtCode.I64Add128         => NumericInst.I64Add128,
+            ExtCode.I64Sub128         => NumericInst.I64Sub128,
+            ExtCode.I64MulWideS       => NumericInst.I64MulWideS,
+            ExtCode.I64MulWideU       => NumericInst.I64MulWideU,
             _ => 
                 throw new InvalidDataException($"Unsupported instruction {opcode.GetMnemonic()}. ByteCode: 0xFC{(byte)opcode:X2}")
         };

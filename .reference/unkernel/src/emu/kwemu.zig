@@ -22,7 +22,7 @@ const std = @import("std");
 const core = @import("../cpu/core.zig");
 const c = @import("kw_h"); // include/kw_emu.h via translate-c
 
-pub const abi_version: u32 = 6;
+pub const abi_version: u32 = 7;
 pub const cpu_size: usize = 9 << 20;
 
 pub const Event = extern struct {
@@ -360,6 +360,8 @@ const Priv = extern struct {
     /// Per set: the way the next new block replaces.
     victim: [nsets]u8,
     ops: [nops]Slot,
+    /// The bytes of a compiled load that crossed a page end (`jitLoadSplit`).
+    split: [jc.split_max / 8]u64,
     /// JIT tier bookkeeping (-Dkwemu-jit); empty otherwise.
     jit: jc.State,
     /// A64 (src/a64): exclusive-monitor extras, enabled features.
@@ -1036,6 +1038,26 @@ pub const Cpu = extern struct {
         var buf: [@sizeOf(T)]u8 = undefined;
         for (0..@sizeOf(T)) |k| buf[k] = if (k < n0) hostLoad(u8, b0 + k) else hostLoad(u8, b1 + (k - n0));
         return std.mem.readInt(T, &buf, .little);
+    }
+
+    /// A load in compiled code missed the data TLB (jitcore `tlbCheckSplit`).
+    /// If its `size` bytes at va cross a page end and both pages are
+    /// readable, copy them to priv.split and return its address: compiled
+    /// code loads from there and runs on. Else return 0 (an in-page miss
+    /// or a fault): compiled code hands the op back, as on any miss.
+    /// Called through env.table (type 0); `x` is unused.
+    pub fn jitLoadSplit(x: u64, cpu: u64, va: u64, size: u64) callconv(.c) u64 {
+        _ = x;
+        const self: *Cpu = @ptrFromInt(@as(usize, @intCast(cpu)));
+        const second = (va | page_mask) +% 1;
+        const n0 = second -% va; // wraps for an access that crosses 2^64
+        if (n0 >= size) return 0;
+        const b0 = self.readHost(va) catch return 0;
+        const b1 = self.readHost(second) catch return 0;
+        const buf: [*]u8 = @ptrCast(&self.priv.split);
+        for (0..@intCast(size)) |k| buf[k] = if (k < n0) hostLoad(u8, b0 + k) else hostLoad(u8, b1 + (k - n0));
+        if (stats_on and jc.enabled) self.priv.stats.jit.hb[jc.Cx.base + jc.Cx.split] += 1;
+        return @intFromPtr(buf);
     }
 
     /// Returns true if the store hit decoded code (the block must end).

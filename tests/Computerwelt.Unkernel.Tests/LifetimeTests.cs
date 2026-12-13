@@ -9,7 +9,7 @@ public class LifetimeTests
     [MethodImpl(MethodImplOptions.NoInlining)]
     static async Task<WeakReference> RunAndDisposeAsync()
     {
-        LinuxSandbox linux = LinuxSandbox.CreateBuilder().WithMemory(64).WithLog(_ => { }).Build();
+        LinuxSandbox linux = LinuxSandbox.CreateBuilder().WithMemory(96).WithLog(_ => { }).Build();
         // Enough work for kwemu to compile blocks: those land in the module's process-wide code cache.
         Assert.Equal(0, (await linux.ExecAsync("for i in 1 2 3 4 5; do ls -R /etc >/dev/null; done")).ExitCode);
         // The kernel, not the sandbox: the sandbox holds the kernel, and a root that kept the

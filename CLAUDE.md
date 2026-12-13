@@ -241,6 +241,7 @@ src/
   Computerwelt.Emulation.Python.Cli/    a Python-only runner, for isolating that half
   Computerwelt.WebAssembly/             a managed WebAssembly engine (interpreter + IL compiler)
   Computerwelt.Unkernel/                optional: a Linux kernel (unkernel) on that engine
+  Computerwelt.Unkernel.Gpu/            optional: host GPU pieces for its guest GL/Vulkan links (Silk.NET; native libraries the host installs)
   Computerwelt.Containers/              optional: Docker images run as containers on it
   Computerwelt.Agents/                  optional: coding-agent CLIs installed in a container, fluently
 tests/
@@ -260,6 +261,9 @@ tests/
 bench/
   Computerwelt.Benchmarks/                  upstream's benchmark corpus, and micro-benchmarks
   Computerwelt.Unkernel.Benchmarks/         the Linux sandbox against unkernel's own Node SDK
+  Computerwelt.Unkernel.DotnetBuild/        `dotnet build` in the SDK image as a container, snapshotted; against Node
+  Computerwelt.Unkernel.KwemuBench/         kwemu's micro-benchmarks under its own wasm harness, on the engine alone; against Node
+  codegen-compare/                          perf profiles of one kbench run on both engines: our machine code against V8's, block by block
 samples/
   Computerwelt.Sample.Extensibility/        a runnable tour of every extension point
 .reference/bashkit/          vendored bashkit source (read-only)
@@ -390,7 +394,7 @@ publishes the libraries, and it is the only build definition: the kernel is comm
 built there. It restores, builds, packs and pushes the three library
 packages (`Computerwelt`, `Computerwelt.Emulation.Bash`, `Computerwelt.Emulation.Python`)
 plus the optional `Computerwelt.Playwright`, `Computerwelt.WebAssembly`, `Computerwelt.Unkernel`
-(the kernel and its code image inside), `Computerwelt.Containers` and `Computerwelt.Agents`; the two CLIs, the image builder and the ten test
+(the kernel and its code image inside), `Computerwelt.Unkernel.Gpu`, `Computerwelt.Containers` and `Computerwelt.Agents`; the two CLIs, the image builder and the ten test
 projects opt out with `IsPackable`.
 
 The version is CalVer computed in the pipeline — `yy.M.<build id mod 65536>`, the scheme the

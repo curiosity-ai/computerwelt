@@ -88,7 +88,8 @@ jobs:
   #
   # Packs the solution: the library projects pack (Computerwelt.Unkernel with the kernel
   # and its code images, Computerwelt.WebAssembly, the engine it runs on, and
-  # Computerwelt.Containers and Computerwelt.Agents on top of it); the two CLIs,
+  # Computerwelt.Containers, Computerwelt.Agents and Computerwelt.Unkernel.Gpu, the host GPU
+  # through Silk.NET, on top of it); the two CLIs,
   # the image builder and the test projects opt out with IsPackable.
   - task: DotNetCoreCLI@2
     displayName: 'pack'

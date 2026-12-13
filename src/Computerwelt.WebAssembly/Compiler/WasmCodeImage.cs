@@ -38,7 +38,7 @@ public static class WasmCodeImage
     public const string ManifestResource = "Computerwelt.WebAssembly.Image.manifest";
 
     const uint Magic = 0x49_57_57_43; // "CWWI"
-    const int FormatVersion = 1;
+    const int FormatVersion = 2;
 
     enum Tag : byte { Float = 1, Double = 2, CallSite = 3, Value = 4 }
 
@@ -53,8 +53,10 @@ public static class WasmCodeImage
     /// Nothing compiled into it runs in this process: the functions run in
     /// the interpreter.
     /// </summary>
-    public static WasmSharedCode CreateBuilder(string assemblyName) =>
-        new() { TieredJit = true, Space = WasmCodeSpace.CreatePersisted(assemblyName) };
+    /// <param name="fixedMemory0">compile for instances whose memory 0 never changes size
+    /// (<see cref="WasmSharedCode.FixedMemory0"/>); such an image loads only into shared code that says so too</param>
+    public static WasmSharedCode CreateBuilder(string assemblyName, bool fixedMemory0 = false) =>
+        new() { TieredJit = true, FixedMemory0 = fixedMemory0, Space = WasmCodeSpace.CreatePersisted(assemblyName) };
 
     /// <summary>The identity of this build of the engine, which an image must match.</summary>
     public static Guid EngineVersion => typeof(WasmCodeImage).Assembly.ManifestModule.ModuleVersionId;
@@ -113,6 +115,7 @@ public static class WasmCodeImage
             w.Write(FormatVersion);
             w.Write(EngineVersion.ToByteArray());
             w.Write(SHA256.HashData(wireBytes));
+            w.Write(code.FixedMemory0);
             w.Write(candidates.Count);
             foreach (var (index, (entry, constants)) in candidates)
             {
@@ -184,6 +187,12 @@ public static class WasmCodeImage
             reason = "the image was compiled from another module";
             return 0;
         }
+        if (r.ReadBoolean() && !into.FixedMemory0)
+        {
+            // Its code reads memory 0's base and size once: wrong where the memory can grow.
+            reason = "the image takes memory 0 to never change size, and this shared code does not";
+            return 0;
+        }
         int count = r.ReadInt32();
         var entries = new Dictionary<int, ImageFunction>(count);
         for (int i = 0; i < count; i++)
@@ -206,6 +215,55 @@ public static class WasmCodeImage
         into.AttachImage(image, entries);
         reason = null;
         return count;
+    }
+
+    /// <summary>
+    /// Whether the image file at <paramref name="path"/> was compiled by this build of the
+    /// engine, read from the file without loading it. Check before loading an image: one
+    /// compiled ahead of time with the engine in its version bubble (crossgen2 --inputbubble)
+    /// is bound to that build's exact engine, and the runtime ends the process when it loads
+    /// one against another (an MVID mismatch is a fail-fast, not an exception).
+    /// </summary>
+    public static bool MatchesEngine(string path, out string? reason)
+    {
+        try
+        {
+            using var file = File.OpenRead(path);
+            using var pe = new PEReader(file);
+            if (!pe.HasMetadata || pe.PEHeaders.CorHeader is not { } cor)
+            {
+                reason = $"{Path.GetFileName(path)} is not a managed assembly";
+                return false;
+            }
+            MetadataReader md = pe.GetMetadataReader();
+            foreach (ManifestResourceHandle h in md.ManifestResources)
+            {
+                ManifestResource res = md.GetManifestResource(h);
+                if (!md.StringComparer.Equals(res.Name, ManifestResource) || !res.Implementation.IsNil) continue;
+                PEMemoryBlock block = pe.GetSectionData(cor.ResourcesDirectory.RelativeVirtualAddress);
+                BlobReader r = block.GetReader((int)res.Offset, block.Length - (int)res.Offset);
+                r.ReadInt32(); // the resource's length
+                if (r.ReadUInt32() != Magic || r.ReadInt32() != FormatVersion)
+                {
+                    reason = "the image's format is not this engine's";
+                    return false;
+                }
+                if (new Guid(r.ReadBytes(16)) != EngineVersion)
+                {
+                    reason = "the image was compiled by another build of Computerwelt.WebAssembly";
+                    return false;
+                }
+                reason = null;
+                return true;
+            }
+            reason = $"{Path.GetFileName(path)} has no code image manifest";
+            return false;
+        }
+        catch (Exception e) when (e is IOException or BadImageFormatException or UnauthorizedAccessException or ArgumentOutOfRangeException)
+        {
+            reason = "not readable: " + e.Message;
+            return false;
+        }
     }
 
     /// <summary>A function of a loaded image, resolved to its method on first use.</summary>

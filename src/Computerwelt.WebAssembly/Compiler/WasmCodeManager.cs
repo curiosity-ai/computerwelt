@@ -135,7 +135,28 @@ public static class WasmValues
 /// </summary>
 public sealed class WasmSignature
 {
-    static readonly ConcurrentDictionary<string, WasmSignature> s_cache = new();
+    static readonly ConcurrentDictionary<Key, WasmSignature> s_cache = new();
+
+    /// <summary>A signature's kinds, compared by value: the cache's key (formerly their letters as a string, built at every lookup).</summary>
+    readonly struct Key(WasmKind[] parameters, WasmKind[] results) : IEquatable<Key>
+    {
+        public readonly WasmKind[] Parameters = parameters;
+        public readonly WasmKind[] Results = results;
+
+        public bool Equals(Key other) =>
+            Parameters.AsSpan().SequenceEqual(other.Parameters) && Results.AsSpan().SequenceEqual(other.Results);
+
+        public override bool Equals(object? obj) => obj is Key k && Equals(k);
+
+        public override int GetHashCode()
+        {
+            var h = new HashCode();
+            foreach (WasmKind k in Parameters) h.Add(k);
+            h.Add(-1);
+            foreach (WasmKind k in Results) h.Add(k);
+            return h.ToHashCode();
+        }
+    }
 
     public readonly WasmKind[] Params;
     public readonly WasmKind[] Results;
@@ -168,16 +189,24 @@ public sealed class WasmSignature
 
     public static WasmSignature Get(WasmKind[] parameters, WasmKind[] results)
     {
+        if (s_cache.TryGetValue(new Key(parameters, results), out WasmSignature? sig)) return sig;
+        // A copy of the kinds for the entry: the caller's arrays are its own.
+        WasmKind[] p = [.. parameters], r = [.. results];
+        return s_cache.GetOrAdd(new Key(p, r), static k => new WasmSignature(k.Parameters, k.Results, Name(k.Parameters, k.Results)));
+    }
+
+    public override string ToString() => _key;
+
+    /// <summary>The signature's letters ("il_l"), for names of its stubs.</summary>
+    static string Name(WasmKind[] parameters, WasmKind[] results)
+    {
         var chars = new char[parameters.Length + 1 + results.Length];
         int n = 0;
         foreach (WasmKind k in parameters) chars[n++] = WasmKinds.Letter(k);
         chars[n++] = '_';
         foreach (WasmKind k in results) chars[n++] = WasmKinds.Letter(k);
-        string key = new(chars);
-        return s_cache.TryGetValue(key, out WasmSignature? sig) ? sig : s_cache.GetOrAdd(key, _ => new WasmSignature(parameters, results, key));
+        return new string(chars);
     }
-
-    public override string ToString() => _key;
 
     static DynamicMethod NewStub(string name, Type ret, Type[] parameters) =>
         new(name, ret, parameters, typeof(WasmSignature).Module, skipVisibility: true);
@@ -219,31 +248,39 @@ public sealed class WasmSignature
 
     DynamicMethod BuildValueStub()
     {
+        // Computerwelt: the arguments and results go in a slice of the calling
+        // thread's HostCallScratch (WasmCode.RentValues), not in arrays per call.
         DynamicMethod m = NewStub("wasm-to-values:" + _key, ReturnType, MethodParameterTypes);
         ILGenerator il = m.GetILGenerator();
-        LocalBuilder args = il.DeclareLocal(typeof(Value[]));
-        il.Emit(OpCodes.Ldc_I4, Params.Length);
-        il.Emit(OpCodes.Newarr, typeof(Value));
-        il.Emit(OpCodes.Stloc, args);
+        LocalBuilder buffer = il.DeclareLocal(typeof(Value[]));
+        LocalBuilder start = il.DeclareLocal(typeof(int));
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Ldloca, start);
+        il.Emit(OpCodes.Call, typeof(WasmCode).GetMethod(nameof(WasmCode.RentValues))!);
+        il.Emit(OpCodes.Stloc, buffer);
         for (int i = 0; i < Params.Length; i++)
         {
-            il.Emit(OpCodes.Ldloc, args);
-            il.Emit(OpCodes.Ldc_I4, i);
+            il.Emit(OpCodes.Ldloc, buffer);
+            il.Emit(OpCodes.Ldloc, start);
+            if (i > 0)
+            {
+                il.Emit(OpCodes.Ldc_I4, i);
+                il.Emit(OpCodes.Add);
+            }
             il.Emit(OpCodes.Ldarg, (short)(i + 1));
             WasmValues.EmitToValue(il, Params[i]);
             il.Emit(OpCodes.Stelem, typeof(Value));
         }
         il.Emit(OpCodes.Ldarg_0);
-        il.Emit(OpCodes.Ldloc, args);
-        il.Emit(OpCodes.Call, typeof(WasmCode).GetMethod(nameof(WasmCode.CallWithValues))!);
+        il.Emit(OpCodes.Ldloc, buffer);
+        il.Emit(OpCodes.Ldloc, start);
+        il.Emit(OpCodes.Call, typeof(WasmCode).GetMethod(nameof(WasmCode.CallWithScratch))!);
         if (Results.Length == 0)
         {
             il.Emit(OpCodes.Pop);
         }
         else
         {
-            il.Emit(OpCodes.Ldc_I4_0);
-            il.Emit(OpCodes.Ldelem, typeof(Value));
             WasmValues.EmitFromValue(il, Results[0]);
         }
         il.Emit(OpCodes.Ret);
@@ -700,13 +737,47 @@ public sealed class WasmCode : ICompiledFunctionCode
     /// </summary>
     public Value[] CallWithValues(Value[] args)
     {
-        Value[] results = RuntimeWasm.CallWithValues(this, args);
+        ExecContext context = Engine.ExecContext;
+        var results = new Value[Signature.Results.Length];
+        RuntimeWasm.CallWithValues(this, context, args, results);
         if (results.Length > 1)
         {
-            Value[] returns = Engine.ExecContext.CompiledFrames.EnsureReturns(results.Length - 1);
+            Value[] returns = context.CompiledFrames.EnsureReturns(results.Length - 1);
             Array.Copy(results, 1, returns, 0, results.Length - 1);
         }
         return results.Length == 0 ? [default] : results;
+    }
+
+    /// <summary>
+    /// The value stub's first half: a slice of the calling thread's
+    /// <see cref="HostCallScratch"/> for the arguments, then the results.
+    /// <see cref="CallWithScratch"/> releases it.
+    /// </summary>
+    public Value[] RentValues(out int start) =>
+        Engine.ExecContext.HostScratch.Rent(Signature.Params.Length + Signature.Results.Length, out start);
+
+    /// <summary>
+    /// The value stub's second half: calls the function with the arguments
+    /// the stub stored at <paramref name="start"/> of <paramref name="buffer"/>,
+    /// returns its first result (extra results go to the frames' return
+    /// buffer, as compiled code returns them) and releases the slice.
+    /// </summary>
+    public Value CallWithScratch(Value[] buffer, int start)
+    {
+        ExecContext context = Engine.ExecContext;
+        try
+        {
+            int parameters = Signature.Params.Length, count = Signature.Results.Length;
+            var results = new Span<Value>(buffer, start + parameters, count);
+            RuntimeWasm.CallWithValues(this, context, new ReadOnlySpan<Value>(buffer, start, parameters), results);
+            if (count == 0) return default;
+            if (count > 1) results[1..].CopyTo(context.CompiledFrames.EnsureReturns(count - 1));
+            return results[0];
+        }
+        finally
+        {
+            context.HostScratch.Release(buffer, start);
+        }
     }
 
     /// <summary>The interpreter (or the embedder, through it) calls compiled code.</summary>
@@ -786,6 +857,17 @@ public sealed class WasmInstanceData : ICompiledModule
     public readonly Delegate[] Functions;
     public readonly WasmCode[] Code;
     public readonly MemoryInstance[] Memories;
+
+    /// <summary>
+    /// Computerwelt: memory 0's mapped address and its size, when it never changes size
+    /// (WasmSharedCode.FixedMemory0); 0 otherwise. Compiled code re-reads its cached base
+    /// and size from these after a call: two loads of this object rather than a walk through
+    /// the memory instance, and a value not kept live across the call.
+    /// </summary>
+    public readonly nint Memory0Address;
+
+    /// <inheritdoc cref="Memory0Address"/>
+    public readonly long Memory0Length;
     public readonly GlobalInstance[] Globals;
     public readonly TableInstance[] Tables;
     public readonly TagAddr[] Tags;
@@ -863,6 +945,11 @@ public sealed class WasmInstanceData : ICompiledModule
         Code = new WasmCode[funcs.Count];
         Memories = new MemoryInstance[module.MemAddrs.Count];
         for (int i = 0; i < Memories.Length; i++) Memories[i] = store[module.MemAddrs[(Wacs.Core.Types.MemIdx)i]];
+        if (sharedCode.FixedMemory0 && Memories.Length > 0 && Memories[0].Mapping is { } fixedMapping)
+        {
+            Memory0Address = fixedMapping.Address;
+            Memory0Length = (long)Memories[0].ByteLength;
+        }
         Globals = new GlobalInstance[module.GlobalAddrs.Count];
         for (int i = 0; i < Globals.Length; i++) Globals[i] = store[module.GlobalAddrs[(GlobalIdx)i]];
         Tables = new TableInstance[module.TableAddrs.Count];
@@ -922,6 +1009,49 @@ public sealed class WasmSharedCode
     /// code shared for the lifetime of the module.
     /// </summary>
     public bool TieredJit { get; init; }
+
+    /// <summary>
+    /// Computerwelt: bytes memory 0 has at least in every instance this code serves, vouched
+    /// for by whoever shares it (0: only what the module declares). The compiler takes it for
+    /// granted where it shortens a bounds check (LiftoffCompiler.DeclaredMinimumBytes): kwemu's
+    /// compiled blocks import the kernel's memory with a minimum of one page, while every
+    /// kernel's memory has the kernel's own declared minimum, tens of MiB. Attaching an instance
+    /// whose memory is smaller is refused (ModuleCompiler.Attach).
+    /// </summary>
+    public long MinimumMemoryBytes { get; init; }
+
+    /// <summary>
+    /// Computerwelt, opt-in: memory 0's accesses wrap instead of trapping. Nonzero, a mask
+    /// (2^k - 1): an access whose offset and size fit in <see cref="WrapTailBytes"/> goes to
+    /// (index &amp; mask) + offset, with no bounds check and no branch. Every such address is
+    /// inside memory 0's mapping, which Attach requires to cover mask + 1 + WrapTailBytes
+    /// bytes: an access never leaves the region this memory owns, but one past the memory's
+    /// end reads or writes another of its bytes (or the unused reservation beyond its end)
+    /// instead of trapping. For a memory that never grows (the kernel's: its minimum is its
+    /// maximum), so that nothing written beyond its end ever becomes part of it. Other
+    /// accesses (larger offsets, bulk operations, other memories) are checked as always.
+    /// </summary>
+    public long WrapMask { get; init; }
+
+    /// <summary>
+    /// Computerwelt: memory 0 never changes size or moves in any instance this code serves:
+    /// its maximum is its size, so memory.grow always fails, and its storage is never
+    /// replaced. The compiler then reads its base and size once, on entry, rather than again
+    /// after every call (a callee may grow a memory that can grow). Attaching an instance
+    /// whose memory 0 could grow is refused (ModuleCompiler.Attach). The kernel's memory is
+    /// one: its minimum is its maximum. The memory must be mapped (MappedMemory), whose
+    /// address never changes.
+    /// </summary>
+    public bool FixedMemory0 { get; init; }
+
+    /// <summary>The reservation a wrapping memory needs beyond mask + 1: the largest offset plus size that wraps.</summary>
+    public const long WrapTailBytes = 1 << 20;
+
+    /// <summary>The mapping a memory of <paramref name="bytes"/> needs to wrap: the next power of two, plus the tail.</summary>
+    public static long WrapCapacity(long bytes) => (long)System.Numerics.BitOperations.RoundUpToPowerOf2((ulong)bytes) + WrapTailBytes;
+
+    /// <summary>The mask for a memory of <paramref name="bytes"/> (see <see cref="WrapMask"/>).</summary>
+    public static long WrapMaskFor(long bytes) => (long)System.Numerics.BitOperations.RoundUpToPowerOf2((ulong)bytes) - 1;
 
     /// <summary>Where tiered functions are emitted (a persisted space: WasmCodeImage).</summary>
     internal WasmCodeSpace Space { get; init; } = WasmCodeSpace.Runtime;

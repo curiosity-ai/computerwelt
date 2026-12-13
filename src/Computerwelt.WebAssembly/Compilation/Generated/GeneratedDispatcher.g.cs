@@ -3004,6 +3004,34 @@ namespace Wacs.Core.Compilation
                     __end_231: ;
                     return pc;
                 }
+                // Wide arithmetic: written by hand (no [OpSource] has two results).
+                case 0x13: // Wacs.Core.OpCodes.ExtCode.I64Add128
+                case 0x14: // Wacs.Core.OpCodes.ExtCode.I64Sub128
+                {
+                    long bh = _opStack.PopI64Fast(), bl = _opStack.PopI64Fast();
+                    long ah = _opStack.PopI64Fast(), al = _opStack.PopI64Fast();
+                    UInt128 a = Wacs.Core.Instructions.Numeric.NumericInst.Pair(al, ah), b = Wacs.Core.Instructions.Numeric.NumericInst.Pair(bl, bh);
+                    UInt128 r = sec == 0x13 ? a + b : a - b;
+                    _opStack.PushI64Fast((long)(ulong)r);
+                    _opStack.PushI64Fast((long)(ulong)(r >> 64));
+                    return pc;
+                }
+                case 0x15: // Wacs.Core.OpCodes.ExtCode.I64MulWideS
+                {
+                    long b = _opStack.PopI64Fast(), a = _opStack.PopI64Fast();
+                    long hi = Math.BigMul(a, b, out long lo);
+                    _opStack.PushI64Fast(lo);
+                    _opStack.PushI64Fast(hi);
+                    return pc;
+                }
+                case 0x16: // Wacs.Core.OpCodes.ExtCode.I64MulWideU
+                {
+                    ulong b = (ulong)_opStack.PopI64Fast(), a = (ulong)_opStack.PopI64Fast();
+                    ulong hi = Math.BigMul(a, b, out ulong lo);
+                    _opStack.PushI64Fast((long)lo);
+                    _opStack.PushI64Fast((long)hi);
+                    return pc;
+                }
                 default:
                     throw new NotSupportedException(
                         $"Prefix 0xFC secondary 0x{sec:X} has no [OpSource]/[OpHandler] coverage.");

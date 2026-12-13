@@ -321,7 +321,7 @@ export interface CreateKernelOptions {
 	 * Host file systems to mount in the guest (mounts.ts): guest paths to a
 	 * file system (an Fs such as MemoryFs or nodeFs(), or a plain object
 	 * tree of files: strings, bytes, functions, subdirectory objects), or to
-	 * { fs, readOnly, timeout, requestTimeout }. Each is served over 9p on
+	 * { fs, readOnly, timeout, requestTimeout, inodes }. Each is served over 9p on
 	 * vsock and mounted by the guest's kw9p, through kwtty, once it answers.
 	 * spawn() and exec() wait for them; if one failed, the calls that waited
 	 * reject with its MountError (it is logged too). Needs vsock (the default).

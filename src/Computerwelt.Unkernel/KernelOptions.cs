@@ -70,6 +70,29 @@ public sealed record KernelOptions
     /// </summary>
     public InputOptions? Input { get; init; }
 
+    /// <summary>
+    /// A virtio-gpu device (kwvirtio: /dev/dri/card0, driver virtio_gpu, KMS on one scanout), whose
+    /// scanout <see cref="Kernel.Display"/> shows instead of kwfb's pixels while a KMS client has a
+    /// framebuffer on it; 2D unless <see cref="GpuOptions.Backend"/> gives a 3D side. Its size is the
+    /// display's (without <see cref="Display"/>, a display with no /dev/fb0 at 640x480). Null (the
+    /// default): no virtio device.
+    /// </summary>
+    public GpuOptions? Gpu { get; init; }
+
+    /// <summary>
+    /// Guest GL over vtest: vsock port 1019 served by <see cref="GlOptions.Renderer"/> (the guest's
+    /// forwarder, <c>kwbox vtest</c>, carries Mesa's virpipe clients there). Needs <see cref="Vsock"/>.
+    /// Null (the default): none.
+    /// </summary>
+    public GlOptions? Gl { get; init; }
+
+    /// <summary>
+    /// Guest Vulkan: vsock port 1018 served by <see cref="VulkanOptions.Renderer"/> (the guest's ICD,
+    /// libvulkan_kw.so, which a base built with KW_VK=1 carries). Needs <see cref="Vsock"/>. Null
+    /// (the default): none.
+    /// </summary>
+    public VulkanOptions? Vulkan { get; init; }
+
     /// <summary>The console's columns (0: unknown).</summary>
     public int ConsoleColumns { get; init; }
 
@@ -107,6 +130,22 @@ public sealed record KernelOptions
     /// </summary>
     public KernelSnapshot? Restore { get; init; }
 
+    /// <summary>
+    /// With <see cref="Restore"/>: install the compiled blocks the snapshot carries
+    /// (<see cref="KernelSnapshot.JitModules"/>) and have kwemu keep its decoded and compiled
+    /// code, instead of starting over as upstream does. Off by default: the compiles a
+    /// restore then does at once made a resume slower (6 to 10 s on two CPUs, 6 to 14 s on
+    /// four) and the builds after it no faster (todo.md, "Compiling C# in a container").
+    /// </summary>
+    public bool RestoreCompiledCode { get; init; }
+
+    /// <summary>
+    /// How the guest code kwemu compiles reaches the guest's memory (default
+    /// <see cref="GuestMemoryAccess.Checked"/>). <see cref="GuestMemoryAccess.Wrapped"/> is an
+    /// opt-in for speed; see there for what it changes.
+    /// </summary>
+    public GuestMemoryAccess MemoryAccess { get; init; }
+
     /// <summary>Skip validating the module when it is instantiated (a trusted, bundled kernel).</summary>
     public bool SkipValidation { get; init; } = true;
 
@@ -118,4 +157,27 @@ public sealed record KernelOptions
     /// With <see cref="Restore"/>: 0 (the snapshot's count) or the snapshot's count.
     /// </summary>
     public int Cpus { get; init; } = 1;
+}
+
+/// <summary>How kwemu's compiled blocks (the guest's code) access the kernel's memory.</summary>
+public enum GuestMemoryAccess
+{
+    /// <summary>
+    /// Every access is bounds-checked, and one past the end of the memory traps, as
+    /// WebAssembly specifies.
+    /// </summary>
+    Checked,
+
+    /// <summary>
+    /// Accesses wrap instead: an address is masked into the next power of two of the memory's
+    /// size (WasmSharedCode.WrapMask), with no check and no branch. Every address stays inside
+    /// the memory's own reservation, so the sandbox is exactly as contained; what changes is
+    /// that an access past the end of the memory, which only a bug in the kernel or kwemu
+    /// makes, reads or writes another byte of this guest's memory (or the unused reservation
+    /// beyond it) instead of stopping the machine with a trap. The kernel's memory never grows,
+    /// so nothing written past its end ever becomes part of it. The kernel's own code (its
+    /// image) is checked either way. Needs the wasm64 kernel; the reservation is the next power
+    /// of two plus 1 MiB of address space, committed only where touched.
+    /// </summary>
+    Wrapped,
 }

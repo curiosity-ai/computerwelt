@@ -42,6 +42,12 @@ namespace Wacs.Core.OpCodes
         [OpCode("table.grow")]          TableGrow = 0x0F, //15
         [OpCode("table.size")]          TableSize = 0x10, //16
         [OpCode("table.fill")]          TableFill = 0x11, //17
+
+        // Wide arithmetic (https://github.com/WebAssembly/wide-arithmetic)
+        [OpCode("i64.add128")]          I64Add128   = 0x13,
+        [OpCode("i64.sub128")]          I64Sub128   = 0x14,
+        [OpCode("i64.mul_wide_s")]      I64MulWideS = 0x15,
+        [OpCode("i64.mul_wide_u")]      I64MulWideU = 0x16,
     }
 
 }

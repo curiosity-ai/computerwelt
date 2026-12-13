@@ -17,6 +17,7 @@ using System.Reflection;
 using System.Runtime.Intrinsics;
 using System.Reflection.Emit;
 using Wacs.Core.Instructions.GC;
+
 using Wacs.Core.Runtime;
 using Wacs.Core.Types;
 using Wacs.Core.Types.Defs;
@@ -58,6 +59,7 @@ internal sealed partial class LiftoffCompiler
     {
         if (!_reachable) return;
         _genericCount++;
+        if (CompileCensus.Enabled) CompileCensus.Count("generic:" + Wacs.Core.OpCodes.OpCodeExtensions.GetMnemonic(_instructions[_instIndex].Op));
         _instanceSpecific = true;
         int k = AddConstant(_instructions[_instIndex]);
         int n = operands.Length;
@@ -73,7 +75,7 @@ internal sealed partial class LiftoffCompiler
         _asm.Drop(n);
         EmitStorePc();
         _il.Emit(OpCodes.Ldc_I4, k);
-        EmitRuntimeCall(nameof(RuntimeWasm.ExecuteInstruction));
+        EmitRuntimeCall(RuntimeWasm.ExecuteInstruction);
         for (int i = results.Length - 1; i >= 0; i--)
         {
             LoadOpStack();
@@ -82,27 +84,6 @@ internal sealed partial class LiftoffCompiler
             _il.Emit(OpCodes.Stloc, _asm.Slot(first + i, results[i]));
         }
         foreach (WasmKind kind in results) _asm.PushSlot(kind);
-    }
-
-    static WasmKind KindOfLetter(char c) => c switch
-    {
-        'i' => WasmKind.I32,
-        'l' => WasmKind.I64,
-        'f' => WasmKind.F32,
-        'd' => WasmKind.F64,
-        's' => WasmKind.S128,
-        _ => throw new LiftoffBailout("signature " + c),
-    };
-
-    /// <summary>The operands and results of a V8 signature string ("i_il").</summary>
-    static (WasmKind[] Operands, WasmKind[] Results) ParseSignature(string sig)
-    {
-        int bar = sig.IndexOf('_');
-        string result = sig[..bar], operands = sig[(bar + 1)..];
-        WasmKind[] r = result == "v" ? [] : [KindOfLetter(result[0])];
-        var o = new WasmKind[operands == "v" ? 0 : operands.Length];
-        for (int i = 0; i < o.Length; i++) o[i] = KindOfLetter(operands[i]);
-        return (o, r);
     }
 
     // ---- GC ----------------------------------------------------------------------
@@ -228,7 +209,7 @@ internal sealed partial class LiftoffCompiler
         _asm.LoadSettled(_asm.Height - 1);
         _il.Emit(OpCodes.Ldarg_0);
         _il.Emit(OpCodes.Ldc_I4, k);
-        _il.Emit(OpCodes.Call, RuntimeWasm.Method(nameof(RuntimeWasm.RefMatches)));
+        _il.Emit(OpCodes.Call, RuntimeWasm.Method(RuntimeWasm.RefMatches));
         Label fallThrough = _il.DefineLabel();
         _il.Emit(onFail ? OpCodes.Brtrue : OpCodes.Brfalse, fallThrough);
         EmitBranchFromSettled(target);
@@ -240,7 +221,6 @@ internal sealed partial class LiftoffCompiler
     void SimdOp(uint index)
     {
         WasmOpcode opcode = WasmOpcodes.Prefixed(WasmOpcodes.kSimdPrefix, index);
-        string name = WasmOpcodes.OpcodeName(opcode);
         int memory = -1;
         ulong offset = 0;
         int lane = -1;
@@ -264,45 +244,101 @@ internal sealed partial class LiftoffCompiler
                 lane = ReadU8();
                 break;
         }
-        if (name.Contains("f16", StringComparison.Ordinal))
+        if (SimdOpcodes.IsFp16(opcode))
         {
             Unsupported("fp16");
         }
         if (!_reachable) return;
         if (TryNativeSimd(index, opcode, memory, offset, lane, immLow, immHigh)) return;
-        WasmKind[] operands, results;
-        if (index == 0x0c)
+        if (SimdOpcodes.Get(opcode) is not { Operands: { } operands, Results: { } results })
         {
-            (operands, results) = ([], [WasmKind.S128]);
-        }
-        else if (WasmOpcodes.Signature(opcode) is { } sig)
-        {
-            (operands, results) = ParseSignature(sig);
-        }
-        else if (name.Contains("extract_lane", StringComparison.Ordinal))
-        {
-            (operands, results) = ([WasmKind.S128], [LaneKind(name)]);
-        }
-        else if (name.Contains("replace_lane", StringComparison.Ordinal))
-        {
-            (operands, results) = ([WasmKind.S128, LaneKind(name)], [WasmKind.S128]);
-        }
-        else
-        {
-            Unsupported("SIMD opcode " + name);
+            Unsupported("SIMD opcode " + WasmOpcodes.OpcodeName(opcode));
             return;
         }
-        if (memory >= 0 && IsMemory64(memory)) operands[0] = WasmKind.I64;
+        if (memory >= 0 && IsMemory64(memory)) operands = [WasmKind.I64, .. operands[1..]];
         GenericInstruction(operands, results);
     }
 
     static readonly MethodInfo s_simdConst = typeof(WasmSimd).GetMethod(nameof(WasmSimd.Const))!;
 
-    static MethodInfo? SimdMethod(WasmOpcode opcode)
+    // Computerwelt: lane accesses as Vector128's intrinsics, not WasmSimd's wrappers. RyuJIT
+    // expands an intrinsic whatever its inlining budget; a wrapper is inlined only while the
+    // budget lasts, and in a large method (kwemu's compiled regions: thousands of
+    // instructions) it runs out, leaving a call that passes the vector through memory at
+    // every lane extract and replace (kwemu's scalar floating point is lanes of v128).
+    // Per lane type: v128 as lanes, lanes as v128, GetElement, WithElement; bound by the C#
+    // compiler from method groups (not instantiated by reflection at every lane instruction).
+    sealed record LaneMethods(MethodInfo FromBytes, MethodInfo ToBytes, MethodInfo Get, MethodInfo With);
+    static LaneMethods Lanes<T>(Func<Vector128<byte>, Vector128<T>> from, Func<Vector128<T>, Vector128<byte>> to,
+        Func<Vector128<T>, int, T> get, Func<Vector128<T>, int, T, Vector128<T>> with) =>
+        new(from.Method, to.Method, get.Method, with.Method);
+    static readonly LaneMethods s_lanesI32 = Lanes<int>(Vector128.As<byte, int>, Vector128.As<int, byte>, Vector128.GetElement, Vector128.WithElement);
+    static readonly LaneMethods s_lanesI64 = Lanes<long>(Vector128.As<byte, long>, Vector128.As<long, byte>, Vector128.GetElement, Vector128.WithElement);
+    static readonly LaneMethods s_lanesF32 = Lanes<float>(Vector128.As<byte, float>, Vector128.As<float, byte>, Vector128.GetElement, Vector128.WithElement);
+    static readonly LaneMethods s_lanesF64 = Lanes<double>(Vector128.As<byte, double>, Vector128.As<double, byte>, Vector128.GetElement, Vector128.WithElement);
+
+    Dictionary<Type, LocalBuilder>? _laneTemps;
+
+    // i64x2.replace_lane 1 with a constant 0 (kwemu's setScalar: a scalar FP result into its V
+    // register, the upper half zeroed) is "lane 0 kept, the rest zeroed": CreateScalar of lane 0
+    // as a double, a register move (vmovq xmm, xmm) that never leaves the vector registers and
+    // moves bits exactly, where WithElement is an integer zero and an insert (xor, vpinsrq).
+    static readonly MethodInfo s_toScalarF64 = ((Func<Vector128<double>, double>)Vector128.ToScalar).Method;
+    static readonly MethodInfo s_createScalarF64 = ((Func<double, Vector128<double>>)Vector128.CreateScalar).Method;
+
+    bool LaneIntrinsic(WasmOpcode opcode, int lane)
     {
-        string? name = Enum.GetName(opcode);
-        return name is null ? null : typeof(WasmSimd).GetMethod(name["kExpr".Length..], BindingFlags.Public | BindingFlags.Static);
+        if (opcode == WasmOpcode.kExprI64x2ReplaceLane && lane == 1 &&
+            _asm.Stack[^1] is { Location: VarState.Loc.Const, Kind: WasmKind.I64, Value: 0 })
+        {
+            _asm.Drop(1);
+            _asm.PopToStack(1);
+            _il.Emit(OpCodes.Call, s_lanesF64.FromBytes);
+            _il.Emit(OpCodes.Call, s_toScalarF64);
+            _il.Emit(OpCodes.Call, s_createScalarF64);
+            _il.Emit(OpCodes.Call, s_lanesF64.ToBytes);
+            _asm.PushStack(WasmKind.S128);
+            return true;
+        }
+        (LaneMethods? m, Type element, bool replace, WasmKind kind) = opcode switch
+        {
+            WasmOpcode.kExprI32x4ExtractLane => (s_lanesI32, typeof(int), false, WasmKind.I32),
+            WasmOpcode.kExprI64x2ExtractLane => (s_lanesI64, typeof(long), false, WasmKind.I64),
+            WasmOpcode.kExprF32x4ExtractLane => (s_lanesF32, typeof(float), false, WasmKind.F32),
+            WasmOpcode.kExprF64x2ExtractLane => (s_lanesF64, typeof(double), false, WasmKind.F64),
+            WasmOpcode.kExprI32x4ReplaceLane => (s_lanesI32, typeof(int), true, WasmKind.S128),
+            WasmOpcode.kExprI64x2ReplaceLane => (s_lanesI64, typeof(long), true, WasmKind.S128),
+            WasmOpcode.kExprF32x4ReplaceLane => (s_lanesF32, typeof(float), true, WasmKind.S128),
+            WasmOpcode.kExprF64x2ReplaceLane => (s_lanesF64, typeof(double), true, WasmKind.S128),
+            _ => ((LaneMethods?)null, typeof(void), false, WasmKind.I32),
+        };
+        if (m is null) return false;
+        if (replace)
+        {
+            // v, x -> As<byte, T>(v).WithElement(lane, x).As<T, byte>()
+            // One temporary per element type for the method (its value lives only here).
+            _laneTemps ??= [];
+            if (!_laneTemps.TryGetValue(element, out LocalBuilder? x)) _laneTemps[element] = x = _il.DeclareLocal(element);
+            _asm.PopToStack(2);
+            _il.Emit(OpCodes.Stloc, x);
+            _il.Emit(OpCodes.Call, m.FromBytes);
+            _il.Emit(OpCodes.Ldc_I4, lane);
+            _il.Emit(OpCodes.Ldloc, x);
+            _il.Emit(OpCodes.Call, m.With);
+            _il.Emit(OpCodes.Call, m.ToBytes);
+        }
+        else
+        {
+            _asm.PopToStack(1);
+            _il.Emit(OpCodes.Call, m.FromBytes);
+            _il.Emit(OpCodes.Ldc_I4, lane);
+            _il.Emit(OpCodes.Call, m.Get);
+        }
+        _asm.PushStack(kind);
+        return true;
     }
+
+    static MethodInfo? SimdMethod(WasmOpcode opcode) => SimdOpcodes.Get(opcode)?.Method;
 
     /// <summary>
     /// The SIMD instructions with an IL implementation (WasmSimd.cs): those
@@ -355,10 +391,12 @@ internal sealed partial class LiftoffCompiler
             case >= 0x58 and <= 0x5b: // v128.storeN_lane
                 return SimdStoreLane(memory, offset, index - 0x58, lane);
         }
+        if (lane >= 0 && LaneIntrinsic(opcode, lane)) return true;
         MethodInfo? method = SimdMethod(opcode);
         if (method is null) return false;
         ParameterInfo[] parameters = method.GetParameters();
         int operands = lane >= 0 ? parameters.Length - 1 : parameters.Length;
+        CompileCensus.CountCall("simd", method);
         _asm.PopToStack(operands);
         if (lane >= 0) _il.Emit(OpCodes.Ldc_I4, lane);
         _il.Emit(OpCodes.Call, method);
@@ -457,15 +495,6 @@ internal sealed partial class LiftoffCompiler
         return true;
     }
 
-    static WasmKind LaneKind(string name) => name[..5] switch
-    {
-        "i8x16" or "i16x8" or "i32x4" => WasmKind.I32,
-        "i64x2" => WasmKind.I64,
-        "f32x4" => WasmKind.F32,
-        "f64x2" => WasmKind.F64,
-        _ => throw new LiftoffBailout("lane " + name),
-    };
-
     // ---- Atomics ---------------------------------------------------------------------
     //
     // LiftoffCompiler::AtomicLoadMem, AtomicStoreMem, AtomicBinop,
@@ -478,7 +507,24 @@ internal sealed partial class LiftoffCompiler
     static readonly (int Size, bool Wide)[] s_atomicShapes =
         [(4, false), (8, true), (1, false), (2, false), (1, true), (2, true), (4, true)];
 
-    static readonly string[] s_atomicRmwNames = ["Add", "Sub", "And", "Or", "Xor", "Xchg", "Cmpxchg"];
+    // The helpers by operation and cell size (8, 16, 32, 64 bits), named at compile time rather
+    // than built from strings ("Atomic" + "Add" + "32") at every instruction.
+    static MethodInfo R(Delegate helper) => helper.Method;
+    static readonly MethodInfo[] s_atomicStore =
+        [R(RuntimeWasm.AtomicStore8), R(RuntimeWasm.AtomicStore16), R(RuntimeWasm.AtomicStore32), R(RuntimeWasm.AtomicStore64)];
+    static readonly MethodInfo[][] s_atomicRmw =
+    [
+        [R(RuntimeWasm.AtomicAdd8), R(RuntimeWasm.AtomicAdd16), R(RuntimeWasm.AtomicAdd32), R(RuntimeWasm.AtomicAdd64)],
+        [R(RuntimeWasm.AtomicSub8), R(RuntimeWasm.AtomicSub16), R(RuntimeWasm.AtomicSub32), R(RuntimeWasm.AtomicSub64)],
+        [R(RuntimeWasm.AtomicAnd8), R(RuntimeWasm.AtomicAnd16), R(RuntimeWasm.AtomicAnd32), R(RuntimeWasm.AtomicAnd64)],
+        [R(RuntimeWasm.AtomicOr8), R(RuntimeWasm.AtomicOr16), R(RuntimeWasm.AtomicOr32), R(RuntimeWasm.AtomicOr64)],
+        [R(RuntimeWasm.AtomicXor8), R(RuntimeWasm.AtomicXor16), R(RuntimeWasm.AtomicXor32), R(RuntimeWasm.AtomicXor64)],
+        [R(RuntimeWasm.AtomicXchg8), R(RuntimeWasm.AtomicXchg16), R(RuntimeWasm.AtomicXchg32), R(RuntimeWasm.AtomicXchg64)],
+        [R(RuntimeWasm.AtomicCmpxchg8), R(RuntimeWasm.AtomicCmpxchg16), R(RuntimeWasm.AtomicCmpxchg32), R(RuntimeWasm.AtomicCmpxchg64)],
+    ];
+
+    /// <summary>0, 1, 2, 3 for cells of 1, 2, 4, 8 bytes.</summary>
+    static int SizeIndex(int size) => System.Numerics.BitOperations.Log2((uint)size);
 
     void AtomicOp(uint index)
     {
@@ -487,7 +533,7 @@ internal sealed partial class LiftoffCompiler
         {
             ReadU8();
             if (!_reachable) return;
-            _il.Emit(OpCodes.Call, RuntimeWasm.Method(nameof(RuntimeWasm.AtomicFence)));
+            _il.Emit(OpCodes.Call, RuntimeWasm.Method(RuntimeWasm.AtomicFence));
             return;
         }
         if (index > 0x4e || (index > 0x02 && index < 0x10)) Unsupported("atomic opcode " + WasmOpcodes.OpcodeName(opcode));
@@ -506,7 +552,7 @@ internal sealed partial class LiftoffCompiler
                 _il.Emit(OpCodes.Ldloc, address);
                 _il.Emit(OpCodes.Ldloc, count);
                 _il.Emit(OpCodes.Ldc_I4, memory);
-                EmitRuntimeCall(nameof(RuntimeWasm.AtomicNotify));
+                EmitRuntimeCall(RuntimeWasm.AtomicNotify);
                 _asm.PushStack(I);
                 return;
             }
@@ -524,7 +570,7 @@ internal sealed partial class LiftoffCompiler
                 _il.Emit(OpCodes.Ldloc, expected);
                 _il.Emit(OpCodes.Ldloc, timeout);
                 _il.Emit(OpCodes.Ldc_I4, memory);
-                EmitRuntimeCall(wide ? nameof(RuntimeWasm.AtomicWait64) : nameof(RuntimeWasm.AtomicWait32));
+                EmitRuntimeCall(wide ? RuntimeWasm.AtomicWait64 : RuntimeWasm.AtomicWait32);
                 // Another thread may have grown a shared memory meanwhile.
                 ReloadMemories();
                 _asm.PushStack(I);
@@ -554,7 +600,7 @@ internal sealed partial class LiftoffCompiler
             EmitMemoryPointer(memory, address);
             _il.Emit(OpCodes.Ldloc, value);
             if (wide && size < 8) _il.Emit(OpCodes.Conv_I4);
-            _il.Emit(OpCodes.Call, RuntimeWasm.Method("AtomicStore" + (size * 8).ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            _il.Emit(OpCodes.Call, s_atomicStore[SizeIndex(size)]);
             return;
         }
         {
@@ -581,7 +627,7 @@ internal sealed partial class LiftoffCompiler
             }
             _il.Emit(OpCodes.Ldloc, value);
             if (narrow) _il.Emit(OpCodes.Conv_I4);
-            _il.Emit(OpCodes.Call, RuntimeWasm.Method("Atomic" + s_atomicRmwNames[group] + (size * 8).ToString(System.Globalization.CultureInfo.InvariantCulture)));
+            _il.Emit(OpCodes.Call, s_atomicRmw[group][SizeIndex(size)]);
             // The old value, zero-extended (the helpers of narrow cells return it so).
             if (narrow) _il.Emit(OpCodes.Conv_U8);
             _asm.PushStack(kind);
