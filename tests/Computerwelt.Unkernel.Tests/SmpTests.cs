@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
 using Computerwelt.Emulation.Bash;
@@ -75,18 +76,55 @@ public class SmpModuleTests
         Assert.Null(limit);
     }
 
+    /// <summary>
+    /// What may never happen is a file the guest made reaching the host. The host's own backing files are the exception
+    /// this pins: on Linux a guest's memory is a file the kernel can page out to, created by this process in
+    /// <see cref="Wacs.Core.Runtime.Types.MappedMemory.BackingDirectory"/>, unlinked the moment it is open (nothing in the
+    /// folder names it, so nothing can open it), and gone, mapping and handle, once the machine is.
+    /// </summary>
     [Fact]
-    public void GuestMemory_IsMapped_NotAFileOnDisk()
+    public void GuestMemory_IsAnEphemeralFileWithNoName_GoneWithTheMachine()
     {
-        using var k = new Kernel(new KernelOptions { MemoryMiB = 64, Log = _ => { } });
-        k.Instantiate(Stopwatch.StartNew());
-        Assert.NotNull(k.Mapping);
-        if (!OperatingSystem.IsLinux()) return;
-        // The region's line in this process's maps names no file of a disk (shm, memfd or anonymous).
-        string hex = k.Mapping!.Address.ToString("x");
-        string line = File.ReadLines("/proc/self/maps").First(l => l.StartsWith(hex + "-", StringComparison.Ordinal));
-        Assert.Matches(@"/dev/shm/|memfd:|\s0\s+$|\(deleted\)", line);
-        Assert.DoesNotContain("/tmp/", line, StringComparison.Ordinal);
+        if (!OperatingSystem.IsLinux() || Wacs.Core.Runtime.Types.MappedMemory.BackingDirectory is not { } dir) return;
+        string file = MapAndRelease(dir);
+        Assert.Empty(Directory.GetFiles(dir, "*.mem"));
+        AssertReleased(file);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static string MapAndRelease(string dir)
+    {
+        string file;
+        using (var k = new Kernel(new KernelOptions { MemoryMiB = 64, Log = _ => { } }))
+        {
+            k.Instantiate(Stopwatch.StartNew());
+            Assert.NotNull(k.Mapping);
+            string hex = k.Mapping!.Address.ToString("x");
+            string line = File.ReadLines("/proc/self/maps").First(l => l.StartsWith(hex + "-", StringComparison.Ordinal));
+            Assert.Contains(Path.GetFullPath(dir), line);
+            Assert.EndsWith(".mem (deleted)", line);
+            file = line[line.IndexOf('/')..^" (deleted)".Length];
+            Assert.False(File.Exists(file));
+            Assert.Empty(Directory.GetFiles(dir, "*.mem"));
+        }
+        return file;
+    }
+
+    /// <summary>No mapping and no open handle of this process refers to <paramref name="file"/> any more: its blocks are free.</summary>
+    internal static void AssertReleased(string file)
+    {
+        for (int i = 0; i < 3; i++)
+        {
+            GC.Collect();
+            GC.WaitForPendingFinalizers();
+        }
+        Assert.DoesNotContain(file, File.ReadAllText("/proc/self/maps"));
+        foreach (string fd in Directory.GetFiles("/proc/self/fd"))
+        {
+            string? target = null;
+            try { target = new FileInfo(fd).LinkTarget; } catch (IOException) { }
+            Assert.False(target is not null && target.StartsWith(file, StringComparison.Ordinal), $"{fd} still holds {file}");
+        }
     }
 }
 

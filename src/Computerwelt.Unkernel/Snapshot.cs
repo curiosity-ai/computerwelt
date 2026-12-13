@@ -165,21 +165,27 @@ public sealed class KernelSnapshot
     readonly object _templateLock = new();
 
     /// <summary>
-    /// A copy-on-write view of the snapshot's memory: a mapped region written once, on the
-    /// first restore, and never again (the template); every restore after maps it privately
-    /// and copies a page only when the guest writes it. Forks share the pages they read.
+    /// A copy-on-write view of the snapshot's memory: the snapshot's own region (never written once made), mapped
+    /// privately, so a restore copies a page only when the guest writes it and forks share the pages they read.
     /// </summary>
     internal Wacs.Core.Runtime.Types.MappedMemory CopyOnWriteMemory(long capacity)
     {
+        if (capacity <= Memory.Length) return Memory.Region.CopyOnWrite();
         lock (_templateLock)
         {
-            // One template per capacity: a wrapping memory (GuestMemoryAccess.Wrapped) maps more
-            // than the memory holds.
+            // A wrapping memory (GuestMemoryAccess.Wrapped) maps more than the memory holds: a
+            // template of that capacity, filled once from the snapshot's region, then viewed
+            // copy-on-write like it.
             _templates ??= [];
             if (!_templates.TryGetValue(capacity, out Wacs.Core.Runtime.Types.MappedMemory? t))
             {
-                t = Wacs.Core.Runtime.Types.MappedMemory.Create(Math.Max(capacity, Memory.Length));
-                Memory.WriteTo(t);
+                t = Wacs.Core.Runtime.Types.MappedMemory.Create(capacity);
+                for (int c = 0; c < Memory.ChunkCount; c++)
+                {
+                    if (!Memory.IsUsed(c)) continue;
+                    Memory.ChunkSpan(c).CopyTo(System.Runtime.InteropServices.MemoryMarshal.CreateSpan(
+                        ref Unsafe.Add(ref t.Base, (nint)((long)c * SnapshotMemory.Chunk)), SnapshotMemory.Chunk));
+                }
                 _templates[capacity] = t;
             }
             return t.CopyOnWrite();
@@ -349,13 +355,12 @@ public sealed class KernelSnapshot
         destination.Write(u32);
         destination.Write(header);
         destination.Write(Input.Span);
-        byte[]?[] chunks = Memory.Chunks;
-        for (int c = 0; c < chunks.Length; c++)
+        for (int c = 0; c < Memory.ChunkCount; c++)
         {
-            if (chunks[c] is not { } data) continue;
+            if (!Memory.IsUsed(c)) continue;
             BinaryPrimitives.WriteUInt32LittleEndian(u32, (uint)c);
             destination.Write(u32);
-            destination.Write(data);
+            destination.Write(Memory.ChunkSpan(c));
         }
         if (JitSlots is { } js)
         {
@@ -521,11 +526,13 @@ public sealed class KernelSnapshot
 }
 
 /// <summary>
-/// A snapshot's copy of the kernel's memory: its 64 KiB chunks, null where
-/// the chunk is zero. Upstream keeps a whole buffer (untouched pages cost a
-/// page-mapped JavaScript buffer nothing) with a map of the used chunks; a
-/// managed array would be committed in full, so this keeps only the used
-/// chunks. Not written once made, so restores and forks share it.
+/// A snapshot's copy of the kernel's memory, laid out as the memory is: one region of its size, in which a chunk
+/// (64 KiB) the kernel never used is a hole. On Linux and macOS the region is a sparse file in
+/// <see cref="Wacs.Core.Runtime.Types.MappedMemory.ScratchDirectory"/> with no name once open: written with
+/// ordinary writes while the snapshot is made (so a full disk is an <see cref="IOException"/>, not a fault), then
+/// mapped read-only, so its pages are the file's and the kernel can drop them; on Windows it is a region the paging
+/// file backs. Not written once made, so restores and forks share it: a restore maps it copy-on-write
+/// (<see cref="KernelSnapshot"/>), and nothing else holds a second copy.
 /// </summary>
 internal sealed class SnapshotMemory
 {
@@ -533,32 +540,93 @@ internal sealed class SnapshotMemory
     const int Page = 4096;
     const int PagesPerChunk = Chunk / Page;
 
+    readonly bool[] _used;
+    readonly object _gate = new();
+    FileStream? _file;
+    Wacs.Core.Runtime.Types.MappedMemory? _region;
+
     public SnapshotMemory(long length)
     {
         if (length < 0 || length % Chunk != 0) throw new SnapshotException("snapshot memory must be whole 64 KiB pages");
         Length = length;
-        Chunks = new byte[]?[length / Chunk];
+        _used = new bool[length / Chunk];
+        if (length == 0) return;
+        if (OperatingSystem.IsWindows())
+        {
+            _region = Wacs.Core.Runtime.Types.MappedMemory.Create(length);
+        }
+        else
+        {
+            string directory = Wacs.Core.Runtime.Types.MappedMemory.ScratchDirectory;
+            Directory.CreateDirectory(directory);
+            string path = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".snapshot");
+            _file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1);
+            File.Delete(path);
+            _file.SetLength(length);
+        }
     }
 
     public long Length { get; }
-
-    public byte[]?[] Chunks { get; }
 
     public int UsedChunks { get; private set; }
 
     public long StoredBytes => (long)UsedChunks * Chunk;
 
-    internal void Set(uint chunk, ReadOnlySpan<byte> data)
+    public int ChunkCount => _used.Length;
+
+    public bool IsUsed(int chunk) => _used[chunk];
+
+    /// <summary>A chunk's bytes (zero where it is not used). Ends writing: the snapshot is complete from the first read.</summary>
+    public ReadOnlySpan<byte> ChunkSpan(int chunk)
     {
-        if (chunk >= Chunks.Length) throw new SnapshotException($"snapshot: chunk {chunk} is outside the memory ({Length} bytes)");
-        if (data.IndexOfAnyExcept((byte)0) < 0)
+        Wacs.Core.Runtime.Types.MappedMemory region = Region;
+        return System.Runtime.InteropServices.MemoryMarshal.CreateReadOnlySpan(ref Unsafe.Add(ref region.Base, (nint)((long)chunk * Chunk)), Chunk);
+    }
+
+    /// <summary>The region holding the snapshot, mapped (read-only) once it is complete.</summary>
+    public Wacs.Core.Runtime.Types.MappedMemory Region
+    {
+        get
         {
-            if (Chunks[chunk] is not null) UsedChunks--;
-            Chunks[chunk] = null;
+            lock (_gate)
+            {
+                if (_region is null)
+                {
+                    if (_file is null) throw new SnapshotException("snapshot: the memory is empty");
+                    _file.Flush();
+                    _region = Wacs.Core.Runtime.Types.MappedMemory.OpenFrozen(_file, Length);
+                    _file = null;
+                }
+                return _region;
+            }
+        }
+    }
+
+    void Write(int chunk, ReadOnlySpan<byte> data)
+    {
+        if (_file is { } file)
+        {
+            RandomAccess.Write(file.SafeFileHandle, data, (long)chunk * Chunk);
             return;
         }
-        if (Chunks[chunk] is null) UsedChunks++;
-        Chunks[chunk] = data.ToArray();
+        if (_region is null || !OperatingSystem.IsWindows()) throw new InvalidOperationException("snapshot: the memory is complete and cannot be written");
+        data.CopyTo(System.Runtime.InteropServices.MemoryMarshal.CreateSpan(ref Unsafe.Add(ref _region.Base, (nint)((long)chunk * Chunk)), Chunk));
+    }
+
+    internal void Set(uint chunk, ReadOnlySpan<byte> data)
+    {
+        if (chunk >= _used.Length) throw new SnapshotException($"snapshot: chunk {chunk} is outside the memory ({Length} bytes)");
+        if (data.IndexOfAnyExcept((byte)0) < 0)
+        {
+            if (!_used[chunk]) return;
+            Write((int)chunk, new byte[Chunk]);
+            _used[chunk] = false;
+            UsedChunks--;
+            return;
+        }
+        Write((int)chunk, data);
+        if (!_used[chunk]) UsedChunks++;
+        _used[chunk] = true;
     }
 
     /// <summary>
@@ -572,7 +640,8 @@ internal sealed class SnapshotMemory
         var s = new SnapshotMemory(mem.Length);
         long pages = Math.Min(Math.Min(bits, mem.Length / Page), (long)free.Length * 8);
         long skipped = 0;
-        for (int c = 0; c < s.Chunks.Length; c++)
+        byte[] copy = new byte[Chunk];
+        for (int c = 0; c < s._used.Length; c++)
         {
             long first = (long)c * PagesPerChunk;
             // The chunk's 16 bits, set where a page is free.
@@ -588,32 +657,23 @@ internal sealed class SnapshotMemory
             if (mask == 0)
             {
                 if (src.IndexOfAnyExcept((byte)0) < 0) continue;
-                s.Chunks[c] = src.ToArray();
-                s.UsedChunks++;
-                continue;
+                s.Write(c, src);
             }
-            byte[] copy = src.ToArray();
-            for (int i = 0; i < PagesPerChunk; i++)
+            else
             {
-                if ((mask & (1 << i)) != 0) copy.AsSpan(i * Page, Page).Clear();
+                src.CopyTo(copy);
+                for (int i = 0; i < PagesPerChunk; i++)
+                {
+                    if ((mask & (1 << i)) != 0) copy.AsSpan(i * Page, Page).Clear();
+                }
+                if (copy.AsSpan().IndexOfAnyExcept((byte)0) < 0) continue;
+                s.Write(c, copy);
             }
-            if (copy.AsSpan().IndexOfAnyExcept((byte)0) < 0) continue;
-            s.Chunks[c] = copy;
+            s._used[c] = true;
             s.UsedChunks++;
         }
         freeBytes = skipped * Page;
         return s;
-    }
-
-    /// <summary>Writes the snapshot's chunks into a fresh (zeroed) region of its size.</summary>
-    public void WriteTo(Wacs.Core.Runtime.Types.MappedMemory dst)
-    {
-        if (dst.Capacity < Length) throw new SnapshotException($"snapshot: the memory is {Length} bytes, the region's {dst.Capacity}");
-        for (int c = 0; c < Chunks.Length; c++)
-        {
-            if (Chunks[c] is { } data)
-                data.CopyTo(System.Runtime.InteropServices.MemoryMarshal.CreateSpan(ref Unsafe.Add(ref dst.Base, (nint)((long)c * Chunk)), Chunk));
-        }
     }
 
     /// <summary>
@@ -626,14 +686,14 @@ internal sealed class SnapshotMemory
     public void RestoreInto(GuestMemory dst, long dstUsedEnd, bool onTemplate = false)
     {
         if (dst.Length != Length) throw new SnapshotException($"snapshot: the memory is {Length} bytes, the instance's {dst.Length}");
-        for (int c = 0; c < Chunks.Length; c++)
+        for (int c = 0; c < _used.Length; c++)
         {
             Span<byte> to = dst.Span((long)c * Chunk, Chunk);
-            if (Chunks[c] is { } data)
+            if (_used[c])
             {
                 // A copy-on-write view of the snapshot holds it already: only what
                 // instantiation wrote (below dstUsedEnd) is copied again.
-                if (!onTemplate || (long)c * Chunk < dstUsedEnd) data.CopyTo(to);
+                if (!onTemplate || (long)c * Chunk < dstUsedEnd) ChunkSpan(c).CopyTo(to);
             }
             else if ((long)c * Chunk < dstUsedEnd) to.Clear();
         }

@@ -1,0 +1,520 @@
+using System.Collections.Concurrent;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Security;
+using System.Net.Sockets;
+using System.Security.Cryptography;
+using System.Security.Cryptography.X509Certificates;
+using System.Text;
+using System.Text.Json.Nodes;
+
+namespace Computerwelt.Containers.Tests;
+
+/// <summary>
+/// A registry in this process: an <see cref="HttpMessageHandler"/> answering the distribution
+/// API for one image, under one of the ways registries authenticate, and recording every request
+/// it was sent (so a test can say what was never sent, and where).
+/// </summary>
+sealed class FakeRegistry : HttpMessageHandler
+{
+    public enum AuthMode { None, Basic, Token, StaticBearer }
+
+    public sealed record Seen(string Method, Uri Uri, string? Authorization);
+
+    readonly Dictionary<string, byte[]> _blobs = new(StringComparer.Ordinal);
+    public ConcurrentQueue<Seen> Requests { get; } = new();
+
+    /// <summary>The authority (host[:port]) and scheme the registry answers on; anything else is a connection refused.</summary>
+    public required string Authority { get; init; }
+    public string Scheme { get; init; } = "https";
+    public required string Repository { get; init; }
+    public string Tag { get; init; } = "1";
+    public AuthMode Mode { get; init; }
+
+    /// <summary>For Basic and Token: the user names and passwords the registry accepts.</summary>
+    public Dictionary<string, string> Users { get; init; } = new(StringComparer.Ordinal);
+
+    /// <summary>For Token: which users may pull <see cref="Repository"/> (all accepted users when null).</summary>
+    public HashSet<string>? Readers { get; init; }
+
+    /// <summary>For StaticBearer: the token accepted.</summary>
+    public string? StaticToken { get; init; }
+
+    public string TokenRealm => $"https://auth.{Authority}/token";
+
+    public string ManifestDigest { get; }
+    public string ConfigDigest { get; }
+    public string LayerDigest { get; }
+
+    int _issued;
+
+    public FakeRegistry()
+    {
+        byte[] layer = Encoding.UTF8.GetBytes("not really a tar " + Guid.NewGuid());
+        byte[] config = Encoding.UTF8.GetBytes("""{"architecture":"arm64","os":"linux","config":{"Env":["A=1"]}}""");
+        LayerDigest = Add(layer);
+        ConfigDigest = Add(config);
+        var manifest = new JsonObject
+        {
+            ["schemaVersion"] = 2,
+            ["mediaType"] = "application/vnd.oci.image.manifest.v1+json",
+            ["config"] = new JsonObject { ["mediaType"] = "application/vnd.oci.image.config.v1+json", ["digest"] = ConfigDigest, ["size"] = config.Length },
+            ["layers"] = new JsonArray(new JsonObject { ["mediaType"] = "application/vnd.oci.image.layer.v1.tar", ["digest"] = LayerDigest, ["size"] = layer.Length }),
+        };
+        ManifestDigest = Add(Encoding.UTF8.GetBytes(manifest.ToJsonString()));
+    }
+
+    string Add(byte[] bytes)
+    {
+        string d = "sha256:" + Convert.ToHexStringLower(SHA256.HashData(bytes));
+        _blobs[d] = bytes;
+        return d;
+    }
+
+    static string Basic(string user, string password) => Convert.ToBase64String(Encoding.UTF8.GetBytes(user + ":" + password));
+
+    string? BasicUser(AuthenticationHeaderValue? auth)
+    {
+        if (auth is null || !auth.Scheme.Equals("Basic", StringComparison.OrdinalIgnoreCase)) return null;
+        return Users.FirstOrDefault(u => Basic(u.Key, u.Value) == auth.Parameter).Key;
+    }
+
+    readonly ConcurrentDictionary<string, string?> _tokens = new(StringComparer.Ordinal);
+
+    protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+    {
+        Uri uri = request.RequestUri!;
+        AuthenticationHeaderValue? auth = request.Headers.Authorization;
+        Requests.Enqueue(new Seen(request.Method.Method, uri, auth?.ToString()));
+
+        if (uri.Authority == "auth." + Authority && uri.AbsolutePath == "/token") return Task.FromResult(Token(uri, auth));
+        if (uri.Authority != Authority || uri.Scheme != Scheme)
+            throw new HttpRequestException($"connection refused: {uri.Scheme}://{uri.Authority}", new SocketException((int)SocketError.ConnectionRefused));
+
+        bool allowed = Mode switch
+        {
+            AuthMode.None => true,
+            AuthMode.Basic => BasicUser(auth) is { } u && (Readers is null || Readers.Contains(u)),
+            AuthMode.StaticBearer => auth?.Scheme == "Bearer" && auth.Parameter == StaticToken,
+            AuthMode.Token => auth?.Scheme == "Bearer" && auth.Parameter is { } t && _tokens.TryGetValue(t, out string? user)
+                && (Readers is null || user is not null && Readers.Contains(user)),
+            _ => false,
+        };
+        if (!allowed)
+        {
+            var refused = new HttpResponseMessage(HttpStatusCode.Unauthorized);
+            if (Mode == AuthMode.Basic) refused.Headers.WwwAuthenticate.Add(new AuthenticationHeaderValue("Basic", "realm=\"fake\""));
+            if (Mode == AuthMode.Token)
+                refused.Headers.WwwAuthenticate.Add(new AuthenticationHeaderValue("Bearer", $"realm=\"{TokenRealm}\",service=\"{Authority}\",scope=\"repository:{Repository}:pull\""));
+            if (Mode == AuthMode.StaticBearer) refused.Headers.WwwAuthenticate.Add(new AuthenticationHeaderValue("Bearer", "realm=\"fake\""));
+            return Task.FromResult(refused);
+        }
+
+        string prefix = $"/v2/{Repository}/";
+        if (!uri.AbsolutePath.StartsWith(prefix, StringComparison.Ordinal)) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        string rest = uri.AbsolutePath[prefix.Length..];
+        if (rest.StartsWith("manifests/", StringComparison.Ordinal))
+        {
+            string reference = rest["manifests/".Length..];
+            if (reference != Tag && reference != ManifestDigest) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            var content = new ByteArrayContent(_blobs[ManifestDigest]);
+            content.Headers.ContentType = new MediaTypeHeaderValue("application/vnd.oci.image.manifest.v1+json");
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+        }
+        if (rest.StartsWith("blobs/", StringComparison.Ordinal) && _blobs.TryGetValue(rest["blobs/".Length..], out byte[]? blob))
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(blob) });
+        return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+    }
+
+    HttpResponseMessage Token(Uri uri, AuthenticationHeaderValue? auth)
+    {
+        string? user = null;
+        if (auth is not null)
+        {
+            user = BasicUser(auth);
+            if (user is null) return new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        }
+        string token = $"tok-{user ?? "anonymous"}-{Interlocked.Increment(ref _issued)}";
+        _tokens[token] = user;
+        return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent($$"""{"token":"{{token}}"}""") };
+    }
+
+    public int TokenRequests => Requests.Count(r => r.Uri.AbsolutePath == "/token");
+}
+
+public sealed class RegistryTests : IDisposable
+{
+    readonly List<string> _dirs = [];
+
+    public void Dispose()
+    {
+        foreach (string d in _dirs)
+        {
+            try { Directory.Delete(d, recursive: true); }
+            catch (IOException) { }
+        }
+    }
+
+    ImageStore Store(RegistryClient client)
+    {
+        string dir = Directory.CreateTempSubdirectory("registry-tests-").FullName;
+        _dirs.Add(dir);
+        return new ImageStore(dir, client);
+    }
+
+    static RegistryCredentials? Creds(string name, string user, string password, List<string>? asked = null)
+    {
+        asked?.Add(name);
+        return new RegistryCredentials(user, password);
+    }
+
+    [Fact]
+    public async Task Basic_auth_comes_from_the_pull_not_the_store()
+    {
+        var registry = new FakeRegistry { Authority = "registry.test", Repository = "team/app", Mode = FakeRegistry.AuthMode.Basic, Users = { ["alice"] = "pw" } };
+        using var client = new RegistryClient(new HttpClient(registry));
+        using ImageStore store = Store(client);
+
+        await Assert.ThrowsAsync<ImagePullException>(() => store.PullAsync("registry.test/team/app:1"));
+        var asked = new List<string>();
+        ContainerImage image = await store.PullAsync("registry.test/team/app:1", new ImagePullOptions { Credentials = n => Creds(n, "alice", "pw", asked) });
+
+        Assert.Equal(registry.ManifestDigest, image.ManifestDigest);
+        Assert.Contains("registry.test", asked);
+        Assert.Contains(registry.Requests, r => r.Authorization?.StartsWith("Basic ", StringComparison.Ordinal) == true);
+    }
+
+    [Fact]
+    public async Task Token_service_is_answered_with_the_pulls_credentials()
+    {
+        var registry = new FakeRegistry { Authority = "registry.test", Repository = "team/app", Mode = FakeRegistry.AuthMode.Token, Users = { ["alice"] = "pw" }, Readers = ["alice"] };
+        using var client = new RegistryClient(new HttpClient(registry));
+        using ImageStore store = Store(client);
+
+        ContainerImage image = await store.PullAsync("registry.test/team/app:1", new ImagePullOptions { Credentials = n => Creds(n, "alice", "pw") });
+
+        Assert.Equal(registry.ManifestDigest, image.ManifestDigest);
+        FakeRegistry.Seen token = Assert.Single(registry.Requests, r => r.Uri.AbsolutePath == "/token");
+        Assert.Contains("scope=repository%3Ateam%2Fapp%3Apull", token.Uri.Query, StringComparison.Ordinal);
+        Assert.StartsWith("Basic ", token.Authorization, StringComparison.Ordinal);
+        Assert.Contains(registry.Requests, r => r.Authorization?.StartsWith("Bearer tok-alice-", StringComparison.Ordinal) == true);
+    }
+
+    [Fact]
+    public async Task An_image_pulled_with_one_tenants_credentials_is_not_served_to_another()
+    {
+        var registry = new FakeRegistry
+        {
+            Authority = "registry.test", Repository = "team/app", Mode = FakeRegistry.AuthMode.Token,
+            Users = { ["alice"] = "pw-a", ["bob"] = "pw-b" }, Readers = ["alice"],
+        };
+        using var client = new RegistryClient(new HttpClient(registry));
+        using ImageStore store = Store(client);
+
+        await store.PullAsync("registry.test/team/app:1", new ImagePullOptions { Credentials = n => Creds(n, "alice", "pw-a") });
+        Assert.NotNull(store.TryGet("registry.test/team/app:1"));
+        int before = registry.Requests.Count;
+
+        // Bob's pull asks the registry with Bob's credentials, and the registry says no.
+        await Assert.ThrowsAsync<ImagePullException>(() =>
+            store.PullAsync("registry.test/team/app:1", new ImagePullOptions { Credentials = n => Creds(n, "bob", "pw-b") }));
+        FakeRegistry.Seen[] bobs = [.. registry.Requests.Skip(before)];
+        Assert.NotEmpty(bobs);
+        Assert.DoesNotContain(bobs, r => r.Authorization?.Contains("tok-alice", StringComparison.Ordinal) == true);
+        Assert.DoesNotContain(bobs, r => r.Uri.AbsolutePath.Contains("/blobs/", StringComparison.Ordinal));
+
+        // Alice again: verified (the manifest is fetched), nothing downloaded again.
+        before = registry.Requests.Count;
+        await store.PullAsync("registry.test/team/app:1", new ImagePullOptions { Credentials = n => Creds(n, "alice", "pw-a") });
+        FakeRegistry.Seen[] alices = [.. registry.Requests.Skip(before)];
+        Assert.Contains(alices, r => r.Uri.AbsolutePath.EndsWith("/manifests/1", StringComparison.Ordinal));
+        Assert.DoesNotContain(alices, r => r.Uri.AbsolutePath.Contains("/blobs/", StringComparison.Ordinal));
+
+        // Opting out trusts the cache, as a pull with the store's client always has.
+        before = registry.Requests.Count;
+        await store.PullAsync("registry.test/team/app:1", new ImagePullOptions { Credentials = n => Creds(n, "bob", "pw-b"), VerifyCachedImage = false });
+        await store.PullAsync("registry.test/team/app:1");
+        Assert.Equal(before, registry.Requests.Count);
+
+        // Verification needs the registry, which Never forbids.
+        await Assert.ThrowsAsync<ArgumentException>(() =>
+            store.PullAsync("registry.test/team/app:1", new ImagePullOptions { Credentials = n => Creds(n, "bob", "pw-b"), Policy = PullPolicy.Never }));
+    }
+
+    [Fact]
+    public async Task Clients_made_with_other_credentials_share_no_tokens()
+    {
+        var registry = new FakeRegistry
+        {
+            Authority = "registry.test", Repository = "team/app", Mode = FakeRegistry.AuthMode.Token,
+            Users = { ["alice"] = "pw-a", ["bob"] = "pw-b" }, Readers = ["alice"],
+        };
+        using var root = new RegistryClient(new HttpClient(registry));
+        using RegistryClient alice = root.WithCredentials(n => Creds(n, "alice", "pw-a"));
+        using RegistryClient bob = root.WithCredentials(n => Creds(n, "bob", "pw-b"));
+        ImageReference image = ImageReference.Parse("registry.test/team/app:1");
+
+        await alice.GetManifestAsync(image, "1");
+        await Assert.ThrowsAsync<ImagePullException>(() => bob.GetManifestAsync(image, "1"));
+        await alice.GetManifestAsync(image, "1"); // the shared HttpClient survives a sibling's disposal below
+        bob.Dispose();
+        await alice.GetManifestAsync(image, "1");
+        Assert.Equal(2, registry.TokenRequests);
+    }
+
+    [Fact]
+    public async Task ForgetAuthentication_drops_cached_tokens_per_registry_and_per_repository()
+    {
+        var registry = new FakeRegistry { Authority = "registry.test", Repository = "team/app", Mode = FakeRegistry.AuthMode.Token, Users = { ["alice"] = "pw" } };
+        using var client = new RegistryClient(new HttpClient(registry), n => Creds(n, "alice", "pw"));
+        ImageReference image = ImageReference.Parse("registry.test/team/app:1");
+
+        await client.GetManifestAsync(image, "1");
+        await client.GetManifestAsync(image, "1");
+        Assert.Equal(1, registry.TokenRequests);
+
+        client.ForgetAuthentication("other.test");
+        client.ForgetAuthentication("registry.test", "team/other");
+        await client.GetManifestAsync(image, "1");
+        Assert.Equal(1, registry.TokenRequests);
+
+        client.ForgetAuthentication("registry.test");
+        await client.GetManifestAsync(image, "1");
+        Assert.Equal(2, registry.TokenRequests);
+
+        client.ForgetAuthentication("registry.test", "team/app");
+        await client.GetManifestAsync(image, "1");
+        Assert.Equal(3, registry.TokenRequests);
+
+        client.ForgetAuthentication();
+        await client.GetManifestAsync(image, "1");
+        Assert.Equal(4, registry.TokenRequests);
+    }
+
+    [Fact]
+    public async Task A_mirror_with_a_prefix_serves_docker_hub_and_the_origin_is_never_asked()
+    {
+        var mirror = new FakeRegistry
+        {
+            Authority = "mirror.test", Repository = "docker-remote/library/redis", Tag = "7",
+            Mode = FakeRegistry.AuthMode.Token, Users = { ["mirror-user"] = "mirror-pw" }, Readers = ["mirror-user"],
+        };
+        var asked = new List<string>();
+        var options = new RegistryOptions
+        {
+            Mirrors = new Dictionary<string, RegistryMirror> { ["docker.io"] = new("mirror.test", "docker-remote") },
+            Credentials = n => n == "mirror.test" ? Creds(n, "mirror-user", "mirror-pw", asked) : Creds(n, "hub-user", "hub-pw", asked),
+        };
+        using var client = new RegistryClient(options, new HttpClient(mirror));
+        using ImageStore store = Store(client);
+
+        ContainerImage image = await store.PullAsync("redis:7");
+        Assert.Equal(mirror.ManifestDigest, image.ManifestDigest);
+        Assert.Contains(mirror.Requests, r => r.Uri.ToString() == "https://mirror.test/v2/docker-remote/library/redis/manifests/7");
+        Assert.Contains(mirror.Requests, r => r.Uri.AbsolutePath == "/token" && r.Uri.Query.Contains("docker-remote%2Flibrary%2Fredis", StringComparison.Ordinal));
+        Assert.All(mirror.Requests, r => Assert.DoesNotContain("docker.io", r.Uri.Host, StringComparison.Ordinal));
+        Assert.All(asked, n => Assert.Equal("mirror.test", n));
+
+        // The mirror lacks a tag: the pull fails, and Docker Hub is still never asked.
+        int before = mirror.Requests.Count;
+        await Assert.ThrowsAsync<ImagePullException>(() => store.PullAsync("redis:8"));
+        FakeRegistry.Seen[] after = [.. mirror.Requests.Skip(before)];
+        Assert.NotEmpty(after);
+        Assert.All(after, r => Assert.Equal("mirror.test", r.Uri.Authority));
+        Assert.All(asked, n => Assert.Equal("mirror.test", n));
+    }
+
+    [Fact]
+    public void Mirror_settings_are_checked()
+    {
+        Assert.Throws<ArgumentException>(() => new RegistryClient(new RegistryOptions { Mirrors = new Dictionary<string, RegistryMirror> { ["docker.io"] = new("registry-1.docker.io") } }));
+        Assert.Throws<ArgumentException>(() => new RegistryClient(new RegistryOptions { Mirrors = new Dictionary<string, RegistryMirror> { ["docker.io"] = new("https://mirror.test") } }));
+        Assert.Throws<ArgumentException>(() => new RegistryClient(new RegistryOptions { Mirrors = new Dictionary<string, RegistryMirror> { ["docker.io"] = new("mirror.test", "Not Valid") } }));
+        Assert.Throws<ArgumentException>(() => new RegistryClient(new RegistryOptions { InsecureRegistries = ["http://x.test"] }));
+        Assert.Throws<ArgumentException>(() => new RegistryClient(new RegistryOptions { TrustedCertificateAuthorities = new Dictionary<string, string> { ["x.test"] = "not pem" } }));
+    }
+
+    [Fact]
+    public async Task Plain_http_only_for_a_registry_listed_as_insecure_and_never_as_a_fallback()
+    {
+        var registry = new FakeRegistry { Authority = "localhost:5000", Scheme = "http", Repository = "app" };
+        ImageReference image = ImageReference.Parse("localhost:5000/app:1");
+
+        using (var strict = new RegistryClient(new HttpClient(registry)))
+        {
+            await Assert.ThrowsAnyAsync<HttpRequestException>(() => strict.GetManifestAsync(image, "1"));
+            Assert.NotEmpty(registry.Requests);
+            Assert.All(registry.Requests, r => Assert.Equal("https", r.Uri.Scheme));
+        }
+
+        using var insecure = new RegistryClient(new RegistryOptions { InsecureRegistries = ["localhost:5000"] }, new HttpClient(registry));
+        (_, _, string digest) = await insecure.GetManifestAsync(image, "1");
+        Assert.Equal(registry.ManifestDigest, digest);
+        Assert.Equal("http", registry.Requests.Last().Uri.Scheme);
+
+        // Another port of the same host is not listed.
+        using var other = new RegistryClient(new RegistryOptions { InsecureRegistries = ["localhost:5001"] }, new HttpClient(registry));
+        int before = registry.Requests.Count;
+        await Assert.ThrowsAnyAsync<HttpRequestException>(() => other.GetManifestAsync(image, "1"));
+        Assert.All(registry.Requests.Skip(before), r => Assert.Equal("https", r.Uri.Scheme));
+    }
+
+    [Fact]
+    public async Task A_static_bearer_token_is_sent_with_every_request_and_no_token_service_is_asked()
+    {
+        var registry = new FakeRegistry { Authority = "registry.test", Repository = "team/app", Mode = FakeRegistry.AuthMode.StaticBearer, StaticToken = "s3cret" };
+        string current = "s3cret";
+        int asked = 0;
+        using var client = new RegistryClient(new HttpClient(registry), _ => { asked++; return RegistryCredentials.FromBearerToken(current); });
+        using ImageStore store = Store(client);
+
+        await store.PullAsync("registry.test/team/app:1");
+        Assert.All(registry.Requests, r => Assert.Equal("Bearer s3cret", r.Authorization));
+        Assert.Equal(0, registry.TokenRequests);
+        Assert.Equal(1, asked); // cached after the first request
+
+        // A rotated token is picked up once the old one is forgotten; a refused one is an error, not a retry loop.
+        current = "rotated";
+        client.ForgetAuthentication("registry.test");
+        ImagePullException e = await Assert.ThrowsAsync<ImagePullException>(() => client.GetManifestAsync(ImageReference.Parse("registry.test/team/app:1"), "1"));
+        Assert.Contains("bearer token", e.Message, StringComparison.Ordinal);
+        Assert.Equal("Bearer rotated", registry.Requests.Last().Authorization);
+        Assert.DoesNotContain("rotated", RegistryCredentials.FromBearerToken("rotated").ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("pw", new RegistryCredentials("u", "pw").ToString(), StringComparison.Ordinal);
+    }
+
+    // ── Certificate authorities, over real TLS on loopback ──────────────────
+
+    sealed class TlsRegistry : IAsyncDisposable
+    {
+        readonly TcpListener _listener = new(IPAddress.Loopback, 0);
+        readonly CancellationTokenSource _stop = new();
+        readonly Task _loop;
+        readonly X509Certificate2 _certificate;
+        readonly byte[] _manifest;
+
+        public TlsRegistry(X509Certificate2 certificate, byte[] manifest)
+        {
+            _certificate = certificate;
+            _manifest = manifest;
+            _listener.Start();
+            _loop = Task.Run(AcceptAsync);
+        }
+
+        public int Port => ((IPEndPoint)_listener.LocalEndpoint).Port;
+
+        async Task AcceptAsync()
+        {
+            while (!_stop.IsCancellationRequested)
+            {
+                TcpClient tcp;
+                try { tcp = await _listener.AcceptTcpClientAsync(_stop.Token); }
+                catch (OperationCanceledException) { return; }
+                catch (SocketException) { return; }
+                _ = Task.Run(() => ServeAsync(tcp));
+            }
+        }
+
+        async Task ServeAsync(TcpClient tcp)
+        {
+            using (tcp)
+            {
+                try
+                {
+                    await using var ssl = new SslStream(tcp.GetStream());
+                    await ssl.AuthenticateAsServerAsync(_certificate, false, false);
+                    var head = new StringBuilder();
+                    byte[] one = new byte[1];
+                    while (!head.ToString().EndsWith("\r\n\r\n", StringComparison.Ordinal) && await ssl.ReadAsync(one) == 1) head.Append((char)one[0]);
+                    string header = $"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.oci.image.manifest.v1+json\r\nContent-Length: {_manifest.Length}\r\nConnection: close\r\n\r\n";
+                    await ssl.WriteAsync(Encoding.ASCII.GetBytes(header));
+                    await ssl.WriteAsync(_manifest);
+                    await ssl.FlushAsync();
+                }
+                catch (Exception e) when (e is IOException or System.Security.Authentication.AuthenticationException or ObjectDisposedException)
+                {
+                    // The client refused the certificate: what the refusal tests expect.
+                }
+            }
+        }
+
+        public async ValueTask DisposeAsync()
+        {
+            await _stop.CancelAsync();
+            _listener.Stop();
+            await _loop;
+            _stop.Dispose();
+        }
+    }
+
+    static (X509Certificate2 Ca, string CaPem, X509Certificate2 Leaf) Issue(string dnsName)
+    {
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        using RSA caKey = RSA.Create(2048);
+        var caRequest = new CertificateRequest("CN=Computerwelt Test CA", caKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        caRequest.CertificateExtensions.Add(new X509BasicConstraintsExtension(true, false, 0, true));
+        caRequest.CertificateExtensions.Add(new X509KeyUsageExtension(X509KeyUsageFlags.KeyCertSign | X509KeyUsageFlags.CrlSign, true));
+        X509Certificate2 ca = caRequest.CreateSelfSigned(now.AddDays(-2), now.AddDays(30));
+
+        using RSA leafKey = RSA.Create(2048);
+        var leafRequest = new CertificateRequest($"CN={dnsName}", leafKey, HashAlgorithmName.SHA256, RSASignaturePadding.Pkcs1);
+        var san = new SubjectAlternativeNameBuilder();
+        san.AddDnsName(dnsName);
+        leafRequest.CertificateExtensions.Add(san.Build());
+        leafRequest.CertificateExtensions.Add(new X509EnhancedKeyUsageExtension([new Oid("1.3.6.1.5.5.7.3.1")], false));
+        byte[] serial = RandomNumberGenerator.GetBytes(8);
+        using X509Certificate2 signed = leafRequest.Create(ca, now.AddDays(-1), now.AddDays(29), serial);
+        using X509Certificate2 withKey = signed.CopyWithPrivateKey(leafKey);
+        X509Certificate2 leaf = X509CertificateLoader.LoadPkcs12(withKey.Export(X509ContentType.Pfx), null);
+        return (ca, ca.ExportCertificatePem(), leaf);
+    }
+
+    static async Task<string> FetchAsync(RegistryOptions options, int port)
+    {
+        SocketsHttpHandler handler = RegistryClient.CreateHttpHandler(options);
+        handler.UseProxy = false;
+        using var client = new RegistryClient(options, new HttpClient(handler));
+        (_, _, string digest) = await client.GetManifestAsync(ImageReference.Parse($"localhost:{port}/app:1"), "1");
+        return digest;
+    }
+
+    [Fact]
+    public async Task A_registrys_own_certificate_authority_is_trusted_for_that_host_only()
+    {
+        (X509Certificate2 ca, string caPem, X509Certificate2 leaf) = Issue("localhost");
+        (X509Certificate2 otherCa, string _, X509Certificate2 wrongName) = Issue("wrong.test");
+        using (ca)
+        using (leaf)
+        using (otherCa)
+        using (wrongName)
+        {
+            byte[] manifest = Encoding.UTF8.GetBytes("""{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json"}""");
+            string expected = "sha256:" + Convert.ToHexStringLower(SHA256.HashData(manifest));
+
+            await using (var server = new TlsRegistry(leaf, manifest))
+            {
+                // Trusted for localhost (the port does not matter: a certificate names a host).
+                Assert.Equal(expected, await FetchAsync(new RegistryOptions
+                {
+                    TrustedCertificateAuthorities = new Dictionary<string, string> { [$"localhost:{server.Port}"] = caPem },
+                }, server.Port));
+
+                // Not without it, and not when it is configured for another host.
+                await Assert.ThrowsAnyAsync<HttpRequestException>(() => FetchAsync(new RegistryOptions(), server.Port));
+                await Assert.ThrowsAnyAsync<HttpRequestException>(() => FetchAsync(new RegistryOptions
+                {
+                    TrustedCertificateAuthorities = new Dictionary<string, string> { ["other.test"] = caPem },
+                }, server.Port));
+            }
+
+            // A certificate the trusted authority issued for another name is still refused.
+            await using (var server = new TlsRegistry(wrongName, manifest))
+            {
+                await Assert.ThrowsAnyAsync<HttpRequestException>(() => FetchAsync(new RegistryOptions
+                {
+                    TrustedCertificateAuthorities = new Dictionary<string, string> { ["localhost"] = otherCa.ExportCertificatePem() },
+                }, server.Port));
+            }
+        }
+    }
+}

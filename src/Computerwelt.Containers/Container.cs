@@ -54,7 +54,7 @@ public sealed class Container : IAsyncDisposable
     internal const string BasePath = "/cw/c";
     internal const string RootPath = BasePath + "/root";
 
-    readonly IReadOnlyList<IFileSystem> _lowers;
+    IReadOnlyList<IFileSystem> _lowers;
     readonly IReadOnlyList<ContainerVolume> _volumes;
     readonly Dictionary<string, string> _env;
     readonly string? _user;
@@ -174,6 +174,22 @@ public sealed class Container : IAsyncDisposable
         KernelSnapshot k = await Sandbox.SnapshotAsync(options, cancellationToken).ConfigureAwait(false);
         return new ContainerSnapshot(k, Image.ConfigDigest, _lowers.Count, [.. _volumes.Select(v => v.ContainerPath)], _holder, Id, Hostname,
             WorkingDirectory, _user, new Dictionary<string, string>(_env, StringComparer.Ordinal));
+    }
+
+    /// <summary>
+    /// A system monitor of this container: its file systems as it sees them (<c>/</c>, its
+    /// volumes), its processes numbered as its pid namespace numbers them, read inside its
+    /// mount namespace; CPU, memory and the host counters are the machine's, which is this
+    /// container's alone. Keep one per container and sample it every few seconds.
+    /// </summary>
+    public SystemMonitor CreateSystemMonitor()
+    {
+        if (_holder.Length == 0) throw new InvalidOperationException("the container is not running");
+        return new SystemMonitor(Sandbox, new SystemMonitorOptions
+        {
+            Root = RootPath,
+            NamespaceHolderPid = int.Parse(_holder, System.Globalization.CultureInfo.InvariantCulture),
+        });
     }
 
     /// <summary>Runs <paramref name="script"/> with the image's <c>/bin/sh -c</c>.</summary>
@@ -394,6 +410,9 @@ public sealed class Container : IAsyncDisposable
         if (_disposed) return;
         _disposed = true;
         await Sandbox.DisposeAsync().ConfigureAwait(false);
+        // The image's files are the store's to keep or free; a disposed container a caller
+        // still holds must not pin them.
+        _lowers = [];
         _ownedStore?.Dispose();
     }
 }

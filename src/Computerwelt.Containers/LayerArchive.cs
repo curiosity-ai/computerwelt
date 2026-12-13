@@ -19,7 +19,15 @@ public sealed record LayerApplyResult(int Entries, int Whiteouts, int Skipped);
 public static class LayerArchive
 {
     /// <summary>Applies the layer in <paramref name="archive"/> (compression detected from its first bytes) to <paramref name="fs"/>.</summary>
-    public static async Task<LayerApplyResult> ApplyAsync(Stream archive, IFileSystem fs, CancellationToken cancellationToken = default)
+    public static Task<LayerApplyResult> ApplyAsync(Stream archive, IFileSystem fs, CancellationToken cancellationToken = default) =>
+        ApplyAsync(archive, fs, contents: null, cancellationToken);
+
+    /// <summary>
+    /// The same, with every regular file's bytes appended to <paramref name="contents"/> rather than held in
+    /// <paramref name="fs"/>, when <paramref name="fs"/> is an <see cref="InMemoryFileSystem"/> (it keeps them as
+    /// <see cref="ExternalFileContent"/>).
+    /// </summary>
+    internal static async Task<LayerApplyResult> ApplyAsync(Stream archive, IFileSystem fs, ImageContentFile? contents, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(archive);
         ArgumentNullException.ThrowIfNull(fs);
@@ -75,9 +83,17 @@ public static class LayerArchive
                 {
                     await EnsureParentAsync(fs, p, cancellationToken).ConfigureAwait(false);
                     await RemoveExistingAsync(fs, p, cancellationToken).ConfigureAwait(false);
-                    byte[] content = entry.Length == 0 ? [] : new byte[entry.Length];
-                    if (entry.DataStream is { } data && content.Length > 0) await data.ReadExactlyAsync(content, cancellationToken).ConfigureAwait(false);
-                    await fs.WriteFileAsync(p, content, cancellationToken).ConfigureAwait(false);
+                    if (contents is not null && fs is InMemoryFileSystem memory && entry.Length > 0 && entry.DataStream is { } stream)
+                    {
+                        ExternalFileContent external = await contents.AppendAsync(stream, entry.Length, cancellationToken).ConfigureAwait(false);
+                        await memory.WriteExternalFileAsync(p, external, cancellationToken).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        byte[] content = entry.Length == 0 ? [] : new byte[entry.Length];
+                        if (entry.DataStream is { } data && content.Length > 0) await data.ReadExactlyAsync(content, cancellationToken).ConfigureAwait(false);
+                        await fs.WriteFileAsync(p, content, cancellationToken).ConfigureAwait(false);
+                    }
                     await fs.ChangeModeAsync(p, (int)entry.Mode & 0xFFF, cancellationToken).ConfigureAwait(false);
                     await fs.SetModifiedTimeAsync(p, entry.ModificationTime, cancellationToken).ConfigureAwait(false);
                     break;

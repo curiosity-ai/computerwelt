@@ -5,7 +5,7 @@ using Computerwelt.Emulation.Bash;
 
 namespace Computerwelt.Containers;
 
-/// <summary>When <see cref="ImageStore.PullAsync"/> asks the registry.</summary>
+/// <summary>When <see cref="ImageStore.PullAsync(string, ImagePullOptions, CancellationToken)"/> asks the registry.</summary>
 public enum PullPolicy
 {
     /// <summary>Use the cached image for the reference when the store has it whole; else pull. The default.</summary>
@@ -21,6 +21,39 @@ public enum PullPolicy
 /// <summary>Progress of a pull: the blob being downloaded and how far it is.</summary>
 public sealed record PullProgress(string Digest, long Received, long Total);
 
+/// <summary>How one <see cref="ImageStore.PullAsync(string, ImagePullOptions, CancellationToken)"/> pulls.</summary>
+public sealed record ImagePullOptions
+{
+    /// <summary>When the registry is asked; default <see cref="PullPolicy.IfNotPresent"/>.</summary>
+    public PullPolicy Policy { get; init; } = PullPolicy.IfNotPresent;
+
+    /// <summary>Receives the pull's progress.</summary>
+    public IProgress<PullProgress>? Progress { get; init; }
+
+    /// <summary>
+    /// The credentials this pull answers registries with (asked as
+    /// <see cref="RegistryOptions.Credentials"/> is), instead of the store client's. The pull uses
+    /// a client of its own (<see cref="RegistryClient.WithCredentials"/>), with the store client's
+    /// mirrors, insecure registries and certificate authorities, and its tokens die with the pull.
+    /// </summary>
+    public Func<string, RegistryCredentials?>? Credentials { get; init; }
+
+    /// <summary>The client this pull uses instead of the store's: a tenant's own, whose tokens outlive the pull. Not with <see cref="Credentials"/>.</summary>
+    public RegistryClient? Client { get; init; }
+
+    /// <summary>
+    /// Whether an image the cache holds is served only after the registry, asked with this pull's
+    /// client, resolved the reference again (an <see cref="PullPolicy.IfNotPresent"/> pull then
+    /// behaves as <see cref="PullPolicy.Always"/>: the manifest is fetched, cached blobs are not).
+    /// Null, the default, verifies exactly when the pull brings <see cref="Credentials"/> or a
+    /// <see cref="Client"/> of its own: the cache is shared by everyone the store serves, so an
+    /// image another caller's credentials pulled is not evidence that this caller may have it.
+    /// False trusts the cache; true verifies even with the store's client. Verifying with
+    /// <see cref="PullPolicy.Never"/> is refused (<see cref="ArgumentException"/>).
+    /// </summary>
+    public bool? VerifyCachedImage { get; init; }
+}
+
 /// <summary>
 /// The host's image cache: a folder of content-addressed blobs (<c>blobs/sha256/HEX</c>,
 /// manifests, configs and layers alike, each verified against its digest before it is
@@ -29,15 +62,33 @@ public sealed record PullProgress(string Digest, long Received, long Total);
 /// written under a temporary name and moved into place.
 /// </summary>
 /// <remarks>
-/// The images' files (<see cref="ContainerImage.GetRootFileSystemAsync"/>) are built in
-/// memory from the cached layers the first time a container of the image runs, and shared
-/// by every container of that image this store starts.
+/// The images' files (<see cref="ContainerImage.GetRootFileSystemAsync"/>) are built from
+/// the cached layers the first time a container of the image runs: the tree (names, modes,
+/// links) in memory, the files' bytes in one file on disk under <c>roots/</c>, read through a
+/// memory mapping (<see cref="KeepImageFilesInMemory"/> puts them in memory instead). They are shared
+/// by every container of that image this store starts while any of them runs. Once none
+/// does, only the <see cref="IdleImagesKept"/> most recently used images stay built; the
+/// others are given back to the garbage collector and built again from their layers when a
+/// container next needs them. A host that runs containers of many images over its life
+/// holds the images in use, not every image it ever ran.
+/// <para>
+/// The cache is shared, the registry's authorization is not. A store serving several tenants
+/// pulls each one's images with that tenant's credentials
+/// (<see cref="ImagePullOptions.Credentials"/> or <see cref="ImagePullOptions.Client"/>), and such
+/// a pull re-resolves the reference at the registry before it is handed a cached image, so an
+/// image one tenant's credentials pulled reaches another only once the registry has shown that
+/// one the same manifest. <see cref="TryGet"/>, <see cref="List"/> and a pull with the store's
+/// own client read the cache as it is.
+/// </para>
 /// </remarks>
 public sealed class ImageStore : IDisposable
 {
     readonly RegistryClient _client;
     readonly bool _ownsClient;
-    readonly ConcurrentDictionary<string, Lazy<Task<IFileSystem>>> _roots = new(StringComparer.Ordinal);
+    readonly ConcurrentDictionary<string, Lazy<Task<IFileSystem>>> _building = new(StringComparer.Ordinal);
+    readonly Dictionary<string, WeakReference<IFileSystem>> _built = new(StringComparer.Ordinal);
+    readonly LinkedList<(string Key, IFileSystem Root)> _idle = new();
+    readonly object _rootsLock = new();
 
     /// <summary>
     /// A store in <paramref name="directory"/> (created if missing; <see cref="DefaultDirectory"/> when null),
@@ -47,6 +98,7 @@ public sealed class ImageStore : IDisposable
     {
         Directory = Path.GetFullPath(directory ?? DefaultDirectory);
         System.IO.Directory.CreateDirectory(Directory);
+        RemoveStaleContentFiles();
         _ownsClient = client is null;
         _client = client ?? new RegistryClient();
     }
@@ -84,6 +136,23 @@ public sealed class ImageStore : IDisposable
     /// <summary>The platform images are pulled for. <see cref="ImagePlatform.LinuxArm64"/>: the guest's.</summary>
     public ImagePlatform Platform { get; init; } = ImagePlatform.LinuxArm64;
 
+    /// <summary>
+    /// How many built images are kept after their last container stops, most recently used
+    /// first (1 by default: the next session usually runs the image the last one did). The
+    /// images a running container uses are kept regardless. 0 keeps none.
+    /// </summary>
+    public int IdleImagesKept { get; init; } = 1;
+
+    /// <summary>
+    /// False (the default): an image's file contents go to a file on disk under <c>roots/</c> and are read through a
+    /// memory mapping, so a built image costs its tree in memory, not its size. True: they are held in memory, as
+    /// before.
+    /// </summary>
+    public bool KeepImageFilesInMemory { get; init; }
+
+    /// <summary>Where the files holding built images' contents are made (they have no name once open, see <see cref="ImageContentFile"/>).</summary>
+    public string RootsDirectory => Path.Combine(Directory, "roots");
+
     /// <summary>The limits of the in-memory file system an image's files are built into.</summary>
     public FsLimits RootFileSystemLimits { get; init; } = new()
     {
@@ -110,23 +179,49 @@ public sealed class ImageStore : IDisposable
     /// <summary>
     /// The image <paramref name="reference"/> names, for <see cref="Platform"/>: from the cache
     /// when it holds it whole and <paramref name="policy"/> allows, else from the registry,
-    /// downloading only the blobs the cache lacks.
+    /// downloading only the blobs the cache lacks. Pulled with the store's own client.
     /// </summary>
-    public async Task<ContainerImage> PullAsync(string reference, PullPolicy policy = PullPolicy.IfNotPresent, IProgress<PullProgress>? progress = null,
-        CancellationToken cancellationToken = default)
+    public Task<ContainerImage> PullAsync(string reference, PullPolicy policy = PullPolicy.IfNotPresent, IProgress<PullProgress>? progress = null,
+        CancellationToken cancellationToken = default) =>
+        PullAsync(reference, new ImagePullOptions { Policy = policy, Progress = progress }, cancellationToken);
+
+    /// <summary>
+    /// The image <paramref name="reference"/> names, pulled as <paramref name="options"/> say: with
+    /// the store's client, or with credentials or a client of this pull's own. A pull with its own
+    /// credentials is served a cached image only once the registry has shown those credentials the
+    /// image's manifest (<see cref="ImagePullOptions.VerifyCachedImage"/>): the cache is shared,
+    /// and the registry's authorization is not.
+    /// </summary>
+    public async Task<ContainerImage> PullAsync(string reference, ImagePullOptions options, CancellationToken cancellationToken = default)
     {
+        ArgumentNullException.ThrowIfNull(options);
+        if (options.Client is not null && options.Credentials is not null)
+            throw new ArgumentException("a pull takes credentials or a client of its own, not both", nameof(options));
+        bool scoped = options.Client is not null || options.Credentials is not null;
+        bool verify = options.VerifyCachedImage ?? scoped;
+        PullPolicy policy = options.Policy;
         ImageReference r = ImageReference.Parse(reference);
+        if (verify && policy == PullPolicy.Never)
+            throw new ArgumentException("a cached image can be verified only by asking the registry, which the pull policy Never forbids; set VerifyCachedImage = false to serve the cache as it is", nameof(options));
+
+        // Verifying is resolving the reference at the registry with this pull's credentials:
+        // the cached blobs are still used, the manifest is what has to be shown again.
+        if (verify && policy == PullPolicy.IfNotPresent) policy = PullPolicy.Always;
         if (policy != PullPolicy.Always && TryLoad(r) is { } cached) return cached;
         if (policy == PullPolicy.Never) throw new ImagePullException($"{r.ToShortString()}: not in the image cache ({Directory}), and the pull policy is Never");
 
-        (byte[] body, string mediaType, string digest) = await _client.GetManifestAsync(r, r.ManifestReference, cancellationToken).ConfigureAwait(false);
+        using RegistryClient? own = options.Credentials is not null ? _client.WithCredentials(options.Credentials) : null;
+        RegistryClient client = options.Client ?? own ?? _client;
+        IProgress<PullProgress>? progress = options.Progress;
+
+        (byte[] body, string mediaType, string digest) = await client.GetManifestAsync(r, r.ManifestReference, cancellationToken).ConfigureAwait(false);
         if (IsIndex(mediaType, body))
         {
             await StoreBlobAsync(digest, body, cancellationToken).ConfigureAwait(false);
             string platformDigest = SelectPlatform(r, body);
             (body, mediaType, digest) = HasBlob(platformDigest)
                 ? (await File.ReadAllBytesAsync(BlobPath(platformDigest), cancellationToken).ConfigureAwait(false), "", platformDigest)
-                : await _client.GetManifestAsync(r, platformDigest, cancellationToken).ConfigureAwait(false);
+                : await client.GetManifestAsync(r, platformDigest, cancellationToken).ConfigureAwait(false);
         }
         await StoreBlobAsync(digest, body, cancellationToken).ConfigureAwait(false);
         (string configDigest, List<ImageLayer> layers) = ParseManifest(r, body);
@@ -134,11 +229,14 @@ public sealed class ImageStore : IDisposable
         {
             if (HasBlob(blob)) continue;
             long total = layers.FirstOrDefault(l => l.Digest == blob)?.Size ?? 0;
-            await DownloadAsync(r, blob, total, progress, cancellationToken).ConfigureAwait(false);
+            await DownloadAsync(client, r, blob, total, progress, cancellationToken).ConfigureAwait(false);
         }
         await WriteRefAsync(r, digest, cancellationToken).ConfigureAwait(false);
         return Load(r, digest);
     }
+
+    /// <summary>The client the store pulls with when a pull brings none of its own.</summary>
+    public RegistryClient Client => _client;
 
     /// <summary>The cached image for <paramref name="reference"/>, or null when the cache does not hold it whole.</summary>
     public ContainerImage? TryGet(string reference) => TryLoad(ImageReference.Parse(reference));
@@ -169,27 +267,106 @@ public sealed class ImageStore : IDisposable
     }
 
     /// <summary>Forgets the image files built in memory (containers running keep theirs).</summary>
-    public void ClearMemoryCache() => _roots.Clear();
-
-    internal Task<IFileSystem> GetRootFileSystemAsync(ContainerImage image, CancellationToken ct)
+    public void ClearMemoryCache()
     {
-        Lazy<Task<IFileSystem>> lazy = _roots.GetOrAdd(image.ConfigDigest + "|" + string.Join(',', image.Layers.Select(l => l.Digest)),
-            _ => new Lazy<Task<IFileSystem>>(() => BuildRootAsync(image)));
-        Task<IFileSystem> t = lazy.Value;
-        if (t.IsFaulted || t.IsCanceled) _roots.TryRemove(new(image.ConfigDigest + "|" + string.Join(',', image.Layers.Select(l => l.Digest)), lazy));
-        return t.WaitAsync(ct);
+        lock (_rootsLock)
+        {
+            _built.Clear();
+            _idle.Clear();
+        }
+    }
+
+    internal async Task<IFileSystem> GetRootFileSystemAsync(ContainerImage image, CancellationToken ct)
+    {
+        string key = image.ConfigDigest + "|" + string.Join(',', image.Layers.Select(l => l.Digest));
+
+        // Built and still alive: a container runs it, or it is among the idle ones kept.
+        lock (_rootsLock)
+        {
+            if (_built.TryGetValue(key, out WeakReference<IFileSystem>? weak) && weak.TryGetTarget(out IFileSystem? alive))
+            {
+                Touch(key, alive);
+                return alive;
+            }
+        }
+
+        // One build per image at a time; a second container of it waits for the first's.
+        Lazy<Task<IFileSystem>> lazy = _building.GetOrAdd(key, _ => new Lazy<Task<IFileSystem>>(() => BuildRootAsync(image)));
+        try
+        {
+            IFileSystem root = await lazy.Value.WaitAsync(ct).ConfigureAwait(false);
+            lock (_rootsLock)
+            {
+                _built[key] = new WeakReference<IFileSystem>(root);
+                Touch(key, root);
+                PruneDeadEntries();
+            }
+            return root;
+        }
+        finally
+        {
+            // Built (or failed): the next caller finds it in _built, or builds again.
+            if (lazy.IsValueCreated && lazy.Value.IsCompleted) _building.TryRemove(new(key, lazy));
+        }
+    }
+
+    /// <summary>Moves the image to the front of the idle list and drops what falls past <see cref="IdleImagesKept"/>.</summary>
+    void Touch(string key, IFileSystem root)
+    {
+        for (LinkedListNode<(string Key, IFileSystem Root)>? n = _idle.First; n is not null; n = n.Next)
+        {
+            if (n.Value.Key == key)
+            {
+                _idle.Remove(n);
+                break;
+            }
+        }
+        if (IdleImagesKept <= 0) return;
+        _idle.AddFirst((key, root));
+        while (_idle.Count > IdleImagesKept) _idle.RemoveLast();
+    }
+
+    void PruneDeadEntries()
+    {
+        foreach (string dead in _built.Where(e => !e.Value.TryGetTarget(out _)).Select(e => e.Key).ToList()) _built.Remove(dead);
     }
 
     async Task<IFileSystem> BuildRootAsync(ContainerImage image)
     {
         var fs = new InMemoryFileSystem(RootFileSystemLimits);
-        await fs.ChangeModeAsync(VPath.Root, 0b111_101_101).ConfigureAwait(false);
-        foreach (ImageLayer layer in image.Layers)
+        ImageContentFile? contents = KeepImageFilesInMemory ? null : ImageContentFile.Create(RootsDirectory);
+        try
         {
-            await using Stream s = OpenBlob(layer.Digest);
-            await LayerArchive.ApplyAsync(s, fs).ConfigureAwait(false);
+            await fs.ChangeModeAsync(VPath.Root, 0b111_101_101).ConfigureAwait(false);
+            foreach (ImageLayer layer in image.Layers)
+            {
+                await using Stream s = OpenBlob(layer.Digest);
+                await LayerArchive.ApplyAsync(s, fs, contents, CancellationToken.None).ConfigureAwait(false);
+            }
+            contents?.Seal();
         }
+        catch
+        {
+            contents?.Dispose();
+            throw;
+        }
+        // The content file lives as long as the files that refer to it, and is given back with them.
         return new ReadOnlyFileSystem(fs);
+    }
+
+    /// <summary>
+    /// Content files a process left when it died on Windows (elsewhere they never have a name). One another process
+    /// still has open cannot be deleted, and is left to it.
+    /// </summary>
+    void RemoveStaleContentFiles()
+    {
+        if (!System.IO.Directory.Exists(RootsDirectory)) return;
+        foreach (string file in System.IO.Directory.EnumerateFiles(RootsDirectory, "*.content"))
+        {
+            try { File.Delete(file); }
+            catch (IOException) { }
+            catch (UnauthorizedAccessException) { }
+        }
     }
 
     ContainerImage? TryLoad(ImageReference r)
@@ -281,7 +458,7 @@ public sealed class ImageStore : IDisposable
         return (configDigest, list);
     }
 
-    async Task DownloadAsync(ImageReference r, string digest, long total, IProgress<PullProgress>? progress, CancellationToken ct)
+    async Task DownloadAsync(RegistryClient client, ImageReference r, string digest, long total, IProgress<PullProgress>? progress, CancellationToken ct)
     {
         string path = BlobPath(digest);
         System.IO.Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -291,7 +468,7 @@ public sealed class ImageStore : IDisposable
             await using (var file = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16, FileOptions.Asynchronous))
             {
                 IProgress<long>? p = progress is null ? null : new SyncProgress<long>(n => progress.Report(new PullProgress(digest, n, total)));
-                await _client.DownloadBlobAsync(r, digest, file, p, ct).ConfigureAwait(false);
+                await client.DownloadBlobAsync(r, digest, file, p, ct).ConfigureAwait(false);
             }
             File.Move(tmp, path, overwrite: true);
         }

@@ -701,6 +701,12 @@ regenerated for one moved context line (`abi_version` is 7 now), with the same c
       not exist here: the server runs in the kernel's process, as inline mode.
 - [ ] `OverlayFileSystem` and `MountableFileSystem` are not ported yet (Phase 3), so
       they cannot be mounted.
+- [ ] A shared writable `mmap` of a file on a mount fails with EINVAL: kw9p mounts with
+      `cache=readahead`, and Linux's 9p allows it only with a write-back cache, which
+      upstream's metatimeout patch refuses to combine with (a refresh could truncate pages
+      still to be written). .NET's apphost step maps its output this way, so `dotnet build`
+      in a mounted repository needs `-p:UseAppHost=false`. Needs an upstream kw9p mode
+      (`cache=mmap`, without metatimeout) for the mounts that ask for it, and a kernel rebuild.
 
 ### Host commands: left
 
@@ -1028,7 +1034,25 @@ is noise around what the JIT allocates, below). Left, and why:
       WIDE_MUL either.
 - [ ] The persisted compiled assembly (above).
 - [x] Lazy decode (above).
-- [ ] The distro images (9p mounts, the network, pty sessions, snapshots, SMP: done).
+- [x] A system monitor (`SystemMonitor`): one guest shell per sample reads /proc (stat, meminfo,
+      loadavg, every PID's stat) and df; the host adds block and network bytes (`Kernel.BlockStats`,
+      `NetStats.RxBytes`/`TxBytes`, new), task switches, idle time and the JIT. Rates against the
+      previous sample. `SystemMonitorParseTests`, `SystemMonitorTests` (booted), and on Debian in
+      `Debian_Boots`.
+- [x] A container-scoped monitor (`SystemMonitorOptions { Root, NamespaceHolderPid }`,
+      `Container.CreateSystemMonitor()`): df and the `/proc` read run through `nsenter -m` into the
+      holder's mount namespace in the same shell, so file systems are those under the root as the
+      container sees them and processes are its pid namespace's (from the `/proc` mounted at
+      `Root/proc`, its own numbering) rather than Computerwelt's plumbing and every machine process.
+      CPU, memory and host counters stay machine-wide. `SystemMonitorContainerParseTests`, a booted
+      namespace holder in `SystemMonitorTests`, and opt-in in `ContainerTests`.
+- [x] The distro images: `DistroDisk` (distro.ts: erofs/ext4 probe, the KWDISTRO header, the
+      identity the Node host records, read-only, stamped `sha256=` in snapshots), `WithDistro` (the
+      first disk, whatever the call order), `DistroImages` (the pinned release's Debian 13.7 and
+      Alpine 3.24, downloaded once and checked by size and SHA-256, a `.verified` sidecar).
+      `DistroTests`; Debian booted, snapshotted and restored (fork and by path) opt-in with
+      `COMPUTERWELT_DISTRO_TESTS=1`. Not ported: the KWDISTRO prefetch/background hints (the image
+      is a host file, read on demand) and the default-user probe (below).
 
 ### SMP, mapped guest memory, wasm64  (cpu.ts, kpatch.ts, kremap.ts, kernel.ts)
 
@@ -1301,6 +1325,43 @@ is noise around what the JIT allocates, below). Left, and why:
       `OutOfMemoryException`. Shared code now carries fresh call sites (`WasmCodeManager`),
       and the background compiler no longer keeps its last job on its stack
       (`LifetimeTests`).
+- [x] Every image a store ever ran stayed built in memory: `ImageStore` kept each flattened
+      root in a dictionary for the store's life, so a host running containers of four SDK
+      images held ~520 MB of managed memory after their containers were gone (measured from
+      Stage, one store per server). It now keeps the images a running container uses (held
+      by the container, weakly by the store) and the `IdleImagesKept` (default 1) most
+      recently used; the rest are built again from their layers when next needed. A disposed
+      `Container` drops its lowers (`ImageStoreMemoryTests`).
+- [x] A built image's file contents live on disk, not in memory: `LayerArchive` appends each
+      regular file's bytes to one content file per image (`ImageContentFile`, under `roots/`,
+      unlinked as soon as it is open, delete-on-close on Windows) and the tree keeps them as
+      `ExternalFileContent` (new in `InMemoryFileSystem`: reads go to the content, a copy shares
+      it, a write copies it in first); once the layers are applied the file is mapped read-only.
+      A 64 MiB image held 64 MiB of managed memory, now 1.4 MiB (`ImageContentOnDiskTests`);
+      `ImageStore.KeepImageFilesInMemory` restores the old behaviour. Containers boot and run
+      from it (`ContainerTests`, opt-in)
+- [x] Guest memory and snapshots that the operating system can page out without swap. On Linux a
+      guest's memory is a file in `MappedMemory.BackingDirectory` (the temporary folder, or
+      `$COMPUTERWELT_MEMORY_DIR`; `none` for anonymous memory) with no name once open,
+      preallocated so a full disk fails the allocation rather than a page fault (SIGBUS); a
+      region that cannot have its space is anonymous memory, as on Windows and macOS. A
+      snapshot's memory is no longer an array per used 64 KiB chunk: it is one region laid out as
+      the memory (a sparse file, written with plain writes, then mapped read-only; the paging
+      file on Windows), and it is the copy-on-write template itself, so a restored snapshot no
+      longer holds a second, anonymous copy (`SnapshotTests`)
+- [ ] `InMemoryFileSystem` contents (the Bash sandbox's files, and a host's builtins' working
+      trees) stay in managed memory: large files could spill to a file in the temporary folder
+      the same way
+- [x] `Reads_owner_ids_in_base_256` asserted that `TarReader` alone refuses a base-256 owner id;
+      .NET 11's reads it. The test now pins only that a layer with one applies
+- [x] Registries as a multi-tenant host needs them (`RegistryOptions`): credentials per pull
+      (`ImagePullOptions.Credentials` / `.Client`, `ContainerBuilder.WithRegistryCredentials`),
+      with a cached image re-resolved at the registry before it is served to a pull that brought
+      its own credentials; static bearer tokens (`RegistryCredentials.FromBearerToken`); mirrors
+      with a path prefix and no fallback to the origin; plain HTTP only for listed hosts;
+      per-host certificate authorities (`RegistryClient.CreateHttpHandler`);
+      `ForgetAuthentication`. A TLS refusal is no longer retried. Tested against an in-process
+      fake registry and a loopback TLS server (`RegistryTests`).
 
 ### Measured  (4 vCPU, cached image)
 
@@ -1331,6 +1392,10 @@ is noise around what the JIT allocates, below). Left, and why:
 - [ ] `docker` has no `start` (an exited container keeps its output, not its machine), no
       `logs -f`, no `inspect`, and `-t` is accepted but output is collected, not a terminal.
 - [ ] Only `linux/arm64` images: there is no emulation of another architecture.
+- [ ] `DockerOptions` has no per-host registry credentials: a `DockerHost` pulls with its
+      store's client, so tenants with different credentials need a store (or client) each.
+- [ ] `ImageStoreMemoryTests.AFreedImage_IsBuiltAgainFromItsLayers` depends on a GC collecting
+      a weakly held root and fails now and then.
 
 ### Compiling C# in a container  (`bench/Computerwelt.Unkernel.DotnetBuild/`)
 
