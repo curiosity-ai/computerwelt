@@ -141,4 +141,27 @@ public sealed class NavigationPolicyTests
 
         Assert.True(policy.IsAllowed("https://EXAMPLE.com/"));
     }
+
+    [Fact]
+    public void A_denied_host_is_refused_even_when_everything_is_allowed()
+    {
+        var policy = new NavigationPolicy(new PlaywrightOptions { AllowedHosts = ["*"], DeniedHosts = ["*.secret.example", "blocked.test:8443"] });
+
+        Assert.False(policy.IsAllowed("https://secret.example/"));
+        Assert.False(policy.IsAllowed("https://api.secret.example/v1"));
+        Assert.False(policy.IsAllowed("https://blocked.test:8443/"));
+        Assert.True(policy.IsAllowed("https://blocked.test/"));
+        Assert.True(policy.IsAllowed("https://example.com/"));
+        Assert.True(policy.IsAllowed("data:text/plain,hi"));
+        Assert.Contains("DeniedHosts", policy.Refusal("https://api.secret.example/"), StringComparison.Ordinal);
+        Assert.Contains("AllowedHosts", new NavigationPolicy(new PlaywrightOptions { AllowedHosts = ["a.test"] }).Refusal("https://b.test/"), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_denied_host_wins_over_an_exact_allow()
+    {
+        var policy = new NavigationPolicy(new PlaywrightOptions { AllowedHosts = ["secret.example"], DeniedHosts = ["secret.example"] });
+
+        Assert.False(policy.IsAllowed("https://secret.example/"));
+    }
 }

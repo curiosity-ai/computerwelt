@@ -14,6 +14,7 @@ namespace Computerwelt.Playwright;
 public sealed class NavigationPolicy
 {
     private readonly string[] _hosts;
+    private readonly string[] _denied;
     private readonly HashSet<string> _schemes;
     private readonly bool _anyHost;
 
@@ -24,6 +25,7 @@ public sealed class NavigationPolicy
 
         _hosts = [.. options.AllowedHosts.Select(static h => h.Trim().ToLowerInvariant()).Where(static h => h.Length > 0)];
         _anyHost = _hosts.Contains("*", StringComparer.Ordinal);
+        _denied = [.. options.DeniedHosts.Select(static h => h.Trim().ToLowerInvariant()).Where(static h => h.Length > 0)];
         _schemes = new HashSet<string>(
             options.AllowedSchemes.Select(static s => s.Trim().TrimEnd(':').ToLowerInvariant()),
             StringComparer.Ordinal);
@@ -73,15 +75,24 @@ public sealed class NavigationPolicy
             return true;
         }
 
-        if (_anyHost)
-        {
-            return true;
-        }
-
         var host = parsed.Host.ToLowerInvariant();
         var port = parsed.IsDefaultPort
             ? string.Empty
             : parsed.Port.ToString(CultureInfo.InvariantCulture);
+
+        // A denied host is refused whatever the allow-list says, `*` included.
+        foreach (var pattern in _denied)
+        {
+            if (Matches(pattern, host, port))
+            {
+                return false;
+            }
+        }
+
+        if (_anyHost)
+        {
+            return true;
+        }
 
         foreach (var pattern in _hosts)
         {
@@ -102,7 +113,20 @@ public sealed class NavigationPolicy
         IsClosed
             ? $"navigating to {url} is denied: this sandbox may reach no hosts. "
               + "The host names the ones it may in AllowedHosts."
-            : $"navigating to {url} is denied: it is not among the hosts this sandbox may reach (AllowedHosts).";
+            : IsDenied(url)
+                ? $"navigating to {url} is denied: the host is one this sandbox may never reach (DeniedHosts)."
+                : $"navigating to {url} is denied: it is not among the hosts this sandbox may reach (AllowedHosts).";
+
+    private bool IsDenied(string url)
+    {
+        if (_denied.Length == 0 || !Uri.TryCreate(url, UriKind.Absolute, out var parsed))
+        {
+            return false;
+        }
+
+        var port = parsed.IsDefaultPort ? string.Empty : parsed.Port.ToString(CultureInfo.InvariantCulture);
+        return _denied.Any(p => Matches(p, parsed.Host.ToLowerInvariant(), port));
+    }
 
     private static bool Matches(string pattern, string host, string port)
     {
