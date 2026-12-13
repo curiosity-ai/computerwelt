@@ -488,6 +488,8 @@ public sealed partial class Kernel : IDisposable
                 t_stack = stack;
                 try
                 {
+                    // This thread runs the CPU's code now (WasmInstanceData.ActiveFrames).
+                    cpu.Data?.EnterThread();
                     body();
                     Fatal(what + " returned");
                 }
@@ -575,7 +577,11 @@ public sealed partial class Kernel : IDisposable
             resume.Resume(prev);
         }
         if (prevDead) throw new StackDroppedException();
-        return cur.Park();
+        long switchedFrom = cur.Park();
+        // Back on this stack: its thread runs the CPU's code again (WasmInstanceData.ActiveFrames:
+        // the prologues of its functions then find its frames without a thread-static read).
+        cpu.Data?.EnterThread();
+        return switchedFrom;
     }
 
     void RegisterImports()

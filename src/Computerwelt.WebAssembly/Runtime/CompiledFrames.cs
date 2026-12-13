@@ -66,6 +66,27 @@ namespace Wacs.Core.Runtime
         /// </summary>
         public nuint StackLimit = nuint.MaxValue;
 
+        /// <summary>
+        /// The native stack of the thread these frames are bound to, as [StackLow, StackLow +
+        /// StackSize) (<see cref="BindToCurrentThread"/>; size 0: not known). Compiled code that
+        /// finds these frames through <c>WasmInstanceData.ActiveFrames</c> uses them only when the
+        /// address of its own frame lies in the range: live threads' stacks do not overlap, so they
+        /// are then the calling thread's.
+        /// </summary>
+        public nuint StackLow;
+        public nuint StackSize;
+
+        /// <summary>Records the calling thread's native stack as these frames' (when a thread takes them).</summary>
+        internal void BindToCurrentThread()
+        {
+            StackLimit = nuint.MaxValue;
+            if (!NativeStack.TryGetCurrent(out nuint low, out nuint size)) low = size = 0;
+            // Size first to 0: a reader on another thread sees no range rather than half of one.
+            StackSize = 0;
+            StackLow = low;
+            StackSize = size;
+        }
+
         /// <summary>Extra results of a multi-value return (results 1..n-1; result 0 is the return value).</summary>
         public Value[] Returns = new Value[64];
 

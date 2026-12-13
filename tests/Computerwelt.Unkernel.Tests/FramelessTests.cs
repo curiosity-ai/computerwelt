@@ -106,3 +106,70 @@ public class FramelessTests
         Assert.Equal(before, frames.Sp);
     }
 }
+
+/// <summary>
+/// WasmInstanceData.ActiveFrames: a prologue takes the instance's active frames only when its own
+/// frame lies on their thread's stack. Another thread running the same code finds its own frames,
+/// and its own stack limit still turns deep recursion into an error rather than a native overflow.
+/// </summary>
+public class ActiveFramesTests
+{
+    // r(n) = n == 0 ? 0 : r(n - 1) + 1
+    static readonly byte[] Wasm =
+    [
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x06, 0x01, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x05, 0x01,
+        0x01, 0x72, 0x00, 0x00, 0x0a, 0x17, 0x01, 0x15, 0x00, 0x20, 0x00, 0x45, 0x04, 0x7f, 0x41, 0x00, 0x05, 0x20, 0x00, 0x41, 0x01, 0x6b, 0x10,
+        0x00, 0x41, 0x01, 0x6a, 0x0b, 0x0b,
+    ];
+
+    [Fact]
+    public void The_native_stack_range_holds_the_calling_threads_frames()
+    {
+        static bool Holds() => Wacs.Core.Runtime.NativeStack.HoldsCurrentFrame();
+        Assert.True(Holds() || !OperatingSystem.IsLinux());
+        bool other = false;
+        var t = new Thread(() => other = Holds(), 256 * 1024);
+        t.Start();
+        t.Join();
+        Assert.True(other || !OperatingSystem.IsLinux());
+    }
+
+    [Fact]
+    public void Another_thread_uses_its_own_frames_and_its_own_stack_limit()
+    {
+        var runtime = new WasmRuntime();
+        WasmModule module = BinaryModuleParser.ParseWasm(Wasm, lazyFunctionBodies: true);
+        ModuleInstance instance = runtime.InstantiateModule(module, [], new RuntimeOptions());
+        WasmEngine engine = WasmEngine.Get(runtime);
+        engine.Attach(instance, Wasm);
+        FuncAddr r = default;
+        foreach (ExportInstance e in instance.Exports)
+            if (e.Value is ExternalValue.Function f) r = f.Address;
+        Assert.True(engine.CompileNow(r));
+        var data = (WasmInstanceData)instance.Compiler!;
+        // This thread declares it runs the instance, and uses it.
+        data.EnterThread();
+        CompiledFrames mine = data.ActiveFrames!;
+        Assert.Equal(100, runtime.Invoke(r, [new Value(100)])[0].Data.Int32);
+        int sp = mine.Sp;
+
+        // A thread with a small stack runs the same code while the active frames are this thread's.
+        Exception? error = null;
+        int shallow = -1;
+        var thread = new Thread(() =>
+        {
+            shallow = runtime.Invoke(r, [new Value(100)])[0].Data.Int32;
+            try { runtime.Invoke(r, [new Value(1_000_000)]); }
+            catch (Exception e) { error = e; }
+        }, 256 * 1024);
+        thread.Start();
+        thread.Join();
+        Assert.Equal(100, shallow);
+        Assert.NotNull(error);
+        Assert.Contains("stack", error!.Message, StringComparison.OrdinalIgnoreCase);
+        // Nothing the other thread did touched this thread's frames.
+        Assert.Same(mine, data.ActiveFrames);
+        Assert.Equal(sp, mine.Sp);
+        Assert.Equal(100, runtime.Invoke(r, [new Value(100)])[0].Data.Int32);
+    }
+}

@@ -34,6 +34,13 @@ internal sealed class KernelCpu(int index, JitHost jit)
     public readonly int Index = index;
     public WasmRuntime Runtime = null!;
     public ModuleInstance Instance = null!;
+
+    /// <summary>The compiled code's view of <see cref="Instance"/> (null while it is interpreted).</summary>
+    public Computerwelt.WebAssembly.Compiler.WasmInstanceData? Data =>
+        s_noActiveFrames ? null : Instance?.Compiler as Computerwelt.WebAssembly.Compiler.WasmInstanceData;
+
+    /// <summary>COMPUTERWELT_NO_ACTIVE_FRAMES=1: the stacks do not declare their turns (for measuring ActiveFrames).</summary>
+    static readonly bool s_noActiveFrames = Environment.GetEnvironmentVariable("COMPUTERWELT_NO_ACTIVE_FRAMES") == "1";
     public FuncAddr RetFromFork;
     /// <summary>kwemu's JIT on this CPU: modules compiled into this instance's table.</summary>
     public readonly JitHost Jit = jit;
