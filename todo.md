@@ -2510,3 +2510,39 @@ Left:
   77 % of guest instructions interpreted: any further large gain is in kwemu (its decoder, its
   promotion of hot code), a kernel patch and rebuild.
 
+Thirteenth round: inside kwemu, the blocks checked again after every process switch.
+
+- Counters (stats kernel, 1 CPU, steady no-op build): 5.26 G guest instructions (68 %
+  interpreted), 181 M interpreted blocks, 25 M slow lookups, **21.7 M blocks checked again**
+  (raw words compared, `Blocks.validate`) against 3.5 M decoded. Profile of the release kernel:
+  `Blocks.validate` 7.4 % of the guest threads' time, `Blocks.decode` 5.3 %, lookupSlow and
+  markChunks 2.5 %, runOps 29 %, compiled blocks 27 %, kw_run 15.5 %.
+- `kw_set_pgd` dropped the whole TLB: every block after a switch between processes was checked
+  again. kwemu now keeps the exec TLB of the address space it leaves (8 copies) and puts it back
+  when that space returns under the same TLB generation, which the kernel takes anew for an mm at
+  every flush of it, loaded or not (`build/kernel-patches/kwemu-xtlb-kept-across-switches.patch`,
+  with a patch added to the Linux series; `kw_set_pgd(cpu, pgd, gen)`, ABI 8). Every path that
+  retires live generations reaches the copies (code stores, marks lost or evicted, IC IVAU, the
+  code epoch, host reset, kw_flush_tlb_all, a flush during a compile); a kwemu unit test covers
+  them. 90 % of switches find their copy; checks 21.7 M -> 14.7 M.
+- The rest were refills: 512 exec-TLB entries hold less than the code a build runs, and each
+  refill checks every block of its page again. 2048 sets of two: checks 6.9 M, exec walks 1.5 M ->
+  0.46 M. Copying 128 KiB at each switch then cost more than it saved where processes switch
+  constantly (a pipe 7 % slower), so a log of the sets filled since the switch bounds a switch's
+  work (save, restore, clear, and the retire scans) to those.
+- Release kernel, same engine and image build (`bench/Computerwelt.Unkernel.Benchmarks --kernel`,
+  1 CPU, eight runs): spawning `ls` 600 times ~940 -> ~820 ms, `yes | head -c 30M | md5sum` ~3700
+  -> ~3570 ms, `seq | sort` unchanged; 2 CPUs within noise. `dotnet build` (2 CPUs, fresh
+  snapshots, nine each): no-op 25.6 / 26.1 s, csc 43.4 / 43.3 s: no change. Shipped: the kernel
+  (`kernel/unkernel.wasm`), its pins and README.
+- Lessons for measuring: the stats kernel exaggerates the slow paths (it showed 13-15 % for the
+  first version, which the release kernel did not), and a snapshot's state moves a no-op build by
+  more than any of this (16-20 s on one snapshot, 25-30 s on a fresh one of the same kernel):
+  compare fresh snapshots, or kernels in the Benchmarks project, which needs no snapshot.
+
+Left:
+
+- [ ] Decoding (5 % of a build): 3.4 M blocks a no-op build, 46 nursery resets.
+- [ ] With 2 CPUs the copies are dropped at every code epoch (IC IVAU by the guest's .NET JIT on
+  the other CPU); per-page retiring instead of retireAll would keep more of them.
+
