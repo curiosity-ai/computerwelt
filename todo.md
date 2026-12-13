@@ -2703,3 +2703,72 @@ Sixteenth round: call_indirect through a side array of each table (Wasmtime's fu
   ~6 % of a build. Keeping a set's two tags in one cache line is a kwemu layout change (Block is
   extern and the JIT emits its offsets): not done.
 
+Seventeenth round: the block-table lookup, measured before changing it.
+
+- Counters for which way serves a lookup (a counters kernel; no-op build): way 0 115.9 M, way 1
+  123.8 M, slow 13.0 M of 252.4 M blocks (the edit build and a second no-op the same). The ways are
+  filled alternately and way 0 is tested first, so the two stall spots in kw_run's annotation read
+  as: wait for way 0's line, mispredict, wait for way 1's.
+- Tried and not kept: both ways' tags loaded and tested before a branch (a kwemu patch). Profiled
+  on the same 15 s of a no-op build, kw_run took as many samples as before (5,426 against 5,413),
+  the stall now at the first compare (41 % of kw_run's samples, 32 % over two spots before): the
+  cost is the first touch of the set's line, which kw_run needs anyway for the block's other
+  fields, and speculation already overlapped the second load. dotnet build, 4 CPUs, nine runs
+  (each kernel on its own snapshot): no-op 19.6 -> 18.7 s, csc 23.3 -> 22.7 s, edit 19.2 -> 18.2 s,
+  ranges overlapping; fresh boots (no snapshot, kernels swapped), four pairs: sort -2.7 %, sha256
+  -5 %, kbench mem +8 %, interp +5 %, fork+exec +20 %, the rest within 3 %. No consistent gain.
+- So the padding to 64-byte blocks proposed above would not help either: the miss is the block's
+  own line, touched by every dispatch that is not chained. What would: fewer lookups (more of the
+  dispatch staying in compiled code), or a table whose hot part stays in L2 (2 MiB a core here;
+  the table is 7 MiB since kwemu-wider-block-table.patch, which cut decodes by three quarters).
+
+Eighteenth round: the interpreter (runOps), measured.
+
+- Where runOps' samples go (steady no-op build, 2 CPUs): the dispatch (advance 16 bytes, load the
+  op, range check, one shared indirect jump) 18.7 %, of which the interrupt check before every op
+  ~3 % (the stack guard reloaded from a stack slot) and the op load's bounds check ~1.5 %; the
+  function's prologue ~12 %, since runOps is entered once per interpreted block (250 M times a
+  build): its frames looked up through a thread-static read (__tls_get_addr on Linux), the stack
+  checks and the frame record.
+- A bench for engine changes on the interpreter alone: fresh boots, 1 CPU, kwemu's JIT off
+  (COMPUTERWELT_KWEMU_JIT=0), base and experiment interleaved; identical builds differ by at most
+  2.5 % in median over three pairs.
+- Upper bound of the thread-static read: one frames object for every thread (an experiment, unsound
+  with several threads): kbench fp -16 %, fork+exec -31 %, gzip -8 %, stdin -6 %, interp -6 %,
+  sort -5 %, sha -5 %.
+- WasmInstanceData.ActiveFrames (kept): a CPU's instance runs one kernel stack at a time, and each
+  stack declares its turn (EnterThread) when it starts and whenever Park returns. A prologue takes
+  the active frames when the address of its own frame lies in their thread's native stack
+  (CompiledFrames.StackLow/StackSize, from pthread_getattr_np and the like when a context is bound
+  to a thread): live threads' stacks never overlap, so they are its own and so is the stack limit;
+  otherwise it looks them up as before. A cache filled by any thread was rejected: a dead thread's
+  frames could match a new thread on the reused stack, with a stack limit that is not its own.
+  Interpreter-only: fp -10 %, stdin -5 %, gzip -4.5 %, stdout -4 %, sort -3.4 %, interp -2.7 %;
+  sha and fork+exec unchanged (less than the bound). runOps' prologue went from ~12 % to 2.5 % of its
+  samples during kbench sha, __tls_get_addr from 1 % to 0.01 % of the process. dotnet build (4 CPUs,
+  same binaries, COMPUTERWELT_NO_ACTIVE_FRAMES=1 against without, nine runs): no-op 17.3 / 16.8 s,
+  csc 21.4 / 21.7 s, edit 17.0 / 17.6 s, within the spread.
+- Left in the dispatch: the per-op interrupt check (a local that stays in a register, or a check
+  every N ops: kwemu's own budget already bounds a block), and the single indirect jump (a
+  dispatch replicated at the end of each case, so each op kind predicts its successor).
+- Testing note: `dotnet test` with a build can recompile Computerwelt.WebAssembly, after which the
+  copied code image is refused ("compiled by another build"): build, build-image, copy, then test
+  with --no-build.
+- Upper bound of removing the per-op interrupt check altogether (an experiment, unsound: a guest
+  loop could no longer be interrupted): interpreter-only workloads mostly within the 2.5 % noise
+  (interp +2 %, sha 0, mem 0, gzip 0, fp -2.3 %), a few faster (fib -7.9 %, stdin -4.9 %, sort -3.7 %).
+  A cheaper check would recover part of that: not pursued.
+- The ceiling for all engine work on the interpreter: kwemu's own harness, kbench with kwemu's JIT
+  off, on three hosts (ms, second runs):
+
+  | | native x86-64 (ReleaseFast) | Node 24 / V8 | this engine |
+  |---|---|---|---|
+  | fib 34 | 355 | 558-577 | 657 |
+  | sha 60 | 6,020 | 9,688-9,817 | 9,496 |
+  | interp 20 | 1,000 | 1,468 | 1,374 |
+
+  This engine runs kwemu's interpreter as fast as V8 (fib 15 % slower), and native code is
+  1.37-1.85x faster than either: the most that dispatch, register allocation, bounds checks and the
+  rest could give back together. A dispatch duplicated at every handler (runOps has one back edge,
+  `br $label`, after a shared continuation) would take part of it, and V8 does not do it either.
+

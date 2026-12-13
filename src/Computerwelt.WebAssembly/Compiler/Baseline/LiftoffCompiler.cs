@@ -735,6 +735,9 @@ internal sealed partial class LiftoffCompiler
     static readonly FieldInfo s_framesSp = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Sp))!;
     static readonly FieldInfo s_framesLimit = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Limit))!;
     static readonly FieldInfo s_framesStackLimit = typeof(CompiledFrames).GetField(nameof(CompiledFrames.StackLimit))!;
+    static readonly FieldInfo s_framesStackLow = typeof(CompiledFrames).GetField(nameof(CompiledFrames.StackLow))!;
+    static readonly FieldInfo s_framesStackSize = typeof(CompiledFrames).GetField(nameof(CompiledFrames.StackSize))!;
+    static readonly FieldInfo s_dataActiveFrames = typeof(WasmInstanceData).GetField(nameof(WasmInstanceData.ActiveFrames))!;
     static readonly MethodInfo s_stackCheck = RuntimeWasm.Method(RuntimeWasm.StackCheck);
     static readonly FieldInfo s_framesFunc = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Func))!;
     static readonly FieldInfo s_framesPc = typeof(CompiledFrames).GetField(nameof(CompiledFrames.Pc))!;
@@ -773,9 +776,38 @@ internal sealed partial class LiftoffCompiler
             EmitPrologueLocals(locals, paramCount);
             return;
         }
-        il.Emit(OpCodes.Ldloc, _dataLocal);
-        il.Emit(OpCodes.Call, s_dataFrames);
-        il.Emit(OpCodes.Stloc, _framesLocal);
+        LocalBuilder? probe = _totalLocals < 1024 ? il.DeclareLocal(typeof(int)) : null;
+        if (probe is not null)
+        {
+            // The instance's active frames when this frame lies on their thread's stack
+            // (WasmInstanceData.ActiveFrames: no thread-static read), else the thread's own.
+            Label lookUp = il.DefineLabel();
+            Label found = il.DefineLabel();
+            il.Emit(OpCodes.Ldloc, _dataLocal);
+            il.Emit(OpCodes.Ldfld, s_dataActiveFrames);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Stloc, _framesLocal);
+            il.Emit(OpCodes.Brfalse, lookUp);
+            il.Emit(OpCodes.Ldloca, probe);
+            il.Emit(OpCodes.Conv_U);
+            il.Emit(OpCodes.Ldloc, _framesLocal);
+            il.Emit(OpCodes.Ldfld, s_framesStackLow);
+            il.Emit(OpCodes.Sub);
+            il.Emit(OpCodes.Ldloc, _framesLocal);
+            il.Emit(OpCodes.Ldfld, s_framesStackSize);
+            il.Emit(OpCodes.Blt_Un, found);
+            il.MarkLabel(lookUp);
+            il.Emit(OpCodes.Ldloc, _dataLocal);
+            il.Emit(OpCodes.Call, s_dataFrames);
+            il.Emit(OpCodes.Stloc, _framesLocal);
+            il.MarkLabel(found);
+        }
+        else
+        {
+            il.Emit(OpCodes.Ldloc, _dataLocal);
+            il.Emit(OpCodes.Call, s_dataFrames);
+            il.Emit(OpCodes.Stloc, _framesLocal);
+        }
         il.Emit(OpCodes.Ldloc, _framesLocal);
         il.Emit(OpCodes.Ldfld, s_framesSp);
         il.Emit(OpCodes.Stloc, _spLocal);
@@ -785,7 +817,6 @@ internal sealed partial class LiftoffCompiler
         // locals or more (frames of 8 KiB and up) asks the runtime each time.
         Label slow = il.DefineLabel();
         Label checkedStack = il.DefineLabel();
-        LocalBuilder? probe = _totalLocals < 1024 ? il.DeclareLocal(typeof(int)) : null;
         if (probe is not null)
         {
             il.Emit(OpCodes.Ldloca, probe);
