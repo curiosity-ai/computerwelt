@@ -2703,3 +2703,22 @@ Sixteenth round: call_indirect through a side array of each table (Wasmtime's fu
   ~6 % of a build. Keeping a set's two tags in one cache line is a kwemu layout change (Block is
   extern and the JIT emits its offsets): not done.
 
+Seventeenth round: the block-table lookup, measured before changing it.
+
+- Counters for which way serves a lookup (a counters kernel; no-op build): way 0 115.9 M, way 1
+  123.8 M, slow 13.0 M of 252.4 M blocks (the edit build and a second no-op the same). The ways are
+  filled alternately and way 0 is tested first, so the two stall spots in kw_run's annotation read
+  as: wait for way 0's line, mispredict, wait for way 1's.
+- Tried and not kept: both ways' tags loaded and tested before a branch (a kwemu patch). Profiled
+  on the same 15 s of a no-op build, kw_run took as many samples as before (5,426 against 5,413),
+  the stall now at the first compare (41 % of kw_run's samples, 32 % over two spots before): the
+  cost is the first touch of the set's line, which kw_run needs anyway for the block's other
+  fields, and speculation already overlapped the second load. dotnet build, 4 CPUs, nine runs
+  (each kernel on its own snapshot): no-op 19.6 -> 18.7 s, csc 23.3 -> 22.7 s, edit 19.2 -> 18.2 s,
+  ranges overlapping; fresh boots (no snapshot, kernels swapped), four pairs: sort -2.7 %, sha256
+  -5 %, kbench mem +8 %, interp +5 %, fork+exec +20 %, the rest within 3 %. No consistent gain.
+- So the padding to 64-byte blocks proposed above would not help either: the miss is the block's
+  own line, touched by every dispatch that is not chained. What would: fewer lookups (more of the
+  dispatch staying in compiled code), or a table whose hot part stays in L2 (2 MiB a core here;
+  the table is 7 MiB since kwemu-wider-block-table.patch, which cut decodes by three quarters).
+
