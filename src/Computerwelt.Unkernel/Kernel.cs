@@ -107,7 +107,7 @@ public sealed partial class Kernel : IDisposable
         VsockDev = new VsockDevice(this, options.Vsock);
         InitMounts();
         HostCommandTable.Check(options.Commands, options.Vsock);
-        JitHost = new JitHost(this, options.Jit);
+        JitHost = new JitHost(this, options.Jit && !JitHost.OffByEnvironment);
         if (options.RestoreCompiledCode && options.Restore?.JitSlots is { Length: > 0 } js && js[0] is { } slots0) JitHost.Restore(slots0);
         _cpu0 = new KernelCpu(0, JitHost);
         _cpus = [_cpu0];

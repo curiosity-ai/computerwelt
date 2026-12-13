@@ -433,6 +433,12 @@ public sealed class WasmCode : ICompiledFunctionCode
     /// <summary>The size of the compiled IL (V8SHARP_TRACE_WASM_COMPILE).</summary>
     public int ILSize;
 
+    /// <summary>
+    /// Whether the compiled code records no frame of its own (LiftoffCompiler.Frameless):
+    /// a runtime function it calls with its position pushes its frame (RuntimeWasm.PushFramelessFrame).
+    /// </summary>
+    public bool Frameless;
+
     internal WasmCode(WasmEngine engine, WasmInstanceData? instance, IFunctionInstance function, FuncAddr address,
         int functionIndex)
     {
@@ -674,7 +680,7 @@ public sealed class WasmCode : ICompiledFunctionCode
             // Shared with fresh call sites, not this instance's: a site's inline cache holds the
             // code it last called, and through it the instance, which the shared code (kept for
             // the module's lifetime) would then keep alive, memory and all.
-            if (Shareable) Instance.SharedCode.Add(FunctionIndex, new WasmSharedCode.Entry(Method!, InstanceConstants(Constants), DirectCallees, FeedbackSites));
+            if (Shareable) Instance.SharedCode.Add(FunctionIndex, new WasmSharedCode.Entry(Method!, InstanceConstants(Constants), DirectCallees, FeedbackSites, Frameless));
         }
     }
 
@@ -687,6 +693,7 @@ public sealed class WasmCode : ICompiledFunctionCode
             Method = shared.Method;
             Constants = InstanceConstants(shared.Constants);
             DirectCallees = shared.DirectCallees;
+            Frameless = shared.Frameless;
             Shareable = true;
             if (shared.FeedbackSites is { } sites)
             {
@@ -996,7 +1003,7 @@ public sealed class WasmInstanceData : ICompiledModule
 public sealed class WasmSharedCode
 {
     /// <summary>A compiled function: the method and the constants it reads.</summary>
-    public sealed record Entry(MethodInfo Method, object[] Constants, int[] DirectCallees, (int Instruction, int Constant)[]? FeedbackSites);
+    public sealed record Entry(MethodInfo Method, object[] Constants, int[] DirectCallees, (int Instruction, int Constant)[]? FeedbackSites, bool Frameless);
 
     readonly ConcurrentDictionary<int, Entry> _functions = new();
     readonly ConcurrentDictionary<int, bool> _notTiered = new();
