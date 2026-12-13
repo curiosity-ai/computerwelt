@@ -71,9 +71,6 @@ public static class KwemuCounters
             ["xtlb_restores"] = D(Gx + 38),
             ["xtlb_stale"] = D(Gx + 39),
             ["xtlb_misses"] = D(Gx + 40),
-            ["lookup_way0"] = D(Gx + 41),
-            ["lookup_way1"] = D(Gx + 42),
-            ["lookup_way0_stale"] = D(Gx + 43),
         };
     }
 }
