@@ -2543,6 +2543,14 @@ Thirteenth round: inside kwemu, the blocks checked again after every process swi
 Left:
 
 - [ ] Decoding (5 % of a build): 3.4 M blocks a no-op build, 46 nursery resets.
-- [ ] With 2 CPUs the copies are dropped at every code epoch (IC IVAU by the guest's .NET JIT on
-  the other CPU); per-page retiring instead of retireAll would keep more of them.
+- [x] With 2 CPUs the copies are dropped at every code epoch (IC IVAU by the guest's .NET JIT on
+  the other CPU); per-page retiring instead of retireAll would keep more of them. Tried and not
+  kept: each bump recorded its page in a ring of 64 (a seqlock per slot), and a CPU catching up
+  retired only the pages it held decoded code on, or everything when the ring had wrapped or a
+  slot was torn (kwemu tests passed, a new one for both paths). `dotnet build`, 2 CPUs, fresh
+  snapshots of each kernel, nine runs: no-op 26.1 -> 30.0 s, csc 41.8 -> 45.0 s, every no-op run
+  of it slower than every one without; the shell workloads (no IC IVAU) unchanged. Why it is slower
+  is not known: a guess is that blocks kept trusted across a JIT's bumps keep chained compiled
+  regions that retireAll used to break, or that the catch-ups' scans (up to 64 pages over the log
+  and the copies) cost more than they save.
 
