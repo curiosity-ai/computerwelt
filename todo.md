@@ -2622,8 +2622,8 @@ Fourteenth round: measured again from scratch, and kwemu's JIT costs a dotnet bu
 Left:
 
 - [x] Pick the JIT policy: 2^20 (fifteenth round).
-- [x] Make compiled blocks cheaper to enter: the prologue, fifteenth round. call_indirect through a
-  funcref side array with type ids inline is still open (CallIndirectMiss 1.8 % of a build).
+- [x] Make compiled blocks cheaper to enter: the prologue, fifteenth round; the call_indirect side
+  array, sixteenth round.
 
 Fifteenth round: the JIT threshold at 2^20, and frameless leaf functions.
 
@@ -2649,4 +2649,18 @@ Fifteenth round: the JIT threshold at 2^20, and frameless leaf functions.
   on csc. The no-op build moved within its spread (18.8-28.1 s) this time, less than the sweep's
   26.2 -> 22.3 s. kbench (long loops inside a block, few entries): frameless within noise, as in the
   eleventh round.
+
+Sixteenth round: call_indirect through a side array of each table (Wasmtime's funcref array).
+
+- TableInstance.CallTargets: per slot, the function address it held, its code and the hash of the
+  type it was checked against. A site's miss into another instance finds the entry inline instead of
+  calling CallIndirectMiss (an engine lookup and a rewrite of the site's cache). An entry holds only
+  while its slot holds the same function, its type hash is the site's, and its code was not
+  released, so table writes need no hook. COMPUTERWELT_WASM_NO_CALL_TARGETS=1 turns it off.
+- It is used: one no-op build made 85.2 M calls through the side array against 68 K misses
+  (1,901 entries made).
+- Measured (fresh snapshot, 2 CPUs, three interleaved passes of three, medians of nine): no-op
+  build 21.7 s with it, 21.6 s without; csc 35.9 s / 36.2 s; host CPU 59 / 60 and 76 / 77 CPU-s.
+  No difference this measurement resolves: the miss path was 1.8 % of the profile, and runs spread
+  about 10 %.
 
