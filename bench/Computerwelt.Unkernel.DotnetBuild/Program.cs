@@ -24,6 +24,7 @@ string snapshotPath = Path.GetFullPath(Path.Combine(FindRepo(), "artifacts", "do
 string image = "mcr.microsoft.com/dotnet/sdk:11.0";
 int memory = 8192, cpus = 1, rounds = 1;
 bool hugePages = Environment.GetEnvironmentVariable("DOTNET_BUILD_BENCH_HUGE_PAGES") == "1";
+var extraEnv = new List<string>();
 bool tmpfsSdk = false, noAslr = false, wrap = Environment.GetEnvironmentVariable("DOTNET_BUILD_BENCH_WRAP") == "1", perRequest = Environment.GetEnvironmentVariable("DOTNET_BUILD_BENCH_9P") == "1";
 string? only = null, kernelPath = null, profileDir = null;
 var commands = new List<(string Name, string Script)>();
@@ -41,6 +42,7 @@ for (int i = mode == "linux" ? 2 : 1; i < args.Length; i++)
         case "--9p": perRequest = true; break;
         case "--wrap": wrap = true; break;
         case "--huge-pages": hugePages = true; break;
+        case "--env": extraEnv.Add(args[++i]); break;
         case "--profile": profileDir = Path.GetFullPath(args[++i]); break;
         case "--only": only = args[++i]; break;
         case "--kernel": kernelPath = args[++i]; break;
@@ -64,6 +66,14 @@ var env = new Dictionary<string, string>
     ["DOTNET_GENERATE_ASPNET_CERTIFICATE"] = "false",
     ["MSBUILDTERMINALLOGGER"] = "off",
 };
+// prepare --env NAME=VALUE: in the container's environment, so in the MSBuild and compiler servers
+// the snapshot keeps (a variable given to a later command reaches only that command's processes).
+foreach (string e in extraEnv)
+{
+    int eq = e.IndexOf('=');
+    if (eq <= 0) { Console.Error.WriteLine($"--env {e}: NAME=VALUE"); return 2; }
+    env[e[..eq]] = e[(eq + 1)..];
+}
 
 if (mode == "linux") return await Linux(args[1]);
 if (mode == "prepare") return await Prepare();
