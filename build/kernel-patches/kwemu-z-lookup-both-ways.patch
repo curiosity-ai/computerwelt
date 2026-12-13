@@ -1,0 +1,57 @@
+Computerwelt: load and test both ways of a block-table set before branching.
+
+The block table's ways are filled alternately, so about half of all lookups hit
+way 1: in a no-op dotnet build on a counters kernel, 115.9 M lookups were served
+by way 0, 123.8 M by way 1 and 13.0 M were slow. lookupIn tested way 0 first, so
+each way-1 hit waited for way 0's line (a cache miss in the 7 MiB table),
+mispredicted, and only then loaded way 1's: two misses in a row, about 6 % of a
+build in kw_run's profile. Both tags are now loaded and tested before a branch,
+and the two loads overlap. Adds Gx counters way0, way1 and way0_stale.
+
+Named to sort last: it applies on top of kwemu-xtlb-kept-across-switches.patch.
+
+--- a/src/emu/kwemu.zig
++++ b/src/emu/kwemu.zig
+@@ -363,7 +363,11 @@
+     pub const xsave_restores = xsave_saves + 1;
+     pub const xsave_stale = xsave_restores + 1;
+     pub const xsave_misses = xsave_stale + 1;
+-    pub const end = xsave_misses + 1;
++    /// Block lookups served by way 0, by way 1, and way-0 pc matches whose generation was stale.
++    pub const way0 = xsave_misses + 1;
++    pub const way1 = way0 + 1;
++    pub const way0_stale = way1 + 1;
++    pub const end = way0_stale + 1;
+ };
+ 
+ pub inline fn gx(cpu: *Cpu, i: usize, n: u64) void {
+@@ -1351,10 +1355,27 @@
+         const x = self.priv.tlb_x[2 * @as(usize, @intCast((pc >> page_shift) & (tlb_n - 1))) ..][0..2];
+         const g0 = x[0].gen;
+         const g1 = x[1].gen;
++        // Both ways' tags are loaded and tested before any branch: the ways are filled
++        // alternately, so about half of all lookups hit way 1 (Gx.way1), and a test of way 0
++        // first made each of those wait for way 0's line, mispredict, and only then load way
++        // 1's, two cache misses in a row in a 7 MiB table. Without a branch between them the
++        // two loads overlap.
+         const b0 = &self.priv.blocks[set];
+-        if (b0.pc == pc and (b0.tgen == g0 or b0.tgen == g1)) return b0;
+         const b1 = &self.priv.blocks[set + 1];
+-        if (b1.pc == pc and (b1.tgen == g0 or b1.tgen == g1)) return b1;
++        const p0 = b0.pc;
++        const p1 = b1.pc;
++        const t0 = b0.tgen;
++        const t1 = b1.tgen;
++        const h0 = @intFromBool(p0 == pc) & (@intFromBool(t0 == g0) | @intFromBool(t0 == g1));
++        const h1 = @intFromBool(p1 == pc) & (@intFromBool(t1 == g0) | @intFromBool(t1 == g1));
++        if (h0 | h1 != 0) {
++            if (stats_on) {
++                if (h0 != 0) gx(self, Gx.way0, 1) else gx(self, Gx.way1, 1);
++                if (h0 == 0 and p0 == pc) gx(self, Gx.way0_stale, 1);
++            }
++            return if (h0 != 0) b0 else b1;
++        }
++        if (stats_on and p0 == pc) gx(self, Gx.way0_stale, 1);
+         return self.lookupSlow(D, set, pc);
+     }
+ 
