@@ -2551,6 +2551,15 @@ Thirteenth round: inside kwemu, the blocks checked again after every process swi
 Left:
 
 - [ ] Decoding (5 % of a build): 3.4 M blocks a no-op build, 46 nursery resets.
+- [x] kw_run's per-block dispatch (15 % of a build's guest time in the profile): tried and not
+  kept. runOps went on into the next decoded block where `run` would only interpret it (cached
+  and trusted, fits the budget, not compiled nor at the end of its countdown, nothing pending),
+  doing the accounting `run` does between blocks (passes, side-exit refund, charge, countdown,
+  the interrupt and epoch poll); kwemu tests passed. Kernels in the Benchmarks project, 1 CPU,
+  kwemu's JIT off (where it matters most): inlined into runOps, sha 3.18 -> 3.35 s and sort
+  10.1 -> 10.45 s (runOps' dispatch loop got worse code); as a call, every workload within noise.
+  A call into the chaining costs what the return to `run` did, and the part of kw_run's share
+  that was the memory base reloaded after each runOps call went with FixedMemory0 (twelfth round).
 - [x] With 2 CPUs the copies are dropped at every code epoch (IC IVAU by the guest's .NET JIT on
   the other CPU); per-page retiring instead of retireAll would keep more of them. Tried and not
   kept: each bump recorded its page in a ring of 64 (a seqlock per slot), and a CPU catching up
