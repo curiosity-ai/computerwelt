@@ -2684,4 +2684,22 @@ Sixteenth round: call_indirect through a side array of each table (Wasmtime's fu
   noise. Off by default for what it gives up: memory the OS pages out without swap, and pages shared
   between forks of one snapshot. A host whose tmpfs gives shared memory huge pages could keep the file
   mapping instead (BackingDirectory on such a tmpfs, madvise on the mapping): not testable here.
+  Containers turn it on by default (ContainerBuilder.WithHugePages); off Linux it changes nothing.
+- Four guest CPUs now beat two on this four-core host: kwemu's compiles, which competed with the CPUs
+  for the host's cores in the fifth round, are 1.5 % of the process at 2^20. Snapshots of each,
+  huge pages, three interleaved passes of three, medians of nine (host CPU-s):
+
+  | | 2 CPUs | 4 CPUs |
+  |---|---|---|
+  | cold csc | 35.8 s (76) | 21.7 s (84) |
+  | edit build | 23.9 s (50) | 18.0 s (68) |
+  | no-op build | 19.5 s (54) | 18.6 s (68) |
+
+  The first build before the snapshot: 59.8 s on four (111 s on two, before huge pages).
+  ContainerBuilder.DefaultCpus is now four on hosts of four cores or more (was two), and so is the
+  agents' default, which is the same.
+- The largest single stall left: kw_run's block-table lookup, the tag loads of a set's two ways (a
+  cache miss each, often on two lines: 56-byte blocks, 112-byte sets), ~36 % of kw_run's samples and
+  ~6 % of a build. Keeping a set's two tags in one cache line is a kwemu layout change (Block is
+  extern and the JIT emits its offsets): not done.
 

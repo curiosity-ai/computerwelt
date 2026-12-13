@@ -33,10 +33,14 @@ public sealed class ContainerBuilder
     int _cpus = DefaultCpus;
 
     /// <summary>
-    /// A container's CPUs when not given: two where the host has four or more cores (a build's
-    /// processes, the CLI and its servers, run side by side; todo.md), else one.
+    /// A container's CPUs when not given: four where the host has four or more cores, else one. A
+    /// build's processes (the CLI, the MSBuild and compiler servers) and the compiler's own threads
+    /// run side by side: on a four-core host a cold csc in the SDK image took 21.7 s on four CPUs
+    /// against 35.8 s on two, an edit build 18.0 s against 23.9 s (todo.md, the sixteenth round). Two
+    /// lost to four until kwemu's compile threshold went up, when its compiles competed with the CPUs
+    /// for the host's cores.
     /// </summary>
-    public static int DefaultCpus => Environment.ProcessorCount >= 4 ? 2 : 1;
+    public static int DefaultCpus => Environment.ProcessorCount >= 4 ? 4 : 1;
     int? _writableMiB;
     ExecutionLimits _limits = new() { Timeout = TimeSpan.FromMinutes(10), MaxOutputBytes = 64_000_000 };
     NetworkOptions? _network;
@@ -176,8 +180,9 @@ public sealed class ContainerBuilder
     /// <summary>
     /// Guest CPUs (<see cref="LinuxSandboxBuilder.WithCpus(int)"/>), 1 to
     /// <see cref="Kernel.MaxCpus"/>; default <see cref="DefaultCpus"/>. A build of several processes (the .NET SDK's
-    /// CLI, its MSBuild and compiler servers) runs much faster on two: a `dotnet build` of a
-    /// console project, 35-43 s on one, 21-31 s on two (todo.md). A container restored from
+    /// CLI, its MSBuild and compiler servers) runs much faster on several: a `dotnet build` of a
+    /// console project, 35-43 s on one, 21-31 s on two; a cold csc 35.8 s on two, 21.7 s on four
+    /// (todo.md). A container restored from
     /// a snapshot has the snapshot's.
     /// </summary>
     public ContainerBuilder WithCpus(int cpus)
