@@ -40,6 +40,7 @@ image says so (`ImagePullException`); there is no emulation of other architectur
 | `WithNetwork(options)` | none by default; with one, only the hosts it allows (`NetworkOptions`), optionally through an HTTP proxy |
 | `WithTrustedCertificates(pem)` | added to the image's CA bundle, and `SSL_CERT_FILE` / `NODE_EXTRA_CA_CERTS` / `REQUESTS_CA_BUNDLE` pointed at it |
 | `WithMemory`, `WithWritableLayerSize`, `WithLimits` | guest RAM (up to 16 GiB with the bundled wasm64 kernel; mapped, so untouched pages cost nothing), the tmpfs upper, the run's `ExecutionLimits` |
+| `WithHugePages(bool)` | Linux only (elsewhere no effect); on by default: guest RAM in anonymous memory with transparent huge pages (a cold `csc` 6-7 % faster); `false` keeps it a file the OS can page out without swap, with copy-on-write restores whose forks share the pages they read |
 | `WithLog`, `ConfigureSandbox` | where host diagnostics go (default standard error); anything else for the `LinuxSandboxBuilder` underneath |
 | `ExecAsync(script)`, `RunAsync(argv)`, `RunDefaultAsync()` | `/bin/sh -c`, an argv, or the image's `Entrypoint` + `Cmd` |
 | `SpawnAsync`, `OpenTerminalAsync` | a streaming process, a pty |

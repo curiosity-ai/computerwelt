@@ -203,8 +203,11 @@ public sealed class ContainerBuilder
 
     /// <summary>
     /// The guest's memory in anonymous memory with transparent huge pages
-    /// (<see cref="LinuxSandboxBuilder.WithHugePages(bool)"/>); default off. Applies to a container
-    /// restored from a snapshot too.
+    /// (<see cref="LinuxSandboxBuilder.WithHugePages(bool)"/>). On by default for a container, unlike
+    /// a plain sandbox: a container is where builds run, and a cold csc in the SDK image ran 6-7 %
+    /// faster with less host CPU. <c>WithHugePages(false)</c> keeps the memory a file the OS can page
+    /// out without swap, and lets forks of one snapshot share the pages they only read. Applies to a
+    /// container restored from a snapshot too. Linux only: elsewhere it changes nothing.
     /// </summary>
     public ContainerBuilder WithHugePages(bool hugePages = true)
     {
@@ -212,7 +215,7 @@ public sealed class ContainerBuilder
         return this;
     }
 
-    bool _hugePages;
+    bool _hugePages = true;
 
     /// <summary>The size of the writable layer (a tmpfs in guest memory) in MiB; default half the memory.</summary>
     public ContainerBuilder WithWritableLayerSize(int mebibytes)
