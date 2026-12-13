@@ -228,7 +228,9 @@ public sealed partial class Kernel
             capacity = WasmSharedCode.WrapCapacity(bytes);
             _wrapMask = WasmSharedCode.WrapMaskFor(bytes);
         }
-        Mapping = _opts.Restore?.CopyOnWriteMemory(capacity) ?? MappedMemory.Create(capacity);
+        Mapping = _opts.HugePages
+            ? _opts.Restore?.AnonymousMemory(capacity) ?? MappedMemory.CreateAnonymous(capacity, hugePages: true)
+            : _opts.Restore?.CopyOnWriteMemory(capacity) ?? MappedMemory.Create(capacity);
         return new MemoryInstance(type, Mapping);
     }
 

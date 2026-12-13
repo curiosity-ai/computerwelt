@@ -24,16 +24,19 @@ using System;
 using System.IO;
 using System.IO.MemoryMappedFiles;
 using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using System.Threading;
 
 namespace Wacs.Core.Runtime.Types
 {
     /// <summary>A memory-mapped region that backs a linear memory (<see cref="MemoryInstance"/>).</summary>
-    public sealed class MappedMemory : IDisposable
+    public sealed partial class MappedMemory : IDisposable
     {
-        readonly MemoryMappedFile _file;
+        readonly MemoryMappedFile? _file;
         readonly bool _ownsFile;
-        readonly MemoryMappedViewAccessor _view;
+        readonly MemoryMappedViewAccessor? _view;
+        // What keeps the region mapped: the view's handle, or a private anonymous mapping's.
+        readonly SafeHandle _handle;
         nint _address;
         int _disposed;
 
@@ -47,7 +50,75 @@ namespace Wacs.Core.Runtime.Types
             // its users (AddUser): it unmaps when the last one is gone, after
             // Dispose, or when the GC finalizes an abandoned region.
             _address = _view.SafeMemoryMappedViewHandle.DangerousGetHandle() + (nint)_view.PointerOffset;
+            _handle = _view.SafeMemoryMappedViewHandle;
             Capacity = capacity;
+        }
+
+        MappedMemory(AnonymousMapping mapping, long capacity)
+        {
+            _handle = mapping;
+            _address = mapping.DangerousGetHandle();
+            Capacity = capacity;
+        }
+
+        /// <summary>
+        /// A new zeroed region of <paramref name="capacity"/> bytes in private anonymous memory (Linux;
+        /// elsewhere what <see cref="Create"/> makes without a backing file), with transparent huge pages
+        /// asked for when <paramref name="hugePages"/>: 2 MiB pages where the host allows them
+        /// (<c>/sys/kernel/mm/transparent_hugepage/enabled</c> at <c>madvise</c> or <c>always</c>), which a
+        /// guest's spread of memory accesses misses the host's TLB in far less often than 4 KiB pages.
+        /// Such memory is not backed by a file, so the OS pages it out only to swap, and it has no
+        /// copy-on-write views (<see cref="CopyOnWrite"/>).
+        /// </summary>
+        public static MappedMemory CreateAnonymous(long capacity, bool hugePages)
+        {
+            if (capacity <= 0) throw new ArgumentOutOfRangeException(nameof(capacity));
+            if (!OperatingSystem.IsLinux())
+            {
+                MemoryMappedFile file = MemoryMappedFile.CreateNew(null, capacity, MemoryMappedFileAccess.ReadWrite,
+                    MemoryMappedFileOptions.DelayAllocatePages, HandleInheritability.None);
+                return new MappedMemory(file, true, capacity, MemoryMappedFileAccess.ReadWrite);
+            }
+            return new MappedMemory(AnonymousMapping.Map(capacity, hugePages), capacity);
+        }
+
+        /// <summary>Whether the region is private anonymous memory (<see cref="CreateAnonymous"/>).</summary>
+        public bool IsAnonymous => _file is null;
+
+        /// <summary>A private anonymous mapping (Linux), unmapped when its last user is gone.</summary>
+        sealed partial class AnonymousMapping : SafeHandle
+        {
+            readonly nuint _length;
+
+            AnonymousMapping(nint address, nuint length) : base(0, ownsHandle: true)
+            {
+                SetHandle(address);
+                _length = length;
+            }
+
+            public override bool IsInvalid => handle == 0;
+
+            public static AnonymousMapping Map(long capacity, bool hugePages)
+            {
+                const int PROT_READ = 1, PROT_WRITE = 2, MAP_PRIVATE = 0x02, MAP_ANONYMOUS = 0x20, MAP_NORESERVE = 0x4000;
+                const int MADV_HUGEPAGE = 14;
+                nint address = mmap(0, (nuint)capacity, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+                if (address == -1) throw new OutOfMemoryException($"could not map {capacity} bytes (errno {Marshal.GetLastPInvokeError()})");
+                // Advice only: a host without transparent huge pages keeps 4 KiB pages.
+                if (hugePages) _ = madvise(address, (nuint)capacity, MADV_HUGEPAGE);
+                return new AnonymousMapping(address, (nuint)capacity);
+            }
+
+            protected override bool ReleaseHandle() => munmap(handle, _length) == 0;
+
+            [LibraryImport("libc", SetLastError = true)]
+            private static partial nint mmap(nint addr, nuint length, int prot, int flags, int fd, nint offset);
+
+            [LibraryImport("libc", SetLastError = true)]
+            private static partial int madvise(nint addr, nuint length, int advice);
+
+            [LibraryImport("libc", SetLastError = true)]
+            private static partial int munmap(nint addr, nuint length);
         }
 
         /// <summary>
@@ -132,7 +203,9 @@ namespace Wacs.Core.Runtime.Types
         /// This region must not be written while views of it are in use (a frozen
         /// snapshot): a page not yet copied would show the write.
         /// </summary>
-        public MappedMemory CopyOnWrite() => new(_file, false, Capacity, MemoryMappedFileAccess.CopyOnWrite);
+        public MappedMemory CopyOnWrite() => _file is { } file
+            ? new(file, false, Capacity, MemoryMappedFileAccess.CopyOnWrite)
+            : throw new InvalidOperationException("anonymous memory has no copy-on-write views");
 
         /// <summary>The bytes mapped: the most the memory can hold.</summary>
         public long Capacity { get; }
@@ -162,13 +235,13 @@ namespace Wacs.Core.Runtime.Types
         public bool AddUser()
         {
             bool added = false;
-            try { _view.SafeMemoryMappedViewHandle.DangerousAddRef(ref added); }
+            try { _handle.DangerousAddRef(ref added); }
             catch (ObjectDisposedException) { return false; }
             return added;
         }
 
         /// <summary>Ends a use <see cref="AddUser"/> began.</summary>
-        public void RemoveUser() => _view.SafeMemoryMappedViewHandle.DangerousRelease();
+        public void RemoveUser() => _handle.DangerousRelease();
 
         /// <summary>
         /// Unmaps the region once the last user is gone (at once without any).
@@ -177,8 +250,13 @@ namespace Wacs.Core.Runtime.Types
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+            if (_view is null)
+            {
+                _handle.Dispose();
+                return;
+            }
             _view.Dispose();
-            if (_ownsFile) _file.Dispose();
+            if (_ownsFile) _file!.Dispose();
         }
     }
 }

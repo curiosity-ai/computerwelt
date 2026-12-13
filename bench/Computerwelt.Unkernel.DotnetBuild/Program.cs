@@ -4,7 +4,7 @@
 //   dotnet run -c Release -- prepare [--snapshot FILE] [--image REF] [--memory MiB] [--cpus N] [--tmpfs-sdk] [--no-aslr] [--cmd NAME=SCRIPT]...
 //       starts the container, creates /src/hello (dotnet new console), restores and builds it
 //       once, and saves the container to FILE (default artifacts/dotnet-build.snap).
-//   dotnet run -c Release -- run [--snapshot FILE] [--rounds N] [--cmd NAME=SCRIPT]... [--only NAME] [--wrap]
+//   dotnet run -c Release -- run [--snapshot FILE] [--rounds N] [--cmd NAME=SCRIPT]... [--only NAME] [--wrap] [--huge-pages]
 //       resumes the snapshot and runs each command, printing one JSON line per command with the
 //       wall time and what the guest (/proc/stat, /proc/vmstat), the 9p mounts and this process did.
 //
@@ -23,6 +23,7 @@ string mode = args.Length > 0 ? args[0] : "run";
 string snapshotPath = Path.GetFullPath(Path.Combine(FindRepo(), "artifacts", "dotnet-build.snap"));
 string image = "mcr.microsoft.com/dotnet/sdk:11.0";
 int memory = 8192, cpus = 1, rounds = 1;
+bool hugePages = Environment.GetEnvironmentVariable("DOTNET_BUILD_BENCH_HUGE_PAGES") == "1";
 bool tmpfsSdk = false, noAslr = false, wrap = Environment.GetEnvironmentVariable("DOTNET_BUILD_BENCH_WRAP") == "1", perRequest = Environment.GetEnvironmentVariable("DOTNET_BUILD_BENCH_9P") == "1";
 string? only = null, kernelPath = null, profileDir = null;
 var commands = new List<(string Name, string Script)>();
@@ -39,6 +40,7 @@ for (int i = mode == "linux" ? 2 : 1; i < args.Length; i++)
         case "--no-aslr": noAslr = true; break;
         case "--9p": perRequest = true; break;
         case "--wrap": wrap = true; break;
+        case "--huge-pages": hugePages = true; break;
         case "--profile": profileDir = Path.GetFullPath(args[++i]); break;
         case "--only": only = args[++i]; break;
         case "--kernel": kernelPath = args[++i]; break;
@@ -132,6 +134,7 @@ async Task<int> Run()
             .WithLimits(new ExecutionLimits { Timeout = TimeSpan.FromHours(1), MaxOutputBytes = 64_000_000 });
         if (kernelPath is not null) b.ConfigureSandbox(s => s.WithKernel(KernelModule.FromFile(kernelPath)));
         if (wrap) b.WithMemoryAccess(GuestMemoryAccess.Wrapped);
+        if (hugePages) b.WithHugePages();
         await using Container c = await b.StartAsync();
         Emit(new { round, name = "resume", seconds = Math.Round(sw.Elapsed.TotalSeconds, 2) });
         foreach ((string name, string script) in commands)
