@@ -87,7 +87,8 @@ public sealed record HttpInterceptionOptions
     /// (<c>GET http://host/path</c>, and <c>https://</c>, as busybox wget sends them: the proxy
     /// then opens validated TLS upstream) are decided per request and sent on a new upstream per
     /// authority; a connection may instead start with one <c>CONNECT host:port</c>, refused at
-    /// once (<c>403</c>) when the network's policy would not allow a connection there, and then
+    /// once (<c>403</c>, with <see cref="NetPolicyVerdict.Reason"/> when the policy gave one, in the
+    /// body and the status line) when the network's policy would not allow a connection there, and then
     /// carrying TLS (intercepted, its server name equal to the CONNECT host) or plain HTTP for
     /// that host. Every request passes <see cref="NetworkOptions.AllowedHosts"/> or
     /// <see cref="NetworkOptions.Policy"/> (which see <see cref="NetPolicyInfo.ViaProxy"/>) and

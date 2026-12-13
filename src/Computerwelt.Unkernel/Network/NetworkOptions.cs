@@ -62,10 +62,21 @@ public sealed record NetPolicyInfo
 
 /// <summary>
 /// A policy's answer: refuse (the default value), allow, or allow to somewhere else
-/// (net-policy.ts NetPolicyVerdict).
+/// (net-policy.ts NetPolicyVerdict). A refusal may carry a <see cref="Reason"/> for the guest.
 /// </summary>
 public readonly record struct NetPolicyVerdict(bool Allowed, string? Host = null, int? Port = null)
 {
+    /// <summary>
+    /// Why a refusal was made, in words for the program that was refused, or null for the stack's
+    /// own wording. Only a protocol that can carry text shows it: the explicit HTTP proxy answers
+    /// its <c>403</c> with it (the body, and the status line's reason phrase as printable ASCII);
+    /// a reset, ICMP port unreachable or NXDOMAIN carries nothing. Ignored on an allowed verdict.
+    /// </summary>
+    public string? Reason { get; init; }
+
+    /// <summary>Refuse, saying why (<see cref="Reason"/>).</summary>
+    public static NetPolicyVerdict RefuseBecause(string reason) => new(false) { Reason = reason };
+
     /// <summary>Connect (to the name that was checked, with <see cref="NetworkOptions.ConnectByName"/>).</summary>
     public static NetPolicyVerdict Allow => new(true);
 

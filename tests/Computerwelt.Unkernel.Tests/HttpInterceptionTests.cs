@@ -225,6 +225,9 @@ internal sealed class InterceptRig : IDisposable
     /// <summary>What the policy was asked (denied.test is refused).</summary>
     public readonly List<NetPolicyInfo> Asked = [];
 
+    /// <summary>What the policy says when it refuses <c>explained.test</c>.</summary>
+    public const string ExplainedReason = "explained.test is not allowed in this sandbox; ask with: stage request-network explained.test \"why\"";
+
     /// <param name="tlsPort">Where port 443 goes: the TLS echo server unless given.</param>
     public InterceptRig(HttpInterceptionOptions http, bool extraRoots = true, int? tlsPort = null)
     {
@@ -248,6 +251,7 @@ internal sealed class InterceptRig : IDisposable
             {
                 lock (Asked) Asked.Add(i);
                 return ValueTask.FromResult(i.Name == "denied.test" ? NetPolicyVerdict.Refuse
+                    : i.Name == "explained.test" ? NetPolicyVerdict.RefuseBecause(ExplainedReason)
                     : i.Transport == NetTransport.Dns ? NetPolicyVerdict.Allow : NetPolicyVerdict.RouteTo(null, i.Port == 443 ? tls : plain));
             },
             HttpInterception = Options,
