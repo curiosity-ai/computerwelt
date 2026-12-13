@@ -2754,4 +2754,21 @@ Eighteenth round: the interpreter (runOps), measured.
 - Testing note: `dotnet test` with a build can recompile Computerwelt.WebAssembly, after which the
   copied code image is refused ("compiled by another build"): build, build-image, copy, then test
   with --no-build.
+- Upper bound of removing the per-op interrupt check altogether (an experiment, unsound: a guest
+  loop could no longer be interrupted): interpreter-only workloads mostly within the 2.5 % noise
+  (interp +2 %, sha 0, mem 0, gzip 0, fp -2.3 %), a few faster (fib -7.9 %, stdin -4.9 %, sort -3.7 %).
+  A cheaper check would recover part of that: not pursued.
+- The ceiling for all engine work on the interpreter: kwemu's own harness, kbench with kwemu's JIT
+  off, on three hosts (ms, second runs):
+
+  | | native x86-64 (ReleaseFast) | Node 24 / V8 | this engine |
+  |---|---|---|---|
+  | fib 34 | 355 | 558-577 | 657 |
+  | sha 60 | 6,020 | 9,688-9,817 | 9,496 |
+  | interp 20 | 1,000 | 1,468 | 1,374 |
+
+  This engine runs kwemu's interpreter as fast as V8 (fib 15 % slower), and native code is
+  1.37-1.85x faster than either: the most that dispatch, register allocation, bounds checks and the
+  rest could give back together. A dispatch duplicated at every handler (runOps has one back edge,
+  `br $label`, after a shared continuation) would take part of it, and V8 does not do it either.
 
