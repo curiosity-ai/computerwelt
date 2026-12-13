@@ -23,6 +23,12 @@ public sealed record PlaywrightScopeOptions
     public IReadOnlyList<string>? AllowedHosts { get; init; }
 
     /// <summary>
+    /// Hosts this tenant's pages may never reach, added to the session's
+    /// <see cref="PlaywrightOptions.DeniedHosts"/>: a scope can deny more than its session, never less.
+    /// </summary>
+    public IReadOnlyList<string>? DeniedHosts { get; init; }
+
+    /// <summary>
     /// How many browser contexts this tenant may have open at a time, or null for no limit
     /// beyond the session's <see cref="PlaywrightOptions.MaxContexts"/>.
     /// </summary>
@@ -167,9 +173,13 @@ public sealed class PlaywrightScope : IAsyncDisposable
     {
         Session = session;
         Options = options;
-        Policy = options.AllowedHosts is null
+        Policy = options.AllowedHosts is null && options.DeniedHosts is null
             ? session.Policy
-            : new NavigationPolicy(session.Options with { AllowedHosts = options.AllowedHosts });
+            : new NavigationPolicy(session.Options with
+            {
+                AllowedHosts = options.AllowedHosts ?? session.Options.AllowedHosts,
+                DeniedHosts  = [.. session.Options.DeniedHosts, .. options.DeniedHosts ?? []],
+            });
 
         if (options.ProfileDirectory is { } profiles)
         {

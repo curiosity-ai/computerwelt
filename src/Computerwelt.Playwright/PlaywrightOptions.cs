@@ -97,6 +97,13 @@ public sealed record PlaywrightOptions
     public IReadOnlyList<string> AllowedHosts { get; init; } = [];
 
     /// <summary>
+    /// Hosts no page may reach, in the same pattern syntax as <see cref="AllowedHosts"/>. A host
+    /// on this list is refused even when <see cref="AllowedHosts"/> covers it, a single <c>*</c>
+    /// included: it is how a host allows "everything but these", which an allow-list alone cannot say.
+    /// </summary>
+    public IReadOnlyList<string> DeniedHosts { get; init; } = [];
+
+    /// <summary>
     /// The URL schemes a page may load. <c>file:</c> is not among the defaults and adding it
     /// hands the browser the host's disk, which no other part of this sandbox can reach.
     /// </summary>

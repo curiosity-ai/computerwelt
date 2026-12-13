@@ -48,6 +48,20 @@ public sealed class ScopeTests
     }
 
     [Fact]
+    public async Task A_scopes_denied_hosts_are_refused_under_an_allow_everything_list()
+    {
+        if (Skipped)
+        {
+            return;
+        }
+
+        await using var scope = Session().CreateScope(new PlaywrightScopeOptions { AllowedHosts = ["*"], DeniedHosts = ["*.secret.example"] });
+
+        Assert.True(scope.Policy.IsAllowed("https://docs.example.com/"));
+        Assert.False(scope.Policy.IsAllowed("https://api.secret.example/"));
+    }
+
+    [Fact]
     public async Task A_scope_with_no_host_list_uses_the_sessions()
     {
         if (Skipped)
