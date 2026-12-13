@@ -846,8 +846,8 @@ public sealed class WasmInstanceData : ICompiledModule
         t_context = runtime.GetExecContext();
         t_contextRuntime = runtime;
         // Contexts are kept by managed thread id, which a new thread can
-        // reuse: the native stack limit is of the thread that found it.
-        t_context.CompiledFrames.StackLimit = nuint.MaxValue;
+        // reuse: the native stack limit and range are of the thread that found it.
+        t_context.CompiledFrames.BindToCurrentThread();
         return t_context;
     }
 
@@ -857,6 +857,23 @@ public sealed class WasmInstanceData : ICompiledModule
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         get => Context.CompiledFrames;
     }
+
+    /// <summary>
+    /// The frames of the thread that last declared it runs this instance's code
+    /// (<see cref="EnterThread"/>), which a function's prologue takes instead of looking up its
+    /// thread's (a thread-static read, through __tls_get_addr on Linux: in kwemu's interpreter,
+    /// entered once per interpreted block, it was about 5 % of the time). The prologue believes
+    /// them only when its own frame lies on their thread's stack (<see cref="CompiledFrames.StackLow"/>),
+    /// and otherwise looks its frames up as before; null: always look up.
+    /// </summary>
+    public CompiledFrames? ActiveFrames;
+
+    /// <summary>
+    /// Declares that the calling thread runs this instance's code from now on (a host whose
+    /// threads take turns on one instance, as the kernel's stacks on a CPU do, calls it at each
+    /// turn). Only a speed-up: a thread that runs the code without calling it finds its own frames.
+    /// </summary>
+    public void EnterThread() => ActiveFrames = Frames;
     public readonly StackGuard StackGuard;
     /// <summary>The module's wire bytes (the compiler decodes function bodies from them).</summary>
     public readonly byte[] WireBytes;
