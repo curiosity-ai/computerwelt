@@ -2563,3 +2563,57 @@ Left:
   regions that retireAll used to break, or that the catch-ups' scans (up to 64 pages over the log
   and the copies) cost more than they save.
 
+Fourteenth round: measured again from scratch, and kwemu's JIT costs a dotnet build more than it saves.
+
+- Fresh profile, steady no-op build, 2 CPUs (current kernel and engine): the guest-CPU threads 68 %
+  of the process's samples, the block compiler 16 %. Inside the guest threads: runOps 33 %, compiled
+  blocks 27 %, kw_run 14 % (half of it the block-table lookup: stalls after the table loads, the
+  table 7 MiB), decoding 7.7 %, validate 4.2 % (7.4 % before the exec-TLB change),
+  CallIndirectMiss 1.8 %, __tls_get_addr 1 %.
+- **kwemu's JIT off** (COMPUTERWELT_KWEMU_JIT=0, both CPUs; nine runs each, fresh snapshot): no-op
+  build 26.0 -> 21.4 s, csc 40.6 -> 35.7 s, host CPU 75 -> 44 and 108 -> 72 CPU-s. Same snapshot,
+  profiled: with the JIT the guest threads used 24.5 CPU-s against 15.1, the compiled blocks taking
+  more samples than the interpreter time they replaced, and the compiler thread 12 CPU-s more. On
+  kbench (long loops) compiled code is 4-7x the interpreter and on busybox pipelines 2-4x, so the
+  JIT is right there and wrong for a build's spread of lukewarm blocks.
+- Why compiles are dear: the compiler thread's CPU is 86 % RyuJIT (optimizing; ~20 ms a module,
+  modules ~9.5 KiB of wasm), 5 % CLR, 2.4 % our wasm -> IL, 1.6 % Reflection.Emit. The prologue of
+  a compiled block is ~19 % of compiled-block time (thread-static frames lookup through a helper,
+  frame push, stack check).
+- Compile threshold: kwemu lets a slow host raise it 2x at most (max_cost_shift = 1, tuned on Node,
+  ~1 ms a block). With the cap at 2^4 (a kwemu patch, kept out: scratchpad
+  kwemu-z2-cost-shift.patch) and KW_JIT_COST pinning the host's answer, 2 CPUs, six runs each:
+
+  | threshold | no-op build | csc |
+  |---|---|---|
+  | 2^18 (now) | 26.2 s | 41.0 s |
+  | 2^19 | 22.9 s | 38.3 s |
+  | 2^20 | 22.3 s | 37.3 s |
+  | 2^21 | 21.0 s | 33.6 s |
+  | JIT off | 21.4 s | 33.2 s |
+
+  And busybox, 1 CPU (2^18 / 2^21 / off, ms): kbench interp 148 / 165 / 705, sort 5.1 / 5.8 /
+  10.6 s, a shell while-loop 1.75 / 2.2 / 2.6 s, yes|head|md5sum 6.4 / 6.2 / 14.6 s, gzip 390 /
+  380 / 1780, spawning ls 960 / 855 / 810. A higher threshold trades the two: not decided.
+- RyuJIT's Tier 0 as a cheap first tier (blocks as tiered methods of a dynamic assembly): only
+  blocks without explicit tail calls start at Tier 0 (kwemu's return_call made most of them
+  "Optimized" at once; KW_JIT_TAIL=0 lets 308 of 310 start at Tier 0). With it, 2 CPUs, six runs
+  each: no-op build 26.9 -> 30.3 s, csc 44.8 -> 47.1 s, more host CPU: Tier-0 code runs slower than
+  kwemu's interpreter and hot blocks pay for Tier 1 anyway. Tail calls themselves cost nothing
+  measurable. Not kept.
+- dotnet/runtime#127203 (DynamicMethod compiles >10x slower since .NET 10 preview 7, fixed in 11.0.1):
+  not ours. 11.0.1 against rc.3, same binaries: 21.8 / 21.4 ms of compile CPU per block, builds
+  within noise.
+- Wasmtime (studied, read-only): not usable as the kernel's engine (the kernel stacks run as
+  blocking host threads interleaved on one instance, which its per-store LIFO activation state
+  cannot hold). Portable ideas, ranked: a lighter prologue (no frame bookkeeping in leaf code),
+  call_indirect through a funcref side array with canonical type ids checked inline, a cross-process
+  cache of compiled blocks, a cheaper instantiate for kwemu's fixed module shape, a constant bound for
+  a fixed memory in code compiled at run time.
+
+Left:
+
+- [ ] Pick the JIT policy: a higher default threshold (2^20 or 2^21), or one that adapts to the
+  workload (compiled code that keeps losing to the interpreter raises it).
+- [ ] Make compiled blocks cheaper to enter (Wasmtime's prologue and call_indirect ideas).
+
