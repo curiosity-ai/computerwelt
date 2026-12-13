@@ -208,6 +208,9 @@ namespace Wacs.Core.Runtime.Types
         /// </summary>
         public Span<byte> AsSpan(nuint offset, int length) => Span((long)offset, length);
 
+        /// <summary>The span at a full 64-bit effective address (no truncation to int: memories past 2 GiB).</summary>
+        public Span<byte> AsSpan(long offset, int length) => Span(offset, length);
+
         /// <summary>
         /// V8Sharp: memory.grow: grows by <paramref name="numPages"/> and
         /// returns the old size in pages, or -1. Atomic for a shared memory,
@@ -342,6 +345,11 @@ namespace Wacs.Core.Runtime.Types
         public ref T RefAs<T>(int ea) where T : unmanaged
             => ref Unsafe.As<byte, T>(ref Unsafe.Add(ref Base, (nint)ea));
 
+        /// <summary>The cell at a full 64-bit effective address (memories past 2 GiB; the caller checked it).</summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public ref T RefAs<T>(long ea) where T : unmanaged
+            => ref Unsafe.As<byte, T>(ref Unsafe.Add(ref Base, (nint)ea));
+
         /// <summary>High-address sibling of <see cref="RefAs{T}(int)"/>.</summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ref T RefAs<T>(nuint ea) where T : unmanaged
@@ -350,12 +358,12 @@ namespace Wacs.Core.Runtime.Types
         /// <summary>Atomic 32-bit load at byte offset <paramref name="ea"/>.
         /// Caller guarantees <paramref name="ea"/> is in-bounds and 4-byte
         /// aligned.</summary>
-        public int AtomicLoadInt32(int ea)
+        public int AtomicLoadInt32(long ea)
         {
             EnterReadIfShared();
             try
             {
-                ref int cell = ref RefAs<int>(ea);
+                ref int cell = ref RefAs<int>((nuint)ea);
                 return Volatile.Read(ref cell);
             }
             finally { ExitReadIfShared(); }
@@ -363,12 +371,12 @@ namespace Wacs.Core.Runtime.Types
 
         /// <summary>Atomic 64-bit load. Uses <see cref="Interlocked.Read(ref long)"/>
         /// because 64-bit reads on 32-bit ARM are not naturally atomic.</summary>
-        public long AtomicLoadInt64(int ea)
+        public long AtomicLoadInt64(long ea)
         {
             EnterReadIfShared();
             try
             {
-                ref long cell = ref RefAs<long>(ea);
+                ref long cell = ref RefAs<long>((nuint)ea);
                 return Interlocked.Read(ref cell);
             }
             finally { ExitReadIfShared(); }
@@ -377,93 +385,93 @@ namespace Wacs.Core.Runtime.Types
         /// <summary>Seq-cst store. Uses <see cref="Interlocked.Exchange(ref int, int)"/>
         /// (ignoring the return) because <c>Volatile.Write</c> is release-only,
         /// insufficient for the threads-proposal requirement.</summary>
-        public void AtomicStoreInt32(int ea, int value)
+        public void AtomicStoreInt32(long ea, int value)
         {
             EnterReadIfShared();
             try
             {
-                ref int cell = ref RefAs<int>(ea);
+                ref int cell = ref RefAs<int>((nuint)ea);
                 Interlocked.Exchange(ref cell, value);
             }
             finally { ExitReadIfShared(); }
         }
 
-        public void AtomicStoreInt64(int ea, long value)
+        public void AtomicStoreInt64(long ea, long value)
         {
             EnterReadIfShared();
             try
             {
-                ref long cell = ref RefAs<long>(ea);
+                ref long cell = ref RefAs<long>((nuint)ea);
                 Interlocked.Exchange(ref cell, value);
             }
             finally { ExitReadIfShared(); }
         }
 
         /// <summary>Returns the original value at <paramref name="ea"/>.</summary>
-        public int AtomicCompareExchangeInt32(int ea, int newValue, int expected)
+        public int AtomicCompareExchangeInt32(long ea, int newValue, int expected)
         {
             EnterReadIfShared();
             try
             {
-                ref int cell = ref RefAs<int>(ea);
+                ref int cell = ref RefAs<int>((nuint)ea);
                 return Interlocked.CompareExchange(ref cell, newValue, expected);
             }
             finally { ExitReadIfShared(); }
         }
 
-        public long AtomicCompareExchangeInt64(int ea, long newValue, long expected)
+        public long AtomicCompareExchangeInt64(long ea, long newValue, long expected)
         {
             EnterReadIfShared();
             try
             {
-                ref long cell = ref RefAs<long>(ea);
+                ref long cell = ref RefAs<long>((nuint)ea);
                 return Interlocked.CompareExchange(ref cell, newValue, expected);
             }
             finally { ExitReadIfShared(); }
         }
 
         /// <summary>Fetch-and-add: returns the original value.</summary>
-        public int AtomicAddInt32(int ea, int value)
+        public int AtomicAddInt32(long ea, int value)
         {
             EnterReadIfShared();
             try
             {
-                ref int cell = ref RefAs<int>(ea);
+                ref int cell = ref RefAs<int>((nuint)ea);
                 // Interlocked.Add returns the new value; subtract to get original.
                 return Interlocked.Add(ref cell, value) - value;
             }
             finally { ExitReadIfShared(); }
         }
 
-        public long AtomicAddInt64(int ea, long value)
+        public long AtomicAddInt64(long ea, long value)
         {
             EnterReadIfShared();
             try
             {
-                ref long cell = ref RefAs<long>(ea);
+                ref long cell = ref RefAs<long>((nuint)ea);
                 return Interlocked.Add(ref cell, value) - value;
             }
             finally { ExitReadIfShared(); }
         }
 
         /// <summary>Exchange: returns original.</summary>
-        public int AtomicExchangeInt32(int ea, int value)
+        public int AtomicExchangeInt32(long ea, int value)
         {
             EnterReadIfShared();
             try
             {
-                ref int cell = ref RefAs<int>(ea);
+                ref int cell = ref RefAs<int>((nuint)ea);
                 return Interlocked.Exchange(ref cell, value);
             }
             finally { ExitReadIfShared(); }
         }
 
-        public long AtomicExchangeInt64(int ea, long value)
+        public long AtomicExchangeInt64(long ea, long value)
         {
             EnterReadIfShared();
             try
             {
-                ref long cell = ref RefAs<long>(ea);
+                ref long cell = ref RefAs<long>((nuint)ea);
                 return Interlocked.Exchange(ref cell, value);
             }
             finally { ExitReadIfShared(); }
@@ -471,57 +479,57 @@ namespace Wacs.Core.Runtime.Types
 
 #if NET8_0_OR_GREATER
         // Native bitwise-atomic paths (.NET 5+). These return the original value.
-        public int AtomicAndInt32(int ea, int value)
+        public int AtomicAndInt32(long ea, int value)
         {
             EnterReadIfShared();
             try
             {
-                ref int cell = ref RefAs<int>(ea);
+                ref int cell = ref RefAs<int>((nuint)ea);
                 return Interlocked.And(ref cell, value);
             }
             finally { ExitReadIfShared(); }
         }
 
-        public int AtomicOrInt32(int ea, int value)
+        public int AtomicOrInt32(long ea, int value)
         {
             EnterReadIfShared();
             try
             {
-                ref int cell = ref RefAs<int>(ea);
+                ref int cell = ref RefAs<int>((nuint)ea);
                 return Interlocked.Or(ref cell, value);
             }
             finally { ExitReadIfShared(); }
         }
 
-        public long AtomicAndInt64(int ea, long value)
+        public long AtomicAndInt64(long ea, long value)
         {
             EnterReadIfShared();
             try
             {
-                ref long cell = ref RefAs<long>(ea);
+                ref long cell = ref RefAs<long>((nuint)ea);
                 return Interlocked.And(ref cell, value);
             }
             finally { ExitReadIfShared(); }
         }
 
-        public long AtomicOrInt64(int ea, long value)
+        public long AtomicOrInt64(long ea, long value)
         {
             EnterReadIfShared();
             try
             {
-                ref long cell = ref RefAs<long>(ea);
+                ref long cell = ref RefAs<long>((nuint)ea);
                 return Interlocked.Or(ref cell, value);
             }
             finally { ExitReadIfShared(); }
         }
 #else
         // netstandard2.1 fallbacks — CAS loops for And/Or. Xor is CAS on all targets.
-        public int AtomicAndInt32(int ea, int value)
+        public int AtomicAndInt32(long ea, int value)
         {
             EnterReadIfShared();
             try
             {
-                ref int cell = ref RefAs<int>(ea);
+                ref int cell = ref RefAs<int>((nuint)ea);
                 int old;
                 do { old = Volatile.Read(ref cell); }
                 while (Interlocked.CompareExchange(ref cell, old & value, old) != old);
@@ -530,12 +538,12 @@ namespace Wacs.Core.Runtime.Types
             finally { ExitReadIfShared(); }
         }
 
-        public int AtomicOrInt32(int ea, int value)
+        public int AtomicOrInt32(long ea, int value)
         {
             EnterReadIfShared();
             try
             {
-                ref int cell = ref RefAs<int>(ea);
+                ref int cell = ref RefAs<int>((nuint)ea);
                 int old;
                 do { old = Volatile.Read(ref cell); }
                 while (Interlocked.CompareExchange(ref cell, old | value, old) != old);
@@ -544,12 +552,12 @@ namespace Wacs.Core.Runtime.Types
             finally { ExitReadIfShared(); }
         }
 
-        public long AtomicAndInt64(int ea, long value)
+        public long AtomicAndInt64(long ea, long value)
         {
             EnterReadIfShared();
             try
             {
-                ref long cell = ref RefAs<long>(ea);
+                ref long cell = ref RefAs<long>((nuint)ea);
                 long old;
                 do { old = Interlocked.Read(ref cell); }
                 while (Interlocked.CompareExchange(ref cell, old & value, old) != old);
@@ -558,12 +566,12 @@ namespace Wacs.Core.Runtime.Types
             finally { ExitReadIfShared(); }
         }
 
-        public long AtomicOrInt64(int ea, long value)
+        public long AtomicOrInt64(long ea, long value)
         {
             EnterReadIfShared();
             try
             {
-                ref long cell = ref RefAs<long>(ea);
+                ref long cell = ref RefAs<long>((nuint)ea);
                 long old;
                 do { old = Interlocked.Read(ref cell); }
                 while (Interlocked.CompareExchange(ref cell, old & value, old) != old);
@@ -574,12 +582,12 @@ namespace Wacs.Core.Runtime.Types
 #endif
 
         // Xor is CAS-loop on all targets — Interlocked.Xor is .NET 7+.
-        public int AtomicXorInt32(int ea, int value)
+        public int AtomicXorInt32(long ea, int value)
         {
             EnterReadIfShared();
             try
             {
-                ref int cell = ref RefAs<int>(ea);
+                ref int cell = ref RefAs<int>((nuint)ea);
                 int old;
                 do { old = Volatile.Read(ref cell); }
                 while (Interlocked.CompareExchange(ref cell, old ^ value, old) != old);
@@ -588,12 +596,12 @@ namespace Wacs.Core.Runtime.Types
             finally { ExitReadIfShared(); }
         }
 
-        public long AtomicXorInt64(int ea, long value)
+        public long AtomicXorInt64(long ea, long value)
         {
             EnterReadIfShared();
             try
             {
-                ref long cell = ref RefAs<long>(ea);
+                ref long cell = ref RefAs<long>((nuint)ea);
                 long old;
                 do { old = Interlocked.Read(ref cell); }
                 while (Interlocked.CompareExchange(ref cell, old ^ value, old) != old);

@@ -53,7 +53,7 @@ namespace Wacs.Core.Instructions.SIMD
             long ea = MemoryInstance.EffectiveAddress(offset, M.Offset);
             if ((ulong)ea > (ulong)mem.ByteLength || (ulong)mem.ByteLength - (ulong)ea < (ulong)WidthTByteSize)
                 throw new TrapException($"Instruction {Op.GetMnemonic()} failed. Memory pointer {ea}+{WidthTByteSize} out of bounds ({(long)mem.ByteLength}).");
-            var bs = mem.AsSpan((int)ea, WidthTByteSize);
+            var bs = mem.AsSpan(ea, WidthTByteSize);
          
             // return new V128(bs);
 #if NET8_0_OR_GREATER
@@ -97,7 +97,7 @@ namespace Wacs.Core.Instructions.SIMD
             if ((ulong)ea > (ulong)mem.ByteLength || (ulong)mem.ByteLength - (ulong)ea < (ulong)WidthTByteSize)
                 throw new TrapException($"Instruction {Op.GetMnemonic()} failed. Memory pointer out of bounds.");
             //13,14,15
-            Span<byte> bs = mem.AsSpan((int)ea, WidthTByteSize);
+            Span<byte> bs = mem.AsSpan(ea, WidthTByteSize);
             
 #if NET8_0_OR_GREATER
             MemoryMarshal.Write(bs, in cV128);
@@ -186,7 +186,7 @@ namespace Wacs.Core.Instructions.SIMD
             if ((ulong)ea > (ulong)mem.ByteLength || (ulong)mem.ByteLength - (ulong)ea < (ulong)mn)
                 throw new TrapException($"Instruction {Op.GetMnemonic()} failed. Memory pointer {ea}+{mn} out of bounds ({(long)mem.ByteLength}).");
             //10.
-            var bs = mem.AsSpan((int)ea, mn);
+            var bs = mem.AsSpan(ea, mn);
             //11,12,13,14
             int m = WidthTByteSize;
             MV128 c = new MV128();
@@ -294,7 +294,7 @@ namespace Wacs.Core.Instructions.SIMD
             if (ea + WidthN.ByteSize() > (long)mem.ByteLength)
                 throw new TrapException($"Instruction {Op.GetMnemonic()} failed. Memory pointer {ea}+{WidthN.ByteSize()} out of bounds ({(long)mem.ByteLength}).");
             //10.
-            var bs = mem.AsSpan((int)ea, WidthN.ByteSize());
+            var bs = mem.AsSpan(ea, WidthN.ByteSize());
             //11,12,13,14
             switch (WidthN)
             {
@@ -404,7 +404,7 @@ namespace Wacs.Core.Instructions.SIMD
             if (ea + WidthN.ByteSize() > (long)mem.ByteLength)
                 throw new TrapException($"Instruction {Op.GetMnemonic()} failed. Memory pointer {ea}+{WidthN.ByteSize()} out of bounds ({(long)mem.ByteLength}).");
             //10.
-            var bs = mem.AsSpan((int)ea, WidthN.ByteSize());
+            var bs = mem.AsSpan(ea, WidthN.ByteSize());
             //11,12,13
             switch (WidthN)
             {
@@ -517,7 +517,7 @@ namespace Wacs.Core.Instructions.SIMD
             if (ea + WidthN.ByteSize() > (long)mem.ByteLength)
                 throw new TrapException($"Instruction {Op.GetMnemonic()} failed. Memory pointer {ea}+{WidthN.ByteSize()} out of bounds ({(long)mem.ByteLength}).");
             //12.
-            var bs = mem.AsSpan((int)ea, WidthN.ByteSize());
+            var bs = mem.AsSpan(ea, WidthN.ByteSize());
             //13,14,15,16
             switch (WidthN)
             {
@@ -637,7 +637,7 @@ namespace Wacs.Core.Instructions.SIMD
                 throw new TrapException($"Instruction {Op.GetMnemonic()} failed. Memory pointer out of bounds.");
             
             //12,13,14,15
-            Span<byte> bs = mem.AsSpan((int)ea, 16);
+            Span<byte> bs = mem.AsSpan(ea, 16);
             switch (WidthN)
             {
                 case BitWidth.S8:

@@ -5239,7 +5239,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "memory.atomic.notify", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "memory.atomic.notify", out long ea);
                                 { __r = (uint)ctx.ConcurrencyPolicy.Notify(mem, ea, (int)count); goto __end_488; }
                             
                     __end_488: ;
@@ -5254,7 +5254,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "memory.atomic.wait32", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "memory.atomic.wait32", out long ea);
                                 { __r = (uint)ctx.ConcurrencyPolicy.Wait32(mem, ea, (int)expected, timeoutNs); goto __end_489; }
                             
                     __end_489: ;
@@ -5269,7 +5269,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "memory.atomic.wait64", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "memory.atomic.wait64", out long ea);
                                 { __r = (uint)ctx.ConcurrencyPolicy.Wait64(mem, ea, (long)expected, timeoutNs); goto __end_490; }
                             
                     __end_490: ;
@@ -5287,7 +5287,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i32.atomic.load", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i32.atomic.load", out long ea);
                                 { __r = (uint)mem.AtomicLoadInt32(ea); goto __end_492; }
                             
                     __end_492: ;
@@ -5300,7 +5300,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "i64.atomic.load", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "i64.atomic.load", out long ea);
                                 { __r = (ulong)mem.AtomicLoadInt64(ea); goto __end_493; }
                             
                     __end_493: ;
@@ -5313,7 +5313,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i32.atomic.load8_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i32.atomic.load8_u", out long ea);
                                 { __r = System.Threading.Volatile.Read(ref mem.RefAs<byte>(ea)); goto __end_494; }
                             
                     __end_494: ;
@@ -5326,7 +5326,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i32.atomic.load16_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i32.atomic.load16_u", out long ea);
                                 ref ushort cell = ref mem.RefAs<ushort>(ea);
                                 { __r = System.Threading.Volatile.Read(ref cell); goto __end_495; }
                             
@@ -5340,7 +5340,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i64.atomic.load8_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i64.atomic.load8_u", out long ea);
                                 { __r = System.Threading.Volatile.Read(ref mem.RefAs<byte>(ea)); goto __end_496; }
                             
                     __end_496: ;
@@ -5353,7 +5353,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i64.atomic.load16_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i64.atomic.load16_u", out long ea);
                                 ref ushort cell = ref mem.RefAs<ushort>(ea);
                                 { __r = System.Threading.Volatile.Read(ref cell); goto __end_497; }
                             
@@ -5367,7 +5367,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i64.atomic.load32_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i64.atomic.load32_u", out long ea);
                                 { __r = (uint)mem.AtomicLoadInt32(ea); goto __end_498; }
                             
                     __end_498: ;
@@ -5380,7 +5380,7 @@ namespace Wacs.Core.Compilation
                     uint value = _opStack.PopU32Fast();
                     uint addr = _opStack.PopU32Fast();
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i32.atomic.store", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i32.atomic.store", out long ea);
                                 mem.AtomicStoreInt32(ea, (int)value);
                             
                     __end_499: ;
@@ -5393,7 +5393,7 @@ namespace Wacs.Core.Compilation
                     ulong value = _opStack.PopU64Fast();
                     uint addr = _opStack.PopU32Fast();
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "i64.atomic.store", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "i64.atomic.store", out long ea);
                                 mem.AtomicStoreInt64(ea, (long)value);
                             
                     __end_500: ;
@@ -5406,7 +5406,7 @@ namespace Wacs.Core.Compilation
                     uint value = _opStack.PopU32Fast();
                     uint addr = _opStack.PopU32Fast();
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i32.atomic.store8", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i32.atomic.store8", out long ea);
                                 System.Threading.Volatile.Write(ref mem.RefAs<byte>(ea), (byte)value);
                             
                     __end_501: ;
@@ -5419,7 +5419,7 @@ namespace Wacs.Core.Compilation
                     uint value = _opStack.PopU32Fast();
                     uint addr = _opStack.PopU32Fast();
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i32.atomic.store16", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i32.atomic.store16", out long ea);
                                 ref ushort cell = ref mem.RefAs<ushort>(ea);
                                 System.Threading.Volatile.Write(ref cell, (ushort)value);
                             
@@ -5433,7 +5433,7 @@ namespace Wacs.Core.Compilation
                     ulong value = _opStack.PopU64Fast();
                     uint addr = _opStack.PopU32Fast();
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i64.atomic.store8", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i64.atomic.store8", out long ea);
                                 System.Threading.Volatile.Write(ref mem.RefAs<byte>(ea), (byte)value);
                             
                     __end_503: ;
@@ -5446,7 +5446,7 @@ namespace Wacs.Core.Compilation
                     ulong value = _opStack.PopU64Fast();
                     uint addr = _opStack.PopU32Fast();
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i64.atomic.store16", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i64.atomic.store16", out long ea);
                                 ref ushort cell = ref mem.RefAs<ushort>(ea);
                                 System.Threading.Volatile.Write(ref cell, (ushort)value);
                             
@@ -5460,7 +5460,7 @@ namespace Wacs.Core.Compilation
                     ulong value = _opStack.PopU64Fast();
                     uint addr = _opStack.PopU32Fast();
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i64.atomic.store32", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i64.atomic.store32", out long ea);
                                 mem.AtomicStoreInt32(ea, (int)value);
                             
                     __end_505: ;
@@ -5474,7 +5474,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i32.atomic.rmw.add", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i32.atomic.rmw.add", out long ea);
                                 { __r = (uint)mem.AtomicAddInt32(ea, (int)arg); goto __end_506; }
                             
                     __end_506: ;
@@ -5488,7 +5488,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "i64.atomic.rmw.add", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "i64.atomic.rmw.add", out long ea);
                                 { __r = (ulong)mem.AtomicAddInt64(ea, (long)arg); goto __end_507; }
                             
                     __end_507: ;
@@ -5502,7 +5502,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i32.atomic.rmw8.add_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i32.atomic.rmw8.add_u", out long ea);
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 1, old => old + (int)arg); goto __end_508; }
                             
                     __end_508: ;
@@ -5516,7 +5516,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i32.atomic.rmw16.add_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i32.atomic.rmw16.add_u", out long ea);
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 2, old => old + (int)arg); goto __end_509; }
                             
                     __end_509: ;
@@ -5530,7 +5530,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i64.atomic.rmw8.add_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i64.atomic.rmw8.add_u", out long ea);
                                 int a = (int)arg;
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 1, old => old + a); goto __end_510; }
                             
@@ -5545,7 +5545,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i64.atomic.rmw16.add_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i64.atomic.rmw16.add_u", out long ea);
                                 int a = (int)arg;
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 2, old => old + a); goto __end_511; }
                             
@@ -5560,7 +5560,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i64.atomic.rmw32.add_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i64.atomic.rmw32.add_u", out long ea);
                                 { __r = (uint)mem.AtomicAddInt32(ea, (int)arg); goto __end_512; }
                             
                     __end_512: ;
@@ -5574,7 +5574,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i32.atomic.rmw.sub", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i32.atomic.rmw.sub", out long ea);
                                 { __r = (uint)mem.AtomicAddInt32(ea, -(int)arg); goto __end_513; }
                             
                     __end_513: ;
@@ -5588,7 +5588,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "i64.atomic.rmw.sub", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "i64.atomic.rmw.sub", out long ea);
                                 { __r = (ulong)mem.AtomicAddInt64(ea, -(long)arg); goto __end_514; }
                             
                     __end_514: ;
@@ -5602,7 +5602,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i32.atomic.rmw8.sub_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i32.atomic.rmw8.sub_u", out long ea);
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 1, old => old - (int)arg); goto __end_515; }
                             
                     __end_515: ;
@@ -5616,7 +5616,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i32.atomic.rmw16.sub_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i32.atomic.rmw16.sub_u", out long ea);
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 2, old => old - (int)arg); goto __end_516; }
                             
                     __end_516: ;
@@ -5630,7 +5630,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i64.atomic.rmw8.sub_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i64.atomic.rmw8.sub_u", out long ea);
                                 int a = (int)arg;
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 1, old => old - a); goto __end_517; }
                             
@@ -5645,7 +5645,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i64.atomic.rmw16.sub_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i64.atomic.rmw16.sub_u", out long ea);
                                 int a = (int)arg;
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 2, old => old - a); goto __end_518; }
                             
@@ -5660,7 +5660,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i64.atomic.rmw32.sub_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i64.atomic.rmw32.sub_u", out long ea);
                                 { __r = (uint)mem.AtomicAddInt32(ea, -(int)arg); goto __end_519; }
                             
                     __end_519: ;
@@ -5674,7 +5674,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i32.atomic.rmw.and", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i32.atomic.rmw.and", out long ea);
                                 { __r = (uint)mem.AtomicAndInt32(ea, (int)arg); goto __end_520; }
                             
                     __end_520: ;
@@ -5688,7 +5688,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "i64.atomic.rmw.and", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "i64.atomic.rmw.and", out long ea);
                                 { __r = (ulong)mem.AtomicAndInt64(ea, (long)arg); goto __end_521; }
                             
                     __end_521: ;
@@ -5702,7 +5702,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i32.atomic.rmw8.and_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i32.atomic.rmw8.and_u", out long ea);
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 1, old => old & (int)arg); goto __end_522; }
                             
                     __end_522: ;
@@ -5716,7 +5716,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i32.atomic.rmw16.and_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i32.atomic.rmw16.and_u", out long ea);
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 2, old => old & (int)arg); goto __end_523; }
                             
                     __end_523: ;
@@ -5730,7 +5730,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i64.atomic.rmw8.and_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i64.atomic.rmw8.and_u", out long ea);
                                 int a = (int)arg;
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 1, old => old & a); goto __end_524; }
                             
@@ -5745,7 +5745,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i64.atomic.rmw16.and_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i64.atomic.rmw16.and_u", out long ea);
                                 int a = (int)arg;
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 2, old => old & a); goto __end_525; }
                             
@@ -5760,7 +5760,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i64.atomic.rmw32.and_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i64.atomic.rmw32.and_u", out long ea);
                                 { __r = (uint)mem.AtomicAndInt32(ea, (int)arg); goto __end_526; }
                             
                     __end_526: ;
@@ -5774,7 +5774,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i32.atomic.rmw.or", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i32.atomic.rmw.or", out long ea);
                                 { __r = (uint)mem.AtomicOrInt32(ea, (int)arg); goto __end_527; }
                             
                     __end_527: ;
@@ -5788,7 +5788,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "i64.atomic.rmw.or", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "i64.atomic.rmw.or", out long ea);
                                 { __r = (ulong)mem.AtomicOrInt64(ea, (long)arg); goto __end_528; }
                             
                     __end_528: ;
@@ -5802,7 +5802,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i32.atomic.rmw8.or_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i32.atomic.rmw8.or_u", out long ea);
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 1, old => old | (int)arg); goto __end_529; }
                             
                     __end_529: ;
@@ -5816,7 +5816,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i32.atomic.rmw16.or_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i32.atomic.rmw16.or_u", out long ea);
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 2, old => old | (int)arg); goto __end_530; }
                             
                     __end_530: ;
@@ -5830,7 +5830,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i64.atomic.rmw8.or_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i64.atomic.rmw8.or_u", out long ea);
                                 int a = (int)arg;
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 1, old => old | a); goto __end_531; }
                             
@@ -5845,7 +5845,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i64.atomic.rmw16.or_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i64.atomic.rmw16.or_u", out long ea);
                                 int a = (int)arg;
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 2, old => old | a); goto __end_532; }
                             
@@ -5860,7 +5860,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i64.atomic.rmw32.or_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i64.atomic.rmw32.or_u", out long ea);
                                 { __r = (uint)mem.AtomicOrInt32(ea, (int)arg); goto __end_533; }
                             
                     __end_533: ;
@@ -5874,7 +5874,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i32.atomic.rmw.xor", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i32.atomic.rmw.xor", out long ea);
                                 { __r = (uint)mem.AtomicXorInt32(ea, (int)arg); goto __end_534; }
                             
                     __end_534: ;
@@ -5888,7 +5888,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "i64.atomic.rmw.xor", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "i64.atomic.rmw.xor", out long ea);
                                 { __r = (ulong)mem.AtomicXorInt64(ea, (long)arg); goto __end_535; }
                             
                     __end_535: ;
@@ -5902,7 +5902,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i32.atomic.rmw8.xor_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i32.atomic.rmw8.xor_u", out long ea);
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 1, old => old ^ (int)arg); goto __end_536; }
                             
                     __end_536: ;
@@ -5916,7 +5916,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i32.atomic.rmw16.xor_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i32.atomic.rmw16.xor_u", out long ea);
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 2, old => old ^ (int)arg); goto __end_537; }
                             
                     __end_537: ;
@@ -5930,7 +5930,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i64.atomic.rmw8.xor_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i64.atomic.rmw8.xor_u", out long ea);
                                 int a = (int)arg;
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 1, old => old ^ a); goto __end_538; }
                             
@@ -5945,7 +5945,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i64.atomic.rmw16.xor_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i64.atomic.rmw16.xor_u", out long ea);
                                 int a = (int)arg;
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 2, old => old ^ a); goto __end_539; }
                             
@@ -5960,7 +5960,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i64.atomic.rmw32.xor_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i64.atomic.rmw32.xor_u", out long ea);
                                 { __r = (uint)mem.AtomicXorInt32(ea, (int)arg); goto __end_540; }
                             
                     __end_540: ;
@@ -5974,7 +5974,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i32.atomic.rmw.xchg", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i32.atomic.rmw.xchg", out long ea);
                                 { __r = (uint)mem.AtomicExchangeInt32(ea, (int)arg); goto __end_541; }
                             
                     __end_541: ;
@@ -5988,7 +5988,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "i64.atomic.rmw.xchg", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "i64.atomic.rmw.xchg", out long ea);
                                 { __r = (ulong)mem.AtomicExchangeInt64(ea, (long)arg); goto __end_542; }
                             
                     __end_542: ;
@@ -6002,7 +6002,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i32.atomic.rmw8.xchg_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i32.atomic.rmw8.xchg_u", out long ea);
                                 int a = (int)arg;
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 1, _ => a); goto __end_543; }
                             
@@ -6017,7 +6017,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i32.atomic.rmw16.xchg_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i32.atomic.rmw16.xchg_u", out long ea);
                                 int a = (int)arg;
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 2, _ => a); goto __end_544; }
                             
@@ -6032,7 +6032,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i64.atomic.rmw8.xchg_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i64.atomic.rmw8.xchg_u", out long ea);
                                 int a = (int)arg;
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 1, _ => a); goto __end_545; }
                             
@@ -6047,7 +6047,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i64.atomic.rmw16.xchg_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i64.atomic.rmw16.xchg_u", out long ea);
                                 int a = (int)arg;
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Loop(mem, ea, 2, _ => a); goto __end_546; }
                             
@@ -6062,7 +6062,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i64.atomic.rmw32.xchg_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i64.atomic.rmw32.xchg_u", out long ea);
                                 { __r = (uint)mem.AtomicExchangeInt32(ea, (int)arg); goto __end_547; }
                             
                     __end_547: ;
@@ -6077,7 +6077,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i32.atomic.rmw.cmpxchg", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i32.atomic.rmw.cmpxchg", out long ea);
                                 { __r = (uint)mem.AtomicCompareExchangeInt32(ea, (int)replacement, (int)expected); goto __end_548; }
                             
                     __end_548: ;
@@ -6092,7 +6092,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "i64.atomic.rmw.cmpxchg", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "i64.atomic.rmw.cmpxchg", out long ea);
                                 { __r = (ulong)mem.AtomicCompareExchangeInt64(ea, (long)replacement, (long)expected); goto __end_549; }
                             
                     __end_549: ;
@@ -6107,7 +6107,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i32.atomic.rmw8.cmpxchg_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i32.atomic.rmw8.cmpxchg_u", out long ea);
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Cmpxchg(mem, ea, 1, (int)expected, (int)replacement); goto __end_550; }
                             
                     __end_550: ;
@@ -6122,7 +6122,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     uint __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i32.atomic.rmw16.cmpxchg_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i32.atomic.rmw16.cmpxchg_u", out long ea);
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Cmpxchg(mem, ea, 2, (int)expected, (int)replacement); goto __end_551; }
                             
                     __end_551: ;
@@ -6137,7 +6137,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i64.atomic.rmw8.cmpxchg_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 1, "i64.atomic.rmw8.cmpxchg_u", out long ea);
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Cmpxchg(mem, ea, 1, (int)expected, (int)replacement); goto __end_552; }
                             
                     __end_552: ;
@@ -6152,7 +6152,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i64.atomic.rmw16.cmpxchg_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 2, "i64.atomic.rmw16.cmpxchg_u", out long ea);
                                 { __r = (uint)Wacs.Core.Instructions.Atomic.SubwordCas.Cmpxchg(mem, ea, 2, (int)expected, (int)replacement); goto __end_553; }
                             
                     __end_553: ;
@@ -6167,7 +6167,7 @@ namespace Wacs.Core.Compilation
                     uint addr = _opStack.PopU32Fast();
                     ulong __r = default;
 
-                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i64.atomic.rmw32.cmpxchg_u", out int ea);
+                                var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "i64.atomic.rmw32.cmpxchg_u", out long ea);
                                 { __r = (uint)mem.AtomicCompareExchangeInt32(ea, (int)replacement, (int)expected); goto __end_554; }
                             
                     __end_554: ;

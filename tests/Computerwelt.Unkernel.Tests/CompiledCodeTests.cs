@@ -612,7 +612,42 @@ public class WrappedMemoryTests
         b.Func("load", i64, i64, [0x20, 0x00, 0x29, 0x03, .. WasmBuilder.Uleb(8)]);
         b.Func("store", two, i64, [0x20, 0x00, 0x20, 0x01, 0x37, 0x03, .. WasmBuilder.Uleb(8), 0x42, 0x00]);
         b.Func("far", i64, i64, [0x20, 0x00, 0x29, 0x03, .. WasmBuilder.Uleb(2 << 20)]);
+        // two(p) = drop(i64.load (p)); i64.load offset=8 (p): a second access from a local the
+        // first one covered (the elided checks must not skip the mask).
+        b.Func("two", i64, i64, [0x20, 0x00, 0x29, 0x03, 0x00, 0x1a, 0x20, 0x00, 0x29, 0x03, .. WasmBuilder.Uleb(8)]);
+        // high(p) = i64.load offset=2^64-8 (p): always out of bounds (the tail test must not overflow).
+        b.Func("high", i64, i64, [0x20, 0x00, 0x29, 0x03, .. Uleb64(ulong.MaxValue - 7)]);
         return b.Build();
+    }
+
+    static byte[] Uleb64(ulong v)
+    {
+        var bytes = new List<byte>();
+        do
+        {
+            byte b = (byte)(v & 0x7f);
+            v >>= 7;
+            bytes.Add(v != 0 ? (byte)(b | 0x80) : b);
+        } while (v != 0);
+        return [.. bytes];
+    }
+
+    [Fact]
+    public void A_second_access_from_a_covered_local_is_masked_too()
+    {
+        (WasmRuntime rt, Dictionary<string, FuncAddr> f, _) = Instantiate(WasmSharedCode.WrapCapacity(Size), Mask);
+        rt.Invoke(f["store"], [new Value(100L), new Value(0x4141414141414141L)]);
+        // p wraps onto 100: the second load must read the wrapped 108 (where store put it), not p + 8.
+        Assert.Equal(0x4141414141414141L, rt.Invoke(f["two"], [new Value(100L + Mask + 1)])[0].Data.Int64);
+        // A pointer far outside the reservation stays inside it as well (it used to read base + 2^40).
+        Assert.Equal(0x4141414141414141L, rt.Invoke(f["two"], [new Value(100L + (1L << 40))])[0].Data.Int64);
+    }
+
+    [Fact]
+    public void An_offset_near_two_to_the_64_traps_instead_of_reaching_before_the_mapping()
+    {
+        (WasmRuntime rt, Dictionary<string, FuncAddr> f, _) = Instantiate(WasmSharedCode.WrapCapacity(Size), Mask);
+        Assert.ThrowsAny<TrapException>(() => rt.Invoke(f["high"], [new Value(0L)]));
     }
 
     static (WasmRuntime, Dictionary<string, FuncAddr>, MemoryInstance) Instantiate(long capacity, long mask)

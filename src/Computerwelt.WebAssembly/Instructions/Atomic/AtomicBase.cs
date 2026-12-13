@@ -184,11 +184,11 @@ namespace Wacs.Core.Instructions.Atomic
         {
             long offset = context.OpStack.PopAddr();
             long ea = CheckEa(offset);
-            DoLoad(context, (int)ea);
+            DoLoad(context, ea);
         }
 
         /// <summary>Perform the atomic load and push onto the op stack.</summary>
-        protected abstract void DoLoad(ExecContext context, int ea);
+        protected abstract void DoLoad(ExecContext context, long ea);
     }
 
     /// <summary>Base for i32 atomic store variants. Pops a 32-bit value
@@ -210,10 +210,10 @@ namespace Wacs.Core.Instructions.Atomic
             int value = context.OpStack.PopI32();
             long offset = context.OpStack.PopAddr();
             long ea = CheckEa(offset);
-            DoStore(CachedMem, (int)ea, value);
+            DoStore(CachedMem, ea, value);
         }
 
-        protected abstract void DoStore(MemoryInstance mem, int ea, int value);
+        protected abstract void DoStore(MemoryInstance mem, long ea, int value);
     }
 
     /// <summary>Base for i64 atomic store variants. Pops a 64-bit value
@@ -235,10 +235,10 @@ namespace Wacs.Core.Instructions.Atomic
             long value = context.OpStack.PopI64();
             long offset = context.OpStack.PopAddr();
             long ea = CheckEa(offset);
-            DoStore(CachedMem, (int)ea, value);
+            DoStore(CachedMem, ea, value);
         }
 
-        protected abstract void DoStore(MemoryInstance mem, int ea, long value);
+        protected abstract void DoStore(MemoryInstance mem, long ea, long value);
     }
 
     /// <summary>
@@ -264,13 +264,13 @@ namespace Wacs.Core.Instructions.Atomic
             int arg = context.OpStack.PopI32();
             long offset = context.OpStack.PopAddr();
             long ea = CheckEa(offset);
-            int original = DoRmw(CachedMem, (int)ea, arg);
+            int original = DoRmw(CachedMem, ea, arg);
             context.OpStack.PushI32(original);
         }
 
         /// <summary>Perform the op, return the original (pre-op) value
         /// zero-extended to 32 bits.</summary>
-        protected abstract int DoRmw(MemoryInstance mem, int ea, int arg);
+        protected abstract int DoRmw(MemoryInstance mem, long ea, int arg);
     }
 
     /// <summary>Base for atomic RMW ops on i64 and sub-words of i64.</summary>
@@ -292,11 +292,11 @@ namespace Wacs.Core.Instructions.Atomic
             long arg = context.OpStack.PopI64();
             long offset = context.OpStack.PopAddr();
             long ea = CheckEa(offset);
-            long original = DoRmw(CachedMem, (int)ea, arg);
+            long original = DoRmw(CachedMem, ea, arg);
             context.OpStack.PushI64(original);
         }
 
-        protected abstract long DoRmw(MemoryInstance mem, int ea, long arg);
+        protected abstract long DoRmw(MemoryInstance mem, long ea, long arg);
     }
 
     /// <summary>Base for atomic cmpxchg variants (i32 + subwords). Stack:
@@ -321,11 +321,11 @@ namespace Wacs.Core.Instructions.Atomic
             int expected = context.OpStack.PopI32();
             long offset = context.OpStack.PopAddr();
             long ea = CheckEa(offset);
-            int original = DoCmpxchg(CachedMem, (int)ea, expected, replacement);
+            int original = DoCmpxchg(CachedMem, ea, expected, replacement);
             context.OpStack.PushI32(original);
         }
 
-        protected abstract int DoCmpxchg(MemoryInstance mem, int ea, int expected, int replacement);
+        protected abstract int DoCmpxchg(MemoryInstance mem, long ea, int expected, int replacement);
     }
 
     /// <summary>Base for atomic cmpxchg on i64 + subwords.</summary>
@@ -349,10 +349,10 @@ namespace Wacs.Core.Instructions.Atomic
             long expected = context.OpStack.PopI64();
             long offset = context.OpStack.PopAddr();
             long ea = CheckEa(offset);
-            long original = DoCmpxchg(CachedMem, (int)ea, expected, replacement);
+            long original = DoCmpxchg(CachedMem, ea, expected, replacement);
             context.OpStack.PushI64(original);
         }
 
-        protected abstract long DoCmpxchg(MemoryInstance mem, int ea, long expected, long replacement);
+        protected abstract long DoCmpxchg(MemoryInstance mem, long ea, long expected, long replacement);
     }
 }

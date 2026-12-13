@@ -43,9 +43,33 @@ internal struct VarState
     public override readonly string ToString() => $"{Kind}:{Location}{(Location is Loc.Const or Loc.Local ? "(" + Value + ")" : "")}";
 }
 
+/// <summary>
+/// The bytes a method's IL locals take (the wasm locals, the operand stack's slots, temporaries,
+/// inlined callees' locals): what its native frame is made of, so what a stack check must leave
+/// room for (LiftoffCompiler.CheckFrame). Shared by the compilers that emit into one method.
+/// </summary>
+internal sealed class FrameSize
+{
+    public long Bytes;
+
+    /// <summary>
+    /// The deepest the wasm operand stack went (an inlined callee's on top of its caller's): values
+    /// on the IL evaluation stack, which RyuJIT gives temporaries of their own, are in no IL local.
+    /// </summary>
+    public int MaxHeight;
+
+    /// <summary>Counts a local of <paramref name="type"/>: 8 bytes for a primitive, a pointer or a reference, 16 for a vector, 32 for any other struct (a bound, not a size).</summary>
+    public void Add(Type type) => Bytes +=
+        type.IsPrimitive || type.IsPointer || type.IsByRef || !type.IsValueType ? 8
+        : type.IsGenericType && type.GetGenericTypeDefinition() == typeof(System.Runtime.Intrinsics.Vector128<>) ? 16
+        : 32;
+}
+
 internal sealed class LiftoffAssembler(ILGenerator il)
 {
     public readonly ILGenerator IL = il;
+    /// <summary>The frame of the method this emits into (an inlined callee's assembler takes its caller's).</summary>
+    public FrameSize Frame = new();
     public readonly List<VarState> Stack = new(64);
     /// <summary>The kinds of the wasm locals (null: i32.wrap_i64 of a local is not deferred).</summary>
     public WasmKind[]? LocalKinds;
@@ -66,6 +90,7 @@ internal sealed class LiftoffAssembler(ILGenerator il)
         if (!_slots.TryGetValue(key, out LocalBuilder? local))
         {
             local = IL.DeclareLocal(WasmKinds.ClrType(kind));
+            Frame.Add(local.LocalType);
             _slots[key] = local;
         }
         return local;
@@ -76,7 +101,11 @@ internal sealed class LiftoffAssembler(ILGenerator il)
     {
         List<LocalBuilder> pool = _temps[(int)kind];
         int n = _tempsInUse[(int)kind]++;
-        if (n == pool.Count) pool.Add(IL.DeclareLocal(WasmKinds.ClrType(kind)));
+        if (n == pool.Count)
+        {
+            pool.Add(IL.DeclareLocal(WasmKinds.ClrType(kind)));
+            Frame.Add(pool[n].LocalType);
+        }
         return pool[n];
     }
 
