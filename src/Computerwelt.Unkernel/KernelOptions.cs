@@ -157,6 +157,8 @@ public sealed record KernelOptions
     /// (<see cref="Restore"/>) copies the snapshot's pages into it (about 0.2 s for 650 MiB) instead
     /// of mapping them copy-on-write, so forks of one snapshot no longer share the pages they only
     /// read. Without transparent huge pages on the host it is anonymous memory with 4 KiB pages.
+    /// Linux only: on Windows and macOS the setting changes nothing (the memory and restores are
+    /// as without it). Containers turn it on by default (ContainerBuilder.WithHugePages).
     /// </summary>
     public bool HugePages { get; init; }
 

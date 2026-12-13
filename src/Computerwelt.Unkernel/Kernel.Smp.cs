@@ -228,7 +228,9 @@ public sealed partial class Kernel
             capacity = WasmSharedCode.WrapCapacity(bytes);
             _wrapMask = WasmSharedCode.WrapMaskFor(bytes);
         }
-        Mapping = _opts.HugePages
+        // Huge pages are Linux's (transparent huge pages): elsewhere the setting changes nothing, a
+        // restore included, which keeps its copy-on-write view.
+        Mapping = _opts.HugePages && OperatingSystem.IsLinux()
             ? _opts.Restore?.AnonymousMemory(capacity) ?? MappedMemory.CreateAnonymous(capacity, hugePages: true)
             : _opts.Restore?.CopyOnWriteMemory(capacity) ?? MappedMemory.Create(capacity);
         return new MemoryInstance(type, Mapping);
