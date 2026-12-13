@@ -2663,4 +2663,25 @@ Sixteenth round: call_indirect through a side array of each table (Wasmtime's fu
   build 21.7 s with it, 21.6 s without; csc 35.9 s / 36.2 s; host CPU 59 / 60 and 76 / 77 CPU-s.
   No difference this measurement resolves: the miss path was 1.8 % of the profile, and runs spread
   about 10 %.
+  Kept: it removes 85 M runtime calls a build, in about 60 lines.
+- Fresh profile after the threshold (steady no-op build, 2 CPUs): the block compiler 1.5 % of the
+  process (16 % before); in the guest threads runOps 39 %, compiled blocks 20 %, kw_run 16 % (stalls
+  after its block-table loads), decode 6 %, validate 5 %.
+- Huge pages (KernelOptions.HugePages, WithHugePages, --huge-pages; opt-in): the guest's memory was a
+  shared file mapping in 4 KiB pages (ab8b58d: pageable without swap), and shared mappings get no
+  transparent huge pages here (shmem_enabled never; a file on a disk file system never). With it the
+  memory is private anonymous memory with MADV_HUGEPAGE, and a restore copies the snapshot's used
+  chunks into it (~0.2 s for 650 MiB) instead of mapping them copy-on-write. Two measurements, fresh
+  snapshot, 2 CPUs, interleaved, medians:
+
+  | | no-op build | cold csc | host CPU (csc) |
+  |---|---|---|---|
+  | file mapping (default) | 20.9 / 21.3 s | 35.0 / 35.7 s | 74 / 76 |
+  | huge pages | 18.9 / 21.0 s | 32.7 / 33.5 s | 69 / 72 |
+
+  (first: an experimental version, eight and nine runs; second: the committed one, nine each.) csc 6-7 % faster in both, the no-op build 10 % in the first and
+  within noise in the second. Fresh boots (kbench, busybox): kbench mem ~10 % faster, the rest within
+  noise. Off by default for what it gives up: memory the OS pages out without swap, and pages shared
+  between forks of one snapshot. A host whose tmpfs gives shared memory huge pages could keep the file
+  mapping instead (BackingDirectory on such a tmpfs, madvise on the mapping): not testable here.
 
