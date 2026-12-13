@@ -226,11 +226,27 @@ public static partial class RuntimeWasm
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static Delegate CallIndirectTarget(long index, List<Value> elements, Baseline.WasmCallSite site, WasmCode code, int pc)
     {
-        if ((ulong)index < (ulong)elements.Count &&
-            CollectionsMarshal.AsSpan(elements)[(int)index].Data.Ptr == site.CachedPtr)
+        if ((ulong)index < (ulong)elements.Count)
         {
-            site.Hits++;
-            return site.CachedTarget!.Entry;
+            long ptr = CollectionsMarshal.AsSpan(elements)[(int)index].Data.Ptr;
+            if (ptr == site.CachedPtr)
+            {
+                site.Hits++;
+                return site.CachedTarget!.Entry;
+            }
+            // A megamorphic site into other instances (kwemu's dispatch into its compiled
+            // blocks): the table's side array, Wasmtime's funcref array with its type ids. An
+            // entry holds while its slot holds the function it was made for, it was checked
+            // against a type of the site's hash, and its code was not released.
+            if (site.Table is { } table)
+            {
+                CallTarget?[] targets = table.CallTargets;
+                if ((ulong)index < (ulong)targets.Length && targets[(int)index] is { } t &&
+                    t.Ptr == ptr && t.TypeHash == site.ExpectedType!.Hash && !t.Code.Released)
+                {
+                    return t.Code.Entry;
+                }
+            }
         }
         return CallIndirectMiss(index, elements, site, code, pc);
     }
@@ -253,6 +269,7 @@ public static partial class RuntimeWasm
                 (ReferenceEquals(known.LastMatchedType, seenType) || actual.Hash == seenType.Hash) && known.Instance != code.Instance)
             {
                 site.RecordOther(ptr, known);
+                RememberTarget(index, elements, site, ptr, known, seenType.Hash, code);
                 return known.Entry;
             }
         }
@@ -283,7 +300,45 @@ public static partial class RuntimeWasm
         }
         site.ExpectedType ??= expected;
         site.Record(r.Data.Ptr, target, data);
+        if (target.Instance is { } other && other != data) RememberTarget(index, elements, site, r.Data.Ptr, target, site.ExpectedType.Hash, code);
         return target.Entry;
+    }
+
+    /// <summary>COMPUTERWELT_WASM_NO_CALL_TARGETS=1: no side arrays (for measuring them).</summary>
+    static readonly bool s_noCallTargets = Environment.GetEnvironmentVariable("COMPUTERWELT_WASM_NO_CALL_TARGETS") == "1";
+
+    /// <summary>
+    /// Records a target of another instance in the side array of the table a site calls
+    /// through (<see cref="CallIndirectTarget"/>), finding the table the first time.
+    /// </summary>
+    static void RememberTarget(long index, List<Value> elements, Baseline.WasmCallSite site, long ptr, WasmCode target, int typeHash, WasmCode code)
+    {
+        if (s_noCallTargets) return;
+        TableInstance? table = site.Table;
+        if (table is null)
+        {
+            foreach (TableInstance t in code.Instance!.Tables)
+            {
+                if (ReferenceEquals(t.Elements, elements)) table = t;
+            }
+            if (table is null) return;
+            site.Table = table;
+        }
+        CallTarget?[] targets = Volatile.Read(ref table.CallTargets);
+        if ((ulong)index >= (ulong)targets.Length)
+        {
+            lock (table)
+            {
+                targets = table.CallTargets;
+                if ((ulong)index >= (ulong)targets.Length)
+                {
+                    int length = Math.Max(elements.Count, (int)index + 1);
+                    Array.Resize(ref targets, length);
+                    Volatile.Write(ref table.CallTargets, targets);
+                }
+            }
+        }
+        targets[(int)index] = new CallTarget(ptr, target, typeHash);
     }
 
     /// <summary>
@@ -524,4 +579,16 @@ public static partial class RuntimeWasm
         exception.DelegateFrame = sp;
         exception.DelegateTarget = targetTryId;
     }
+}
+
+/// <summary>
+/// A call_indirect target in a table's side array (<see cref="TableInstance.CallTargets"/>):
+/// the function address its slot held, its code, and the hash of the type it was checked against.
+/// Immutable, so threads reading the array see a whole entry or none.
+/// </summary>
+public sealed class CallTarget(long ptr, WasmCode code, int typeHash)
+{
+    public readonly long Ptr = ptr;
+    public readonly WasmCode Code = code;
+    public readonly int TypeHash = typeHash;
 }

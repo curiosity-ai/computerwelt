@@ -417,9 +417,11 @@ public class CrossInstanceCallTests
         }
         Assert.True(engine.CompileNow(run));
         var callees = new List<FuncAddr>();
+        var instances = new List<ModuleInstance>();
         foreach (byte[] wasm in new[] { Callee(1), Callee(2), Mismatched })
         {
             ModuleInstance m = runtime.InstantiateModule(BinaryModuleParser.ParseWasm(wasm, lazyFunctionBodies: true), [table], new RuntimeOptions());
+            instances.Add(m);
             engine.Attach(m, wasm);
             foreach (ExportInstance e in m.Exports)
             {
@@ -441,6 +443,24 @@ public class CrossInstanceCallTests
             Assert.ThrowsAny<TrapException>(() => runtime.Invoke(run, [new Value(3)]));
             Assert.Equal(7, runtime.Invoke(run, [new Value(2)])[0].Data.Int64);
         }
+
+        // The misses into other instances are served by the table's side array, whose entries
+        // hold only while their slot holds their function.
+        CallTarget?[] targets = runtime.RuntimeStore[table].CallTargets;
+        Assert.Equal(callees[0].Value, targets[1]!.Ptr);
+        Assert.Equal(callees[1].Value, targets[2]!.Ptr);
+        elements[1] = new Value(Wacs.Core.Types.Defs.ValType.FuncRef, callees[1].Value);
+        Assert.Equal(7, runtime.Invoke(run, [new Value(1)])[0].Data.Int64);
+        elements[1] = new Value(Wacs.Core.Types.Defs.ValType.FuncRef, callees[2].Value);
+        Assert.ThrowsAny<TrapException>(() => runtime.Invoke(run, [new Value(1)]));
+        elements[1] = new Value(Wacs.Core.Types.Defs.ValType.FuncRef, callees[0].Value);
+        Assert.Equal(6, runtime.Invoke(run, [new Value(1)])[0].Data.Int64);
+        Assert.Equal(7, runtime.Invoke(run, [new Value(2)])[0].Data.Int64);
+        Assert.Equal(6, runtime.Invoke(run, [new Value(1)])[0].Data.Int64);
+        // A released function's entry is not believed: the call reaches the released function.
+        engine.Release(instances[0]);
+        Assert.Equal(7, runtime.Invoke(run, [new Value(2)])[0].Data.Int64);
+        Assert.ThrowsAny<Exception>(() => runtime.Invoke(run, [new Value(1)]));
     }
 }
 
