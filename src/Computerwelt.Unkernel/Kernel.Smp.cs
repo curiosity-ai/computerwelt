@@ -313,7 +313,7 @@ public sealed partial class Kernel
         KernelModule kmod = _module!;
         if (_initFlag == 0 || Memory.LoadU32(_initFlag) != 2)
             throw new InvalidOperationException($"the data-segment flag at {_initFlag} is not 2: a new instance would initialise the memory again");
-        var cpu = new KernelCpu(index, new JitHost(this, _opts.Jit));
+        var cpu = new KernelCpu(index, new JitHost(this, _opts.Jit && !JitHost.OffByEnvironment));
         if (_opts.RestoreCompiledCode && _opts.Restore?.JitSlots is { } js && index < js.Length && js[index] is { } slots) cpu.Jit.Restore(slots);
         cpu.Runtime = NewCpuRuntime();
         MemAddr mem = cpu.Runtime.AddMemory(Memory.Instance);

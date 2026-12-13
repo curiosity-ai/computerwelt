@@ -153,6 +153,12 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
     /// <summary>kw_host_jit_compile flags bit 0: f(x, 0, irqp, jl) returns 0 at once.</summary>
     const int CompileWarm = 1;
 
+    /// <summary>
+    /// COMPUTERWELT_KWEMU_JIT=0: offer kwemu no JIT on any CPU, as KernelOptions.Jit = false does, for
+    /// measuring a workload without it (a dotnet build ran 12-18 % faster so, todo.md fourteenth round).
+    /// </summary>
+    internal static readonly bool OffByEnvironment = Environment.GetEnvironmentVariable("COMPUTERWELT_KWEMU_JIT") == "0";
+
     /// <summary>COMPUTERWELT_JIT_BACKGROUND=0: compile every block inside the import.</summary>
     static readonly bool s_background = Environment.GetEnvironmentVariable("COMPUTERWELT_JIT_BACKGROUND") != "0";
 
@@ -428,12 +434,13 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
     /// <summary>
     /// kw_host_jit_compile's result for a compile that worked: 0 (no opinion)
     /// for the first compiles, then 2 while compiles are slow, else 1, with
-    /// hysteresis (js/core/jit.ts #cost).
+    /// hysteresis (js/core/jit.ts #cost). KW_JIT_COST=1..5 pins it (kwemu raises
+    /// the threshold by at most its max_cost_shift, 2x as vendored).
     /// </summary>
     int Cost()
     {
         string? pin = Environment.GetEnvironmentVariable("KW_JIT_COST");
-        if (pin is "1" or "2") return pin[0] - '0';
+        if (pin is { Length: 1 } && pin[0] is >= '1' and <= '5') return pin[0] - '0';
         if (Stats.Compiled < CostMinCompiles || Stats.Bytes <= 0) return 0;
         double us = Stopwatch.GetElapsedTime(0, Stats.CompileTicks).TotalMicroseconds / (Stats.Bytes / 1024.0);
         _slow = us >= (_slow ? CostNormalUsPerKiB : CostSlowUsPerKiB);
