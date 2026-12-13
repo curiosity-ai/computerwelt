@@ -32,6 +32,14 @@ namespace Wacs.Core.Runtime.Types
         public readonly TableType Type;
 
         /// <summary>
+        /// Computerwelt: compiled code's call_indirect targets by slot, beside <see cref="Elements"/>
+        /// (Wasmtime's funcref side array: a target and its type id at the slot's index). An entry
+        /// is believed only while the slot still holds its function, so a write to the table needs
+        /// no hook here (RuntimeWasm.CallIndirectTarget).
+        /// </summary>
+        public Computerwelt.WebAssembly.Compiler.CallTarget?[] CallTargets = [];
+
+        /// <summary>
         /// True when this table is reachable from host threads running concurrently
         /// against the owning runtime. Set at module instantiation time by
         /// <see cref="EnableConcurrentAccess"/> — currently driven by "the module
