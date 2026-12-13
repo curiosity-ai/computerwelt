@@ -24,6 +24,13 @@ public static class KwemuCounters
     internal const int Reasons = 11 + 2 * MaxOps + 2;
     /// <summary>The first exit counter (jitcore.zig Jx): entries 0, handbacks 1, side 2, direct 3, jalr 4.</summary>
     internal const int Exits = 11 + 2 * MaxOps + 2 + 40;
+    /// <summary>
+    /// The first block-cache counter (kwemu.zig Gx, in the unused tail of the per-handler
+    /// hand-backs): cs_calls 0, cs_hits 1, retire_all 11, ic_inval 12, mark_drops 36, then the
+    /// saved exec TLBs (build/kernel-patches/kwemu-xtlb-kept-across-switches.patch): saves 37,
+    /// restores 38, stale 39, misses 40.
+    /// </summary>
+    internal const int Gx = 11 + MaxOps + 2 + 100;
 
     /// <summary>The named counters of <paramref name="now"/> less those of <paramref name="before"/> (null: from zero).</summary>
     public static Dictionary<string, ulong> Delta(ulong[] now, ulong[]? before)
@@ -55,6 +62,15 @@ public static class KwemuCounters
             ["compile_fails"] = D(Reasons + 12),
             ["evictions"] = D(Reasons + 14),
             ["frees"] = D(Reasons + 15),
+            ["code_stores"] = D(Gx + 0),
+            ["code_store_hits"] = D(Gx + 1),
+            ["retire_all"] = D(Gx + 11),
+            ["ic_ivau"] = D(Gx + 12),
+            ["mark_drops"] = D(Gx + 36),
+            ["xtlb_saves"] = D(Gx + 37),
+            ["xtlb_restores"] = D(Gx + 38),
+            ["xtlb_stale"] = D(Gx + 39),
+            ["xtlb_misses"] = D(Gx + 40),
         };
     }
 }
