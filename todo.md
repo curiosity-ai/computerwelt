@@ -2613,7 +2613,32 @@ Fourteenth round: measured again from scratch, and kwemu's JIT costs a dotnet bu
 
 Left:
 
-- [ ] Pick the JIT policy: a higher default threshold (2^20 or 2^21), or one that adapts to the
-  workload (compiled code that keeps losing to the interpreter raises it).
-- [ ] Make compiled blocks cheaper to enter (Wasmtime's prologue and call_indirect ideas).
+- [x] Pick the JIT policy: 2^20 (fifteenth round).
+- [x] Make compiled blocks cheaper to enter: the prologue, fifteenth round. call_indirect through a
+  funcref side array with type ids inline is still open (CallIndirectMiss 1.8 % of a build).
+
+Fifteenth round: the JIT threshold at 2^20, and frameless leaf functions.
+
+- Threshold: build/kernel-patches/kwemu-host-cost-shift.patch (max_cost_shift 1 -> 4) in the shipped
+  kernel, and JitHost answers 4 (2^20) while its compiles are slow (`JitHost.SlowCost`).
+- Frameless functions (Wasmtime's and V8's leaf frames; LiftoffCompiler.Frameless): a function that
+  calls nothing but in tail position, has no exception handlers, no outlined regions, nothing
+  inlined and fewer than 1024 locals skips the frames lookup, the stack check and the frame record.
+  Traps and the interrupt check push its frame from the code and position they are handed
+  (RuntimeWasm.PushFramelessFrame). The flag goes with shared code and the code image (format 3).
+  33 of the 50 functions compiled at run time in kbench qualify. COMPUTERWELT_WASM_ALWAYS_FRAMES=1
+  turns it off.
+- Measured on a fresh snapshot of the new kernel, 2 CPUs, three interleaved passes of three runs
+  (medians of nine; host CPU-s in brackets):
+
+  | | no-op build | cold csc |
+  |---|---|---|
+  | both (shipped) | 23.1 s (65) | 37.5 s (79) |
+  | frames always kept | 23.6 s (65) | 39.5 s (84) |
+  | threshold 2^18 | 23.6 s (68) | 41.2 s (104) |
+
+  The threshold takes csc 9 % faster with a quarter less host CPU; the frameless prologue about 5 %
+  on csc. The no-op build moved within its spread (18.8-28.1 s) this time, less than the sweep's
+  26.2 -> 22.3 s. kbench (long loops inside a block, few entries): frameless within noise, as in the
+  eleventh round.
 
