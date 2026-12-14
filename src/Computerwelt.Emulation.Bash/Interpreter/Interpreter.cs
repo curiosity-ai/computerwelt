@@ -1223,7 +1223,7 @@ public sealed class Interpreter
                 : stdin is { } data ? new InputStream(data.ToString()) : null;
 
             var context = new BuiltinContext(name, arguments, State, FileSystem, Budget, stdin, Hooks) { Input = input };
-            return await builtin.ExecuteAsync(context, cancellationToken);
+            return await RunBuiltinAsync(builtin, context, cancellationToken);
         }
         finally
         {
@@ -1386,6 +1386,11 @@ public sealed class Interpreter
             case AssignmentValue.Scalar scalar:
             {
                 var value = await Expander.ExpandToStringAsync(scalar.Word, cancellationToken);
+                if (value.Length + (assignment.Append ? (long)variable.Value.Length : 0) > Budget.Limits.MaxVariableBytes)
+                {
+                    throw new LimitExceededException("max_variable_bytes", Budget.Limits.MaxVariableBytes);
+                }
+
 
                 if (assignment.Index is { } rawIndex)
                 {
@@ -1747,7 +1752,30 @@ public sealed class Interpreter
 
         Budget.ChargeCommand();
         var context = new BuiltinContext(words[0], [.. words.Skip(1)], State, FileSystem, Budget, stdin, Hooks);
-        return await builtin.ExecuteAsync(context, cancellationToken);
+        return await RunBuiltinAsync(builtin, context, cancellationToken);
+    }
+
+    /// <summary>
+    /// Runs a builtin; what it failed with is its error status, as a command's would be: a file it
+    /// could not open (exit 1, the script goes on), an overflow, a regex that timed out. Only the
+    /// run's own ends (limits, the timeout, cancellation, a parse error) and the host running out of
+    /// memory or stack leave as exceptions: a host exception from one command must not end the
+    /// run, let alone reach the host.
+    /// </summary>
+    private static async ValueTask<ExecResult> RunBuiltinAsync(IBuiltin builtin, BuiltinContext context, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await builtin.ExecuteAsync(context, cancellationToken);
+        }
+        catch (FileSystemException e)
+        {
+            return ExecResult.Error($"{context.Name}: {e.Message}\n", ExitCodes.Failure);
+        }
+        catch (Exception e) when (e is not ShellException and not OperationCanceledException and not OutOfMemoryException and not InsufficientExecutionStackException)
+        {
+            return ExecResult.Error($"{context.Name}: {e.Message}\n", ExitCodes.Failure);
+        }
     }
 
     /// <summary>True when <paramref name="name"/> resolves to a registered builtin.</summary>

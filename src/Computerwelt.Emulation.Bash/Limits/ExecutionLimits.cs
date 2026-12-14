@@ -50,6 +50,13 @@ public sealed record ExecutionLimits
     /// <summary>Maximum script size in bytes. Default 10 MB.</summary>
     public long MaxInputBytes { get; init; } = 10_000_000;
 
+    /// <summary>
+    /// The longest value a variable may hold, in characters. Default 64 M. A value doubled in a
+    /// loop (<c>x=$x$x</c>) otherwise grows until the host runs out of memory; this stops it, as
+    /// every other limit does, with an error naming it.
+    /// </summary>
+    public long MaxVariableBytes { get; init; } = 64_000_000;
+
     /// <summary>Maximum bytes retained on stdout or stderr. Default 10 MB.</summary>
     public long MaxOutputBytes { get; init; } = 10_000_000;
 

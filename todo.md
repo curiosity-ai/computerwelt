@@ -2959,3 +2959,19 @@ be; the fixes by four agents in their own worktrees and by hand, merged and test
   proxy resolves again (a host's proxy is its own infrastructure, and many refuse CONNECT by
   address); WebKit has no WebRTC switch; `HeapBudget` may run a full collection on the guest's
   thread at most once per eighth of its budget.
+- Third reviewer (shell builtins, Agents, GPU), re-run against the merged tree: the shell agent's
+  fixes had closed most of its stack overflows; left were jq/yq recursive filters (the lazy
+  iterators' recursive disposal after the probe fired, now a counted call depth of 1000) and
+  find's parser and its left-deep and/or chains (n-ary now, nesting capped at 256). Also: tar
+  refuses sizes the archive cannot hold (a negative one looped forever), decompresses within the
+  file system's limit, strips a leading '/' and refuses '..' as GNU tar; printf widths and
+  precisions over 10 M are refused; brace ranges are counted before they are built (and one up to
+  long.MaxValue ends); a variable holds at most 64 M characters (`MaxVariableBytes`); shuf draws
+  `-n` from a huge range without building it; the work charge reads the clock every 64 Ki units,
+  and sed charges each step and what a substitution makes; any builtin failure that is not a limit,
+  the timeout or cancellation is its error status (exit 1), not a host exception out of `ExecAsync`;
+  Vibe's pip resolve sees a scratch /out (only the sdist fallback writes the layer); an agent
+  package entry below a link its archive made is refused. Left: `yes` fills the output limit and
+  stops (pipelines are not streamed, so a consumer that wanted more gets less); the GPU package
+  has no guest-reachable path yet, and a ported renderer will need every guest pointer and length
+  validated.

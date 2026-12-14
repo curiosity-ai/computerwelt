@@ -67,7 +67,7 @@ public static class BraceExpander
         var body = text[(open + 1)..close];
         var suffix = text[(close + 1)..];
 
-        if (TryExpandRange(body) is { } range)
+        if (TryExpandRange(body, limits.MaxBraceExpansionItems) is { } range)
         {
             foreach (var item in range)
             {
@@ -228,7 +228,7 @@ public static class BraceExpander
     /// Expands <c>{start..end}</c> or <c>{start..end..step}</c> for integers and single
     /// characters. Returns <see langword="null"/> when the body is not a range.
     /// </summary>
-    private static List<string>? TryExpandRange(string body)
+    private static List<string>? TryExpandRange(string body, long maxItems)
     {
         var parts = body.Split("..");
         if (parts.Length is not (2 or 3))
@@ -246,10 +246,19 @@ public static class BraceExpander
                 return null;
             }
 
-            step = Math.Abs(step);
+            step = step == long.MinValue ? long.MaxValue : Math.Abs(step);
             if (step == 0)
             {
                 return null;
+            }
+
+            // Counted before anything is built (the item cap used to fire after a hundred million
+            // strings), in arithmetic that cannot wrap: a range ending near long.MaxValue looped
+            // forever when the counter overflowed past it.
+            var count = (UInt128)(Int128.Abs((Int128)to - from) / step) + 1;
+            if (count > (UInt128)maxItems)
+            {
+                throw new LimitExceededException("max_brace_expansion_items", maxItems);
             }
 
             // Zero-padded endpoints make the whole sequence zero-padded to the same width.
@@ -260,19 +269,9 @@ public static class BraceExpander
             }
 
             var values = new List<string>();
-            if (from <= to)
+            for (var k = (Int128)0; k < (Int128)count; k++)
             {
-                for (var v = from; v <= to; v += step)
-                {
-                    values.Add(Format(v, width));
-                }
-            }
-            else
-            {
-                for (var v = from; v >= to; v -= step)
-                {
-                    values.Add(Format(v, width));
-                }
+                values.Add(Format((long)(from <= to ? from + k * step : from - k * step), width));
             }
 
             return values;

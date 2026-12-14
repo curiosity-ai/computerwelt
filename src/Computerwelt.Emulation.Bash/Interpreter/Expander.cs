@@ -917,6 +917,7 @@ public sealed class Expander
                 break;
             }
 
+            _budget.ChargeWork(1 + found.Start - position + replacement.Length);
             builder.Append(value, position, found.Start - position);
             builder.Append(replacement);
 

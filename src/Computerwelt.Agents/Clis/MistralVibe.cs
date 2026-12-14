@@ -65,16 +65,21 @@ public sealed class MistralVibe : AgentCli<MistralVibe>
         string root = $"{InstallRoot}/vibe/{version}";
         await layer.CreateDirectoryAsync(root, recursive: true, ct).ConfigureAwait(false);
         IReadOnlyList<(string Url, ExpectedHash Hash)>? wheels;
-        await using (Container builder = await context.StartBuilder(PackageHosts, layer, ct).ConfigureAwait(false))
+        // The resolve runs with a scratch /out: pip's resolver in the container never sees the layer,
+        // which takes only bytes checked against PyPI's hashes (the wheels, downloaded by the host).
+        await using (Container builder = await context.StartBuilder(PackageHosts, new InMemoryFileSystem(), ct).ConfigureAwait(false))
         {
             context.Log?.Invoke($"Mistral Vibe {version}: resolving with pip in a container of {context.Image.Reference.ToShortString()}");
             wheels = await ResolveAsync(builder, version, ct).ConfigureAwait(false);
-            if (wheels is null)
-            {
-                // Something resolved to a source distribution: only pip can build it.
-                context.Log?.Invoke($"Mistral Vibe {version}: not all wheels; pip install in the container");
-                await PipAsync(builder, version, $"--target /out{root}/lib mistral-vibe=={version}", ct).ConfigureAwait(false);
-            }
+        }
+        if (wheels is null)
+        {
+            // Something resolved to a source distribution: only pip can build it, so this one path
+            // puts bytes the container produced into the layer (built for this image alone: the
+            // image is part of the layer's key).
+            context.Log?.Invoke($"Mistral Vibe {version}: not all wheels; pip install in the container");
+            await using Container builder = await context.StartBuilder(PackageHosts, layer, ct).ConfigureAwait(false);
+            await PipAsync(builder, version, $"--target /out{root}/lib mistral-vibe=={version}", ct).ConfigureAwait(false);
         }
         if (wheels is not null)
         {
