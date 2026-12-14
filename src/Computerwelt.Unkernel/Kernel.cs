@@ -340,12 +340,10 @@ public sealed partial class Kernel : IDisposable
         }
         catch
         {
-            if (_bootHeld) Mapping?.RemoveUser();
+            ReleaseBootUse();
             throw;
         }
-        // The use AllocateGuestMemory took for the boot, held until the first stack runs.
-        MappedMemory? bootUse = Mapping;
-        bool held = _bootHeld && bootUse is not null;
+        // The use AllocateGuestMemory took for the boot is held until the first stack runs.
         try
         {
             // Stopped or disposed while instantiating: no stack is started.
@@ -357,10 +355,10 @@ public sealed partial class Kernel : IDisposable
             // Refused before any stack ran (a snapshot from another kernel, a missing export, an
             // initrd too large): the use goes, so the memory is unmapped when the kernel is disposed
             // (a huge-pages restore holds a whole copy of the snapshot there).
-            if (held) bootUse!.RemoveUser();
+            ReleaseBootUse();
             throw;
         }
-        if (held) bootUse!.RemoveUser();
+        ReleaseBootUse();
         if (_opts.Restore is { Input.Length: > 0 } withInput) Console.Write(withInput.Input.Span);
         StartBootMounts();
         StartBootCommands();
@@ -721,6 +719,10 @@ public sealed partial class Kernel : IDisposable
     {
         _disposed = true;
         if (_result is null && _booted != 0) Stop("disposed");
+        // A kernel instantiated but never booted gives back the boot's use, so its memory is unmapped
+        // with it. A boot in progress gives its own back (BootAsync): releasing it here would let a
+        // Stop unmap the memory under Instantiate.
+        if (Volatile.Read(ref _booted) == 0) ReleaseBootUse();
         // Not disposed itself: a boot racing this one may still reach the idle wait, and a set or
         // reset of a disposed event would throw on a kernel thread.
         _idle.Set();

@@ -265,7 +265,7 @@ public sealed partial class Kernel
         // The boot's own use, taken where the mapping is made: instantiating writes the data
         // segments into it, and a Stop or Dispose racing the boot must not unmap it under that.
         // BootAsync gives it back once the first stack runs (or the boot is refused).
-        _bootHeld = Mapping.AddUser();
+        if (Mapping.AddUser()) Volatile.Write(ref _bootHeld, 1);
         // An exit that came while the memory was made (a huge-pages restore copies the snapshot
         // first) found no mapping to dispose.
         if (_result is not null) Mapping.Dispose();
@@ -273,7 +273,13 @@ public sealed partial class Kernel
     }
 
     /// <summary>Whether the boot holds a use of <see cref="Mapping"/> (taken in AllocateGuestMemory).</summary>
-    bool _bootHeld;
+    int _bootHeld;
+
+    /// <summary>Gives back the use AllocateGuestMemory took for the boot, once, whoever asks first.</summary>
+    void ReleaseBootUse()
+    {
+        if (Interlocked.Exchange(ref _bootHeld, 0) == 1) Mapping?.RemoveUser();
+    }
 
     /// <summary>The wrap mask of this kernel's memory (GuestMemoryAccess.Wrapped), or 0.</summary>
     long _wrapMask;
