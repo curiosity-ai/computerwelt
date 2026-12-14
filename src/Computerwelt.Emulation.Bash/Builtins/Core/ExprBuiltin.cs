@@ -170,6 +170,12 @@ public sealed class ExprBuiltin : IBuiltin
 
         private string ParsePrimary()
         {
+            // Parentheses recurse; nesting deep enough to spend the host stack is an error.
+            if (!System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+            {
+                throw new FormatException("syntax error: expression nested too deeply");
+            }
+
             if (Match("("))
             {
                 var value = ParseOr();

@@ -18,12 +18,32 @@ public static class BraceExpander
     {
         limits ??= ExecutionLimits.Default;
         var results = new List<string>();
-        ExpandInto(text, results, limits);
+        long work = 0;
+        ExpandInto(text, results, limits, ref work);
         return results;
     }
 
-    private static void ExpandInto(string text, List<string> results, ExecutionLimits limits)
+    /// <summary>
+    /// The characters one expansion may copy on its way to its results, in all.
+    /// </summary>
+    /// <remarks>
+    /// The item cap bounds what an expansion produces, not what it costs to get there:
+    /// <c>{a,{a,{a,…}}}</c> nested a hundred thousand deep yields one item per level but
+    /// copies the remaining text at every level, which is quadratic in time and — since each
+    /// level holds its copy while it recurses — in memory. This bounds that work.
+    /// </remarks>
+    internal const long MaxWork = 64_000_000;
+
+    private static void ExpandInto(string text, List<string> results, ExecutionLimits limits, ref long work)
     {
+        HostStack.Ensure(limits.MaxNestingDepth);
+
+        work += text.Length + 1;
+        if (work > MaxWork)
+        {
+            throw new LimitExceededException("max_brace_expansion_work", MaxWork);
+        }
+
         if (results.Count > limits.MaxBraceExpansionItems)
         {
             throw new LimitExceededException("max_brace_expansion_items", limits.MaxBraceExpansionItems);
@@ -51,7 +71,7 @@ public static class BraceExpander
         {
             foreach (var item in range)
             {
-                ExpandInto(prefix + item + suffix, results, limits);
+                ExpandInto(prefix + item + suffix, results, limits, ref work);
             }
 
             return;
@@ -66,10 +86,10 @@ public static class BraceExpander
         if (alternatives.Count < 2)
         {
             var bodies = new List<string>();
-            ExpandInto(body, bodies, limits);
+            ExpandInto(body, bodies, limits, ref work);
 
             var suffixes = new List<string>();
-            ExpandInto(suffix, suffixes, limits);
+            ExpandInto(suffix, suffixes, limits, ref work);
 
             foreach (var expandedBody in bodies)
             {
@@ -84,7 +104,7 @@ public static class BraceExpander
 
         foreach (var alternative in alternatives)
         {
-            ExpandInto(prefix + alternative + suffix, results, limits);
+            ExpandInto(prefix + alternative + suffix, results, limits, ref work);
         }
     }
 

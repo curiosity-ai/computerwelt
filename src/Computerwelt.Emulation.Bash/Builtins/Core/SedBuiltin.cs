@@ -960,6 +960,13 @@ public sealed class SedBuiltin : IBuiltin
             List<SedCommand> commands,
             Dictionary<string, int> labels)
         {
+            // `{` blocks recurse; a script nested deep enough to spend the host stack is
+            // a script error, not a crash of the process.
+            if (!System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+            {
+                throw new FormatException("blocks nested too deeply");
+            }
+
             while (position < script.Length)
             {
                 SkipSeparators(script, ref position);

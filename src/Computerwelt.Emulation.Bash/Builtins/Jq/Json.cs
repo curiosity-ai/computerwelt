@@ -63,6 +63,9 @@ internal abstract class JsonValue
     /// <summary>Orders two values by jq's total order.</summary>
     public static int Compare(JsonValue left, JsonValue right)
     {
+        // Values can be built deeper than any reader would accept (`reduce … ([.])`).
+        HostStack.Ensure();
+
         if (left.Kind != right.Kind)
         {
             return left.Kind.CompareTo(right.Kind);
@@ -389,6 +392,9 @@ internal static class JsonWriter
 
     private static void Write(StringBuilder builder, JsonValue value, JsonFormat format, int depth)
     {
+        // Values can be built deeper than any reader would accept (`reduce … ([.])`).
+        HostStack.Ensure();
+
         switch (value)
         {
             case JsonNull:

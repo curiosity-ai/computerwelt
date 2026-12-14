@@ -41,6 +41,8 @@ internal static class YamlWriter
     /// </param>
     private static void WriteNode(StringBuilder builder, JsonValue value, int indent, bool inline)
     {
+        HostStack.Ensure();
+
         switch (value)
         {
             case JsonArray array:

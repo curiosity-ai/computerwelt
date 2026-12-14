@@ -228,6 +228,9 @@ internal static class JqValues
     /// <summary>Merges two objects recursively, which is what <c>*</c> means for objects.</summary>
     private static JsonObject DeepMerge(JsonObject left, JsonObject right)
     {
+        // Values can be built deeper than any reader would accept (`reduce … ([.])`).
+        HostStack.Ensure();
+
         var merged = new JsonObject(left);
 
         foreach (var (key, value) in right.Entries())
@@ -340,6 +343,9 @@ internal static class JqValues
     /// </summary>
     public static bool Contains(JsonValue haystack, JsonValue needle)
     {
+        // Values can be built deeper than any reader would accept (`reduce … ([.])`).
+        HostStack.Ensure();
+
         switch (haystack, needle)
         {
             case (JsonObject a, JsonObject b):
@@ -384,6 +390,9 @@ internal static class JqValues
     /// <summary>Returns a copy of <paramref name="root"/> with <paramref name="path"/> set.</summary>
     public static JsonValue SetPath(JsonValue root, IReadOnlyList<JsonValue> path, int depth, JsonValue value)
     {
+        // Values can be built deeper than any reader would accept (`reduce … ([.])`).
+        HostStack.Ensure();
+
         if (depth >= path.Count)
         {
             return value;
@@ -473,6 +482,9 @@ internal static class JqValues
     /// <summary>Returns a copy of <paramref name="root"/> with <paramref name="path"/> removed.</summary>
     public static JsonValue DeletePath(JsonValue root, IReadOnlyList<JsonValue> path, int depth)
     {
+        // Values can be built deeper than any reader would accept (`reduce … ([.])`).
+        HostStack.Ensure();
+
         if (path.Count == 0)
         {
             return JsonNull.Instance;

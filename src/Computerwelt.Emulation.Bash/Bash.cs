@@ -135,6 +135,27 @@ public sealed class Bash
             {
                 return ExecResult.Error($"bash: {e.Message}\n", ExitCodes.Failure);
             }
+            catch (ParseException e)
+            {
+                // A fragment parsed at run time that no narrower handler claimed: still a
+                // syntax error in the script, not a host exception leaving the sandbox.
+                return ExecResult.Error($"bash: {e.Message}\n", ExitCodes.Usage);
+            }
+            catch (InsufficientExecutionStackException)
+            {
+                // The last resort behind every depth cap: a recursion no cap anticipated
+                // reached the end of the host stack's margin.
+                return ExecResult.Error(
+                    $"bash: resource limit exceeded: max_nesting_depth (limit: {Limits.MaxNestingDepth})\n",
+                    ExitCodes.Failure);
+            }
+            catch (OutOfMemoryException)
+            {
+                // The host refused an allocation the script asked for. The script's state is
+                // unreachable once this unwinds, so the memory comes back; what must not
+                // happen is the exception reaching the host as though the host had failed.
+                return ExecResult.Error("bash: resource limit exceeded: memory exhausted\n", ExitCodes.Failure);
+            }
             catch (ShellException e) when (e.Kind is ShellErrorKind.Timeout or ShellErrorKind.Cancelled)
             {
                 return ExecResult.Error($"bash: {e.Message}\n", e.ExitCode);

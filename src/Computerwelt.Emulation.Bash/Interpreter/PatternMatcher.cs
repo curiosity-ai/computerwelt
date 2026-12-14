@@ -113,7 +113,21 @@ public static class PatternMatcher
         return false;
     }
 
-    private readonly record struct MatchOptions(bool CaseInsensitive, bool ExtGlob, bool MatchLeadingDot);
+    private readonly record struct MatchOptions(bool CaseInsensitive, bool ExtGlob, bool MatchLeadingDot)
+    {
+        /// <summary>How many extglob groups enclose, or precede, the part being matched.</summary>
+        public int Depth { get; init; }
+    }
+
+    /// <summary>
+    /// How many extglob groups one match may pass through, nested or in sequence.
+    /// </summary>
+    /// <remarks>
+    /// Each group copies the rest of the pattern and recurses, so a pattern of a hundred
+    /// thousand <c>@(</c> would cost quadratic memory before it cost the host stack. No
+    /// pattern anyone writes comes near this.
+    /// </remarks>
+    private const int MaxExtGlobDepth = 256;
 
     /// <summary>
     /// Matches <paramref name="pattern"/> from <paramref name="p"/> against
@@ -122,6 +136,10 @@ public static class PatternMatcher
     /// </summary>
     private static int Match(string text, int t, string pattern, int p, MatchOptions options)
     {
+        // Extended globs and `*` backtracking recurse; a pattern nested a hundred
+        // thousand groups deep must fail as a limit, not as a host stack overflow.
+        HostStack.Ensure();
+
         while (p < pattern.Length)
         {
             var pc = pattern[p];
@@ -304,6 +322,13 @@ public static class PatternMatcher
     /// </summary>
     private static int MatchExtGlob(string text, int t, string pattern, int p, MatchOptions options)
     {
+        if (options.Depth >= MaxExtGlobDepth)
+        {
+            throw new LimitExceededException("max_extglob_depth", MaxExtGlobDepth);
+        }
+
+        options = options with { Depth = options.Depth + 1 };
+
         var op = pattern[p];
         var close = FindGroupEnd(pattern, p + 1);
         if (close < 0)

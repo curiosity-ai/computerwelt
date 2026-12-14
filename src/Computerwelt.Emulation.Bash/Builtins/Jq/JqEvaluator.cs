@@ -54,6 +54,11 @@ internal sealed class JqEvaluator(JqRuntime runtime)
     {
         _runtime.Budget.ThrowIfExpired();
 
+        // Recursion through user functions (`def f: f;`) and through values is not bounded
+        // by the parser's cap; the host stack running low ends the run as a limit, which no
+        // `try` in the filter can catch.
+        HostStack.Ensure(_runtime.Budget.Limits.MaxNestingDepth);
+
         switch (node)
         {
             case JqIdentity:

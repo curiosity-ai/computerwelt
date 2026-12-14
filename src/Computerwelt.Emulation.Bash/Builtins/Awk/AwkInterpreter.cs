@@ -485,11 +485,28 @@ internal sealed class AwkInterpreter
         return string.Join(Text("SUBSEP"), parts.Select(part => Evaluate(part).ToText(ConvFmt)));
     }
 
+    /// <summary>
+    /// Refuses to recurse further when the host stack is nearly spent.
+    /// </summary>
+    /// <remarks>
+    /// The parser bounds nesting, but a flat chain — <c>1+1+…+1</c>, a long concatenation —
+    /// parses by iteration into a tree as deep as the chain is long, and evaluating it
+    /// recurses. Running out of stack must stop the program, not the process.
+    /// </remarks>
+    private static void EnsureStack()
+    {
+        if (!System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+        {
+            throw new AwkRuntimeException("awk: expression nested too deeply");
+        }
+    }
+
     // ---- statements ----
 
     private AwkFlow Execute(AwkStatement statement)
     {
         _budget.ThrowIfExpired();
+        EnsureStack();
 
         switch (statement)
         {
@@ -749,6 +766,7 @@ internal sealed class AwkInterpreter
     private AwkValue Evaluate(AwkExpression expression)
     {
         _budget.ThrowIfExpired();
+        EnsureStack();
 
         switch (expression)
         {

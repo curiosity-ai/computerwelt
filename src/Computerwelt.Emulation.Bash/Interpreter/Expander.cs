@@ -148,6 +148,7 @@ public sealed class Expander
     private async ValueTask<List<string>> ExpandToFieldsAsync(Word word, bool splitting, CancellationToken cancellationToken)
     {
         _budget.ThrowIfExpired();
+        HostStack.Ensure(_budget.Limits.MaxNestingDepth);
 
         // Brace expansion runs on the whole word's source text before anything else, so it
         // is applied to the reconstructed literal form and each result re-expanded.
@@ -294,6 +295,8 @@ public sealed class Expander
 
     private async ValueTask<List<string>> ExpandPartAsync(WordPart part, bool splitting, CancellationToken cancellationToken)
     {
+        HostStack.Ensure(_budget.Limits.MaxNestingDepth);
+
         switch (part)
         {
             case WordPart.Literal literal:

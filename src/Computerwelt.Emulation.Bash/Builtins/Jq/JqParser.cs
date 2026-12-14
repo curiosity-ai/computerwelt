@@ -85,12 +85,44 @@ internal sealed class JqParser
         }
     }
 
+    private int _nesting;
+
+    /// <summary>
+    /// How deep a filter's syntax tree may grow — the same cap as the JSON reader's.
+    /// </summary>
+    /// <remarks>
+    /// Every level is a recursion here and again in the evaluator, which walks the tree
+    /// with nested iterators the host stack must carry. Nesting counts, and so does each
+    /// link of a flat chain — <c>.a.b.c</c>, <c>1+1+1</c>, <c>a, b, c</c> — because a chain
+    /// parses by iteration into a tree as deep as it is long. A filter built from a file of a
+    /// hundred thousand <c>(</c> must be a syntax error, not a crash of the process.
+    /// </remarks>
+    private const int MaxNesting = 256;
+
+    /// <summary>Counts one level against <see cref="MaxNesting"/>.</summary>
+    private void Deeper()
+    {
+        if (++_nesting > MaxNesting || !System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+        {
+            throw new JqException("jq: error: syntax error, filter nested too deeply");
+        }
+    }
+
     private JqException Error(string message) =>
         new($"jq: error: syntax error, {message} (got '{Current.Text}')");
 
     // ---- precedence ladder ----
 
     private JqNode ParseExpression()
+    {
+        var saved = _nesting;
+        Deeper();
+        var result = ParseExpressionCore();
+        _nesting = saved;
+        return result;
+    }
+
+    private JqNode ParseExpressionCore()
     {
         if (Current.IsWord("def"))
         {
@@ -148,10 +180,20 @@ internal sealed class JqParser
 
     private JqNode ParseComma()
     {
+        // Each link of the chain deepens the tree it builds; see MaxNesting.
+        var saved = _nesting;
+        var result = ParseCommaCore();
+        _nesting = saved;
+        return result;
+    }
+
+    private JqNode ParseCommaCore()
+    {
         var left = ParseAlternative();
 
         while (Match(","))
         {
+            Deeper();
             left = new JqComma(left, ParseAlternative());
         }
 
@@ -160,6 +202,15 @@ internal sealed class JqParser
 
     private JqNode ParseAlternative()
     {
+        var saved = _nesting;
+        Deeper();
+        var result = ParseAlternativeCore();
+        _nesting = saved;
+        return result;
+    }
+
+    private JqNode ParseAlternativeCore()
+    {
         var left = ParseAssignment();
 
         // `//` is right-associative and looser than assignment.
@@ -167,6 +218,15 @@ internal sealed class JqParser
     }
 
     private JqNode ParseAssignment()
+    {
+        var saved = _nesting;
+        Deeper();
+        var result = ParseAssignmentCore();
+        _nesting = saved;
+        return result;
+    }
+
+    private JqNode ParseAssignmentCore()
     {
         var left = ParseOr();
 
@@ -181,10 +241,20 @@ internal sealed class JqParser
 
     private JqNode ParseOr()
     {
+        // Each link of the chain deepens the tree it builds; see MaxNesting.
+        var saved = _nesting;
+        var result = ParseOrCore();
+        _nesting = saved;
+        return result;
+    }
+
+    private JqNode ParseOrCore()
+    {
         var left = ParseAnd();
 
         while (MatchWord("or"))
         {
+            Deeper();
             left = new JqBinary("or", left, ParseAnd());
         }
 
@@ -193,10 +263,20 @@ internal sealed class JqParser
 
     private JqNode ParseAnd()
     {
+        // Each link of the chain deepens the tree it builds; see MaxNesting.
+        var saved = _nesting;
+        var result = ParseAndCore();
+        _nesting = saved;
+        return result;
+    }
+
+    private JqNode ParseAndCore()
+    {
         var left = ParseComparison();
 
         while (MatchWord("and"))
         {
+            Deeper();
             left = new JqBinary("and", left, ParseComparison());
         }
 
@@ -219,10 +299,20 @@ internal sealed class JqParser
 
     private JqNode ParseAdditive()
     {
+        // Each link of the chain deepens the tree it builds; see MaxNesting.
+        var saved = _nesting;
+        var result = ParseAdditiveCore();
+        _nesting = saved;
+        return result;
+    }
+
+    private JqNode ParseAdditiveCore()
+    {
         var left = ParseMultiplicative();
 
         while (Current.Is("+") || Current.Is("-"))
         {
+            Deeper();
             var op = Advance().Text;
             left = new JqBinary(op, left, ParseMultiplicative());
         }
@@ -232,10 +322,20 @@ internal sealed class JqParser
 
     private JqNode ParseMultiplicative()
     {
+        // Each link of the chain deepens the tree it builds; see MaxNesting.
+        var saved = _nesting;
+        var result = ParseMultiplicativeCore();
+        _nesting = saved;
+        return result;
+    }
+
+    private JqNode ParseMultiplicativeCore()
+    {
         var left = ParseUnary();
 
         while (Current.Is("*") || Current.Is("/") || Current.Is("%"))
         {
+            Deeper();
             var op = Advance().Text;
             left = new JqBinary(op, left, ParseUnary());
         }
@@ -244,6 +344,15 @@ internal sealed class JqParser
     }
 
     private JqNode ParseUnary()
+    {
+        var saved = _nesting;
+        Deeper();
+        var result = ParseUnaryCore();
+        _nesting = saved;
+        return result;
+    }
+
+    private JqNode ParseUnaryCore()
     {
         if (Match("-"))
         {
@@ -281,8 +390,18 @@ internal sealed class JqParser
 
     private JqNode ParsePostfix(JqNode node)
     {
+        // Each link of the chain deepens the tree it builds; see MaxNesting.
+        var saved = _nesting;
+        var result = ParsePostfixCore(node);
+        _nesting = saved;
+        return result;
+    }
+
+    private JqNode ParsePostfixCore(JqNode node)
+    {
         while (true)
         {
+            Deeper();
             if (Current.Kind == JqTokenKind.Field)
             {
                 node = new JqIndex(node, new JqLiteral(new JsonString(Advance().Text)), Optional: false);
@@ -364,6 +483,15 @@ internal sealed class JqParser
     }
 
     private JqNode ParsePrimary()
+    {
+        var saved = _nesting;
+        Deeper();
+        var result = ParsePrimaryCore();
+        _nesting = saved;
+        return result;
+    }
+
+    private JqNode ParsePrimaryCore()
     {
         var token = Current;
 
