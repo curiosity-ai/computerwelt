@@ -2878,3 +2878,66 @@ confirmed by running it or by reading; the critical ones checked again before fi
   threshold-heat effects in the exec-TLB patch (a restored copy keeps its countdowns; keepHost
   resets the threshold) are performance, not correctness; `Display.SetScanout` notifies while
   holding its gate.
+
+A security review (five reviewers, read-only, each finding confirmed by running it where it could
+be; the fixes by four agents in their own worktrees and by hand, merged and tested together).
+
+- Leftovers of the correctness review, closed: `Display` notifies after the virtio lock is
+  released; wrapped memory refuses a size that is not a power of two (the mask's reach is
+  preallocated on disk); a frameless frame at the frame limit takes the spare slot; side-array
+  entries of a released block are dropped; container layers are root's except a non-root user's
+  home (`MountOptions.OwnerPaths`); vsock reply queues are capped per connection (64 MiB). The
+  code image's fallback load path was already checked (its manifest names the engine before any
+  of its code runs), and the exec-TLB patch's two heat effects are intended (a host's slowness is
+  read again after a restore; a restored copy keeps its countdowns).
+- Unkernel host:
+  - Critical: a host command's pid was believed if that process ran kwbox, which root daemons
+    do: any guest user named one and ran a builtin as root. kwvsock now stamps each connection
+    request with the connecting tgid (a new kernel patch) and the claim must match it
+    (`AForgedPid_IsRefused`). Under a host root, only root in init's root and mount namespace
+    gets the root view; anyone else is served by the guest as itself.
+  - Bounded: kwblk requests (within the disk, segments summing to the request); JIT modules may
+    not define memories, tables, segments, tags or a start function; host-command arguments and
+    environment (2 MiB), commands at once (256); kwwasi handshakes (1 MiB START, 64 at once); 9p
+    fids per session (16384) and waiting connections (64), with unguessable export names;
+    Vulkan links (8); kernel stack threads (16384, fatal past it); the JIT code cache (64 MiB,
+    LRU, unvalidated entries first); snapshot decoding (every size checked before allocating,
+    only `SnapshotException` escapes); `poll_oneoff` and `vsock_send` sizes.
+  - Export (`ExportAsync`, `docker cp`): the guest's listing was split on newlines, so a name
+    holding one wrote outside the target with the guest's setuid bit. NUL-separated records,
+    paths checked to stay inside, permission bits only.
+  - Network: TCP data past the advertised window is dropped (512 KiB backstop); at most 1024
+    connections and 128 half-open; one address deny set for typed and resolved addresses
+    (0/8 reached host loopback; `*` now means public addresses only, private ones must be named);
+    HTTP/2 HEADERS count against the queue budget; incremental sniffing; `/%61dmin` and
+    `/x/..;/admin` refused; 32 pipelined requests and 64 queued answers; 32 DNS lookups; TRACE
+    refused under a secret rule; domain fronting documented.
+- Host files: `RealFileSystem` never sets set-user-ID or set-group-ID; the 9p server creates
+  nothing with them.
+- Containers: `..` in a reference escaped the image cache and let one tenant replace another's
+  cached image (and passed the allowlist): references follow the distribution grammar and cache
+  paths are checked. A cached blob is reused only for a repository it was fetched from. Manifests
+  and token answers at most 4 MiB, a blob no longer than declared, the hidden content file capped
+  by bytes written (replaced files included). Any failure of `docker` is an error exit. Image
+  links at /etc, /dev... are replaced before setup writes there; volume views act in one step.
+- 9p: an export being mounted takes an attach only from the kw9p the host started (its pid from
+  kwtty, the connection's from kwvsock's stamp): the attach name is on kw9p's command line, which
+  any user can read. The host root's boot mount runs kw9p directly for it.
+- Guest file server replies: every length is the guest's (short replies, write counts, dirent
+  name lengths, the handshake's token) and refused as its error.
+- Engine (agent): block nesting capped at 4096 and stack checks in every recursive walk; subtype
+  depth 63, matched iteratively; type identity by canonical (interned) types, not a 32-bit hash
+  (colliding signatures forged function references); `memory.atomic.wait` wakes for interrupts;
+  a heap budget (`RuntimeAttributes.MaxHeapBytes`, 4 GiB) for arrays, structs, tables and module
+  memories; import type checks run even when the host resolves imports (a JIT module could claim a
+  huge memory minimum and skip bounds checks); typed cross-module imports by canonical type; the
+  switch runtime's address arithmetic and operand stack checked; released code traps.
+- Shell and Python (agent): every recursion a script drives is bounded (bash parser at
+  `MaxNestingDepth`, arithmetic 1024, awk, jq, YAML, words, extglob, brace expansion; Python
+  source at Monty's 200, repr/eq/hash against the call depth) with stack checks as a backstop;
+  `;` lists, elif chains and left-deep chains run in loops (an elif bug dropped the first branch);
+  a Python deadline checked inside long builtins and the shell's timeout carried into `python`;
+  `ExecutionLimits.MaxMemory` (256 MiB) with prechecks on sized results; `eval ")"` is status 2;
+  `RealFileSystem` refuses FIFOs and devices and caps reads; size sums saturate.
+- Playwright: Chromium sends no unproxied UDP and Firefox has no peer connections (WebRTC went
+  around the proxy); WebKit has no switch, which the README says.
