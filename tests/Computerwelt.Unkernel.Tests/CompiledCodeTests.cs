@@ -459,6 +459,8 @@ public class CrossInstanceCallTests
         Assert.Equal(6, runtime.Invoke(run, [new Value(1)])[0].Data.Int64);
         // A released function's entry is not believed: the call reaches the released function.
         engine.Release(instances[0]);
+        // And its entry is dropped, so the side array does not keep the released code alive.
+        Assert.Null(runtime.RuntimeStore[table].CallTargets[1]);
         Assert.Equal(7, runtime.Invoke(run, [new Value(2)])[0].Data.Int64);
         Assert.ThrowsAny<Exception>(() => runtime.Invoke(run, [new Value(1)]));
     }

@@ -849,16 +849,16 @@ public sealed class VirtioGpu : IVirtioDeviceModel
         if (_scanout3d is not null)
         {
             _scanout3d = null;
-            if (s is null) _display.SetScanout(null);
+            if (s is null) _display.SetScanout(null, _host.AfterUnlock);
         }
         if (s is not { } now)
         {
-            if (was is not null) _display.SetScanout(null);
+            if (was is not null) _display.SetScanout(null, _host.AfterUnlock);
             return;
         }
         // The same picture again (a commit that set the scanout without a change): nothing to tell.
         if (was is { } w && w.Res == now.Res && w.Rect == now.Rect) return;
-        _display.SetScanout(new HostCopySource(this, now.Res, now.Rect));
+        _display.SetScanout(new HostCopySource(this, now.Res, now.Rect), _host.AfterUnlock);
     }
 
     void SetScanout3d(uint id, GpuRect rect)
@@ -867,7 +867,7 @@ public sealed class VirtioGpu : IVirtioDeviceModel
         _scanout = null;
         _scanout3d = (id, rect);
         if (was is { } w && w.Id == id && w.Rect == rect) return;
-        _display.SetScanout(new BackendSource(_backend!, id, rect));
+        _display.SetScanout(new BackendSource(_backend!, id, rect), _host.AfterUnlock);
     }
 
     /// <summary>TRANSFER_TO_HOST_2D: the rectangle's rows from the backing (row h at offset + h * stride) into the host copy.</summary>

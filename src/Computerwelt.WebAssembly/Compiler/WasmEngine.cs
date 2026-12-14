@@ -222,7 +222,11 @@ public sealed class WasmEngine
                 if (address.Value < 0 || !Store.Contains(address) || Store[address] is not FunctionInstance f || f.Module != instance) continue;
                 if ((uint)address.Value < (uint)_code.Length)
                 {
-                    if (_code[address.Value] is { } released) released.Released = true;
+                    if (_code[address.Value] is { } released)
+                    {
+                        released.Released = true;
+                        released.ForgetRemembered();
+                    }
                     _code[address.Value] = null;
                 }
                 Store.ReplaceFunction(address, new HostFunction(("released", "function"), f.Type,

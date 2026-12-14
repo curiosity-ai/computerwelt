@@ -248,6 +248,11 @@ public sealed partial class Kernel
         {
             if (!kmod.IsMemory64)
                 throw new ArgumentException("GuestMemoryAccess.Wrapped needs the wasm64 kernel", nameof(KernelOptions.MemoryAccess));
+            // The mask reaches the next power of two, and all of it is space on disk (allocated up
+            // front, so that a write can never fault on a full disk): a memory of another size would
+            // pay for up to twice itself in space the guest cannot use.
+            if (!System.Numerics.BitOperations.IsPow2((ulong)bytes))
+                throw new ArgumentException($"GuestMemoryAccess.Wrapped needs a power-of-two memory size, not {bytes >> 20} MiB", nameof(KernelOptions.MemoryMiB));
             // The mask's reach and the tail of offsets past it, all in this memory's own mapping.
             capacity = WasmSharedCode.WrapCapacity(bytes);
             _wrapMask = WasmSharedCode.WrapMaskFor(bytes);

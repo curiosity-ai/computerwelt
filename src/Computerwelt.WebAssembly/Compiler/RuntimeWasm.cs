@@ -109,7 +109,11 @@ public static partial class RuntimeWasm
     internal static int PushFramelessFrame(WasmCode code, CompiledFrames frames, int pc)
     {
         int sp = frames.Sp;
-        if ((uint)sp >= (uint)CompiledFrames.MaxFrames)
+        // A frameless function enters without the stack check, so its frame can be the one past
+        // the limit: the arrays keep a slot for it (MaxFrames + 1), and it never calls anything
+        // that keeps a frame, so there is at most one. Using it reports the trap or serves the
+        // interrupt where it happened instead of a stack overflow one frame late.
+        if ((uint)sp > (uint)CompiledFrames.MaxFrames)
         {
             throw new WasmRuntimeException("Runtime call stack exhausted", code.Instance!.Context.SnapshotCallStack())
             {
@@ -338,7 +342,11 @@ public static partial class RuntimeWasm
                 }
             }
         }
+        if (target.Released) return;
         targets[(int)index] = new CallTarget(ptr, target, typeHash);
+        target.Remembered(table, (int)index);
+        // Released meanwhile: its entry is dropped here, as Release drops the ones it knows of.
+        if (target.Released) target.ForgetRemembered();
     }
 
     /// <summary>

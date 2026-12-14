@@ -43,6 +43,15 @@ public sealed record MountOptions
     /// snapshot must be given the owner the mount had.
     /// </summary>
     public uint? Owner { get; init; }
+
+    /// <summary>
+    /// When set, only these paths of the mount (each, and everything below it) show as
+    /// <see cref="Owner"/>; every other file shows as root's. A container whose user is not root
+    /// gets its home directory as its own and the image's system files as root's, as Docker shows
+    /// them, rather than every file as the user's (which let the user replace /etc/passwd or a
+    /// setuid program through the overlay above).
+    /// </summary>
+    public IReadOnlyList<string>? OwnerPaths { get; init; }
 }
 
 /// <summary>A file system to mount at boot (<see cref="KernelOptions.Mounts"/>): the guest path, the file system, its options.</summary>
@@ -292,7 +301,7 @@ internal sealed partial class MountTable
             {
                 throw new MountException("EBUSY", $"cannot serve 9p on vsock port {P9.Port}: {e.Message}", e);
             }
-            P9Export exp = _server.Add(fs, options.ReadOnly, options.RequestTimeout ?? DefaultRequestTimeout, options.Owner ?? P9.DefaultOwner);
+            P9Export exp = _server.Add(fs, options.ReadOnly, options.RequestTimeout ?? DefaultRequestTimeout, options.Owner ?? P9.DefaultOwner, options.OwnerPaths);
             h = new Mount(this, exp, p, fs, options.ReadOnly);
             _mounts.Add(p, h);
         }

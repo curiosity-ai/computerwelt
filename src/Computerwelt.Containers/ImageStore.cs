@@ -334,7 +334,7 @@ public sealed class ImageStore : IDisposable
     async Task<IFileSystem> BuildRootAsync(ContainerImage image)
     {
         var fs = new InMemoryFileSystem(RootFileSystemLimits);
-        ImageContentFile? contents = KeepImageFilesInMemory ? null : ImageContentFile.Create(RootsDirectory);
+        ImageContentFile? contents = KeepImageFilesInMemory ? null : ImageContentFile.Create(RootsDirectory, RootFileSystemLimits.MaxTotalBytes);
         try
         {
             await fs.ChangeModeAsync(VPath.Root, 0b111_101_101).ConfigureAwait(false);
@@ -502,7 +502,13 @@ public sealed class ImageStore : IDisposable
     {
         string registry = r.Registry.Replace(':', '_');
         string platform = Platform.ToString().Replace('/', '-');
-        return Path.Combine([Directory, "refs", registry, .. r.Repository.Split('/'), $"{r.Tag ?? "latest"}@{platform}.json"]);
+        string refs = Path.GetFullPath(Path.Combine(Directory, "refs")) + Path.DirectorySeparatorChar;
+        string path = Path.GetFullPath(Path.Combine([refs, registry, .. r.Repository.Split('/'), $"{r.Tag ?? "latest"}@{platform}.json"]));
+        // ImageReference.Parse admits no "." or ".." component; a reference made another way must
+        // still land under refs/, never beside or above the store.
+        if (!path.StartsWith(refs, StringComparison.Ordinal))
+            throw new ArgumentException($"'{r}' does not name a path in the image store", nameof(r));
+        return path;
     }
 
     internal static async Task WriteAtomicAsync(string path, byte[] content, CancellationToken ct)

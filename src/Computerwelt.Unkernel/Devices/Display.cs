@@ -182,13 +182,16 @@ public sealed class Display
     public bool ScanoutActive => _source is not null;
 
     /// <summary>Lets another source have the display (virtio-gpu's scanout), or gives it back to kwfb (null).</summary>
-    internal void SetScanout(ScanoutSource? source)
+    internal void SetScanout(ScanoutSource? source, Action<Action>? defer = null)
     {
         if (source is null && _source is null) return;
         _source = source;
         if (source is not null) Interlocked.Increment(ref Stats.Attaches);
         else Interlocked.Increment(ref Stats.Detaches);
-        Notify();
+        // The device sets its scanout under its lock: the handlers run once it is released
+        // (a handler that waited for another thread taking that lock would deadlock the device).
+        if (defer is not null) defer(Notify);
+        else Notify();
     }
 
     /// <summary>Counts mode changes (attaches and detaches): a frame reader learns of one without the event.</summary>

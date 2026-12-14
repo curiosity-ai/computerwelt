@@ -187,6 +187,13 @@ internal sealed class DockerCommand(DockerHost host, string name) : IBuiltin
         {
             return Fail($"{e.Message}\nSee '{Name} {command} --help'.", RunError);
         }
+        catch (Exception e) when (e is not ShellException && !(e is OperationCanceledException && cancellationToken.IsCancellationRequested))
+        {
+            // What a registry, an image or a guest program made fail (a malformed manifest, an
+            // unreachable host, a hostile /etc/passwd) is the command's error, never a host
+            // exception leaving the sandbox.
+            return Fail($"Error response from daemon: {e.Message}", command == "run" ? RunError : 1);
+        }
     }
 
     const string VersionLine = "Docker command for Computerwelt containers (API subset: run, exec, ps, logs, stop, kill, rm, wait, cp, pull, images)";

@@ -2,6 +2,7 @@ using Computerwelt.WebAssembly.Compiler;
 using Wacs.Core;
 using Wacs.Core.Runtime;
 using Wacs.Core.Runtime.Types;
+using Wacs.Core.Runtime.Exceptions;
 using WasmModule = Wacs.Core.Module;
 
 namespace Computerwelt.Unkernel.Tests;
@@ -233,5 +234,106 @@ public class LargeFrameTests
         else if (shallowError is not null) Assert.Contains("stack", shallowError.Message, StringComparison.OrdinalIgnoreCase);
         Assert.NotNull(error);
         Assert.Contains("stack", error!.Message, StringComparison.OrdinalIgnoreCase);
+    }
+}
+
+/// <summary>
+/// A frameless function is entered without the stack check, so it can run with the frame count
+/// at its limit: a trap in it is still reported as that trap (its frame takes the spare slot),
+/// never as a stack overflow blamed on it one frame late.
+/// </summary>
+public class FramelessAtTheFrameLimitTests
+{
+    const byte I32 = WasmBuilder.I32;
+
+    [Fact]
+    public void A_trap_in_a_frameless_function_at_the_limit_is_reported_as_the_trap()
+    {
+        var b = new WasmBuilder().Memory(0, 1, 0);
+        int type = b.Type([I32], [I32]);
+        // leaf(p) = load p: frameless, and out of bounds for p = 65536.
+        int leaf = b.Func("leaf", [I32], [I32], [0x20, 0x00, 0x28, 0x02, 0x00]);
+        // deep(n, p) = n == 0 ? (call_indirect leaf)(p) : deep(n - 1, p): a frame per level, and
+        // leaf reached through the table so that it is never inlined.
+        int deepIndex = leaf + 1;
+        int deep = b.Func("deep", [I32, I32], [I32],
+        [
+            0x20, 0x00, 0x45, 0x04, 0x7f,
+            0x20, 0x01, 0x41, 0x00, 0x11, (byte)type, 0x00,
+            0x05,
+            0x20, 0x00, 0x41, 0x01, 0x6b, 0x20, 0x01, 0x10, (byte)deepIndex,
+            0x0b,
+        ]);
+        Assert.Equal(deepIndex, deep);
+        b.Table(0, leaf);
+        byte[] wasm = b.Build();
+        var runtime = new WasmRuntime();
+        WasmModule module = BinaryModuleParser.ParseWasm(wasm, lazyFunctionBodies: true);
+        ModuleInstance instance = runtime.InstantiateModule(module, [], new RuntimeOptions());
+        WasmEngine engine = WasmEngine.Get(runtime);
+        engine.Attach(instance, wasm);
+        var exports = new Dictionary<string, FuncAddr>();
+        foreach (ExportInstance e in instance.Exports)
+            if (e.Value is ExternalValue.Function f)
+            {
+                exports[e.Name] = f.Address;
+                Assert.True(engine.CompileNow(f.Address), e.Name);
+            }
+        Assert.True(engine.FindCode(exports["leaf"])!.Frameless);
+        int leafAddr = exports["leaf"].Value;
+
+        int traps = 0, overflows = 0;
+        string? wrong = null;
+        var thread = new Thread(() =>
+        {
+            // The first depth that overflows (the compiler may inline some levels of deep, so it is
+            // searched for), then every depth around it: each either traps in leaf or overflows
+            // entering deep, and the last that traps has leaf's frame at the limit.
+            bool Overflows(int n)
+            {
+                try
+                {
+                    runtime.Invoke(exports["deep"], [new Value(n), new Value(65536)]);
+                    return false;
+                }
+                catch (WasmRuntimeException e) when (e.Message.Contains("stack exhausted", StringComparison.Ordinal))
+                {
+                    return true;
+                }
+                catch (TrapException)
+                {
+                    return false;
+                }
+            }
+            int lo = 0, hi = 1 << 22;
+            while (lo < hi)
+            {
+                int mid = (lo + hi) / 2;
+                if (Overflows(mid)) hi = mid;
+                else lo = mid + 1;
+            }
+            for (int n = Math.Max(0, lo - 64); n <= lo + 8; n++)
+            {
+                try
+                {
+                    runtime.Invoke(exports["deep"], [new Value(n), new Value(65536)]);
+                    wrong ??= $"n={n} returned";
+                }
+                catch (WasmRuntimeException e) when (e.Message.Contains("stack exhausted", StringComparison.Ordinal))
+                {
+                    overflows++;
+                    if (e.CalleeFuncAddr == leafAddr) wrong ??= $"n={n}: the overflow was blamed on the frameless leaf";
+                }
+                catch (TrapException)
+                {
+                    traps++;
+                    if (overflows > 0) wrong ??= $"n={n} trapped after a shallower depth overflowed";
+                }
+            }
+        }, 512 << 20);
+        thread.Start();
+        thread.Join();
+        Assert.Null(wrong);
+        Assert.True(traps > 0 && overflows > 0, $"traps {traps}, overflows {overflows}");
     }
 }

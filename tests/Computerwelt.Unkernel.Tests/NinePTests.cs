@@ -221,6 +221,36 @@ public class NinePTests
         Assert.Equal(5UL, r.U64());
     }
 
+    /// <summary>With OwnerPaths, only those subtrees show as the owner; the rest is root's (a container's non-root user).</summary>
+    [Fact]
+    public async Task OwnerPaths_LimitTheOwnerToTheirSubtrees()
+    {
+        var fs = new InMemoryFileSystem();
+        await fs.CreateDirectoryAsync("/home/app/.dotnet", recursive: true);
+        await fs.CreateDirectoryAsync("/etc", false);
+        await fs.WriteFileAsync("/etc/passwd", "x"u8.ToArray());
+        await fs.CreateDirectoryAsync("/home/appx", false);
+        var server = (P9Server)System.Runtime.CompilerServices.RuntimeHelpers.GetUninitializedObject(typeof(P9Server));
+        var exp = new P9Export(server, "fs1", new P9Backend(fs, _ => { }), true, TimeSpan.Zero) { Owner = 1000, OwnerPaths = ["/home/app"] };
+        var c = new Client(new P9Session(exp, P9.MSize));
+        await c.Ok(P9.Tattach, Attach(0));
+        async Task<uint> Uid(uint fid, params string[] names)
+        {
+            await c.Ok(P9.Twalk, Walk(0, fid, names));
+            var w = new P9Writer();
+            w.U32(fid).U64(P9.StatsBasic);
+            var r = new P9Reader((await c.S.CallAsync(P9.Tgetattr, w.Finish(P9.Tgetattr, 1), () => false)).Finish(P9.Tgetattr + 1, 1));
+            r.U64(); r.U8(); r.U32(); r.U64(); r.U32();
+            return r.U32();
+        }
+        Assert.Equal(1000u, await Uid(1, "home", "app"));
+        Assert.Equal(1000u, await Uid(2, "home", "app", ".dotnet"));
+        Assert.Equal(0u, await Uid(3, "etc", "passwd"));
+        Assert.Equal(0u, await Uid(4, "home"));
+        Assert.Equal(0u, await Uid(5, "home", "appx"));
+        Assert.Equal(0u, await Uid(6));
+    }
+
     static async Task<ulong> QidPath(Client c, uint fid)
     {
         (byte t, P9Reader r) = await c.Call(P9.Tgetattr, w => w.U32(fid).U64(P9.StatsBasic));
