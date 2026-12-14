@@ -390,12 +390,13 @@ public class NinePTests
 
         public VsockHost Host => _k.Vsock;
 
-        public void Send(uint port, ushort op, ReadOnlySpan<byte> payload = default) =>
-            Host.Receive(VsockProtocol.Encode(new VsockProtocol.Header(3, 2, port, P9.Port, 0, VsockProtocol.TypeStream, op, 0, 1 << 18, 0), payload));
+        public void Send(uint port, ushort op, ReadOnlySpan<byte> payload = default, uint flags = 0) =>
+            Host.Receive(VsockProtocol.Encode(new VsockProtocol.Header(3, 2, port, P9.Port, 0, VsockProtocol.TypeStream, op, flags, 1 << 18, 0), payload));
 
-        public void Connect(uint port)
+        /// <summary>Connects from guest <paramref name="port"/>, as process <paramref name="pid"/> (the stamp kwvsock puts on the request).</summary>
+        public void Connect(uint port, uint pid = 0)
         {
-            Send(port, VsockProtocol.OpRequest);
+            Send(port, VsockProtocol.OpRequest, flags: pid);
             Send(port, VsockProtocol.OpRw, new P9Writer().U32(P9.MSize).Str(P9.Version).Finish(P9.Tversion, 1));
         }
 
@@ -479,6 +480,32 @@ public class NinePTests
         Assert.False(a.Connected);
         g.Attach(2001, a.Name);
         Assert.Equal(P9.EBUSY, await g.AttachReply(2001));
+        server.Close();
+    }
+
+    /// <summary>
+    /// The attach name reaches the guest on kw9p's command line, which any guest user can read in
+    /// /proc: an export the host is mounting takes an attach only from the kw9p it started, as the
+    /// guest kernel stamps each connection with the process that opened it.
+    /// </summary>
+    [Fact]
+    public async Task AnExportBeingMounted_IsAttachedOnlyByTheProcessTheHostStarted()
+    {
+        using var g = new Guest();
+        var server = new P9Server(g.Host, _ => { });
+        P9Export a = server.Add(new InMemoryFileSystem(), false, TimeSpan.Zero);
+        a.Attacher = new TaskCompletionSource<uint>();
+        // Another process that read the name: refused (it waits for the host to learn its pid first).
+        g.Connect(4000, pid: 50);
+        g.Attach(4000, a.Name);
+        a.Attacher.SetResult(77);
+        Assert.Equal(P9.EPERM, await g.AttachReply(4000));
+        Assert.False(a.Connected);
+        // The host's kw9p: attached.
+        g.Connect(4001, pid: 77);
+        g.Attach(4001, a.Name);
+        Assert.Equal(0, await g.AttachReply(4001));
+        Assert.True(a.Connected);
         server.Close();
     }
 

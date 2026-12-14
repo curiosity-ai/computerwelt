@@ -83,14 +83,13 @@ internal sealed partial class MountTable
                 throw new MountException("EBUSY", $"cannot serve 9p on vsock port {P9.Port}: {e.Message}", e);
             }
             P9Export exp = _server.Add(fs, false, DefaultRequestTimeout, owner: 0);
+            exp.Attacher = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
             h = new Mount(this, exp, "/", fs, false);
             _mounts.Add("/", h);
         }
         Watch(h);
         string script = $$"""
             set -e
-            mkdir -p {{RootMountPoint}}
-            {{Kwbox}} 9p {{h.Export.Name}} {{RootMountPoint}}
             cd {{RootMountPoint}}
             mkdir -p dev proc sys run tmp
             for m in dev proc sys run; do mount --move /$m {{RootMountPoint}}/$m; done
@@ -108,10 +107,15 @@ internal sealed partial class MountTable
         GuestExecResult r;
         try
         {
-            r = await GuestRun("/bin/sh", ["-c", script], timeout, ct).ConfigureAwait(false);
+            // kw9p runs as the process the host starts, not under a shell: the export takes an
+            // attach only from that pid (P9Export.Attacher).
+            r = await GuestRun("/bin/mkdir", ["-p", RootMountPoint], timeout, ct).ConfigureAwait(false);
+            if (r.ExitCode == 0) r = await GuestRun(Kwbox, ["9p", h.Export.Name, RootMountPoint], timeout, ct, h.Export.Attacher).ConfigureAwait(false);
+            if (r.ExitCode == 0) r = await GuestRun("/bin/sh", ["-c", script], timeout, ct).ConfigureAwait(false);
         }
         catch (Exception e)
         {
+            h.Export.Attacher?.TrySetResult(0);
             h.Gone();
             if (e is OperationCanceledException) throw;
             string code = (e as GuestProcessException)?.Code ?? "";
@@ -120,6 +124,7 @@ internal sealed partial class MountTable
         }
         if (r.ExitCode != 0)
         {
+            h.Export.Attacher?.TrySetResult(0);
             h.Gone();
             string text = (r.Stderr.Length > 0 ? r.Stderr : r.Stdout).Trim();
             int nl = text.LastIndexOf('\n');

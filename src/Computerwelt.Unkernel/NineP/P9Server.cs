@@ -99,6 +99,17 @@ internal sealed class P9Export(P9Server server, string name, P9Backend backend, 
     /// <summary>What the guest changed through it.</summary>
     public Action<MountChangeKind, string, string?>? OnChange;
 
+    /// <summary>
+    /// When set, the one process whose connection may attach: the kw9p the host started (its pid,
+    /// as the guest's kwtty reported it). The guest kernel stamps each connection with the process
+    /// that opened it, so another process that read the attach name from kw9p's command line (any
+    /// guest user can, in /proc) is refused. Null for an export restored with its connection.
+    /// </summary>
+    internal TaskCompletionSource<uint>? Attacher { get; set; }
+
+    /// <summary>How long an attach waits for the host to learn the pid it expects.</summary>
+    internal static readonly TimeSpan AttacherWait = TimeSpan.FromSeconds(30);
+
     /// <summary>The first attach: binds <paramref name="c"/> to the export, unless another connection was bound first or it was removed.</summary>
     internal bool TryOpen(P9Connection c)
     {
@@ -535,6 +546,24 @@ internal sealed class P9Connection
                 _server.Log("[9p] attach to a file system that is not served");
                 lock (_gate) Send(P9.ErrorReply(tag, P9.ENOENT));
                 return;
+            }
+            if (exp.Attacher is { } expected)
+            {
+                uint want;
+                try
+                {
+                    want = await expected.Task.WaitAsync(P9Export.AttacherWait).ConfigureAwait(false);
+                }
+                catch (Exception e) when (e is TimeoutException or OperationCanceledException)
+                {
+                    want = 0;
+                }
+                if (want == 0 || _conn.PeerPid != want)
+                {
+                    _server.Log($"[9p] {exp.Name}: attach from process {_conn.PeerPid} refused (the host started {(want == 0 ? "none" : want.ToString(System.Globalization.CultureInfo.InvariantCulture))})");
+                    lock (_gate) Send(P9.ErrorReply(tag, P9.EPERM));
+                    return;
+                }
             }
             // The session first, as OnConnection may look at it; dropped again if another connection owns the export.
             Session = new P9Session(exp, MSize);

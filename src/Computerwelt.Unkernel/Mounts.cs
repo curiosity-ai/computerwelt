@@ -302,6 +302,7 @@ internal sealed partial class MountTable
                 throw new MountException("EBUSY", $"cannot serve 9p on vsock port {P9.Port}: {e.Message}", e);
             }
             P9Export exp = _server.Add(fs, options.ReadOnly, options.RequestTimeout ?? DefaultRequestTimeout, options.Owner ?? P9.DefaultOwner, options.OwnerPaths);
+            exp.Attacher = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
             h = new Mount(this, exp, p, fs, options.ReadOnly);
             _mounts.Add(p, h);
         }
@@ -311,10 +312,11 @@ internal sealed partial class MountTable
         try
         {
             string[] args = options.ReadOnly ? ["9p", h.Export.Name, p, "ro"] : ["9p", h.Export.Name, p];
-            r = await GuestRun(Kwbox, args, timeout, cancellationToken).ConfigureAwait(false);
+            r = await GuestRun(Kwbox, args, timeout, cancellationToken, h.Export.Attacher).ConfigureAwait(false);
         }
         catch (Exception e)
         {
+            h.Export.Attacher?.TrySetResult(0);
             h.Gone();
             string msg = e.Message;
             string code = (e as GuestProcessException)?.Code ?? "";
@@ -328,6 +330,7 @@ internal sealed partial class MountTable
         }
         if (r.ExitCode != 0)
         {
+            h.Export.Attacher?.TrySetResult(0);
             h.Gone();
             // kw9p's last line is "kw9p: what: text (errno N)".
             string text = (r.Stderr.Length > 0 ? r.Stderr : r.Stdout).Trim();
@@ -371,8 +374,15 @@ internal sealed partial class MountTable
         };
 
     /// <summary>Run a guest program as root with a deadline over the whole run (mounts.ts guestRun).</summary>
-    Task<GuestExecResult> GuestRun(string file, string[] args, TimeSpan timeout, CancellationToken ct) =>
-        Kwtty.ExecAsync(_kernel.Vsock, file, args, new GuestExecOptions { User = "root", WorkingDirectory = "/", ConnectTimeout = timeout, Timeout = timeout }, ct);
+    Task<GuestExecResult> GuestRun(string file, string[] args, TimeSpan timeout, CancellationToken ct, TaskCompletionSource<uint>? attacher = null) =>
+        Kwtty.ExecAsync(_kernel.Vsock, file, args, new GuestExecOptions
+        {
+            User = "root",
+            WorkingDirectory = "/",
+            ConnectTimeout = timeout,
+            Timeout = timeout,
+            Started = attacher is null ? null : pid => attacher.TrySetResult((uint)pid),
+        }, ct);
 
     /// <summary>A handle is gone: free its path.</summary>
     internal void Release(Mount h)

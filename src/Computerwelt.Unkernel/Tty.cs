@@ -28,6 +28,9 @@ public sealed class GuestProcessException(string code, string message, Exception
 /// <summary>What <see cref="Kernel.ExecAsync(string, IReadOnlyList{string}?, GuestExecOptions?, CancellationToken)"/> takes.</summary>
 public sealed record GuestExecOptions
 {
+    /// <summary>Called with the guest pid of the process as soon as the guest has started it.</summary>
+    internal Action<int>? Started { get; init; }
+
     /// <summary>The working directory. Default the user's home.</summary>
     public string? WorkingDirectory { get; init; }
 
@@ -283,6 +286,7 @@ public static partial class Kwtty
                     throw TimedOut(options.Port);
                 }
             }
+            options.Started?.Invoke(pid);
             _ = FeedAsync(conn, options.Input);
             return await Collect(conn, parser, buf, pid, options, cancellationToken).ConfigureAwait(false);
         }
