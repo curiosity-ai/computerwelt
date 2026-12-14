@@ -23,6 +23,12 @@ public sealed class ShellState
 {
     private readonly List<Scope> _scopes = [new Scope()];
 
+    /// <summary>
+    /// The process substitutions this session has made, which number their files. Per session:
+    /// a counter shared by the process would show one tenant how busy the others are.
+    /// </summary>
+    internal int ProcessSubstitutions;
+
     /// <summary>Creates a state with only the global scope.</summary>
     public ShellState()
     {

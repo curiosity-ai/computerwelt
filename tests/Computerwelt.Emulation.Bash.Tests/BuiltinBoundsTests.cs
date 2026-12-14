@@ -132,4 +132,24 @@ public sealed class BuiltinBoundsTests
         ExecResult r = await bash.ExecAsync("echo a | sed ':a;s/a/aa/;ba'");
         Assert.Contains("max_work_units", r.Stderr.ToString(), StringComparison.Ordinal);
     }
+
+    [Fact]
+    public async Task Awk_dynamic_patterns_do_not_grow_the_shared_cache_without_bound()
+    {
+        var result = await NewShell().ExecAsync("""awk 'BEGIN { for (i = 0; i < 5000; i++) if ("x" ~ ("p" i)) n++; print n + 0 }'""");
+
+        Assert.Equal("0\n", result.Stdout.ToString());
+        Assert.True(Computerwelt.Emulation.Bash.Builtins.Awk.AwkRegexes.CachedCount <= Computerwelt.Emulation.Bash.Builtins.Awk.AwkRegexes.MaxCached);
+    }
+
+    [Fact]
+    public async Task Process_substitution_names_are_numbered_per_session()
+    {
+        var first = NewShell();
+        await first.ExecAsync("for i in 1 2 3 4 5; do cat <(true) >/dev/null; done");
+
+        var second = await NewShell().ExecAsync("echo <(true)");
+
+        Assert.Equal("/tmp/.bashkit-procsub-1\n", second.Stdout.ToString());
+    }
 }

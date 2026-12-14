@@ -343,7 +343,7 @@ public sealed class Expander
         WordPart.ProcessSubstitution substitution,
         CancellationToken cancellationToken)
     {
-        var path = VPath.Parse($"/tmp/.bashkit-procsub-{Interlocked.Increment(ref _processSubstitutionCount)}");
+        var path = VPath.Parse($"/tmp/.bashkit-procsub-{Interlocked.Increment(ref _state.ProcessSubstitutions)}");
         await _fileSystem.CreateDirectoryAsync(VPath.Parse("/tmp"), recursive: true, cancellationToken);
 
         if (substitution.Output)
@@ -377,8 +377,6 @@ public sealed class Expander
         _pendingWriters.Clear();
         return pending;
     }
-
-    private static int _processSubstitutionCount;
 
     private string ExpandTilde(string user)
     {

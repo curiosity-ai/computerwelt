@@ -147,14 +147,37 @@ public sealed class PyType : PyCallable
 /// <summary>The built-in type objects, and the mapping from a value to its type.</summary>
 public static class TypeRegistry
 {
-    /// <summary>Every built-in type, by name.</summary>
-    public static Dictionary<string, PyType> All { get; } = new(StringComparer.Ordinal);
+    private static readonly Dictionary<string, PyType> BuiltIn = new(StringComparer.Ordinal);
+
+    // Types made for host values on demand, and the process-wide ones a module registers
+    // (numpy's ndarray). Kept apart from the built-ins: every run's builtins are copied from
+    // those, and a type one run caused to exist must not appear among another run's names.
+    private static readonly Dictionary<string, PyType> Hosted = new(StringComparer.Ordinal);
+
+    /// <summary>
+    /// Every built-in type, by name. Fixed once the registry is initialised: it is copied into
+    /// every run's builtins, so nothing a run does may add to it.
+    /// </summary>
+    public static IReadOnlyDictionary<string, PyType> All => BuiltIn;
 
     private static PyType Define(string name, Func<PyObject, bool> matches, Func<PyObject[], PyDict?, PyObject> construct)
     {
         var type = new PyType(name, matches, construct);
-        All[name] = type;
+        BuiltIn[name] = type;
         return type;
+    }
+
+    /// <summary>
+    /// Registers a process-wide type object as the type of host values named
+    /// <paramref name="type"/>'s name. Only for a type with no per-run state: every run that
+    /// asks <c>type(x)</c> of such a value gets this one object.
+    /// </summary>
+    internal static void RegisterHosted(PyType type)
+    {
+        lock (Hosted)
+        {
+            Hosted.TryAdd(type.Name, type);
+        }
     }
 
     /// <summary><c>object</c>.</summary>
@@ -415,9 +438,14 @@ public static class TypeRegistry
     /// <summary>Gets, creating if needed, the type object for a host-supplied name.</summary>
     private static PyType Named(string name)
     {
-        lock (All)
+        if (BuiltIn.TryGetValue(name, out var builtIn))
         {
-            if (All.TryGetValue(name, out var known))
+            return builtIn;
+        }
+
+        lock (Hosted)
+        {
+            if (Hosted.TryGetValue(name, out var known))
             {
                 return known;
             }
@@ -428,7 +456,7 @@ public static class TypeRegistry
                 static (_, _) =>
                 throw new PyRaise(PyErrors.TypeError("cannot create instances of a host type")));
 
-            All[name] = type;
+            Hosted[name] = type;
             return type;
         }
     }
