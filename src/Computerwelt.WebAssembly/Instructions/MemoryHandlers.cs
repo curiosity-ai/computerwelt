@@ -37,17 +37,28 @@ namespace Wacs.Core.Instructions
         /// <c>GeneratedDispatcher</c> partial — the helpers live on a different class.
         /// </summary>
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        /// <summary>
+        /// Computerwelt: the effective address of an access of <paramref name="width"/> bytes, or a
+        /// trap: in unsigned arithmetic that cannot wrap (a memory64 offset is any u64, and the
+        /// signed sum and end it replaced could overflow into a negative end that passed).
+        /// </summary>
+        internal static long CheckedEa(Wacs.Core.Runtime.Types.MemoryInstance mem, uint addr, ulong offset, int width, string op, string what)
+        {
+            ulong ea = addr + offset;
+            ulong len = mem.ByteLength;
+            if (ea < offset || ea > len || len - ea < (ulong)width)
+                throw new Wacs.Core.Runtime.Types.TrapException(
+                    $"{op}: out of bounds {what} (ea={addr}+{offset}, width={width}, size={len})");
+            return (long)ea;
+        }
+
         internal static Span<byte> MemSlice(ExecContext ctx, uint memIdx, uint addr, ulong offset, int width, string op)
         {
             var mem = ctx.Store[ctx.Frame.Module.MemAddrs[(MemIdx)memIdx]];
-            long ea = (long)addr + (long)offset;
             // ByteLength + AsSpan dispatch by StorageMode, so this
             // single chokepoint covers every [OpHandler] memory
             // load/store / narrow / size on either backing.
-            long len = (long)mem.ByteLength;
-            if (ea < 0 || ea + width > len)
-                throw new Wacs.Core.Runtime.Types.TrapException(
-                    $"{op}: out of bounds memory access (ea={ea}, width={width}, size={len})");
+            long ea = CheckedEa(mem, addr, offset, width, op, "memory access");
             // (nuint)ea instead of (int)ea — keeps the full unsigned
             // range so the AsSpan(nuint, int) overload fires and
             // NativePointer memories past 2 GiB don't wrap to a
@@ -204,8 +215,9 @@ namespace Wacs.Core.Instructions
             if (n == 0) return;
             // Span<byte>.CopyTo memmoves underneath; handles either
             // backing for mem (data segment is always byte[]).
+            // Computerwelt: d as a long (a memory past 2 GiB); n fits the data segment's int.
             new ReadOnlySpan<byte>(data.Data, (int)s, (int)n)
-                .CopyTo(mem.AsSpan((int)d, (int)n));
+                .CopyTo(mem.AsSpan((long)d, (int)n));
         }
 
         // 0xFC 09 data.drop — invalidate the data segment (subsequent memory.init traps).
@@ -226,7 +238,8 @@ namespace Wacs.Core.Instructions
             // Span<byte>.CopyTo dispatches to Buffer.Memmove under
             // the hood, which handles overlap correctly even when
             // src and dst alias the same backing.
-            src.AsSpan((int)s, (int)n).CopyTo(dst.AsSpan((int)d, (int)n));
+            // Computerwelt: addresses past 2 GiB and lengths past int.MaxValue (a 4 GiB memory).
+            BulkBytes.Copy(src, s, dst, d, n);
         }
 
         // 0xFC 0B memory.fill — mem[d..d+n] = (byte)val for the low 8 bits of val.
@@ -238,7 +251,7 @@ namespace Wacs.Core.Instructions
             if ((long)d + n > (long)mem.ByteLength)
                 throw new Wacs.Core.Runtime.Types.TrapException("memory.fill: out of bounds memory access");
             if (n == 0) return;
-            mem.AsSpan((int)d, (int)n).Fill((byte)val);
+            BulkBytes.Fill(mem, d, (byte)val, n);
         }
 
         // ---- Size/Grow -----------------------------------------------------------------

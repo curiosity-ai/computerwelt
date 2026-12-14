@@ -86,7 +86,7 @@ namespace Wacs.Core.Instructions.GC
             
             ArrayLimits.CheckLength(arrayType, n);
             //10
-            var ai = new StoreArray(a, arrayType, val, n);
+            var ai = new StoreArray(context.Store.Heap, a, arrayType, val, n);
             ai.DefType = context.Frame.Module.Types[X];
             
             //13
@@ -154,7 +154,7 @@ namespace Wacs.Core.Instructions.GC
             //10,11 skip the stack since we're inline
             ArrayLimits.CheckLength(arrayType, n);
             var a = context.Store.AddArray();
-            var ai = new StoreArray(a, arrayType, n);
+            var ai = new StoreArray(context.Store.Heap, a, arrayType, n);
             ai.DefType = context.Frame.Module.Types[X];
             var refArray = new Value(ValType.Ref | (ValType)X, ai);
             context.OpStack.PushValue(refArray);
@@ -231,7 +231,7 @@ namespace Wacs.Core.Instructions.GC
             //11,12
             var a = context.Store.AddArray();
             //10
-            var ai = new StoreArray(a, arrayType, ref values);
+            var ai = new StoreArray(context.Store.Heap, a, arrayType, ref values);
             ai.DefType = context.Frame.Module.Types[X];
             //13
             var refArray = new Value(ValType.Ref | (ValType)X, ai);
@@ -342,7 +342,7 @@ namespace Wacs.Core.Instructions.GC
             //19 skip the stack since we're inline
             var a = context.Store.AddArray();
             //17,18
-            var ai = new StoreArray(a, arrayType, b, n, z);
+            var ai = new StoreArray(context.Store.Heap, a, arrayType, b, n, z);
             ai.DefType = context.Frame.Module.Types[X];
             var refArray = new Value(ValType.Ref | (ValType)X, ai);
             context.OpStack.PushValue(refArray);
@@ -442,7 +442,7 @@ namespace Wacs.Core.Instructions.GC
             
             var a = context.Store.AddArray();
             //17,18
-            var ai = new StoreArray(a, arrayType, refs);
+            var ai = new StoreArray(context.Store.Heap, a, arrayType, refs);
             ai.DefType = context.Frame.Module.Types[X];
             var refArray = new Value(ValType.Ref | (ValType)X, ai);
             context.OpStack.PushValue(refArray);

@@ -109,6 +109,11 @@ namespace Wacs.Core.Types
                 var defIndex = recType.DefIndex.Value + subIndex;
                 var comptype = sub.Body;
 
+                // Computerwelt: a supertype declared before the subtype (so a chain has no
+                // cycle), and a chain no deeper than V8's 63 (kV8MaxRttSubtypingDepth).
+                if (vContext.Types[(TypeIdx)defIndex].Canonical.Invalid is { } invalid)
+                    throw new ValidationException(invalid);
+
                 foreach (var y in sub.SuperTypeIndexes)
                 {
                     if (!vContext.Types.Contains(y))

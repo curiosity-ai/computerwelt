@@ -6,6 +6,7 @@
 //
 //     http://www.apache.org/licenses/LICENSE-2.0
 
+using System;
 using System.Threading;
 using Wacs.Core.Runtime.Exceptions;
 using Wacs.Core.Runtime.Types;
@@ -35,32 +36,44 @@ namespace Wacs.Core.Runtime.Concurrency
     {
         public ConcurrencyPolicyMode Mode => ConcurrencyPolicyMode.NotSupported;
 
-        public int Wait32(MemoryInstance mem, long addr, int expected, long timeoutNs)
+        public int Wait32(MemoryInstance mem, long addr, int expected, long timeoutNs) =>
+            Wait32(null!, mem, addr, expected, timeoutNs);
+
+        public int Wait64(MemoryInstance mem, long addr, long expected, long timeoutNs) =>
+            Wait64(null!, mem, addr, expected, timeoutNs);
+
+        public int Wait32(ExecContext context, MemoryInstance mem, long addr, int expected, long timeoutNs)
         {
             int current = mem.AtomicLoadInt32(addr);
             if (current != expected) return 2; // not-equal
-            return BlockOrTrap(timeoutNs);
+            return BlockOrTrap(context, timeoutNs);
         }
 
-        public int Wait64(MemoryInstance mem, long addr, long expected, long timeoutNs)
+        public int Wait64(ExecContext context, MemoryInstance mem, long addr, long expected, long timeoutNs)
         {
             long current = mem.AtomicLoadInt64(addr);
             if (current != expected) return 2;
-            return BlockOrTrap(timeoutNs);
+            return BlockOrTrap(context, timeoutNs);
         }
 
         public int Notify(MemoryInstance mem, long addr, int maxWaiters) => 0;
 
-        private static int BlockOrTrap(long timeoutNs)
+        private static int BlockOrTrap(ExecContext? context, long timeoutNs)
         {
             if (timeoutNs < 0)
                 throw new TrapException(
                     "atomic.wait would deadlock (ConcurrencyPolicy=NotSupported with infinite timeout)");
-            // Round up to at least 1 ms, clamp to int.MaxValue.
-            long ms = timeoutNs / 1_000_000;
-            if (ms <= 0) ms = 0;
-            else if (ms > int.MaxValue) ms = int.MaxValue;
-            if (ms > 0) Thread.Sleep((int)ms);
+            // Computerwelt: sleeps in slices, polling the context's interrupts between them
+            // (a finite timeout may still be centuries).
+            long deadline = HostDefinedPolicy.Deadline(timeoutNs);
+            while (true)
+            {
+                TimeSpan slice = HostDefinedPolicy.NextSlice(deadline);
+                if (slice <= TimeSpan.Zero) break;
+                Thread.Sleep(slice);
+                if (System.Diagnostics.Stopwatch.GetTimestamp() >= deadline) break;
+                context?.PollInterrupts();
+            }
             return 1; // timed-out
         }
     }

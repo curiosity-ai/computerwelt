@@ -75,7 +75,16 @@ namespace Wacs.Core.Runtime.Types
         private TableInstance(TableType type, IEnumerable<Value> elems) =>
             (Type, Elements) = ((TableType)type.Clone(), elems.ToList());
 
-        public TableInstance Clone() => new(Type, Elements);
+        public TableInstance Clone() => new(Type, Elements) { ElementDefType = ElementDefType };
+
+        /// <summary>
+        /// Computerwelt: the defined type of a typed element type, resolved in the module that
+        /// defined the table (null: none, or a host table), for import checks in other modules.
+        /// </summary>
+        public Wacs.Core.Types.DefType? ElementDefType { get; set; }
+
+        /// <summary>Computerwelt: the budget the table's growth is charged to (<see cref="Store.AddTable"/>).</summary>
+        public HeapBudget? Budget { get; set; }
 
         /// <summary>
         /// Serializes concurrent <see cref="Grow"/> calls against each other and
@@ -142,6 +151,12 @@ namespace Wacs.Core.Runtime.Types
                 // bounds-checked reads never OOB. Without this, List<T>.Add's
                 // internal on-demand doubling could expose a reader to an array that
                 // hasn't yet been sized to hold a concurrent-reader-visible Count.
+                // Computerwelt: charged before the entries are allocated (int.MaxValue: a List's most).
+                if (len > int.MaxValue)
+                    return false;
+                if (Budget is { } budget && !budget.TryCharge(HeapBudget.TableBytes(numEntries)))
+                    return false;
+
                 if ((int)len > Elements.Capacity)
                     Elements.Capacity = (int)len;
 

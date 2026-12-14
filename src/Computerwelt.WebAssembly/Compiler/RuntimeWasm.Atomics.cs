@@ -170,7 +170,7 @@ public static partial class RuntimeWasm
         WasmInstanceData data = code.Instance!;
         MemoryInstance mem = data.Memories[memory];
         data.Frames.Pc[data.Frames.Sp - 1] = pc;
-        return data.Context.ConcurrencyPolicy.Wait32(mem, address, expected, timeoutNs);
+        return data.Context.ConcurrencyPolicy.Wait32(data.Context, mem, address, expected, timeoutNs);
     }
 
     /// <summary>memory.atomic.wait64 at a checked address.</summary>
@@ -179,6 +179,6 @@ public static partial class RuntimeWasm
         WasmInstanceData data = code.Instance!;
         MemoryInstance mem = data.Memories[memory];
         data.Frames.Pc[data.Frames.Sp - 1] = pc;
-        return data.Context.ConcurrencyPolicy.Wait64(mem, address, expected, timeoutNs);
+        return data.Context.ConcurrencyPolicy.Wait64(data.Context, mem, address, expected, timeoutNs);
     }
 }

@@ -122,7 +122,7 @@ namespace Wacs.Core.Instructions
             Catches = reader.ParseVector(CatchType.Parse);
             Block = new Block(
                 blockType: blockType,
-                seq: new InstructionSequence(reader.ParseUntil(BinaryModuleParser.ParseInstruction, IsEnd))
+                seq: new InstructionSequence(BinaryModuleParser.ParseBlockBody(reader, IsEnd))
             );
             return this;
         }

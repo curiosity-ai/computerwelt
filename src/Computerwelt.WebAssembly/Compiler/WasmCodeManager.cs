@@ -474,6 +474,9 @@ public sealed class WasmCode : ICompiledFunctionCode
         lock (_slots) _slots.Add((slots, index));
     }
 
+    /// <summary>Computerwelt: the function was released (<see cref="WasmEngine.Release"/>): its entry becomes <paramref name="trap"/>.</summary>
+    internal void ReleaseTo(Delegate trap) => SetEntry(trap);
+
     void SetEntry(Delegate entry)
     {
         Entry = entry;

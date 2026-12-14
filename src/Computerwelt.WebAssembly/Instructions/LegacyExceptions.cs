@@ -70,11 +70,11 @@ namespace Wacs.Core.Instructions
         {
             var blockType = ValTypeParser.Parse(reader, parseBlockIndex: true, parseStorageType: false);
             _blocks.Clear();
-            var seq = new InstructionSequence(reader.ParseUntil(BinaryModuleParser.ParseInstruction, IsBodyEnd));
+            var seq = new InstructionSequence(BinaryModuleParser.ParseBlockBody(reader, IsBodyEnd));
             _blocks.Add(new Block(blockType, seq));
             while (seq.Count > 0 && seq.LastInstruction is InstCatch)
             {
-                seq = new InstructionSequence(reader.ParseUntil(BinaryModuleParser.ParseInstruction, IsBodyEnd));
+                seq = new InstructionSequence(BinaryModuleParser.ParseBlockBody(reader, IsBodyEnd));
                 _blocks.Add(new Block(blockType, seq));
             }
             if (seq.Count == 0 || seq.LastInstruction is not InstEnd)

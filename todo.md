@@ -864,11 +864,28 @@ nothing (shell loop 5,850 with it).
   nothing to inline but itself; its tier-up recompiled the same code synchronously on
   the kernel's thread (with chaining on, first run of the shell loop 3,870 → 2,790 ms).
   A tier-up with no site that saw a same-instance target is skipped.
-- **call_indirect across instances compares types by hash.** WACS's canonical type
-  identity is `DefType`'s hash, so the cross-instance fast path and the slow path accept
-  a target whose type hashes the same instead of remembering the last matched
-  `DefType` object, which thrashed between kwemu's identical block types (8 M slow-path
-  calls per shell-loop run with chaining on).
+- **call_indirect across instances compares canonical types.** kwemu's identical block
+  types are distinct `DefType` objects, so remembering the last matched one thrashed (8 M
+  slow-path calls per shell-loop run with chaining on). The fast path and the side array
+  compare `DefType.Canonical`, the interned iso-recursive type (`TypeCanonicalizer`): one
+  reference compare, as the 32-bit hash it replaced was, measured the same (3.9 – 4.0 ns
+  per megamorphic call either way). The hash had been the type identity, and it is a
+  31x + value sum: two signatures with equal hashes forged a funcref from an i31.
+- **Engine hardening (a review of the engine as a sandbox for guest-generated modules).**
+  Block nesting is bounded (`BinaryModuleParser.MaxControlNesting`, 4096; the kernel's
+  deepest is 407) and every recursive walk of the instruction tree checks the native
+  stack, so a deep body is a `FormatException` or an `InsufficientExecutionStackException`,
+  not a process abort; supertype chains are at most 63 deep and declared before their
+  subtypes; typed imports (tables, globals, functions, tags) compare canonical types, and
+  every import is checked when the embedder resolves imports itself too (a guest JIT
+  module's declared memory minimum elides bounds checks); atomic.wait sleeps in 20 ms
+  slices polling the engine's interrupts and the context's cancellation, and drops empty
+  wait slots; `RuntimeAttributes.MaxHeapBytes` (4 GiB) bounds GC objects at their real
+  size (a field is a 24-byte `Value`), tables and module-defined memories; the switch
+  runtime's operand stack is bounds-checked and it refuses memory64; a released function's
+  entry traps, inline caches included. Left: GC objects pay a finalizer each (their charge
+  comes back when collected), and a failed instantiation keeps its tables' and memories'
+  charges.
 - **Left, per block entry**: see "Not at parity yet". Ideas: pass the frames to direct
   callees instead of a thread-static read; make the megamorphic cross-instance call
   cheaper (no feedback stores once a site is megamorphic); keep hot dispatch inline by

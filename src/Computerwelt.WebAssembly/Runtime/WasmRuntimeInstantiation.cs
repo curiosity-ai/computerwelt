@@ -120,6 +120,9 @@ namespace Wacs.Core.Runtime
             _threadContext.GetOrAdd(Thread.CurrentThread.ManagedThreadId, static (_, shared) => new ExecContext(shared), _shared);
 
         private Store Store => _shared.Store;
+
+        /// <summary>Computerwelt: the state the runtime's execution contexts share.</summary>
+        internal SharedRuntimeState SharedState => _shared;
         public Store RuntimeStore => _shared.Store;
 
         //Cached instructions for module initialization
@@ -132,6 +135,7 @@ namespace Wacs.Core.Runtime
         public WasmRuntime(RuntimeAttributes? attributes = null)
         {
             _shared = new SharedRuntimeState(new Store(), attributes ?? new RuntimeAttributes());
+            _shared.Store.Heap.Attributes = _shared.Attributes;
             Context = new ExecContext(_shared);
 
             // Pre-bind the constructing thread's slot to Context so existing
@@ -174,17 +178,17 @@ namespace Wacs.Core.Runtime
                             throw new NotSupportedException(
                                 $"The imported Function was not provided by the environment: {entityId.module}.{entityId.entity} {funcSig.ToNotation()}");
                         var functionInstance = Store[funcAddr];
-                        // V8Sharp: an embedder that resolves the imports itself has
-                        // checked their types (across modules, by canonical type);
-                        // the checks below compare types with this module's indices.
+                        // Computerwelt: the import checks run for imports an embedder resolved
+                        // itself too (V8Sharp skipped them, because they compared type indices
+                        // of different modules): the module that declares the import may be
+                        // untrusted (a guest's generated code), and compiled code relies on what
+                        // it declares: a memory's minimum elides bounds checks, a typed table's
+                        // or global's element type elides signature and cast checks.
                         if (_explicitImports == null && functionInstance is FunctionInstance wasmFunc)
-                        {
                             wasmFunc.SetName(entityId.entity);
-                            if (!wasmFunc.DefType.Matches(type, moduleInstance.Types))
-                                throw new NotSupportedException(
-                                    $"Recursive Type mismatch while importing Function {entityId.module}.{entityId.entity}: expected {funcSig.ToNotation()}, env provided Function {functionInstance.Type.ToNotation()}");    
-                        }
-                        if (_explicitImports == null && !functionInstance.Type.Matches(funcSig, moduleInstance.Types))
+                        // Computerwelt: by canonical type (a function of another module names its
+                        // own types), structurally only for a host function naming no type index.
+                        if (!SignatureCheck.Matches(functionInstance, type, moduleInstance.Types))
                             throw new NotSupportedException(
                                 $"Type mismatch while importing Function {entityId.module}.{entityId.entity}: expected {funcSig.ToNotation()}, env provided Function {functionInstance.Type.ToNotation()}");
                         //14. external imported addresses first
@@ -196,7 +200,8 @@ namespace Wacs.Core.Runtime
                             throw new NotSupportedException(
                                 $"The imported Table was not provided by the environment: {entityId.module}.{entityId.entity}");
                         var tableInstance = Store[tableAddr];
-                        if (_explicitImports == null && !tableType.IsCompatibleWith(tableInstance.Type))
+                        if (!tableType.IsCompatibleWith(tableInstance.Type,
+                                tableInstance.ElementDefType, CrossModuleTypes.Resolve(tableType.ElementType, moduleInstance.Types)))
                             throw new NotSupportedException(
                                 $"Type mismatch while importing Table {entityId.module}.{entityId.entity}: expected {tableType}, env provided Table {tableInstance.Type}");
                         //15. external imported addresses first
@@ -208,7 +213,7 @@ namespace Wacs.Core.Runtime
                             throw new NotSupportedException(
                                 $"The imported Memory was not provided by the environment: {entityId.module}.{entityId.entity}");
                         var memInstance = Store[memAddr];
-                        if (_explicitImports == null && !memType.IsCompatibleWith(memInstance.Type))
+                        if (!memType.IsCompatibleWith(memInstance.Type))
                             throw new NotSupportedException(
                                 $"Type mismatch while importing Memory {entityId.module}.{entityId.entity}: expected {memType}, env provided Memory {memInstance.Type}");
                         //16. external imported addresses first
@@ -220,14 +225,11 @@ namespace Wacs.Core.Runtime
                             throw new NotSupportedException(
                                 $"The imported Global was not provided by the environment: {entityId.module}.{entityId.entity}");
                         var globalInstance = Store[globalAddr];
-                        if (_explicitImports == null && globalType.Mutability != globalInstance.Type.Mutability)
+                        if (globalType.Mutability != globalInstance.Type.Mutability)
                             throw new NotSupportedException(
                                 $"Mutability mismatch while importing Global {entityId.module}.{entityId.entity} {globalType}, env provided Global {globalInstance.Type}");
-                        if (_explicitImports == null && globalInstance.Type.ContentType.IsDefType() &&
-                            !moduleInstance.Types.Contains(globalInstance.Type.ContentType.Index()))
-                            throw new NotSupportedException(
-                                $"Incompatible import type for Global {entityId.module}.{entityId.entity}: {globalInstance.Type}");
-                        if (_explicitImports == null && !globalInstance.Type.Matches(globalType, moduleInstance.Types))
+                        // Computerwelt: content types by canonical type (each names its own module's types).
+                        if (!GlobalImportMatches(globalInstance, globalType, moduleInstance.Types))
                             throw new NotSupportedException(
                                 $"Type mismatch while importing Global {entityId.module}.{entityId.entity}: expected {globalType}, env provided Global {globalInstance.Type}");
                         
@@ -241,7 +243,7 @@ namespace Wacs.Core.Runtime
                         var tagInstance = Store[tagAddr];
                         var importedType = tagInstance.Type;
                         var tagType = moduleInstance.Types[tagDesc.TagDef.TypeIndex];
-                        if (_explicitImports == null && !importedType.Matches(tagType, moduleInstance.Types))
+                        if (!importedType.Equivalent(tagType))
                             throw new NotSupportedException(
                                 $"Type mismatch while importing Tag {entityId.module}.{entityId.entity}: expected {tagType.Expansion}, env provided Tag {tagInstance.Type}");
                         
@@ -279,7 +281,9 @@ namespace Wacs.Core.Runtime
             foreach (var table in module.Tables)
             {
                 var refVal = EvaluateInitializer(moduleInstance, table.Init);
-                moduleInstance.TableAddrs.Add(AllocateTable(Store, table, refVal));
+                var tableAddr = AllocateTable(Store, table, refVal);
+                Store[tableAddr].ElementDefType = CrossModuleTypes.Resolve(table.ElementType, moduleInstance.Types);
+                moduleInstance.TableAddrs.Add(tableAddr);
             }
 
             //4. Allocate Memories and capture their addresses in the Store
@@ -310,7 +314,9 @@ namespace Wacs.Core.Runtime
             foreach (var global in module.Globals)
             {
                 var val = EvaluateInitializer(moduleInstance, global.Initializer);
-                moduleInstance.GlobalAddrs.Add(AllocateGlobal(Store, global.Type, val));
+                var globalAddr = AllocateGlobal(Store, global.Type, val);
+                Store[globalAddr].ContentDefType = CrossModuleTypes.Resolve(global.Type.ContentType, moduleInstance.Types);
+                moduleInstance.GlobalAddrs.Add(globalAddr);
             }
 
             //6. Allocate Elements
@@ -645,6 +651,16 @@ namespace Wacs.Core.Runtime
         private void LinkModule(ModuleInstance moduleInstance)
         {
             bool eagerCompile = UseSwitchRuntime;
+            // Computerwelt: the switch runtime's handlers take a 32-bit address; a memory64
+            // address would be truncated, so it refuses such a module rather than run it wrongly.
+            if (eagerCompile)
+            {
+                for (int m = 0; m < moduleInstance.MemAddrs.Count; m++)
+                {
+                    if (Store[moduleInstance.MemAddrs.At(m)].Type.Limits.AddressType == AddrType.I64)
+                        throw new NotSupportedException("The switch runtime does not run memory64 modules");
+                }
+            }
             foreach (var funcAddr in moduleInstance.FuncAddrs)
             {
                 var instance = Store[funcAddr];
@@ -686,8 +702,23 @@ namespace Wacs.Core.Runtime
         /// <summary>
         /// @Spec 4.5.3.3. Tables
         /// </summary>
+        /// <summary>Computerwelt: a global import's type check, across modules (<see cref="CrossModuleTypes"/>).</summary>
+        private static bool GlobalImportMatches(GlobalInstance actual, GlobalType expected, TypesSpace types)
+        {
+            GlobalType at = actual.Type;
+            if (at.Mutability != expected.Mutability || at.Shared != expected.Shared || at.ThreadLocal != expected.ThreadLocal)
+                return false;
+            DefType? expectedDef = CrossModuleTypes.Resolve(expected.ContentType, types);
+            return at.Mutability == Mutability.Mutable
+                ? CrossModuleTypes.Equivalent(at.ContentType, actual.ContentDefType, expected.ContentType, expectedDef)
+                : CrossModuleTypes.Matches(at.ContentType, actual.ContentDefType, expected.ContentType, expectedDef);
+        }
+
         private static TableAddr AllocateTable(Store store, TableType tableType, Value refVal)
         {
+            // Computerwelt: charged before its entries are allocated.
+            if (!store.Heap.TryCharge(HeapBudget.TableBytes(tableType.Limits.Minimum)))
+                throw new InstantiationException($"Cannot allocate table of size {tableType.Limits.Minimum}: {HeapBudget.Exceeded}");
             var tableInst = new TableInstance(tableType, refVal);
             var tableAddr = store.AddTable(tableInst);
             return tableAddr;
@@ -699,7 +730,29 @@ namespace Wacs.Core.Runtime
         private static MemAddr AllocateMemory(Store store, MemoryType memType,
             MemoryStorageMode storage = MemoryStorageMode.ManagedArray)
         {
-            var memInst = new MemoryInstance(memType, storage);
+            // Computerwelt: a memory a module defines is charged (before its storage is
+            // allocated), and so is its growth; one the host passes in is the host's.
+            long initial = memType.Limits.Minimum * Wacs.Core.Utilities.Constants.PageSize;
+            if (memType.Limits.Minimum > Wacs.Core.Utilities.Constants.WasmMaxPages64 || !store.Heap.TryCharge(initial))
+                throw new InstantiationException($"Cannot allocate memory of size {memType.Limits.Minimum}: {HeapBudget.Exceeded}");
+            MemoryInstance memInst;
+            try
+            {
+                memInst = new MemoryInstance(memType, storage);
+            }
+            catch
+            {
+                store.Heap.Release(initial);
+                throw;
+            }
+            // A shared memory reserves up to 64 MiB beyond its size up front.
+            long reserved = Math.Max(initial, memInst.Data.LongLength);
+            if (reserved > initial && !store.Heap.TryCharge(reserved - initial))
+            {
+                store.Heap.Release(initial);
+                throw new InstantiationException($"Cannot allocate memory of size {memType.Limits.Minimum}: {HeapBudget.Exceeded}");
+            }
+            memInst.SetBudget(store.Heap, reserved);
             var memAddr = store.AddMemory(memInst);
             return memAddr;
         }

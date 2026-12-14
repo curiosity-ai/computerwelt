@@ -122,7 +122,12 @@ public sealed class WasmEngine
     WasmCode?[] _code = new WasmCode?[64];
     readonly Lock _codeLock = new();
 
-    WasmEngine(WasmRuntime runtime) => Runtime = runtime;
+    WasmEngine(WasmRuntime runtime)
+    {
+        Runtime = runtime;
+        // A wait in the interpreter polls the engine's interrupts too (ExecContext.PollInterrupts).
+        runtime.SharedState.StackGuard = StackGuard;
+    }
 
     /// <summary>The engine of <paramref name="runtime"/>, created on first use.</summary>
     public static WasmEngine Get(WasmRuntime runtime) => s_engines.GetValue(runtime, r => new WasmEngine(r));
@@ -220,17 +225,21 @@ public sealed class WasmEngine
             foreach (FuncAddr address in instance.FuncAddrs)
             {
                 if (address.Value < 0 || !Store.Contains(address) || Store[address] is not FunctionInstance f || f.Module != instance) continue;
+                var trap = new HostFunction(("released", "function"), f.Type,
+                    static (_, _, _) => throw new TrapException("call to a released function"));
                 if ((uint)address.Value < (uint)_code.Length)
                 {
                     if (_code[address.Value] is { } released)
                     {
                         released.Released = true;
                         released.ForgetRemembered();
+                        // Computerwelt: a call site's inline cache (and any slot) that holds the
+                        // code reaches its entry, not the store: the entry traps from now on.
+                        released.ReleaseTo(new WasmCode(this, null, trap, address, -1).Entry);
                     }
                     _code[address.Value] = null;
                 }
-                Store.ReplaceFunction(address, new HostFunction(("released", "function"), f.Type,
-                    static (_, _, _) => throw new TrapException("call to a released function")));
+                Store.ReplaceFunction(address, trap);
             }
         }
     }

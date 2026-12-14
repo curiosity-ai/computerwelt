@@ -310,18 +310,7 @@ namespace Wacs.Core.Instructions
             // type only. The structural check compares type indices against
             // this module's types, which is wrong for a function of another
             // module whose signature refers to its own types.
-            var actualDefType = funcInst switch
-            {
-                FunctionInstance ftAct => ftAct.DefType,
-                HostFunction { DefType: { } hostDefType } => hostDefType,
-                _ => null,
-            };
-            if (actualDefType != null)
-            {
-                if (!actualDefType.Matches(ftExpect, context.Frame.Module.Types))
-                    throw new TrapException($"Instruction {Op.GetMnemonic()} failed. RecursiveType differed.");
-            }
-            else if (!funcInst.Type.Matches(ftExpect.Unroll.Body, context.Frame.Module.Types))
+            if (!SignatureCheck.Matches(funcInst, ftExpect, context.Frame.Module.Types))
                 throw new TrapException($"Instruction {Op.GetMnemonic()} failed. Expected FunctionType differed.");
             
             context.TailCall(a);
@@ -378,18 +367,7 @@ namespace Wacs.Core.Instructions
             // type only. The structural check compares type indices against
             // this module's types, which is wrong for a function of another
             // module whose signature refers to its own types.
-            var actualDefType = funcInst switch
-            {
-                FunctionInstance ftAct => ftAct.DefType,
-                HostFunction { DefType: { } hostDefType } => hostDefType,
-                _ => null,
-            };
-            if (actualDefType != null)
-            {
-                if (!actualDefType.Matches(ftExpect, context.Frame.Module.Types))
-                    throw new TrapException($"Instruction {Op.GetMnemonic()} failed. RecursiveType differed.");
-            }
-            else if (!funcInst.Type.Matches(ftExpect.Unroll.Body, context.Frame.Module.Types))
+            if (!SignatureCheck.Matches(funcInst, ftExpect, context.Frame.Module.Types))
                 throw new TrapException($"Instruction {Op.GetMnemonic()} failed. Expected FunctionType differed.");
 
             context.TailCall(a);
@@ -540,9 +518,7 @@ namespace Wacs.Core.Instructions
                 $"Instruction return_call_ref failed. Invalid Function Reference {r}.");
             
             var funcInst = context.Store[a];
-            var ftActual = funcInst.Type;
-            var funcType = context.Frame.Module.Types[X].Expansion as FunctionType;
-            if (!funcType!.Matches(ftActual, context.Frame.Module.Types))
+            if (!SignatureCheck.Matches(funcInst, context.Frame.Module.Types[X], context.Frame.Module.Types))
                 throw new TrapException($"Instruction return_call_ref failed. Expected FunctionType differed.");
             
             context.TailCall(a);
@@ -568,9 +544,7 @@ namespace Wacs.Core.Instructions
                 $"Instruction return_call_ref failed. Invalid Function Reference {r}.");
             
             var funcInst = context.Store[a];
-            var ftActual = funcInst.Type;
-            var funcType = context.Frame.Module.Types[X].Expansion as FunctionType;
-            if (!funcType!.Matches(ftActual, context.Frame.Module.Types))
+            if (!SignatureCheck.Matches(funcInst, context.Frame.Module.Types[X], context.Frame.Module.Types))
                 throw new TrapException($"Instruction return_call_ref failed. Expected FunctionType differed.");
 
             context.TailCall(a);

@@ -46,10 +46,7 @@ namespace Wacs.Core.Instructions.Atomic
             int widthBytes, string op, out long ea)
         {
             var mem = ctx.Store[ctx.Frame.Module.MemAddrs[(MemIdx)memIdx]];
-            long eaLong = (long)addr + (long)offset;
-            if (eaLong < 0 || eaLong + widthBytes > (long)mem.ByteLength)
-                throw new TrapException(
-                    $"{op}: out of bounds atomic access (ea={eaLong}, width={widthBytes}, size={(long)mem.ByteLength})");
+            long eaLong = Wacs.Core.Instructions.MemoryHandlers.CheckedEa(mem, addr, offset, widthBytes, op, "atomic access");
             if ((eaLong & (widthBytes - 1)) != 0)
                 throw new TrapException(
                     $"{op}: unaligned atomic access at ea={eaLong} (width={widthBytes})");
@@ -561,7 +558,7 @@ namespace Wacs.Core.Instructions.Atomic
             uint addr, uint expected, long timeoutNs)
         {
             var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "memory.atomic.wait32", out long ea);
-            return (uint)ctx.ConcurrencyPolicy.Wait32(mem, ea, (int)expected, timeoutNs);
+            return (uint)ctx.ConcurrencyPolicy.Wait32(ctx, mem, ea, (int)expected, timeoutNs);
         }
 
         [OpHandler(AtomCode.MemoryAtomicWait64)]
@@ -569,7 +566,7 @@ namespace Wacs.Core.Instructions.Atomic
             uint addr, ulong expected, long timeoutNs)
         {
             var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "memory.atomic.wait64", out long ea);
-            return (uint)ctx.ConcurrencyPolicy.Wait64(mem, ea, (long)expected, timeoutNs);
+            return (uint)ctx.ConcurrencyPolicy.Wait64(ctx, mem, ea, (long)expected, timeoutNs);
         }
 
         // ---- Fence ---------------------------------------------------

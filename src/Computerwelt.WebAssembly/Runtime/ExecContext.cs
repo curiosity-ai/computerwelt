@@ -697,6 +697,18 @@ namespace Wacs.Core.Runtime
                 throw new InterruptedException(InterruptReason);
         }
 
+        /// <summary>
+        /// Computerwelt: what a blocking wait (atomic.wait) polls between its slices: the
+        /// cancellation signal (<see cref="CheckInterrupt"/>) and the engine's interrupt
+        /// requests (<see cref="Computerwelt.WebAssembly.Compiler.StackGuard"/>), whose handler runs
+        /// here, on the waiting thread, as at a loop's interrupt check (it may throw to stop it).
+        /// </summary>
+        public void PollInterrupts()
+        {
+            CheckInterrupt();
+            if (Shared.StackGuard is { HasPendingInterrupts: true } guard) guard.HandleInterrupts();
+        }
+
         // @Spec 4.4.10.1 Function Invocation
         public async Task InvokeAsync(FuncAddr addr)
         {

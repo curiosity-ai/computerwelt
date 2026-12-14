@@ -91,7 +91,7 @@ namespace Wacs.Core.Instructions.GC
             
             //9,10,11,12,13
             var a = context.Store.AddStruct();
-            var si = new StoreStruct(a, structFt, vals);
+            var si = new StoreStruct(context.Store.Heap, a, structFt, vals);
             si.DefType = context.Frame.Module.Types[X];
 
             //14
@@ -158,7 +158,7 @@ namespace Wacs.Core.Instructions.GC
             //Skip the stack, just construct the default struct            
             //9,10,11,12,13
             var a = context.Store.AddStruct();
-            var si = new StoreStruct(a, structFt);
+            var si = new StoreStruct(context.Store.Heap, a, structFt);
             si.DefType = context.Frame.Module.Types[X];
 
             //14

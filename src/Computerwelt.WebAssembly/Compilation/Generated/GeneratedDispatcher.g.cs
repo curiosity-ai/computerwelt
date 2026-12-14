@@ -51,7 +51,9 @@ namespace Wacs.Core.Compilation
         public static void Run(ExecContext ctx, Wacs.Core.Compilation.CompiledFunction entryFunc)
         {
             var _opStack = ctx.OpStack;
-            ref Wacs.Core.Runtime.Value _registersRef = ref _opStack.FirstRegister();
+            // Computerwelt: the operand stack through its array (bounds-checked): validation bounds a
+            // function's own height, not the stack's, which calls deepen.
+            Wacs.Core.Runtime.Value[] _registers = _opStack._registers;
             int _stackCount = _opStack.Count;
             int _maxCallStack = ctx.Attributes.MaxCallStack;
             int _frameBase = _stackCount;
@@ -113,7 +115,7 @@ namespace Wacs.Core.Compilation
                                 uint elsePc = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 _opStack.Count = _stackCount;
 
-                                            if ((System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_opStack.Count).Data.Int32) == 0)
+                                            if ((_registers[--_opStack.Count].Data.Int32) == 0)
                                                 _pc = (int)elsePc;
                                         
                                 __end_2: ;
@@ -147,7 +149,7 @@ namespace Wacs.Core.Compilation
                                 uint arity = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 _opStack.Count = _stackCount;
 
-                                            int cond = (System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_opStack.Count).Data.Int32);
+                                            int cond = (_registers[--_opStack.Count].Data.Int32);
                                             if (cond != 0)
                                             {
                                                 { int __abs = _frameBase + (int)resultsHeight; if (_opStack.Count != __abs) _opStack.ShiftResultsSlow((int)arity, __abs); }
@@ -163,7 +165,7 @@ namespace Wacs.Core.Compilation
                                 _opStack.Count = _stackCount;
 
                                             uint count = StreamReader.ReadU32(code, ref _pc);
-                                            int i = (System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_opStack.Count).Data.Int32);
+                                            int i = (_registers[--_opStack.Count].Data.Int32);
                                             int entryIdx = ((uint)i < count) ? i : (int)count;
                                             // _pc now points at the first byte of triple[0]. Skip to triple[entryIdx].
                                             int triplePc = _pc + entryIdx * 12;
@@ -191,21 +193,21 @@ namespace Wacs.Core.Compilation
                             }
                             case 0x1B: // Wacs.Core.OpCodes.OpCode.Select — Select
                             {
-                                int cond = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int32;
+                                int cond = _registers[--_stackCount].Data.Int32;
                                 --_stackCount;
-                                Wacs.Core.Runtime.Value v2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount);
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).GcRef = null;
+                                Wacs.Core.Runtime.Value v2 = _registers[_stackCount];
+                                _registers[_stackCount].GcRef = null;
                                 --_stackCount;
-                                Wacs.Core.Runtime.Value v1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount);
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).GcRef = null;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount) = (cond != 0 ? v1 : v2); _stackCount++;
+                                Wacs.Core.Runtime.Value v1 = _registers[_stackCount];
+                                _registers[_stackCount].GcRef = null;
+                                _registers[_stackCount] = (cond != 0 ? v1 : v2); _stackCount++;
                                 continue;
                             }
                             case 0x20: // Wacs.Core.OpCodes.OpCode.LocalGet — LocalGet
                             {
                                 uint idx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 _opStack.Count = _stackCount;
-                                { System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _opStack.Count) = (_localsSpan[(int)idx]); _opStack.Count++; };
+                                { _registers[_opStack.Count] = (_localsSpan[(int)idx]); _opStack.Count++; };
                                 _stackCount = _opStack.Count;
                                 continue;
                             }
@@ -213,8 +215,8 @@ namespace Wacs.Core.Compilation
                             {
                                 uint idx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 --_stackCount;
-                                Wacs.Core.Runtime.Value v = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount);
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).GcRef = null;
+                                Wacs.Core.Runtime.Value v = _registers[_stackCount];
+                                _registers[_stackCount].GcRef = null;
                                 _localsSpan[(int)idx] = v;
                                 continue;
                             }
@@ -223,9 +225,9 @@ namespace Wacs.Core.Compilation
                                 uint idx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 _opStack.Count = _stackCount;
 
-                                            --_opStack.Count; Wacs.Core.Runtime.Value v = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _opStack.Count); System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _opStack.Count).GcRef = null;
+                                            --_opStack.Count; Wacs.Core.Runtime.Value v = _registers[_opStack.Count]; _registers[_opStack.Count].GcRef = null;
                                             _localsSpan[(int)idx] = v;
-                                            { System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _opStack.Count) = (v); _opStack.Count++; }
+                                            { _registers[_opStack.Count] = (v); _opStack.Count++; }
                                         
                                 __end_12: ;
                                 _stackCount = _opStack.Count;
@@ -242,7 +244,7 @@ namespace Wacs.Core.Compilation
                                             var val = glob.IsThreadLocal
                                                 ? ctx.GetThreadLocalGlobalValue(addr, glob.Value)
                                                 : glob.Value;
-                                            { System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _opStack.Count) = (val); _opStack.Count++; }
+                                            { _registers[_opStack.Count] = (val); _opStack.Count++; }
                                         
                                 __end_13: ;
                                 _stackCount = _opStack.Count;
@@ -252,8 +254,8 @@ namespace Wacs.Core.Compilation
                             {
                                 uint idx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 --_stackCount;
-                                Wacs.Core.Runtime.Value v = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount);
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).GcRef = null;
+                                Wacs.Core.Runtime.Value v = _registers[_stackCount];
+                                _registers[_stackCount].GcRef = null;
                                 _opStack.Count = _stackCount;
 
                                             var addr = ctx.Frame.Module.GlobalAddrs[(GlobalIdx)idx];
@@ -275,24 +277,24 @@ namespace Wacs.Core.Compilation
                             {
                                 uint memIdx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 ulong offset = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<ulong>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 8;
-                                uint addr = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.UInt32 = (BinaryPrimitives.ReadUInt32LittleEndian(MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 4, "i32.load"))); _stackCount++;
+                                uint addr = _registers[--_stackCount].Data.UInt32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.UInt32 = (BinaryPrimitives.ReadUInt32LittleEndian(MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 4, "i32.load"))); _stackCount++;
                                 continue;
                             }
                             case 0x29: // Wacs.Core.OpCodes.OpCode.I64Load — I64Load
                             {
                                 uint memIdx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 ulong offset = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<ulong>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 8;
-                                uint addr = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I64; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.UInt64 = (BinaryPrimitives.ReadUInt64LittleEndian(MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 8, "i64.load"))); _stackCount++;
+                                uint addr = _registers[--_stackCount].Data.UInt32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I64; _registers[_stackCount].Data.UInt64 = (BinaryPrimitives.ReadUInt64LittleEndian(MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 8, "i64.load"))); _stackCount++;
                                 continue;
                             }
                             case 0x2A: // Wacs.Core.OpCodes.OpCode.F32Load — F32Load
                             {
                                 uint memIdx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 ulong offset = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<ulong>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 8;
-                                uint addr = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.F32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Float32 = (BitConverter.Int32BitsToSingle(
+                                uint addr = _registers[--_stackCount].Data.UInt32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.F32; _registers[_stackCount].Data.Float32 = (BitConverter.Int32BitsToSingle(
                 BinaryPrimitives.ReadInt32LittleEndian(MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 4, "f32.load")))); _stackCount++;
                                 continue;
                             }
@@ -300,8 +302,8 @@ namespace Wacs.Core.Compilation
                             {
                                 uint memIdx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 ulong offset = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<ulong>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 8;
-                                uint addr = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.F64; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Float64 = (BitConverter.Int64BitsToDouble(
+                                uint addr = _registers[--_stackCount].Data.UInt32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.F64; _registers[_stackCount].Data.Float64 = (BitConverter.Int64BitsToDouble(
                 BinaryPrimitives.ReadInt64LittleEndian(MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 8, "f64.load")))); _stackCount++;
                                 continue;
                             }
@@ -309,40 +311,40 @@ namespace Wacs.Core.Compilation
                             {
                                 uint memIdx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 ulong offset = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<ulong>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 8;
-                                uint addr = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = ((sbyte)MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 1, "i32.load8_s")[0]); _stackCount++;
+                                uint addr = _registers[--_stackCount].Data.UInt32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = ((sbyte)MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 1, "i32.load8_s")[0]); _stackCount++;
                                 continue;
                             }
                             case 0x2D: // Wacs.Core.OpCodes.OpCode.I32Load8U — I32Load8U
                             {
                                 uint memIdx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 ulong offset = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<ulong>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 8;
-                                uint addr = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.UInt32 = (MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 1, "i32.load8_u")[0]); _stackCount++;
+                                uint addr = _registers[--_stackCount].Data.UInt32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.UInt32 = (MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 1, "i32.load8_u")[0]); _stackCount++;
                                 continue;
                             }
                             case 0x2E: // Wacs.Core.OpCodes.OpCode.I32Load16S — I32Load16S
                             {
                                 uint memIdx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 ulong offset = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<ulong>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 8;
-                                uint addr = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (BinaryPrimitives.ReadInt16LittleEndian(MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 2, "i32.load16_s"))); _stackCount++;
+                                uint addr = _registers[--_stackCount].Data.UInt32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (BinaryPrimitives.ReadInt16LittleEndian(MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 2, "i32.load16_s"))); _stackCount++;
                                 continue;
                             }
                             case 0x2F: // Wacs.Core.OpCodes.OpCode.I32Load16U — I32Load16U
                             {
                                 uint memIdx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 ulong offset = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<ulong>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 8;
-                                uint addr = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.UInt32 = (BinaryPrimitives.ReadUInt16LittleEndian(MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 2, "i32.load16_u"))); _stackCount++;
+                                uint addr = _registers[--_stackCount].Data.UInt32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.UInt32 = (BinaryPrimitives.ReadUInt16LittleEndian(MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 2, "i32.load16_u"))); _stackCount++;
                                 continue;
                             }
                             case 0x36: // Wacs.Core.OpCodes.OpCode.I32Store — I32Store
                             {
                                 uint memIdx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 ulong offset = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<ulong>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 8;
-                                uint value = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                uint addr = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
+                                uint value = _registers[--_stackCount].Data.UInt32;
+                                uint addr = _registers[--_stackCount].Data.UInt32;
                                 BinaryPrimitives.WriteUInt32LittleEndian(MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 4, "i32.store"), value);
                                 continue;
                             }
@@ -350,8 +352,8 @@ namespace Wacs.Core.Compilation
                             {
                                 uint memIdx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 ulong offset = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<ulong>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 8;
-                                ulong value = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt64;
-                                uint addr = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
+                                ulong value = _registers[--_stackCount].Data.UInt64;
+                                uint addr = _registers[--_stackCount].Data.UInt32;
                                 BinaryPrimitives.WriteUInt64LittleEndian(MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 8, "i64.store"), value);
                                 continue;
                             }
@@ -359,8 +361,8 @@ namespace Wacs.Core.Compilation
                             {
                                 uint memIdx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 ulong offset = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<ulong>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 8;
-                                float value = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float32;
-                                uint addr = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
+                                float value = _registers[--_stackCount].Data.Float32;
+                                uint addr = _registers[--_stackCount].Data.UInt32;
                                 BinaryPrimitives.WriteInt32LittleEndian(MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 4, "f32.store"),
                                                        BitConverter.SingleToInt32Bits(value));
                                 continue;
@@ -369,8 +371,8 @@ namespace Wacs.Core.Compilation
                             {
                                 uint memIdx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 ulong offset = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<ulong>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 8;
-                                double value = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float64;
-                                uint addr = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
+                                double value = _registers[--_stackCount].Data.Float64;
+                                uint addr = _registers[--_stackCount].Data.UInt32;
                                 BinaryPrimitives.WriteInt64LittleEndian(MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 8, "f64.store"),
                                                        BitConverter.DoubleToInt64Bits(value));
                                 continue;
@@ -379,8 +381,8 @@ namespace Wacs.Core.Compilation
                             {
                                 uint memIdx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 ulong offset = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<ulong>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 8;
-                                uint value = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                uint addr = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
+                                uint value = _registers[--_stackCount].Data.UInt32;
+                                uint addr = _registers[--_stackCount].Data.UInt32;
                                 MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 1, "i32.store8")[0] = (byte)value;
                                 continue;
                             }
@@ -388,8 +390,8 @@ namespace Wacs.Core.Compilation
                             {
                                 uint memIdx = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<uint>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 ulong offset = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<ulong>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 8;
-                                uint value = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                uint addr = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
+                                uint value = _registers[--_stackCount].Data.UInt32;
+                                uint addr = _registers[--_stackCount].Data.UInt32;
                                 BinaryPrimitives.WriteUInt16LittleEndian(MemoryHandlers.MemSlice(ctx, memIdx, addr, offset, 2, "i32.store16"),
                                                         (ushort)value);
                                 continue;
@@ -398,7 +400,7 @@ namespace Wacs.Core.Compilation
                             {
                                 int value = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<int>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 _opStack.Count = _stackCount;
-                                { System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _opStack.Count).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _opStack.Count).Data.Int32 = (value); _opStack.Count++; };
+                                { _registers[_opStack.Count].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_opStack.Count].Data.Int32 = (value); _opStack.Count++; };
                                 _stackCount = _opStack.Count;
                                 continue;
                             }
@@ -406,7 +408,7 @@ namespace Wacs.Core.Compilation
                             {
                                 long value = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<long>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 8;
                                 _opStack.Count = _stackCount;
-                                { System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _opStack.Count).Type = Wacs.Core.Types.Defs.ValType.I64; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _opStack.Count).Data.Int64 = (value); _opStack.Count++; };
+                                { _registers[_opStack.Count].Type = Wacs.Core.Types.Defs.ValType.I64; _registers[_opStack.Count].Data.Int64 = (value); _opStack.Count++; };
                                 _stackCount = _opStack.Count;
                                 continue;
                             }
@@ -414,7 +416,7 @@ namespace Wacs.Core.Compilation
                             {
                                 float value = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<float>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 4;
                                 _opStack.Count = _stackCount;
-                                { System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _opStack.Count).Type = Wacs.Core.Types.Defs.ValType.F32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _opStack.Count).Data.Float32 = (value); _opStack.Count++; };
+                                { _registers[_opStack.Count].Type = Wacs.Core.Types.Defs.ValType.F32; _registers[_opStack.Count].Data.Float32 = (value); _opStack.Count++; };
                                 _stackCount = _opStack.Count;
                                 continue;
                             }
@@ -422,292 +424,292 @@ namespace Wacs.Core.Compilation
                             {
                                 double value = System.Runtime.CompilerServices.Unsafe.ReadUnaligned<double>(ref System.Runtime.CompilerServices.Unsafe.Add(ref _codeBase, _pc)); _pc += 8;
                                 _opStack.Count = _stackCount;
-                                { System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _opStack.Count).Type = Wacs.Core.Types.Defs.ValType.F64; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _opStack.Count).Data.Float64 = (value); _opStack.Count++; };
+                                { _registers[_opStack.Count].Type = Wacs.Core.Types.Defs.ValType.F64; _registers[_opStack.Count].Data.Float64 = (value); _opStack.Count++; };
                                 _stackCount = _opStack.Count;
                                 continue;
                             }
                             case 0x45: // Wacs.Core.OpCodes.OpCode.I32Eqz — ExecuteI32Eqz
                             {
-                                int i = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32 = (i == 0 ? 1 : 0);
+                                int i = _registers[_stackCount - 1].Data.Int32;
+                                _registers[_stackCount - 1].Data.Int32 = (i == 0 ? 1 : 0);
                                 continue;
                             }
                             case 0x46: // Wacs.Core.OpCodes.OpCode.I32Eq — ExecuteI32Eq
                             {
-                                int i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int32;
-                                int i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32 = (i1 == i2 ? 1 : 0);
+                                int i2 = _registers[--_stackCount].Data.Int32;
+                                int i1 = _registers[_stackCount - 1].Data.Int32;
+                                _registers[_stackCount - 1].Data.Int32 = (i1 == i2 ? 1 : 0);
                                 continue;
                             }
                             case 0x47: // Wacs.Core.OpCodes.OpCode.I32Ne — ExecuteI32Ne
                             {
-                                int i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int32;
-                                int i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32 = (i1 != i2 ? 1 : 0);
+                                int i2 = _registers[--_stackCount].Data.Int32;
+                                int i1 = _registers[_stackCount - 1].Data.Int32;
+                                _registers[_stackCount - 1].Data.Int32 = (i1 != i2 ? 1 : 0);
                                 continue;
                             }
                             case 0x48: // Wacs.Core.OpCodes.OpCode.I32LtS — ExecuteI32LtS
                             {
-                                int i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int32;
-                                int i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32 = (i1 < i2 ? 1 : 0);
+                                int i2 = _registers[--_stackCount].Data.Int32;
+                                int i1 = _registers[_stackCount - 1].Data.Int32;
+                                _registers[_stackCount - 1].Data.Int32 = (i1 < i2 ? 1 : 0);
                                 continue;
                             }
                             case 0x49: // Wacs.Core.OpCodes.OpCode.I32LtU — ExecuteI32LtU
                             {
-                                uint i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                uint i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i1 < i2 ? 1 : 0); _stackCount++;
+                                uint i2 = _registers[--_stackCount].Data.UInt32;
+                                uint i1 = _registers[--_stackCount].Data.UInt32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i1 < i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x4A: // Wacs.Core.OpCodes.OpCode.I32GtS — ExecuteI32GtS
                             {
-                                int i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int32;
-                                int i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32 = (i1 > i2 ? 1 : 0);
+                                int i2 = _registers[--_stackCount].Data.Int32;
+                                int i1 = _registers[_stackCount - 1].Data.Int32;
+                                _registers[_stackCount - 1].Data.Int32 = (i1 > i2 ? 1 : 0);
                                 continue;
                             }
                             case 0x4B: // Wacs.Core.OpCodes.OpCode.I32GtU — ExecuteI32GtU
                             {
-                                uint i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                uint i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i1 > i2 ? 1 : 0); _stackCount++;
+                                uint i2 = _registers[--_stackCount].Data.UInt32;
+                                uint i1 = _registers[--_stackCount].Data.UInt32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i1 > i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x4C: // Wacs.Core.OpCodes.OpCode.I32LeS — ExecuteI32LeS
                             {
-                                int i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int32;
-                                int i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32 = (i1 <= i2 ? 1 : 0);
+                                int i2 = _registers[--_stackCount].Data.Int32;
+                                int i1 = _registers[_stackCount - 1].Data.Int32;
+                                _registers[_stackCount - 1].Data.Int32 = (i1 <= i2 ? 1 : 0);
                                 continue;
                             }
                             case 0x4D: // Wacs.Core.OpCodes.OpCode.I32LeU — ExecuteI32LeU
                             {
-                                uint i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                uint i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i1 <= i2 ? 1 : 0); _stackCount++;
+                                uint i2 = _registers[--_stackCount].Data.UInt32;
+                                uint i1 = _registers[--_stackCount].Data.UInt32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i1 <= i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x4E: // Wacs.Core.OpCodes.OpCode.I32GeS — ExecuteI32GeS
                             {
-                                int i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int32;
-                                int i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32 = (i1 >= i2 ? 1 : 0);
+                                int i2 = _registers[--_stackCount].Data.Int32;
+                                int i1 = _registers[_stackCount - 1].Data.Int32;
+                                _registers[_stackCount - 1].Data.Int32 = (i1 >= i2 ? 1 : 0);
                                 continue;
                             }
                             case 0x4F: // Wacs.Core.OpCodes.OpCode.I32GeU — ExecuteI32GeU
                             {
-                                uint i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                uint i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i1 >= i2 ? 1 : 0); _stackCount++;
+                                uint i2 = _registers[--_stackCount].Data.UInt32;
+                                uint i1 = _registers[--_stackCount].Data.UInt32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i1 >= i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x50: // Wacs.Core.OpCodes.OpCode.I64Eqz — ExecuteI64Eqz
                             {
-                                long i = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i == 0 ? 1 : 0); _stackCount++;
+                                long i = _registers[--_stackCount].Data.Int64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i == 0 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x51: // Wacs.Core.OpCodes.OpCode.I64Eq — ExecuteI64Eq
                             {
-                                long i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                long i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i1 == i2 ? 1 : 0); _stackCount++;
+                                long i2 = _registers[--_stackCount].Data.Int64;
+                                long i1 = _registers[--_stackCount].Data.Int64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i1 == i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x52: // Wacs.Core.OpCodes.OpCode.I64Ne — ExecuteI64Ne
                             {
-                                long i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                long i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i1 != i2 ? 1 : 0); _stackCount++;
+                                long i2 = _registers[--_stackCount].Data.Int64;
+                                long i1 = _registers[--_stackCount].Data.Int64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i1 != i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x53: // Wacs.Core.OpCodes.OpCode.I64LtS — ExecuteI64LtS
                             {
-                                long i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                long i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i1 < i2 ? 1 : 0); _stackCount++;
+                                long i2 = _registers[--_stackCount].Data.Int64;
+                                long i1 = _registers[--_stackCount].Data.Int64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i1 < i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x54: // Wacs.Core.OpCodes.OpCode.I64LtU — ExecuteI64LtU
                             {
-                                ulong i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt64;
-                                ulong i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i1 < i2 ? 1 : 0); _stackCount++;
+                                ulong i2 = _registers[--_stackCount].Data.UInt64;
+                                ulong i1 = _registers[--_stackCount].Data.UInt64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i1 < i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x55: // Wacs.Core.OpCodes.OpCode.I64GtS — ExecuteI64GtS
                             {
-                                long i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                long i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i1 > i2 ? 1 : 0); _stackCount++;
+                                long i2 = _registers[--_stackCount].Data.Int64;
+                                long i1 = _registers[--_stackCount].Data.Int64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i1 > i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x56: // Wacs.Core.OpCodes.OpCode.I64GtU — ExecuteI64GtU
                             {
-                                ulong i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt64;
-                                ulong i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i1 > i2 ? 1 : 0); _stackCount++;
+                                ulong i2 = _registers[--_stackCount].Data.UInt64;
+                                ulong i1 = _registers[--_stackCount].Data.UInt64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i1 > i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x57: // Wacs.Core.OpCodes.OpCode.I64LeS — ExecuteI64LeS
                             {
-                                long i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                long i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i1 <= i2 ? 1 : 0); _stackCount++;
+                                long i2 = _registers[--_stackCount].Data.Int64;
+                                long i1 = _registers[--_stackCount].Data.Int64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i1 <= i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x58: // Wacs.Core.OpCodes.OpCode.I64LeU — ExecuteI64LeU
                             {
-                                ulong i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt64;
-                                ulong i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i1 <= i2 ? 1 : 0); _stackCount++;
+                                ulong i2 = _registers[--_stackCount].Data.UInt64;
+                                ulong i1 = _registers[--_stackCount].Data.UInt64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i1 <= i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x59: // Wacs.Core.OpCodes.OpCode.I64GeS — ExecuteI64GeS
                             {
-                                long i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                long i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i1 >= i2 ? 1 : 0); _stackCount++;
+                                long i2 = _registers[--_stackCount].Data.Int64;
+                                long i1 = _registers[--_stackCount].Data.Int64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i1 >= i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x5A: // Wacs.Core.OpCodes.OpCode.I64GeU — ExecuteI64GeU
                             {
-                                ulong i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt64;
-                                ulong i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i1 >= i2 ? 1 : 0); _stackCount++;
+                                ulong i2 = _registers[--_stackCount].Data.UInt64;
+                                ulong i1 = _registers[--_stackCount].Data.UInt64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i1 >= i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x5B: // Wacs.Core.OpCodes.OpCode.F32Eq — ExecuteF32Eq
                             {
-                                float i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float32;
-                                float i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i1 == i2 ? 1 : 0); _stackCount++;
+                                float i2 = _registers[--_stackCount].Data.Float32;
+                                float i1 = _registers[--_stackCount].Data.Float32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i1 == i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x5C: // Wacs.Core.OpCodes.OpCode.F32Ne — ExecuteF32Ne
                             {
-                                float i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float32;
-                                float i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i1 != i2 ? 1 : 0); _stackCount++;
+                                float i2 = _registers[--_stackCount].Data.Float32;
+                                float i1 = _registers[--_stackCount].Data.Float32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i1 != i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x5D: // Wacs.Core.OpCodes.OpCode.F32Lt — ExecuteF32Lt
                             {
-                                float i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float32;
-                                float i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (float.IsNaN(i1) || float.IsNaN(i2) ? 0 : i1 < i2 ? 1 : 0); _stackCount++;
+                                float i2 = _registers[--_stackCount].Data.Float32;
+                                float i1 = _registers[--_stackCount].Data.Float32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (float.IsNaN(i1) || float.IsNaN(i2) ? 0 : i1 < i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x5E: // Wacs.Core.OpCodes.OpCode.F32Gt — ExecuteF32Gt
                             {
-                                float i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float32;
-                                float i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (float.IsNaN(i1) || float.IsNaN(i2) ? 0 : i1 > i2 ? 1 : 0); _stackCount++;
+                                float i2 = _registers[--_stackCount].Data.Float32;
+                                float i1 = _registers[--_stackCount].Data.Float32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (float.IsNaN(i1) || float.IsNaN(i2) ? 0 : i1 > i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x5F: // Wacs.Core.OpCodes.OpCode.F32Le — ExecuteF32Le
                             {
-                                float i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float32;
-                                float i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (float.IsNaN(i1) || float.IsNaN(i2) ? 0 : i1 <= i2 ? 1 : 0); _stackCount++;
+                                float i2 = _registers[--_stackCount].Data.Float32;
+                                float i1 = _registers[--_stackCount].Data.Float32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (float.IsNaN(i1) || float.IsNaN(i2) ? 0 : i1 <= i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x60: // Wacs.Core.OpCodes.OpCode.F32Ge — ExecuteF32Ge
                             {
-                                float i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float32;
-                                float i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (float.IsNaN(i1) || float.IsNaN(i2) ? 0 : i1 >= i2 ? 1 : 0); _stackCount++;
+                                float i2 = _registers[--_stackCount].Data.Float32;
+                                float i1 = _registers[--_stackCount].Data.Float32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (float.IsNaN(i1) || float.IsNaN(i2) ? 0 : i1 >= i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x61: // Wacs.Core.OpCodes.OpCode.F64Eq — ExecuteF64Eq
                             {
-                                double i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float64;
-                                double i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i1 == i2 ? 1 : 0); _stackCount++;
+                                double i2 = _registers[--_stackCount].Data.Float64;
+                                double i1 = _registers[--_stackCount].Data.Float64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i1 == i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x62: // Wacs.Core.OpCodes.OpCode.F64Ne — ExecuteF64Ne
                             {
-                                double i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float64;
-                                double i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (i1 != i2 ? 1 : 0); _stackCount++;
+                                double i2 = _registers[--_stackCount].Data.Float64;
+                                double i1 = _registers[--_stackCount].Data.Float64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (i1 != i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x63: // Wacs.Core.OpCodes.OpCode.F64Lt — ExecuteF64Lt
                             {
-                                double i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float64;
-                                double i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (double.IsNaN(i1) || double.IsNaN(i2) ? 0 : i1 < i2 ? 1 : 0); _stackCount++;
+                                double i2 = _registers[--_stackCount].Data.Float64;
+                                double i1 = _registers[--_stackCount].Data.Float64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (double.IsNaN(i1) || double.IsNaN(i2) ? 0 : i1 < i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x64: // Wacs.Core.OpCodes.OpCode.F64Gt — ExecuteF64Gt
                             {
-                                double i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float64;
-                                double i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (double.IsNaN(i1) || double.IsNaN(i2) ? 0 : i1 > i2 ? 1 : 0); _stackCount++;
+                                double i2 = _registers[--_stackCount].Data.Float64;
+                                double i1 = _registers[--_stackCount].Data.Float64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (double.IsNaN(i1) || double.IsNaN(i2) ? 0 : i1 > i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x65: // Wacs.Core.OpCodes.OpCode.F64Le — ExecuteF64Le
                             {
-                                double i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float64;
-                                double i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (double.IsNaN(i1) || double.IsNaN(i2) ? 0 : i1 <= i2 ? 1 : 0); _stackCount++;
+                                double i2 = _registers[--_stackCount].Data.Float64;
+                                double i1 = _registers[--_stackCount].Data.Float64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (double.IsNaN(i1) || double.IsNaN(i2) ? 0 : i1 <= i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x66: // Wacs.Core.OpCodes.OpCode.F64Ge — ExecuteF64Ge
                             {
-                                double i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float64;
-                                double i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (double.IsNaN(i1) || double.IsNaN(i2) ? 0 : i1 >= i2 ? 1 : 0); _stackCount++;
+                                double i2 = _registers[--_stackCount].Data.Float64;
+                                double i1 = _registers[--_stackCount].Data.Float64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (double.IsNaN(i1) || double.IsNaN(i2) ? 0 : i1 >= i2 ? 1 : 0); _stackCount++;
                                 continue;
                             }
                             case 0x6A: // Wacs.Core.OpCodes.OpCode.I32Add — ExecuteI32Add
                             {
-                                int i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int32;
-                                int i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32 = (i1 + i2);
+                                int i2 = _registers[--_stackCount].Data.Int32;
+                                int i1 = _registers[_stackCount - 1].Data.Int32;
+                                _registers[_stackCount - 1].Data.Int32 = (i1 + i2);
                                 continue;
                             }
                             case 0x6B: // Wacs.Core.OpCodes.OpCode.I32Sub — ExecuteI32Sub
                             {
-                                int i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int32;
-                                int i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32 = (i1 - i2);
+                                int i2 = _registers[--_stackCount].Data.Int32;
+                                int i1 = _registers[_stackCount - 1].Data.Int32;
+                                _registers[_stackCount - 1].Data.Int32 = (i1 - i2);
                                 continue;
                             }
                             case 0x6C: // Wacs.Core.OpCodes.OpCode.I32Mul — ExecuteI32Mul
                             {
-                                int i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int32;
-                                int i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int32 = (unchecked(i1 * i2));
+                                int i2 = _registers[--_stackCount].Data.Int32;
+                                int i1 = _registers[_stackCount - 1].Data.Int32;
+                                _registers[_stackCount - 1].Data.Int32 = (unchecked(i1 * i2));
                                 continue;
                             }
                             case 0x71: // Wacs.Core.OpCodes.OpCode.I32And — ExecuteI32And
                             {
-                                uint i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                uint i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.UInt32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.UInt32 = (i1 & i2);
+                                uint i2 = _registers[--_stackCount].Data.UInt32;
+                                uint i1 = _registers[_stackCount - 1].Data.UInt32;
+                                _registers[_stackCount - 1].Data.UInt32 = (i1 & i2);
                                 continue;
                             }
                             case 0x72: // Wacs.Core.OpCodes.OpCode.I32Or — ExecuteI32Or
                             {
-                                uint i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                uint i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.UInt32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.UInt32 = (i1 | i2);
+                                uint i2 = _registers[--_stackCount].Data.UInt32;
+                                uint i1 = _registers[_stackCount - 1].Data.UInt32;
+                                _registers[_stackCount - 1].Data.UInt32 = (i1 | i2);
                                 continue;
                             }
                             case 0x73: // Wacs.Core.OpCodes.OpCode.I32Xor — ExecuteI32Xor
                             {
-                                uint i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
-                                uint i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.UInt32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.UInt32 = (i1 ^ i2);
+                                uint i2 = _registers[--_stackCount].Data.UInt32;
+                                uint i1 = _registers[_stackCount - 1].Data.UInt32;
+                                _registers[_stackCount - 1].Data.UInt32 = (i1 ^ i2);
                                 continue;
                             }
                             case 0x74: // Wacs.Core.OpCodes.OpCode.I32Shl — ExecuteI32Shl
                             {
-                                int i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int32;
-                                uint i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
+                                int i2 = _registers[--_stackCount].Data.Int32;
+                                uint i1 = _registers[--_stackCount].Data.UInt32;
                                 uint __r = default;
                                 _opStack.Count = _stackCount;
 
@@ -716,12 +718,12 @@ namespace Wacs.Core.Compilation
                                         
                                 __end_73: ;
                                 _stackCount = _opStack.Count;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.UInt32 = (__r); _stackCount++; continue;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.UInt32 = (__r); _stackCount++; continue;
                             }
                             case 0x75: // Wacs.Core.OpCodes.OpCode.I32ShrS — ExecuteI32ShrS
                             {
-                                int i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int32;
-                                int i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int32;
+                                int i2 = _registers[--_stackCount].Data.Int32;
+                                int i1 = _registers[--_stackCount].Data.Int32;
                                 int __r = default;
                                 _opStack.Count = _stackCount;
 
@@ -730,12 +732,12 @@ namespace Wacs.Core.Compilation
                                         
                                 __end_74: ;
                                 _stackCount = _opStack.Count;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int32 = (__r); _stackCount++; continue;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.Int32 = (__r); _stackCount++; continue;
                             }
                             case 0x76: // Wacs.Core.OpCodes.OpCode.I32ShrU — ExecuteI32ShrU
                             {
-                                int i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int32;
-                                uint i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt32;
+                                int i2 = _registers[--_stackCount].Data.Int32;
+                                uint i1 = _registers[--_stackCount].Data.UInt32;
                                 uint __r = default;
                                 _opStack.Count = _stackCount;
 
@@ -744,131 +746,131 @@ namespace Wacs.Core.Compilation
                                         
                                 __end_75: ;
                                 _stackCount = _opStack.Count;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I32; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.UInt32 = (__r); _stackCount++; continue;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I32; _registers[_stackCount].Data.UInt32 = (__r); _stackCount++; continue;
                             }
                             case 0x7C: // Wacs.Core.OpCodes.OpCode.I64Add — ExecuteI64Add
                             {
-                                long i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                long i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int64 = (i1 + i2);
+                                long i2 = _registers[--_stackCount].Data.Int64;
+                                long i1 = _registers[_stackCount - 1].Data.Int64;
+                                _registers[_stackCount - 1].Data.Int64 = (i1 + i2);
                                 continue;
                             }
                             case 0x7D: // Wacs.Core.OpCodes.OpCode.I64Sub — ExecuteI64Sub
                             {
-                                long i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                long i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int64 = (i1 - i2);
+                                long i2 = _registers[--_stackCount].Data.Int64;
+                                long i1 = _registers[_stackCount - 1].Data.Int64;
+                                _registers[_stackCount - 1].Data.Int64 = (i1 - i2);
                                 continue;
                             }
                             case 0x7E: // Wacs.Core.OpCodes.OpCode.I64Mul — ExecuteI64Mul
                             {
-                                long i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                long i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int64 = (unchecked(i1 * i2));
+                                long i2 = _registers[--_stackCount].Data.Int64;
+                                long i1 = _registers[_stackCount - 1].Data.Int64;
+                                _registers[_stackCount - 1].Data.Int64 = (unchecked(i1 * i2));
                                 continue;
                             }
                             case 0x83: // Wacs.Core.OpCodes.OpCode.I64And — ExecuteI64And
                             {
-                                ulong i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt64;
-                                ulong i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.UInt64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.UInt64 = (i1 & i2);
+                                ulong i2 = _registers[--_stackCount].Data.UInt64;
+                                ulong i1 = _registers[_stackCount - 1].Data.UInt64;
+                                _registers[_stackCount - 1].Data.UInt64 = (i1 & i2);
                                 continue;
                             }
                             case 0x84: // Wacs.Core.OpCodes.OpCode.I64Or — ExecuteI64Or
                             {
-                                ulong i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt64;
-                                ulong i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.UInt64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.UInt64 = (i1 | i2);
+                                ulong i2 = _registers[--_stackCount].Data.UInt64;
+                                ulong i1 = _registers[_stackCount - 1].Data.UInt64;
+                                _registers[_stackCount - 1].Data.UInt64 = (i1 | i2);
                                 continue;
                             }
                             case 0x85: // Wacs.Core.OpCodes.OpCode.I64Xor — ExecuteI64Xor
                             {
-                                ulong i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt64;
-                                ulong i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.UInt64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.UInt64 = (i1 ^ i2);
+                                ulong i2 = _registers[--_stackCount].Data.UInt64;
+                                ulong i1 = _registers[_stackCount - 1].Data.UInt64;
+                                _registers[_stackCount - 1].Data.UInt64 = (i1 ^ i2);
                                 continue;
                             }
                             case 0x86: // Wacs.Core.OpCodes.OpCode.I64Shl — ExecuteI64Shl
                             {
-                                long i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                ulong i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I64; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.UInt64 = (i1 << ((int)i2 & 0x3F)); _stackCount++;
+                                long i2 = _registers[--_stackCount].Data.Int64;
+                                ulong i1 = _registers[--_stackCount].Data.UInt64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I64; _registers[_stackCount].Data.UInt64 = (i1 << ((int)i2 & 0x3F)); _stackCount++;
                                 continue;
                             }
                             case 0x87: // Wacs.Core.OpCodes.OpCode.I64ShrS — ExecuteI64ShrS
                             {
-                                long i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                long i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Int64 = (i1 >> ((int)i2 & 0x3F));
+                                long i2 = _registers[--_stackCount].Data.Int64;
+                                long i1 = _registers[_stackCount - 1].Data.Int64;
+                                _registers[_stackCount - 1].Data.Int64 = (i1 >> ((int)i2 & 0x3F));
                                 continue;
                             }
                             case 0x88: // Wacs.Core.OpCodes.OpCode.I64ShrU — ExecuteI64ShrU
                             {
-                                long i2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int64;
-                                ulong i1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.UInt64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I64; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.UInt64 = (i1 >> ((int)i2 & 0x3F)); _stackCount++;
+                                long i2 = _registers[--_stackCount].Data.Int64;
+                                ulong i1 = _registers[--_stackCount].Data.UInt64;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I64; _registers[_stackCount].Data.UInt64 = (i1 >> ((int)i2 & 0x3F)); _stackCount++;
                                 continue;
                             }
                             case 0x92: // Wacs.Core.OpCodes.OpCode.F32Add — ExecuteF32Add
                             {
-                                float z2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float32;
-                                float z1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Float32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Float32 = (z1 + z2);
+                                float z2 = _registers[--_stackCount].Data.Float32;
+                                float z1 = _registers[_stackCount - 1].Data.Float32;
+                                _registers[_stackCount - 1].Data.Float32 = (z1 + z2);
                                 continue;
                             }
                             case 0x93: // Wacs.Core.OpCodes.OpCode.F32Sub — ExecuteF32Sub
                             {
-                                float z2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float32;
-                                float z1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Float32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Float32 = (z1 - z2);
+                                float z2 = _registers[--_stackCount].Data.Float32;
+                                float z1 = _registers[_stackCount - 1].Data.Float32;
+                                _registers[_stackCount - 1].Data.Float32 = (z1 - z2);
                                 continue;
                             }
                             case 0x94: // Wacs.Core.OpCodes.OpCode.F32Mul — ExecuteF32Mul
                             {
-                                float z2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float32;
-                                float z1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Float32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Float32 = (z1 * z2);
+                                float z2 = _registers[--_stackCount].Data.Float32;
+                                float z1 = _registers[_stackCount - 1].Data.Float32;
+                                _registers[_stackCount - 1].Data.Float32 = (z1 * z2);
                                 continue;
                             }
                             case 0x95: // Wacs.Core.OpCodes.OpCode.F32Div — ExecuteF32Div
                             {
-                                float z2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float32;
-                                float z1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Float32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Float32 = (z1 / z2);
+                                float z2 = _registers[--_stackCount].Data.Float32;
+                                float z1 = _registers[_stackCount - 1].Data.Float32;
+                                _registers[_stackCount - 1].Data.Float32 = (z1 / z2);
                                 continue;
                             }
                             case 0xA0: // Wacs.Core.OpCodes.OpCode.F64Add — ExecuteF64Add
                             {
-                                double z2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float64;
-                                double z1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Float64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Float64 = (z1 + z2);
+                                double z2 = _registers[--_stackCount].Data.Float64;
+                                double z1 = _registers[_stackCount - 1].Data.Float64;
+                                _registers[_stackCount - 1].Data.Float64 = (z1 + z2);
                                 continue;
                             }
                             case 0xA1: // Wacs.Core.OpCodes.OpCode.F64Sub — ExecuteF64Sub
                             {
-                                double z2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float64;
-                                double z1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Float64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Float64 = (z1 - z2);
+                                double z2 = _registers[--_stackCount].Data.Float64;
+                                double z1 = _registers[_stackCount - 1].Data.Float64;
+                                _registers[_stackCount - 1].Data.Float64 = (z1 - z2);
                                 continue;
                             }
                             case 0xA2: // Wacs.Core.OpCodes.OpCode.F64Mul — ExecuteF64Mul
                             {
-                                double z2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float64;
-                                double z1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Float64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Float64 = (z1 * z2);
+                                double z2 = _registers[--_stackCount].Data.Float64;
+                                double z1 = _registers[_stackCount - 1].Data.Float64;
+                                _registers[_stackCount - 1].Data.Float64 = (z1 * z2);
                                 continue;
                             }
                             case 0xA3: // Wacs.Core.OpCodes.OpCode.F64Div — ExecuteF64Div
                             {
-                                double z2 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Float64;
-                                double z1 = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Float64;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount - 1).Data.Float64 = (z1 / z2);
+                                double z2 = _registers[--_stackCount].Data.Float64;
+                                double z1 = _registers[_stackCount - 1].Data.Float64;
+                                _registers[_stackCount - 1].Data.Float64 = (z1 / z2);
                                 continue;
                             }
                             case 0xAC: // Wacs.Core.OpCodes.OpCode.I64ExtendI32S — ExecuteI64ExtendI32S
                             {
-                                int value = System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, --_stackCount).Data.Int32;
-                                System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Type = Wacs.Core.Types.Defs.ValType.I64; System.Runtime.CompilerServices.Unsafe.Add(ref _registersRef, _stackCount).Data.Int64 = (value); _stackCount++;
+                                int value = _registers[--_stackCount].Data.Int32;
+                                _registers[_stackCount].Type = Wacs.Core.Types.Defs.ValType.I64; _registers[_stackCount].Data.Int64 = (value); _stackCount++;
                                 continue;
                             }
                             case 0x10: // OpCode.Call — iterative
@@ -903,9 +905,7 @@ namespace Wacs.Core.Compilation
                                 if (__reference.IsNullRef) throw new Wacs.Core.Runtime.Types.TrapException("call_indirect: null reference");
                                 var __ftExpect = ctx.Frame.Module.Types[(Wacs.Core.Types.TypeIdx)typeIdx];
                                 var __funcInst = ctx.Store[__reference.GetFuncAddr(ctx.Frame.Module.Types)];
-                                if (__funcInst is Wacs.Core.Runtime.Types.FunctionInstance __ftAct && !__ftAct.DefType.Matches(__ftExpect, ctx.Frame.Module.Types))
-                                    throw new Wacs.Core.Runtime.Types.TrapException("call_indirect: indirect call type mismatch");
-                                if (!__funcInst.Type.Matches(__ftExpect.Unroll.Body, ctx.Frame.Module.Types))
+                                if (!Wacs.Core.Runtime.Types.SignatureCheck.Matches(__funcInst, __ftExpect, ctx.Frame.Module.Types))
                                     throw new Wacs.Core.Runtime.Types.TrapException("call_indirect: indirect call type mismatch");
                                 if (__funcInst is Wacs.Core.Runtime.Types.FunctionInstance wasmFunc)
                                 {
@@ -929,7 +929,7 @@ namespace Wacs.Core.Compilation
                                 if (__refVal.IsNullRef) throw new Wacs.Core.Runtime.Types.TrapException("call_ref: null reference");
                                 var __ftExpect = ctx.Frame.Module.Types[(Wacs.Core.Types.TypeIdx)typeIdx];
                                 var __funcInst = ctx.Store[__refVal.GetFuncAddr(ctx.Frame.Module.Types)];
-                                if (!__funcInst.Type.Matches((Wacs.Core.Types.FunctionType)__ftExpect.Expansion, ctx.Frame.Module.Types))
+                                if (!Wacs.Core.Runtime.Types.SignatureCheck.Matches(__funcInst, __ftExpect, ctx.Frame.Module.Types))
                                     throw new Wacs.Core.Runtime.Types.TrapException("call_ref: type mismatch");
                                 if (__funcInst is Wacs.Core.Runtime.Types.FunctionInstance wasmFunc)
                                 {
@@ -974,9 +974,7 @@ namespace Wacs.Core.Compilation
                                 if (__reference.IsNullRef) throw new Wacs.Core.Runtime.Types.TrapException("return_call_indirect: null reference");
                                 var __ftExpect = ctx.Frame.Module.Types[(Wacs.Core.Types.TypeIdx)typeIdx];
                                 var __funcInst = ctx.Store[__reference.GetFuncAddr(ctx.Frame.Module.Types)];
-                                if (__funcInst is Wacs.Core.Runtime.Types.FunctionInstance __ftAct && !__ftAct.DefType.Matches(__ftExpect, ctx.Frame.Module.Types))
-                                    throw new Wacs.Core.Runtime.Types.TrapException("return_call_indirect: indirect call type mismatch");
-                                if (!__funcInst.Type.Matches(__ftExpect.Unroll.Body, ctx.Frame.Module.Types))
+                                if (!Wacs.Core.Runtime.Types.SignatureCheck.Matches(__funcInst, __ftExpect, ctx.Frame.Module.Types))
                                     throw new Wacs.Core.Runtime.Types.TrapException("return_call_indirect: indirect call type mismatch");
                                 if (__funcInst is Wacs.Core.Runtime.Types.FunctionInstance wasmFunc)
                                 {
@@ -997,7 +995,7 @@ namespace Wacs.Core.Compilation
                                 if (__refVal.IsNullRef) throw new Wacs.Core.Runtime.Types.TrapException("return_call_ref: null reference");
                                 var __ftExpect = ctx.Frame.Module.Types[(Wacs.Core.Types.TypeIdx)typeIdx];
                                 var __funcInst = ctx.Store[__refVal.GetFuncAddr(ctx.Frame.Module.Types)];
-                                if (!__funcInst.Type.Matches((Wacs.Core.Types.FunctionType)__ftExpect.Expansion, ctx.Frame.Module.Types))
+                                if (!Wacs.Core.Runtime.Types.SignatureCheck.Matches(__funcInst, __ftExpect, ctx.Frame.Module.Types))
                                     throw new Wacs.Core.Runtime.Types.TrapException("return_call_ref: type mismatch");
                                 if (__funcInst is Wacs.Core.Runtime.Types.FunctionInstance wasmFunc)
                                 {
@@ -2136,7 +2134,7 @@ namespace Wacs.Core.Compilation
                                 Stack<Value> vals = new();
                                 _opStack.PopResults(n, ref vals);
                                 var a = ctx.Store.AddStruct();
-                                var si = new StoreStruct(a, structType, vals);
+                                var si = new StoreStruct(ctx.Store.Heap, a, structType, vals);
                                 _opStack.PushValueFast(new Value(ValType.Ref | (ValType)typeIdx, si));
                             
                     __end_183: ;
@@ -2149,7 +2147,7 @@ namespace Wacs.Core.Compilation
                                 var defType = ctx.Frame.Module.Types[(TypeIdx)typeIdx];
                                 var structType = (StructType)defType.Expansion;
                                 var a = ctx.Store.AddStruct();
-                                var si = new StoreStruct(a, structType);
+                                var si = new StoreStruct(ctx.Store.Heap, a, structType);
                                 _opStack.PushValueFast(new Value(ValType.Ref | (ValType)typeIdx, si));
                             
                     __end_184: ;
@@ -2243,7 +2241,7 @@ namespace Wacs.Core.Compilation
                                 var defType = ctx.Frame.Module.Types[(TypeIdx)typeIdx];
                                 var arrayType = (ArrayType)defType.Expansion;
                                 var a = ctx.Store.AddArray();
-                                var ai = new StoreArray(a, arrayType, val, n);
+                                var ai = new StoreArray(ctx.Store.Heap, a, arrayType, val, n);
                                 { __r = new Value(ValType.Ref | (ValType)typeIdx, ai); goto __end_189; }
                             
                     __end_189: ;
@@ -2257,7 +2255,7 @@ namespace Wacs.Core.Compilation
                                 var defType = ctx.Frame.Module.Types[(TypeIdx)typeIdx];
                                 var arrayType = (ArrayType)defType.Expansion;
                                 var a = ctx.Store.AddArray();
-                                var ai = new StoreArray(a, arrayType, n);
+                                var ai = new StoreArray(ctx.Store.Heap, a, arrayType, n);
                                 _opStack.PushValueFast(new Value(ValType.Ref | (ValType)typeIdx, ai));
                             
                     __end_190: ;
@@ -2274,7 +2272,7 @@ namespace Wacs.Core.Compilation
                                 for (int i = 0; i < n; ++i)
                                     values.Push(_opStack.PopAnyFast());
                                 var a = ctx.Store.AddArray();
-                                var ai = new StoreArray(a, arrayType, ref values);
+                                var ai = new StoreArray(ctx.Store.Heap, a, arrayType, ref values);
                                 _opStack.PushValueFast(new Value(ValType.Ref | (ValType)typeIdx, ai));
                             
                     __end_191: ;
@@ -2303,7 +2301,7 @@ namespace Wacs.Core.Compilation
                                 int end = (int)endLong;
                                 var b = datainst.Data.AsSpan()[(int)sU..end];
                                 var a = ctx.Store.AddArray();
-                                var ai = new StoreArray(a, arrayType, b, n, z);
+                                var ai = new StoreArray(ctx.Store.Heap, a, arrayType, b, n, z);
                                 { __r = new Value(ValType.Ref | (ValType)typeIdx, ai); goto __end_192; }
                             
                     __end_192: ;
@@ -2327,7 +2325,7 @@ namespace Wacs.Core.Compilation
                                     throw new Wacs.Core.Runtime.Types.TrapException("array.new_elem: array size exceeds elements length");
                                 var refs = eleminst.Elements.GetRange(s, n);
                                 var a = ctx.Store.AddArray();
-                                var ai = new StoreArray(a, arrayType, refs);
+                                var ai = new StoreArray(ctx.Store.Heap, a, arrayType, refs);
                                 { __r = new Value(ValType.Ref | (ValType)typeIdx, ai); goto __end_193; }
                             
                     __end_193: ;
@@ -2862,7 +2860,7 @@ namespace Wacs.Core.Compilation
                                 // Span<byte>.CopyTo memmoves underneath; handles either
                                 // backing for mem (data segment is always byte[]).
                                 new ReadOnlySpan<byte>(data.Data, (int)s, (int)n)
-                                    .CopyTo(mem.AsSpan((int)d, (int)n));
+                                    .CopyTo(mem.AsSpan((long)d, (int)n));
                             
                     __end_222: ;
                     return pc;
@@ -2889,7 +2887,7 @@ namespace Wacs.Core.Compilation
                                 // Span<byte>.CopyTo dispatches to Buffer.Memmove under
                                 // the hood, which handles overlap correctly even when
                                 // src and dst alias the same backing.
-                                src.AsSpan((int)s, (int)n).CopyTo(dst.AsSpan((int)d, (int)n));
+                                Wacs.Core.Instructions.BulkBytes.Copy(src, s, dst, d, n);
                             
                     __end_224: ;
                     return pc;
@@ -2905,7 +2903,7 @@ namespace Wacs.Core.Compilation
                                 if ((long)d + n > (long)mem.ByteLength)
                                     throw new Wacs.Core.Runtime.Types.TrapException("memory.fill: out of bounds memory access");
                                 if (n == 0) goto __end_225;
-                                mem.AsSpan((int)d, (int)n).Fill((byte)val);
+                                Wacs.Core.Instructions.BulkBytes.Fill(mem, d, (byte)val, n);
                             
                     __end_225: ;
                     return pc;
@@ -5255,7 +5253,7 @@ namespace Wacs.Core.Compilation
                     uint __r = default;
 
                                 var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 4, "memory.atomic.wait32", out long ea);
-                                { __r = (uint)ctx.ConcurrencyPolicy.Wait32(mem, ea, (int)expected, timeoutNs); goto __end_489; }
+                                { __r = (uint)ctx.ConcurrencyPolicy.Wait32(ctx, mem, ea, (int)expected, timeoutNs); goto __end_489; }
                             
                     __end_489: ;
                     _opStack.PushU32Fast(__r); return pc;
@@ -5270,7 +5268,7 @@ namespace Wacs.Core.Compilation
                     uint __r = default;
 
                                 var mem = Wacs.Core.Instructions.Atomic.AtomicHandlers.ResolveAtomic(ctx, memIdx, addr, offset, 8, "memory.atomic.wait64", out long ea);
-                                { __r = (uint)ctx.ConcurrencyPolicy.Wait64(mem, ea, (long)expected, timeoutNs); goto __end_490; }
+                                { __r = (uint)ctx.ConcurrencyPolicy.Wait64(ctx, mem, ea, (long)expected, timeoutNs); goto __end_490; }
                             
                     __end_490: ;
                     _opStack.PushU32Fast(__r); return pc;

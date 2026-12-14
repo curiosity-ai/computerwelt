@@ -75,6 +75,7 @@ namespace Wacs.Core
         public IEnumerable<InstructionBase> Flatten() => Enqueue(new(), _instructions);
         private static Queue<InstructionBase> Enqueue(Queue<InstructionBase> queue, IEnumerable<InstructionBase> instructions)
         {
+            Wacs.Core.BinaryModuleParser.EnsureStack(); // Computerwelt: recursion over block nesting
             foreach (var inst in instructions)
             {
                 queue.Enqueue(inst);
@@ -108,6 +109,7 @@ namespace Wacs.Core
 
         public bool ContainsInstruction(HashSet<ByteCode> opcodes)
         {
+            Wacs.Core.BinaryModuleParser.EnsureStack(); // Computerwelt: recursion over block nesting
             foreach (var inst in _instructions)
             {
                 if (opcodes.Contains(inst.Op))

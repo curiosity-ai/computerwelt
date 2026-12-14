@@ -241,12 +241,12 @@ public static partial class RuntimeWasm
             // A megamorphic site into other instances (kwemu's dispatch into its compiled
             // blocks): the table's side array, Wasmtime's funcref array with its type ids. An
             // entry holds while its slot holds the function it was made for, it was checked
-            // against a type of the site's hash, and its code was not released.
+            // against the site's canonical type, and its code was not released.
             if (site.Table is { } table)
             {
                 CallTarget?[] targets = table.CallTargets;
                 if ((ulong)index < (ulong)targets.Length && targets[(int)index] is { } t &&
-                    t.Ptr == ptr && t.TypeHash == site.ExpectedType!.Hash && !t.Code.Released)
+                    t.Ptr == ptr && ReferenceEquals(t.Type, site.ExpectedType!.Canonical) && !t.Code.Released)
                 {
                     return t.Code.Entry;
                 }
@@ -265,15 +265,15 @@ public static partial class RuntimeWasm
         if ((ulong)index < (ulong)elements.Count && site.ExpectedType is { } seenType)
         {
             long ptr = CollectionsMarshal.AsSpan(elements)[(int)index].Data.Ptr;
-            // Equal hashes: what DefType.Matches accepts first. kwemu's blocks are
-            // each a module of their own, so a block's type is another object
-            // at every site that calls it (the kernel's, and with chaining each
-            // block's), and one cached type would not do.
+            // The same canonical type (iso-recursive equivalence; a subtype goes the slow
+            // way). kwemu's blocks are each a module of their own, so a block's type is
+            // another DefType at every site that calls it (the kernel's, and with chaining
+            // each block's), and one cached type would not do: they share the canonical one.
             if ((ulong)ptr <= int.MaxValue && code.Engine.FindCode(new FuncAddr((int)ptr)) is { DefType: { } actual } known &&
-                (ReferenceEquals(known.LastMatchedType, seenType) || actual.Hash == seenType.Hash) && known.Instance != code.Instance)
+                (ReferenceEquals(known.LastMatchedType, seenType) || ReferenceEquals(actual.Canonical, seenType.Canonical)) && known.Instance != code.Instance)
             {
                 site.RecordOther(ptr, known);
-                RememberTarget(index, elements, site, ptr, known, seenType.Hash, code);
+                RememberTarget(index, elements, site, ptr, known, seenType.Canonical, code);
                 return known.Entry;
             }
         }
@@ -294,17 +294,14 @@ public static partial class RuntimeWasm
         }
         WasmCode target = data.Engine.CodeAt(r.GetFuncAddr(data.Module.Types));
         DefType expected = site.ExpectedType ?? data.Module.Types[(TypeIdx)(uint)site.TypeIndex];
-        if (!ReferenceEquals(target.LastMatchedType, expected) && (target.DefType is not { } d || d.Hash != expected.Hash))
+        if (!ReferenceEquals(target.LastMatchedType, expected) && (target.DefType is not { } d || !ReferenceEquals(d.Canonical, expected.Canonical)))
         {
-            bool matches = target.DefType is { } actual
-                ? actual.Matches(expected, data.Module.Types)
-                : target.Function.Type.Matches(expected.Unroll.Body, data.Module.Types);
-            if (!matches) Trap(MessageTemplate.WasmTrapFuncSigMismatch, code, pc);
+            if (!SignatureCheck.Matches(target.Function, expected, data.Module.Types)) Trap(MessageTemplate.WasmTrapFuncSigMismatch, code, pc);
             target.LastMatchedType = expected;
         }
         site.ExpectedType ??= expected;
         site.Record(r.Data.Ptr, target, data);
-        if (target.Instance is { } other && other != data) RememberTarget(index, elements, site, r.Data.Ptr, target, site.ExpectedType.Hash, code);
+        if (target.Instance is { } other && other != data) RememberTarget(index, elements, site, r.Data.Ptr, target, site.ExpectedType.Canonical, code);
         return target.Entry;
     }
 
@@ -315,7 +312,7 @@ public static partial class RuntimeWasm
     /// Records a target of another instance in the side array of the table a site calls
     /// through (<see cref="CallIndirectTarget"/>), finding the table the first time.
     /// </summary>
-    static void RememberTarget(long index, List<Value> elements, Baseline.WasmCallSite site, long ptr, WasmCode target, int typeHash, WasmCode code)
+    static void RememberTarget(long index, List<Value> elements, Baseline.WasmCallSite site, long ptr, WasmCode target, CanonicalType type, WasmCode code)
     {
         if (s_noCallTargets) return;
         TableInstance? table = site.Table;
@@ -343,7 +340,7 @@ public static partial class RuntimeWasm
             }
         }
         if (target.Released) return;
-        targets[(int)index] = new CallTarget(ptr, target, typeHash);
+        targets[(int)index] = new CallTarget(ptr, target, type);
         target.Remembered(table, (int)index);
         // Released meanwhile: its entry is dropped here, as Release drops the ones it knows of.
         if (target.Released) target.ForgetRemembered();
@@ -591,12 +588,12 @@ public static partial class RuntimeWasm
 
 /// <summary>
 /// A call_indirect target in a table's side array (<see cref="TableInstance.CallTargets"/>):
-/// the function address its slot held, its code, and the hash of the type it was checked against.
+/// the function address its slot held, its code, and the canonical type it was checked against.
 /// Immutable, so threads reading the array see a whole entry or none.
 /// </summary>
-public sealed class CallTarget(long ptr, WasmCode code, int typeHash)
+public sealed class CallTarget(long ptr, WasmCode code, CanonicalType type)
 {
     public readonly long Ptr = ptr;
     public readonly WasmCode Code = code;
-    public readonly int TypeHash = typeHash;
+    public readonly CanonicalType Type = type;
 }

@@ -65,6 +65,11 @@ namespace Wacs.Core.Types
         {
             if (imported.Limits.AddressType != Limits.AddressType)
                 return false;
+            // Computerwelt: shared and unshared memories are different types (the spec's
+            // limits matching compares the share flag): an unshared memory imported as
+            // shared would be used by threads its storage was not made for.
+            if (imported.Limits.Shared != Limits.Shared)
+                return false;
             if (imported.Limits.Minimum < Limits.Minimum)
                 return false;
             if (!Limits.Maximum.HasValue)

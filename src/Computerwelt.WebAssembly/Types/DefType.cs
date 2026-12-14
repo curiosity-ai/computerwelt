@@ -56,32 +56,20 @@ namespace Wacs.Core.Types
         public override int GetHashCode() => _computedHash;
 
         /// <summary>
-        /// Computerwelt: <see cref="GetHashCode"/> without the virtual call. Equal
-        /// hashes are what <see cref="Matches"/> accepts first (the canonical type
-        /// identity WACS uses), so a call_indirect's check can compare them.
+        /// Computerwelt: the type's canonical identity (<see cref="TypeCanonicalizer"/>), set when the
+        /// module's types are unrolled. Equivalence and subtyping are decided on it, never on a hash:
+        /// the hash is a 32-bit sum that colliding types share.
         /// </summary>
-        public int Hash => _computedHash;
+        public CanonicalType Canonical = null!;
 
         /// <summary>
         /// https://webassembly.github.io/gc/core/bikeshed/index.html#defined-types⑤
         /// https://webassembly.github.io/gc/core/bikeshed/index.html#rolling-and-unrolling①
+        /// Computerwelt: on canonical types (whatever module either comes from), without recursion.
         /// </summary>
-        /// <param name="other"></param>
-        /// <param name="types"></param>
-        /// <returns></returns>
-        public bool Matches(DefType other, TypesSpace? types)
-        {
-            if (GetHashCode() == other.GetHashCode())
-                return true;
-            // Computerwelt: a loop, not Any with a lambda: the lambda's closure
-            // was allocated on every call (every call_indirect's type check in
-            // the interpreter), the equal-hash fast path included.
-            foreach (DefType super in SuperTypes)
-            {
-                if (super.Matches(other, types))
-                    return true;
-            }
-            return false;
-        }
+        public bool Matches(DefType other, TypesSpace? types) => Canonical.IsSubtypeOf(other.Canonical);
+
+        /// <summary>Computerwelt: whether both are the same type (iso-recursive equivalence).</summary>
+        public bool Equivalent(DefType other) => ReferenceEquals(Canonical, other.Canonical);
     }
 }

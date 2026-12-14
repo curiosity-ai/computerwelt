@@ -179,12 +179,7 @@ namespace Wacs.Core.Instructions
 
             // Type check: defensive — WASM modules must validate at instantiation, but a
             // table slot can be written post-instantiation via table.set, so recheck here.
-            if (funcInst is FunctionInstance ftAct &&
-                !ftAct.DefType.Matches(ftExpect, ctx.Frame.Module.Types))
-            {
-                throw new TrapException("call_indirect: indirect call type mismatch");
-            }
-            if (!funcInst.Type.Matches(ftExpect.Unroll.Body, ctx.Frame.Module.Types))
+            if (!SignatureCheck.Matches(funcInst, ftExpect, ctx.Frame.Module.Types))
                 throw new TrapException("call_indirect: indirect call type mismatch");
 
             if (funcInst is FunctionInstance wasmFn)
@@ -204,7 +199,7 @@ namespace Wacs.Core.Instructions
                 throw new TrapException("call_ref: null reference");
             var ftExpect = ctx.Frame.Module.Types[(TypeIdx)typeIdx];
             var funcInst = ctx.Store[refVal.GetFuncAddr(ctx.Frame.Module.Types)];
-            if (!funcInst.Type.Matches((FunctionType)ftExpect.Expansion, ctx.Frame.Module.Types))
+            if (!SignatureCheck.Matches(funcInst, ftExpect, ctx.Frame.Module.Types))
                 throw new TrapException("call_ref: type mismatch");
             if (funcInst is FunctionInstance wasmFn)
             {
@@ -223,7 +218,7 @@ namespace Wacs.Core.Instructions
                 throw new TrapException("return_call_ref: null reference");
             var ftExpect = ctx.Frame.Module.Types[(TypeIdx)typeIdx];
             var funcInst = ctx.Store[refVal.GetFuncAddr(ctx.Frame.Module.Types)];
-            if (!funcInst.Type.Matches((FunctionType)ftExpect.Expansion, ctx.Frame.Module.Types))
+            if (!SignatureCheck.Matches(funcInst, ftExpect, ctx.Frame.Module.Types))
                 throw new TrapException("return_call_ref: type mismatch");
             if (funcInst is FunctionInstance wasmFn)
                 ctx.TailCallPending = wasmFn;
@@ -246,12 +241,7 @@ namespace Wacs.Core.Instructions
                 throw new TrapException("return_call_indirect: null reference");
             var ftExpect = ctx.Frame.Module.Types[(TypeIdx)typeIdx];
             var funcInst = ctx.Store[reference.GetFuncAddr(ctx.Frame.Module.Types)];
-            if (funcInst is FunctionInstance ftAct &&
-                !ftAct.DefType.Matches(ftExpect, ctx.Frame.Module.Types))
-            {
-                throw new TrapException("return_call_indirect: indirect call type mismatch");
-            }
-            if (!funcInst.Type.Matches(ftExpect.Unroll.Body, ctx.Frame.Module.Types))
+            if (!SignatureCheck.Matches(funcInst, ftExpect, ctx.Frame.Module.Types))
                 throw new TrapException("return_call_indirect: indirect call type mismatch");
             if (funcInst is FunctionInstance wasmFn)
                 ctx.TailCallPending = wasmFn;

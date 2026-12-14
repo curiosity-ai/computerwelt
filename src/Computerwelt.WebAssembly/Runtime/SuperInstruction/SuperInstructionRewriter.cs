@@ -54,6 +54,7 @@ namespace Wacs.Core.Runtime.SuperInstruction
 
         private static InstructionSequence OptimizeSequence(InstructionSequence seq)
         {
+            Wacs.Core.BinaryModuleParser.EnsureStack(); // Computerwelt: recursion over block nesting
             if (seq.Count == 0)
                 return InstructionSequence.Empty;
             
