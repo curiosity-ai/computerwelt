@@ -470,7 +470,7 @@ public sealed class VsockHost
                 }
                 return;
             }
-            var c = new VsockConnection(this, h.DstPort, h.SrcPort, VsockConnection.State.Established);
+            var c = new VsockConnection(this, h.DstPort, h.SrcPort, VsockConnection.State.Established) { PeerPid = h.Flags };
             _conns[c.Key] = c;
             Stats.Open = _conns.Count;
             Stats.Accepted++;
@@ -603,6 +603,13 @@ public sealed class VsockConnection : IDisposable
 
     /// <summary>The guest's port.</summary>
     public uint RemotePort { get; }
+
+    /// <summary>
+    /// For a connection the guest opened: the process that opened it, as the guest kernel stamps
+    /// the request (its tgid in the initial pid namespace; kwvsock-stamp-the-connecting-process.patch).
+    /// 0 when unknown: a connection the host opened, or a kernel without the stamp.
+    /// </summary>
+    public uint PeerPid { get; internal init; }
 
     /// <summary>Completes once the connection is gone: true after an orderly close, false after a reset.</summary>
     public Task<bool> Closed => _closed.Task;

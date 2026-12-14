@@ -335,6 +335,12 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
             // interpreter's form of the function is never built unless a
             // validation or a fallback needs it.
             WasmModule module = BinaryModuleParser.ParseWasm(bytes, lazyFunctionBodies: true);
+            // kwemu's blocks import the kernel's memory and table and define functions: anything a
+            // block's module would make the host hold or run on its own (a memory or table of its
+            // own, segments copied in, a start function, tags) is refused before it is instantiated.
+            if (module.Memories.Count > 0 || module.Tables.Count > 0 || module.Datas.Length > 0 || module.Elements.Length > 0
+                || module.Tags.Count > 0 || module.StartIndex != FuncIdx.Default)
+                throw new InvalidOperationException("the module defines a memory, a table, segments, tags or a start function");
             WasmSharedCode? shared = _cache?.Get(bytes, out seen);
             long t1 = Stopwatch.GetTimestamp();
             Stats.DecodeTicks += t1 - t0;

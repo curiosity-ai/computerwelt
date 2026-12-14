@@ -173,7 +173,14 @@ public sealed class HostCommandContext
     /// it is that file system and the mounts at their guest paths instead, read and written on
     /// the host; the guest's caches are dropped before the process exits when it was written.
     /// </summary>
-    public IFileSystem FileSystem => _fs ??= _kernel.RootFileSystem is null ? new GuestFileSystem(_kernel, Pid, Name) : GuestMountView.Of(_kernel);
+    public IFileSystem FileSystem => _fs ??= _kernel.RootFileSystem is null || !HostRootView ? new GuestFileSystem(_kernel, Pid, Name) : GuestMountView.Of(_kernel);
+
+    /// <summary>
+    /// Set before the handler runs, with a host root: the invoking process is root in init's root
+    /// and mount namespace, so the host root's own view is what it sees. Any other process (another
+    /// user, a chroot, a container) is served by the guest as itself, as without a host root.
+    /// </summary>
+    internal bool HostRootView { get; set; }
 
     internal IFileSystem? FileSystemIfOpened => _fs;
 
@@ -355,12 +362,23 @@ internal sealed class HostCommandTable
         _ = AcceptLoop(_listener);
     }
 
+    int _serving;
+
+    /// <summary>Host commands running at once; another connection is reset.</summary>
+    const int MaxServing = 256;
+
     async Task AcceptLoop(VsockListener listener)
     {
         for (;;)
         {
             VsockConnection? conn = await listener.AcceptAsync().ConfigureAwait(false);
             if (conn is null) return;
+            if (Interlocked.Increment(ref _serving) > MaxServing)
+            {
+                Interlocked.Decrement(ref _serving);
+                conn.Reset();
+                continue;
+            }
             _ = Task.Run(async () =>
             {
                 try
@@ -371,6 +389,10 @@ internal sealed class HostCommandTable
                 {
                     _kernel.Log("[host] host command: " + e.Message);
                     conn.Reset();
+                }
+                finally
+                {
+                    Interlocked.Decrement(ref _serving);
                 }
             });
         }
@@ -512,15 +534,29 @@ internal sealed class CommandProcess(HostCommandTable table, VsockConnection con
 
     Task Send(byte type, ReadOnlySpan<byte> payload) => conn.Write(Kwtty.Frame(type, payload));
 
+    /// <summary>The most bytes of arguments and environment a command takes (Linux's ARG_MAX is 2 MiB at most).</summary>
+    const long MaxArgBytes = 2 << 20;
+
+    /// <summary>The most arguments and environment strings together.</summary>
+    const int MaxArgs = 65536;
+
     public async Task ServeAsync()
     {
         var argv = new List<string>();
         var env = new Dictionary<string, string>(StringComparer.Ordinal);
         byte[]? start = null;
+        long taken = 0;
         for (;;)
         {
             (bool ok, byte type, byte flags, byte[] p) = await NextAsync().ConfigureAwait(false);
             if (!ok) break;
+            // Arguments and environment are bounded as an exec's are (any guest user can connect).
+            taken += p.Length + 16;
+            if (taken > MaxArgBytes || argv.Count + env.Count >= MaxArgs)
+            {
+                conn.Reset();
+                return;
+            }
             if (type == HostCommandTable.Arg) argv.Add(Encoding.UTF8.GetString(p));
             else if (type == HostCommandTable.Env)
             {
@@ -553,6 +589,16 @@ internal sealed class CommandProcess(HostCommandTable table, VsockConnection con
             return;
         }
         uint pid = BinaryPrimitives.ReadUInt32LittleEndian(start.AsSpan(8));
+        // The pid a command says it runs as is believed only when it is the process the guest
+        // kernel says opened this connection: any user could otherwise name a root daemon's pid
+        // (one that also runs kwbox) and have the command run as it.
+        if (conn.PeerPid == 0 || pid != conn.PeerPid)
+        {
+            await Refuse(conn.PeerPid == 0
+                ? "this kernel does not say which process opened the connection (it lacks kwvsock's stamp)"
+                : $"the connection was opened by process {conn.PeerPid}, not {pid}").ConfigureAwait(false);
+            return;
+        }
         table.Claim(pid, this);
         try
         {
@@ -582,6 +628,8 @@ internal sealed class CommandProcess(HostCommandTable table, VsockConnection con
             BinaryPrimitives.ReadUInt32LittleEndian(start.AsSpan(16)), ttys,
             BinaryPrimitives.ReadUInt16LittleEndian(start.AsSpan(4)), BinaryPrimitives.ReadUInt16LittleEndian(start.AsSpan(6)),
             new StdinStream(this), new OutputStream(this, HostCommandTable.Data), new OutputStream(this, HostCommandTable.Stderr), _gone.Token);
+        if (table.Kernel.RootFileSystem is not null)
+            ctx.HostRootView = await table.Kernel.GuestFileServers.IsInitialRootAsync(pid, _name, _gone.Token).ConfigureAwait(false);
         _ctx = ctx;
         // A guest file server ends with the guest process, even while the handler runs on.
         using CancellationTokenRegistration onGone = _gone.Token.Register(static c =>

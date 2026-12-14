@@ -1,0 +1,63 @@
+Computerwelt: the guest kernel's kwvsock stamps each connection request with
+the tgid of the process that called connect() (in the request's unused flags),
+so the host knows which process holds a connection instead of believing the
+pid a host command claims (Commands.cs). Adds a patch to the Linux series.
+
+diff -urN a/kernel/patches/linux/series b/kernel/patches/linux/series
+--- a/kernel/patches/linux/series	2026-12-14 06:22:32.787594278 +0000
++++ b/kernel/patches/linux/series	2026-12-14 06:22:32.789005174 +0000
+@@ -45,3 +45,4 @@
+ wasm-kwusb-a-USB-host-controller-served-by-the-JavaS.patch
+ wasm-add-kw_defconfig.patch
+ wasm-give-each-mm-a-TLB-generation-so-kwemu-keeps-it.patch
++wasm-kwvsock-stamp-a-connection-request-with-the-connecting-process.patch
+diff -urN a/kernel/patches/linux/wasm-kwvsock-stamp-a-connection-request-with-the-connecting-process.patch b/kernel/patches/linux/wasm-kwvsock-stamp-a-connection-request-with-the-connecting-process.patch
+--- a/kernel/patches/linux/wasm-kwvsock-stamp-a-connection-request-with-the-connecting-process.patch	1970-01-01 00:00:00.000000000 +0000
++++ b/kernel/patches/linux/wasm-kwvsock-stamp-a-connection-request-with-the-connecting-process.patch	2026-12-14 06:22:32.790441556 +0000
+@@ -0,0 +1,46 @@
++From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
++From: build <build@localhost>
++Date: Mon, 14 Dec 2026 06:22:23 +0000
++Subject: [PATCH] wasm: kwvsock: stamp a connection request with the connecting
++ process
++
++A connection request carries the tgid (initial pid namespace) of the
++process that called connect(), in the flags field a request does not use,
++so the host knows which process holds each connection.
++---
++ net/vmw_vsock/kwvsock.c | 13 +++++++++++++
++ 1 file changed, 13 insertions(+)
++
++diff --git a/net/vmw_vsock/kwvsock.c b/net/vmw_vsock/kwvsock.c
++index 4c088366a..e85ef76ec 100644
++--- a/net/vmw_vsock/kwvsock.c
+++++ b/net/vmw_vsock/kwvsock.c
++@@ -49,6 +49,7 @@
++ #include <linux/kw_park.h>
++ #include <linux/module.h>
++ #include <linux/notifier.h>
+++#include <linux/sched.h>
++ #include <linux/skbuff.h>
++ #include <linux/slab.h>
++ #include <linux/virtio_vsock.h>
++@@ -153,8 +154,20 @@ static void kwvsock_tx_work(struct work_struct *work)
++ 
++ static int kwvsock_send_pkt(struct sk_buff *skb, struct net *net)
++ {
+++	struct virtio_vsock_hdr *hdr = virtio_vsock_hdr(skb);
++ 	int len = skb->len;
++ 
+++	/*
+++	 * A connection request carries the process that asked for it: its
+++	 * tgid in the initial pid namespace, in the flags a request does not
+++	 * use. connect() sends the request from that process, so the host can
+++	 * tell which process holds each connection without believing what the
+++	 * process says (a host command's claim to be a pid). 0 when it is not
+++	 * sent from a process.
+++	 */
+++	if (le16_to_cpu(hdr->op) == VIRTIO_VSOCK_OP_REQUEST)
+++		hdr->flags = cpu_to_le32(in_task() ? task_tgid_nr(current) : 0);
+++
++ 	/*
++ 	 * Straight to the host while nothing waits before it (the kernel has
++ 	 * no preemption, and only CPU 0 sends, so the check and the send
