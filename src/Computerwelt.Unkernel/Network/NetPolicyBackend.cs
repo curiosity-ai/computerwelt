@@ -120,7 +120,14 @@ internal sealed partial class NetPolicyBackend : INetBackend
     /// <summary>The verdict: the allow list, then the policy; a throw refuses.</summary>
     async Task<NetPolicyVerdict> AskAsync(NetPolicyInfo info)
     {
-        if (_allow.Allows(info, _byName)) return NetPolicyVerdict.Allow;
+        switch (_allow.Check(info, _byName))
+        {
+            case AllowMatch.Named:
+                return NetPolicyVerdict.Allow;
+            case AllowMatch.Wildcard when WildcardReaches(info):
+                // "*" names no host: the public internet only, and the backend holds a name to that too.
+                return NetPolicyVerdict.Allow with { PublicOnly = true };
+        }
         if (_policy is null) return NetPolicyVerdict.Refuse;
         try
         {
@@ -131,6 +138,27 @@ internal sealed partial class NetPolicyBackend : INetBackend
             _log($"[net] policy for {Describe(info)} failed: {e.Message}");
             return NetPolicyVerdict.Refuse;
         }
+    }
+
+    /// <summary>
+    /// Whether the <c>*</c> wildcard covers where <paramref name="info"/> connects: a name (the
+    /// backend then refuses private addresses for it), or a public address. A private address,
+    /// this host (the gateway with <see cref="NetworkOptions.HostLoopback"/>) and the like need a
+    /// pattern that names them, or the policy.
+    /// </summary>
+    bool WildcardReaches(NetPolicyInfo info)
+    {
+        if (info.Transport == NetTransport.Dns) return true;
+        string dest = _byName && info.Name is { } n ? n : info.Host;
+        if (!System.Net.IPAddress.TryParse(dest, out System.Net.IPAddress? a)) return true;
+        if (dest == info.Name)
+        {
+            // A sniffed name that is an address goes where the stack would send that address.
+            string? routed = GuestAddress(dest, out _);
+            if (string.IsNullOrEmpty(routed)) return false;
+            return AddressPolicy.ClassifyLiteral(routed) == AddressClass.Public;
+        }
+        return AddressPolicy.Classify(a) == AddressClass.Public;
     }
 
     /// <summary>Asks, and runs <paramref name="then"/> with the verdict on the loop (always later, as upstream's promise).</summary>
@@ -170,7 +198,7 @@ internal sealed partial class NetPolicyBackend : INetBackend
             }
             host = literal;
         }
-        return new NetEndpoint(v.Host ?? host, v.Port ?? info.Port);
+        return new NetEndpoint(v.Host ?? host, v.Port ?? info.Port) { PublicOnly = v.PublicOnly && v.Host is null };
     }
 
     /// <summary>
@@ -306,42 +334,64 @@ internal sealed partial class NetPolicyBackend : INetBackend
     /// else the protocol (TLS when the bytes begin with handshake records) and the SNI
     /// host_name if there is one. The ClientHello may span records and need not end a record.
     /// </summary>
-    internal static Sniffed? SniffTls(ReadOnlySpan<byte> b)
+    internal static Sniffed? SniffTls(ReadOnlySpan<byte> b) => new TlsSniffer().Feed(b);
+
+    /// <summary>
+    /// <see cref="SniffTls"/> fed a growing prefix of one stream: each call sees every byte so far
+    /// and examines only complete records it has not taken yet, so a ClientHello trickled in a
+    /// byte at a time costs no more than one that came whole.
+    /// </summary>
+    internal sealed class TlsSniffer
     {
-        var hs = new List<byte>();
-        int off = 0;
-        bool other = false;
-        // Handshake records (type 22, version 3.x), up to the first other one
-        // (a ChangeCipherSpec or early data may follow the ClientHello).
-        while (off < b.Length)
+        int _off;                 // where the first record not yet taken starts
+        byte[] _hs = [];          // the bodies of the handshake records taken
+        int _hsLen;
+
+        static byte At(byte[] hs, int hsLen, ReadOnlySpan<byte> partial, int i) => i < hsLen ? hs[i] : partial[i - hsLen];
+
+        public Sniffed? Feed(ReadOnlySpan<byte> b)
         {
-            int avail = b.Length - off;
-            int len = avail >= 5 ? (b[off + 3] << 8) | b[off + 4] : -1;
-            if (b[off] != 22 || (avail > 1 && b[off + 1] != 3) || len == 0 || len > MaxRecord)
+            bool other = false;
+            ReadOnlySpan<byte> partial = default;
+            // Handshake records (type 22, version 3.x), up to the first other one
+            // (a ChangeCipherSpec or early data may follow the ClientHello).
+            while (_off < b.Length)
             {
-                if (off == 0) return new Sniffed();
-                other = true;
-                break;
+                int avail = b.Length - _off;
+                int len = avail >= 5 ? (b[_off + 3] << 8) | b[_off + 4] : -1;
+                if (b[_off] != 22 || (avail > 1 && b[_off + 1] != 3) || len == 0 || len > MaxRecord)
+                {
+                    if (_off == 0) return new Sniffed();
+                    other = true;
+                    break;
+                }
+                if (len < 0) break;
+                if (avail < 5 + len)
+                {
+                    partial = b[(_off + 5)..];        // the record so far: looked at, not taken
+                    break;
+                }
+                if (_hs.Length < _hsLen + len) Array.Resize(ref _hs, Math.Max(_hsLen + len, _hs.Length * 2));
+                b.Slice(_off + 5, len).CopyTo(_hs.AsSpan(_hsLen));
+                _hsLen += len;
+                _off += 5 + len;
             }
-            if (len < 0) break;
-            int bodyEnd = Math.Min(off + 5 + len, b.Length);
-            foreach (byte x in b[(off + 5)..bodyEnd]) hs.Add(x);
-            off += 5 + len;
+            Sniffed? more = other ? new Sniffed(SniffProtocol.Tls) : null;
+            int total = _hsLen + partial.Length;
+            if (total < 4) return more;
+            if (At(_hs, _hsLen, partial, 0) != 1) return new Sniffed(SniffProtocol.Tls);   // not a ClientHello
+            int msgLen = (At(_hs, _hsLen, partial, 1) << 16) | (At(_hs, _hsLen, partial, 2) << 8) | At(_hs, _hsLen, partial, 3);
+            if (total < 4 + msgLen) return more;
+            var body = new byte[msgLen];
+            int fromHs = Math.Clamp(_hsLen - 4, 0, msgLen);
+            if (fromHs > 0) _hs.AsSpan(4, fromHs).CopyTo(body);
+            if (fromHs < msgLen) partial.Slice(Math.Max(0, 4 - _hsLen), msgLen - fromHs).CopyTo(body.AsSpan(fromHs));
+            return new Sniffed(SniffProtocol.Tls, ClientHelloName(body));
         }
-        Sniffed? more = other ? new Sniffed(SniffProtocol.Tls) : null;
-        if (hs.Count < 4) return more;
-        if (hs[0] != 1) return new Sniffed(SniffProtocol.Tls);   // not a ClientHello
-        int msgLen = (hs[1] << 16) | (hs[2] << 8) | hs[3];
-        if (hs.Count < 4 + msgLen) return more;
-        byte[] body = hs.GetRange(4, msgLen).ToArray();
-        return new Sniffed(SniffProtocol.Tls, ClientHelloName(body));
     }
 
     [GeneratedRegex(@"^[A-Z]{1,20} \S+ HTTP/1\.[01]\z", RegexOptions.CultureInvariant)]
     private static partial Regex RequestLine();
-
-    [GeneratedRegex(@"^[A-Z]{0,20}(?: \S*(?: \S*)?)?\r?\z", RegexOptions.CultureInvariant)]
-    private static partial Regex RequestPrefix();
 
     [GeneratedRegex(@"^host:[ \t]*(.*?)[ \t]*\z", RegexOptions.CultureInvariant | RegexOptions.IgnoreCase)]
     private static partial Regex HostHeader();
@@ -354,25 +404,82 @@ internal sealed partial class NetPolicyBackend : INetBackend
     /// needed, else the protocol (HTTP when it begins with a request line) and the Host
     /// header's name, without its port.
     /// </summary>
-    internal static Sniffed? SniffHttp(ReadOnlySpan<byte> b)
+    internal static Sniffed? SniffHttp(ReadOnlySpan<byte> b) => new HttpSniffer().Feed(b);
+
+    /// <summary>
+    /// <see cref="SniffHttp"/> fed a growing prefix of one stream: each call sees every byte so far
+    /// and examines only the new ones, a line once when its LF arrives, and the unfinished request
+    /// line a byte at a time (an unfinished line that cannot become a request line is not HTTP).
+    /// </summary>
+    internal sealed class HttpSniffer
     {
-        string text = Encoding.Latin1.GetString(b);
-        string[] lines = text.Split('\n');
-        int complete = lines.Length - 1;                  // the last piece has no newline yet
-        if (complete == 0) return RequestPrefix().IsMatch(text) ? null : new Sniffed();
-        if (!RequestLine().IsMatch(lines[0].TrimEnd('\r'))) return new Sniffed();
-        for (int i = 1; i < complete; i++)
+        int _scanned;             // bytes examined
+        int _lineStart;           // where the unfinished line starts
+        bool _first = true;       // the request line has not ended
+        int _phase;               // in the request line: 0 method, 1 target, 2 version, 3 after its CR
+        int _methodLen;
+
+        public Sniffed? Feed(ReadOnlySpan<byte> b)
         {
-            string line = lines[i].EndsWith('\r') ? lines[i][..^1] : lines[i];
+            for (; _scanned < b.Length; _scanned++)
+            {
+                byte c = b[_scanned];
+                if (c == (byte)'\n')
+                {
+                    ReadOnlySpan<byte> line = b[_lineStart.._scanned];
+                    _lineStart = _scanned + 1;
+                    if (Line(line) is { } done)
+                    {
+                        _scanned++;
+                        return done;
+                    }
+                    continue;
+                }
+                if (_first && !Prefix(c)) return new Sniffed();
+            }
+            return null;
+        }
+
+        // ^[A-Z]{0,20}(?: \S*(?: \S*)?)?\r?\z, one byte at a time.
+        bool Prefix(byte b)
+        {
+            char c = (char)b;   // Latin-1
+            switch (_phase)
+            {
+                case 0:
+                    if (char.IsAsciiLetterUpper(c)) return ++_methodLen <= 20;
+                    if (c == ' ') _phase = 1;
+                    else if (c == '\r') _phase = 3;
+                    else return false;
+                    return true;
+                case 1:
+                case 2:
+                    if (c == '\r') _phase = 3;
+                    else if (c == ' ' && _phase == 1) _phase = 2;
+                    else if (char.IsWhiteSpace(c)) return false;
+                    return true;
+                default:
+                    return false;
+            }
+        }
+
+        Sniffed? Line(ReadOnlySpan<byte> raw)
+        {
+            if (_first)
+            {
+                _first = false;
+                return RequestLine().IsMatch(Encoding.Latin1.GetString(raw).TrimEnd('\r')) ? null : new Sniffed();
+            }
+            string line = Encoding.Latin1.GetString(raw.Length > 0 && raw[^1] == (byte)'\r' ? raw[..^1] : raw);
             if (line.Length == 0) return new Sniffed(SniffProtocol.Http);   // end of the head, no Host
             Match m = HostHeader().Match(line);
-            if (!m.Success) continue;
+            if (!m.Success) return null;
             string v = m.Groups[1].Value;
             string host;
             if (v.StartsWith('['))
             {
                 int close = v.IndexOf(']', StringComparison.Ordinal);
-                host = close < 0 ? v[1..^1] : v[1..close];
+                host = close >= 0 ? v[1..close] : v.Length > 1 ? v[1..^1] : "";
             }
             else
             {
@@ -380,7 +487,6 @@ internal sealed partial class NetPolicyBackend : INetBackend
             }
             return new Sniffed(SniffProtocol.Http, NormHost(host));
         }
-        return null;
     }
 
     // --- one TCP connection ---------------------------------------------------
@@ -398,6 +504,11 @@ internal sealed partial class NetPolicyBackend : INetBackend
         St _state;
         List<ReadOnlyMemory<byte>> _held = [];
         long _heldBytes;
+        // The first bytes, up to the sniff cap, in one piece, and the sniffer reading them as they come.
+        byte[] _sniffBuf = [];
+        int _sniffLen;
+        readonly TlsSniffer? _tls;
+        readonly HttpSniffer? _http;
         bool _ended, _paused;
         INetConnection? _conn;
         Timer? _timer;
@@ -410,6 +521,8 @@ internal sealed partial class NetPolicyBackend : INetBackend
             _early = proto is not null;
             _info = new NetPolicyInfo { Transport = NetTransport.Tcp, Host = addr.Host, Port = addr.Port, DnsName = o.DnsNameOf(addr.Host) };
             _state = _early ? St.Sniff : St.Wait;
+            if (proto == SniffProtocol.Tls) _tls = new TlsSniffer();
+            else if (proto == SniffProtocol.Http) _http = new HttpSniffer();
             _abort = Abort;
             o._waiting.Add(_abort);
             if (_early)
@@ -431,6 +544,7 @@ internal sealed partial class NetPolicyBackend : INetBackend
             _o._waiting.Remove(_abort);
             _held = [];
             _heldBytes = 0;
+            _sniffBuf = [];
         }
 
         void Abort()
@@ -445,16 +559,9 @@ internal sealed partial class NetPolicyBackend : INetBackend
         /// <summary>The sniff so far, or the unfinished one (cap, timeout, guest FIN).</summary>
         Sniffed? Sniff(bool final)
         {
-            var b = new byte[Math.Min(_heldBytes, _o._maxBytes)];
-            int at = 0;
-            foreach (ReadOnlyMemory<byte> m in _held)
-            {
-                if (at == b.Length) break;
-                int n = Math.Min(m.Length, b.Length - at);
-                m.Span[..n].CopyTo(b.AsSpan(at));
-                at += n;
-            }
-            Sniffed? s = _proto == SniffProtocol.Tls ? SniffTls(b) : SniffHttp(b);
+            // Incremental: only the bytes that came since the last segment are looked at.
+            ReadOnlySpan<byte> b = _sniffBuf.AsSpan(0, _sniffLen);
+            Sniffed? s = _tls is not null ? _tls.Feed(b) : _http!.Feed(b);
             if (s is not null || !(final || _heldBytes >= _o._maxBytes)) return s;
             return _heldBytes > 0 ? new Sniffed(_proto) : new Sniffed();
         }
@@ -463,6 +570,7 @@ internal sealed partial class NetPolicyBackend : INetBackend
         {
             _state = St.Wait;
             _timer?.Dispose();
+            _sniffBuf = [];
             _info = _info with { Protocol = s.Protocol, Name = s.Name };
             _o.Ask(_info, v =>
             {
@@ -543,6 +651,13 @@ internal sealed partial class NetPolicyBackend : INetBackend
             _held.Add(data);
             _heldBytes += data.Length;
             if (_state != St.Sniff) return;
+            int take = (int)Math.Min(data.Length, _o._maxBytes - _sniffLen);
+            if (take > 0)
+            {
+                if (_sniffBuf.Length < _sniffLen + take) Array.Resize(ref _sniffBuf, Math.Min(_o._maxBytes, Math.Max(_sniffLen + take, Math.Max(4096, _sniffBuf.Length * 2))));
+                data.Span[..take].CopyTo(_sniffBuf.AsSpan(_sniffLen));
+                _sniffLen += take;
+            }
             if (Sniff(false) is { } s) Decide(s);
         }
 

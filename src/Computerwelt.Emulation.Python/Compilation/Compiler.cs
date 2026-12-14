@@ -473,6 +473,9 @@ public sealed class Compiler
 
     private void CompileStatement(Statement statement)
     {
+        EnsureStack();
+        VirtualMachine.Tick();
+
         switch (statement)
         {
             case ExpressionStatement expression:
@@ -1404,8 +1407,23 @@ public sealed class Compiler
     /// </remarks>
     private void CompileWith(With with) => CompileWithItem(with, 0);
 
+    /// <summary>
+    /// Refuses to compile deeper when the host stack is nearly spent. The parser bounds
+    /// nesting, so this is the backstop for a tree it did not anticipate: CPython's
+    /// <c>RecursionError</c> during compilation, not a host stack overflow.
+    /// </summary>
+    private static void EnsureStack()
+    {
+        if (!System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+        {
+            throw new PyRaise(new PyException(
+                PyExceptionType.RecursionError, "maximum recursion depth exceeded during compilation"));
+        }
+    }
+
     private void CompileWithItem(With with, int index)
     {
+        EnsureStack();
         var item = with.Items[index];
         CompileExpression(item.ContextManager);
         var setup = Emit(OpCode.SetupWith, 0, with.Line);
@@ -1709,6 +1727,9 @@ public sealed class Compiler
 
     private void CompileExpression(Expression expression)
     {
+        EnsureStack();
+        VirtualMachine.Tick();
+
         switch (expression)
         {
             case Literal literal:
@@ -2164,6 +2185,7 @@ public sealed class Compiler
 
     private void CompileComprehensionClauses(Comprehension comprehension, int clauseIndex, bool isOutermost)
     {
+        EnsureStack();
         if (clauseIndex >= comprehension.Clauses.Count)
         {
             EmitComprehensionElement(comprehension);

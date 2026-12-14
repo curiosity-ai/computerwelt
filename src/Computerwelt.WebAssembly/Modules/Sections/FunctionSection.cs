@@ -179,6 +179,7 @@ namespace Wacs.Core
 
             private void RenderInstructions(StreamWriter writer, string indent, int depth, Module module, InstructionSequence seq, StackRenderer stackRenderer)
             {
+                Wacs.Core.BinaryModuleParser.EnsureStack(); // Computerwelt: recursion over block nesting
                 foreach (var inst in seq)
                 {
                     switch (inst)

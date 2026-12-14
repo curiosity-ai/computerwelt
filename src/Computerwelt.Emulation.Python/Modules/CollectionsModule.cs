@@ -323,41 +323,220 @@ public static class SupportModules
             });
         }));
 
+        // product, permutations and combinations are lazy, as CPython's are: each tuple is
+        // made when asked for, by the index arithmetic CPython documents. Materialising them
+        // up front held the run inside one call for as long as `product(range(2),
+        // repeat=40)` took to build — forever — and recursed once per element chosen.
         module.Add("product", static (arguments, keywords) =>
         {
             var repeat = keywords is not null && keywords.TryGetValue(new PyStr("repeat"), out var value)
-                ? (int)RequireNumber(value)
+                ? RequireNumber(value)
                 : 1;
+
+            if (repeat < 0)
+            {
+                throw new PyRaise(PyErrors.ValueError("repeat argument cannot be negative"));
+            }
+
+            var sources = arguments.Select(static a => VirtualMachine.RequireIterable(a).ToList()).ToList();
+
+            // Every pool is held once per repeat, which a huge repeat cannot be.
+            if (sources.Count > 0)
+            {
+                VirtualMachine.CheckAllocation(repeat * sources.Count > int.MaxValue ? long.MaxValue : 8 * (long)repeat * sources.Count);
+            }
 
             var pools = new List<List<PyObject>>();
 
-            for (var i = 0; i < repeat; i++)
+            for (var i = 0; sources.Count > 0 && i < repeat; i++)
             {
-                pools.AddRange(arguments.Select(static a => VirtualMachine.RequireIterable(a).ToList()));
+                VirtualMachine.Tick();
+                pools.AddRange(sources);
             }
 
-            var rows = new List<List<PyObject>> { new List<PyObject>() };
+            int[]? indices = null;
+            var done = pools.Any(static pool => pool.Count == 0);
 
-            foreach (var pool in pools)
+            return new PyIterator(() =>
             {
-                rows = rows.SelectMany(row => pool.Select(item => new List<PyObject>(row) { item })).ToList();
-            }
+                if (done)
+                {
+                    return null;
+                }
 
-            return new PyIterator(rows.Select(static row => (PyObject)new PyTuple(row)).ToList());
+                if (indices is null)
+                {
+                    indices = new int[pools.Count];
+                }
+                else
+                {
+                    var position = pools.Count - 1;
+
+                    while (position >= 0 && ++indices[position] == pools[position].Count)
+                    {
+                        indices[position] = 0;
+                        position--;
+                    }
+
+                    if (position < 0)
+                    {
+                        done = true;
+                        return null;
+                    }
+                }
+
+                var row = new PyObject[pools.Count];
+
+                for (var i = 0; i < row.Length; i++)
+                {
+                    row[i] = pools[i][indices[i]];
+                }
+
+                return new PyTuple(row);
+            }, "itertools.product");
         });
 
         module.Add("permutations", static arguments =>
         {
             var items = VirtualMachine.RequireIterable(arguments[0]).ToList();
-            var length = arguments.Length > 1 ? (int)RequireNumber(arguments[1]) : items.Count;
-            return new PyIterator(Permute(items, length).Select(static row => (PyObject)new PyTuple(row)).ToList());
+            var n = items.Count;
+            var requested = arguments.Length > 1 && arguments[1] is not PyNone ? RequireNumber(arguments[1]) : n;
+
+            if (requested < 0)
+            {
+                throw new PyRaise(PyErrors.ValueError("r must be non-negative"));
+            }
+
+            if (requested > n)
+            {
+                return new PyIterator([], "itertools.permutations");
+            }
+
+            var r = (int)requested;
+            var indices = Enumerable.Range(0, n).ToArray();
+            var cycles = Enumerable.Range(0, r).Select(i => n - i).ToArray();
+            var started = false;
+            var done = false;
+
+            PyObject Row()
+            {
+                var row = new PyObject[r];
+
+                for (var i = 0; i < r; i++)
+                {
+                    row[i] = items[indices[i]];
+                }
+
+                return new PyTuple(row);
+            }
+
+            return new PyIterator(() =>
+            {
+                if (done)
+                {
+                    return null;
+                }
+
+                if (!started)
+                {
+                    started = true;
+                    return Row();
+                }
+
+                for (var i = r - 1; i >= 0; i--)
+                {
+                    cycles[i]--;
+
+                    if (cycles[i] == 0)
+                    {
+                        // Rotate the tail left by one: indices[i:] = indices[i+1:] + indices[i:i+1].
+                        var first = indices[i];
+                        Array.Copy(indices, i + 1, indices, i, n - i - 1);
+                        indices[n - 1] = first;
+                        cycles[i] = n - i;
+                    }
+                    else
+                    {
+                        var j = cycles[i];
+                        (indices[i], indices[n - j]) = (indices[n - j], indices[i]);
+                        return Row();
+                    }
+                }
+
+                done = true;
+                return null;
+            }, "itertools.permutations");
         });
 
         module.Add("combinations", static arguments =>
         {
+            Arity.ExactCount("combinations", arguments, 2);
             var items = VirtualMachine.RequireIterable(arguments[0]).ToList();
-            var length = (int)RequireNumber(arguments[1]);
-            return new PyIterator(Combine(items, length, 0).Select(static row => (PyObject)new PyTuple(row)).ToList());
+            var requested = RequireNumber(arguments[1]);
+            var n = items.Count;
+
+            if (requested < 0)
+            {
+                throw new PyRaise(PyErrors.ValueError("r must be non-negative"));
+            }
+
+            if (requested > n)
+            {
+                return new PyIterator([], "itertools.combinations");
+            }
+
+            var r = (int)requested;
+            var indices = Enumerable.Range(0, r).ToArray();
+            var started = false;
+            var done = false;
+
+            PyObject Row()
+            {
+                var row = new PyObject[r];
+
+                for (var i = 0; i < r; i++)
+                {
+                    row[i] = items[indices[i]];
+                }
+
+                return new PyTuple(row);
+            }
+
+            return new PyIterator(() =>
+            {
+                if (done)
+                {
+                    return null;
+                }
+
+                if (!started)
+                {
+                    started = true;
+                    return Row();
+                }
+
+                var i = r - 1;
+
+                while (i >= 0 && indices[i] == i + n - r)
+                {
+                    i--;
+                }
+
+                if (i < 0)
+                {
+                    done = true;
+                    return null;
+                }
+
+                indices[i]++;
+
+                for (var j = i + 1; j < r; j++)
+                {
+                    indices[j] = indices[j - 1] + 1;
+                }
+
+                return Row();
+            }, "itertools.combinations");
         });
 
         module.Add("accumulate", static arguments =>
@@ -636,43 +815,6 @@ public static class SupportModules
         PyInt or PyFloat => value,
         _ => throw new PyRaise(PyErrors.TypeError("a number is required")),
     };
-
-    private static IEnumerable<List<PyObject>> Permute(List<PyObject> items, int length)
-    {
-        if (length == 0)
-        {
-            yield return [];
-            yield break;
-        }
-
-        for (var i = 0; i < items.Count; i++)
-        {
-            var rest = new List<PyObject>(items);
-            rest.RemoveAt(i);
-
-            foreach (var tail in Permute(rest, length - 1))
-            {
-                yield return [items[i], .. tail];
-            }
-        }
-    }
-
-    private static IEnumerable<List<PyObject>> Combine(List<PyObject> items, int length, int start)
-    {
-        if (length == 0)
-        {
-            yield return [];
-            yield break;
-        }
-
-        for (var i = start; i <= items.Count - length; i++)
-        {
-            foreach (var tail in Combine(items, length - 1, i + 1))
-            {
-                yield return [items[i], .. tail];
-            }
-        }
-    }
 }
 
 /// <summary>A placeholder for a name from <c>typing</c>, which exists only to be annotated with.</summary>

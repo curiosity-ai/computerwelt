@@ -28,6 +28,9 @@ public sealed class GuestProcessException(string code, string message, Exception
 /// <summary>What <see cref="Kernel.ExecAsync(string, IReadOnlyList{string}?, GuestExecOptions?, CancellationToken)"/> takes.</summary>
 public sealed record GuestExecOptions
 {
+    /// <summary>Called with the guest pid of the process as soon as the guest has started it.</summary>
+    internal Action<int>? Started { get; init; }
+
     /// <summary>The working directory. Default the user's home.</summary>
     public string? WorkingDirectory { get; init; }
 
@@ -283,6 +286,7 @@ public static partial class Kwtty
                     throw TimedOut(options.Port);
                 }
             }
+            options.Started?.Invoke(pid);
             _ = FeedAsync(conn, options.Input);
             return await Collect(conn, parser, buf, pid, options, cancellationToken).ConfigureAwait(false);
         }
@@ -338,6 +342,18 @@ public static partial class Kwtty
         {
             last = conn.Write(Frame(Data, input.Span.Slice(i, Math.Min(MaxWrite, input.Length - i))));
             if (last.IsFaulted) break;
+            // Paced: the connection holds at most VsockProtocol.MaxQueuedBytes for the guest.
+            if (conn.QueuedBytes >= VsockConnection.PaceBytes)
+            {
+                try
+                {
+                    await last.ConfigureAwait(false);
+                }
+                catch (VsockException)
+                {
+                    return;
+                }
+            }
         }
         if (!last.IsFaulted) last = conn.Write(Frame(Eof, default));
         // The frames go out in order and fail together: the last one's end is all of theirs.

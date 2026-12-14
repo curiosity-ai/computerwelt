@@ -268,10 +268,6 @@ public sealed class Tokenizer
                 throw new PythonSyntaxError("invalid literal", _line, start - _lineStart);
             }
 
-            // Python integers are unbounded, so a radix literal is accumulated in
-            // BigInteger rather than parsed into a machine word.
-            var value = BigInteger.Zero;
-
             foreach (var digit in digits)
             {
                 var d = char.IsAsciiDigit(digit) ? digit - '0' : char.ToLowerInvariant(digit) - 'a' + 10;
@@ -280,11 +276,13 @@ public sealed class Tokenizer
                 {
                     throw new PythonSyntaxError("invalid literal", _line, start - _lineStart);
                 }
-
-                value = (value * radix) + d;
             }
 
-            Emit(TokenKind.Integer, value.ToString(CultureInfo.InvariantCulture), start, _position - start);
+            // The token keeps its prefix and the parser reads the value off the digits
+            // (Numbers.ParseDigits): rewriting it in decimal here was quadratic twice over,
+            // once to accumulate the value and once to print it.
+            var marker = radix switch { 16 => "0x", 8 => "0o", _ => "0b" };
+            Emit(TokenKind.Integer, marker + digits, start, _position - start);
             return;
         }
 
@@ -600,8 +598,13 @@ public sealed class Tokenizer
         throw new PythonSyntaxError($"invalid character '{_source[_position]}'", _line, _position - _lineStart);
     }
 
-    private void Emit(TokenKind kind, string text, int start, int length) =>
+    private void Emit(TokenKind kind, string text, int start, int length)
+    {
+        // Source handed to exec() is the program's, and as long as it likes: tokenizing it
+        // is work the run's clock and memory limit must see.
+        Runtime.VirtualMachine.Tick();
         _tokens.Add(new Token(kind, text, start, length, _line, start - _lineStart));
+    }
 }
 
 /// <summary>A Python <c>SyntaxError</c> raised while tokenizing or parsing.</summary>

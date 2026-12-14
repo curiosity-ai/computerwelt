@@ -186,6 +186,9 @@ internal static partial class NumericFormat
         var type = match.Groups["type"].Success ? match.Groups["type"].Value[0] : '\0';
         var alternate = match.Groups["alt"].Success;
 
+        // The width is padding the result is built with.
+        VirtualMachine.CheckAllocation(2L * width * fill.Length);
+
         if (precision == 0 && type is '\0' or 'g' or 'G' or 'n')
         {
             precision = 1;
@@ -226,6 +229,9 @@ internal static partial class NumericFormat
 
         if (precision is { } p)
         {
+            // A precision is that many digits, built as a coefficient before any text.
+            VirtualMachine.CheckAllocation(2L * p);
+
             if (type is 'e' or 'E')
             {
                 working = working.RoundToDigits(p + 1, rounding);
@@ -261,6 +267,15 @@ internal static partial class NumericFormat
         else
         {
             dotPlace = working.Exponent <= 0 && leftDigits > -6 ? leftDigits : 1;
+        }
+
+        // `Decimal('1e999999999')` in fixed point is a billion zeros: refused before they
+        // are written rather than after.
+        VirtualMachine.CheckAllocation(2 * (Math.Abs(dotPlace) + coefficient.Length));
+
+        if (Math.Abs(dotPlace) > int.MaxValue)
+        {
+            throw new PyRaise(new PyException(PyExceptionType.MemoryError, "formatted result too large"));
         }
 
         string integerPart;
@@ -309,16 +324,20 @@ internal static partial class NumericFormat
     /// <summary><c>_pydecimal._insert_thousands_sep</c>: groups of three, zero-filled to a width.</summary>
     private static string InsertThousands(string digits, string separator, int minimumWidth)
     {
+        // Walked by index from the right: slicing the remaining digits off each time was
+        // quadratic, a minute for a number of a million digits.
         var groups = new List<string>();
+        var end = digits.Length;
 
         while (true)
         {
-            var length = Math.Min(Math.Max(Math.Max(digits.Length, minimumWidth), 1), 3);
-            groups.Add(new string('0', Math.Max(0, length - digits.Length)) + digits[Math.Max(0, digits.Length - length)..]);
-            digits = digits[..Math.Max(0, digits.Length - length)];
+            var length = Math.Min(Math.Max(Math.Max(end, minimumWidth), 1), 3);
+            var start = Math.Max(0, end - length);
+            groups.Add(new string('0', Math.Max(0, length - end)) + digits[start..end]);
+            end = start;
             minimumWidth -= length;
 
-            if (digits.Length == 0 && minimumWidth <= 0)
+            if (end == 0 && minimumWidth <= 0)
             {
                 break;
             }

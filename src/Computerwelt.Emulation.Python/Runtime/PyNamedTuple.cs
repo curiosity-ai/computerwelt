@@ -271,10 +271,25 @@ public sealed class PyNamedTuple : PyTuple
     public override string TypeName => Type.Name;
 
     /// <inheritdoc />
-    public override string Repr() =>
-        Type.Name + "("
-        + string.Join(", ", Type.Fields.Zip(Items, static (field, value) => $"{field}={value.Repr()}"))
-        + ")";
+    public override string Repr()
+    {
+        // A named tuple nests and can hold itself through a list, as a tuple can.
+        if (!RecursionGuard.TryEnter(this))
+        {
+            return Type.Name + "(...)";
+        }
+
+        try
+        {
+            return Type.Name + "("
+                + string.Join(", ", Type.Fields.Zip(Items, static (field, value) => $"{field}={value.Repr()}"))
+                + ")";
+        }
+        finally
+        {
+            RecursionGuard.Exit(this);
+        }
+    }
 
     /// <inheritdoc />
     public override PyObject? GetAttribute(string name)

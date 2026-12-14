@@ -65,6 +65,12 @@ namespace Wacs.Core.Runtime.Types
         /// </summary>
         public bool IsThreadLocal => Type.ThreadLocal;
 
+        /// <summary>
+        /// Computerwelt: the defined type of a typed content type, resolved in the module that
+        /// defined the global (null: none, or a host global), for import checks in other modules.
+        /// </summary>
+        public Wacs.Core.Types.DefType? ContentDefType { get; set; }
+
         public GlobalInstance(GlobalType type, Value initialValue)
         {
             Type = type;

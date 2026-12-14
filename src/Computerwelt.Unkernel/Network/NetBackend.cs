@@ -15,6 +15,15 @@ namespace Computerwelt.Unkernel.Network;
 /// <summary>A remote end as the guest's stack names it: an IPv4 dotted quad, or a host name (connect by name).</summary>
 public readonly record struct NetEndpoint(string Host, int Port)
 {
+    /// <summary>
+    /// Only the public internet may be reached here: the connection was allowed by the <c>*</c>
+    /// wildcard of <see cref="NetworkOptions.AllowedHosts"/> alone, which names no host. A backend
+    /// that resolves <see cref="Host"/> refuses an address in a private network (10/8, 172.16/12,
+    /// 192.168/16, 100.64/10, fc00::/7) for it, as <see cref="DirectBackend"/> does; addresses of
+    /// this host, link-local and reserved space are refused for every name either way.
+    /// </summary>
+    public bool PublicOnly { get; init; }
+
     /// <inheritdoc/>
     public override string ToString() => Host + ":" + Port.ToString(System.Globalization.CultureInfo.InvariantCulture);
 }

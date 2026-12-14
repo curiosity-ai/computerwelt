@@ -257,6 +257,8 @@ public static class BuiltinMethods
                             builder.Append(separator);
                         }
 
+                        VirtualMachine.Tick();
+                        VirtualMachine.CheckAllocation(2L * (builder.Length + piece.Value.Length));
                         builder.Append(piece.Value);
                         first = false;
                     }
@@ -273,6 +275,43 @@ public static class BuiltinMethods
                     var count = arguments.Length > 2 ? Int(arguments[2], "count")
                         : keywords?.TryGetValue(new PyStr("count"), out var limit) == true ? Int(limit, "count")
                         : -1;
+
+                    // Upstream's check_replace_size: an expanding replacement is sized at the
+                    // most matches the text could hold, before anything is built.
+                    if (to.Length > from.Length)
+                    {
+                        long matches = from.Length == 0 ? text.Length + 1L : text.Length / from.Length;
+                        if (count >= 0)
+                        {
+                            matches = Math.Min(matches, count);
+                        }
+
+                        VirtualMachine.CheckAllocation(2L * (text.Length + (matches * (to.Length - from.Length))));
+                    }
+
+                    if (from.Length == 0)
+                    {
+                        // An empty pattern matches before every character and at the end:
+                        // 'ab'.replace('', '-') is '-a-b-', up to `count` of them.
+                        var slots = count < 0 ? text.Length + 1L : Math.Min(count, text.Length + 1L);
+                        var inserted = new StringBuilder();
+
+                        for (var i = 0; i <= text.Length; i++)
+                        {
+                            if (i < slots)
+                            {
+                                VirtualMachine.Tick();
+                                inserted.Append(to);
+                            }
+
+                            if (i < text.Length)
+                            {
+                                inserted.Append(text[i]);
+                            }
+                        }
+
+                        return new PyStr(inserted.ToString());
+                    }
 
                     if (count < 0)
                     {
@@ -426,6 +465,8 @@ public static class BuiltinMethods
                         return new PyStr(text);
                     }
 
+                    VirtualMachine.CheckAllocation(2L * width);
+
                     // A sign stays in front of the padding.
                     return new PyStr(text.Length > 0 && text[0] is '-' or '+'
                         ? text[0] + text[1..].PadLeft(width - 1, '0')
@@ -443,6 +484,8 @@ public static class BuiltinMethods
                     {
                         return new PyStr(text);
                     }
+
+                    VirtualMachine.CheckAllocation(2L * width);
 
                     if (name == "ljust")
                     {
@@ -544,6 +587,7 @@ public static class BuiltinMethods
                             // A tab size of zero or less deletes the tab rather than
                             // advancing to a tab stop there is no room for.
                             var advance = size > 0 ? size - (column % size) : 0;
+                            VirtualMachine.CheckAllocation(2L * ((long)builder.Length + advance));
                             builder.Append(' ', advance);
                             column += advance;
                             continue;
@@ -1608,24 +1652,60 @@ public static class BuiltinMethods
     {
         "bit_length" => Method(name, receiver, static (self, _, _) =>
         {
-            var value = BigInteger.Abs(((PyInt)self).Value);
-            var bits = 0;
-
-            while (!value.IsZero)
-            {
-                value >>= 1;
-                bits++;
-            }
-
-            return PyInt.From(bits);
+            // Read off the representation: shifting one bit at a time was quadratic, and a
+            // single call on a large number held the run past any deadline.
+            return PyInt.From(BigInteger.Abs(((PyInt)self).Value).GetBitLength());
         }),
 
-        "to_bytes" => Method(name, receiver, static (self, arguments, _) =>
+        "to_bytes" => Method(name, receiver, static (self, arguments, keywords) =>
         {
-            var length = arguments.Length > 0 ? Int(arguments[0], "length") : 1;
-            var bigEndian = arguments.Length > 1 && arguments[1].Display() == "big";
-            var bytes = ((PyInt)self).Value.ToByteArray(isUnsigned: true, isBigEndian: bigEndian);
+            PyObject? Argument(int position, string keyword) =>
+                arguments.Length > position
+                    ? arguments[position]
+                    : keywords?.Entries.FirstOrDefault(e => e.Key.Display() == keyword).Value;
+
+            var length = Argument(0, "length") is { } given ? Int(given, "length") : 1;
+            var order = Argument(1, "byteorder")?.Display() ?? "big";
+            var signed = Argument(2, "signed")?.IsTruthy() ?? false;
+            var value = ((PyInt)self).Value;
+
+            if (length < 0)
+            {
+                throw new PyRaise(PyErrors.ValueError("length argument must be non-negative"));
+            }
+
+            if (order is not ("big" or "little"))
+            {
+                throw new PyRaise(PyErrors.ValueError("byteorder must be either 'little' or 'big'"));
+            }
+
+            if (!signed && value.Sign < 0)
+            {
+                throw new PyRaise(new PyException(
+                    PyExceptionType.OverflowError, "can't convert negative int to unsigned"));
+            }
+
+            var bigEndian = order == "big";
+            var bytes = value.ToByteArray(isUnsigned: !signed, isBigEndian: bigEndian);
+
+            // Both forms are minimal — a two's complement keeps the sign byte it needs —
+            // except that zero needs no bytes at all.
+            var needed = value.IsZero ? 0 : bytes.Length;
+
+            if (needed > length)
+            {
+                throw new PyRaise(new PyException(PyExceptionType.OverflowError, "int too big to convert"));
+            }
+
+            // The result is sized by the argument, not the value: `to_bytes(10**9)` asks
+            // for a gigabyte at once.
+            VirtualMachine.CheckAllocation(length);
             var result = new byte[length];
+
+            if (signed && value.Sign < 0)
+            {
+                result.AsSpan().Fill(0xFF);
+            }
 
             if (bigEndian)
             {

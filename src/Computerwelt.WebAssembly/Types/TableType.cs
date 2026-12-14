@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+using Wacs.Core.Runtime.Types;
 using System;
 using System.IO;
 using Wacs.Core.Validation;
@@ -116,9 +117,17 @@ namespace Wacs.Core.Types
         /// </summary>
         /// <param name="imported">The table exported from host or other module.</param>
         /// <returns>True when the import fits inside the definition</returns>
-        public bool IsCompatibleWith(TableType imported)
+        public bool IsCompatibleWith(TableType imported) =>
+            !ElementType.IsDefType() && !imported.ElementType.IsDefType() &&
+            IsCompatibleWith(imported, null, null);
+
+        /// <summary>
+        /// Computerwelt: with each side's element type resolved in its own module (a type index
+        /// names a type of the module that wrote it): element types are compared by canonical type.
+        /// </summary>
+        public bool IsCompatibleWith(TableType imported, DefType? importedElement, DefType? ownElement)
         {
-            if (ElementType != imported.ElementType)
+            if (!CrossModuleTypes.Equivalent(ElementType, ownElement, imported.ElementType, importedElement))
                 return false;
             if (imported.Limits.AddressType != Limits.AddressType)
                 return false;

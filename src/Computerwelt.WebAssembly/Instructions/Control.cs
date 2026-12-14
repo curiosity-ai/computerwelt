@@ -132,7 +132,7 @@ namespace Wacs.Core.Instructions
         {
             Block = new Block(
                 blockType: ValTypeParser.Parse(reader, parseBlockIndex: true, parseStorageType: false),
-                seq: new InstructionSequence(reader.ParseUntil(BinaryModuleParser.ParseInstruction, IsEnd))
+                seq: new InstructionSequence(BinaryModuleParser.ParseBlockBody(reader, IsEnd))
             );
             return this;
         }
@@ -211,7 +211,7 @@ namespace Wacs.Core.Instructions
         {
             Block = new Block(
                 blockType: ValTypeParser.Parse(reader, parseBlockIndex: true, parseStorageType: false),
-                seq: new InstructionSequence(reader.ParseUntil(BinaryModuleParser.ParseInstruction, IsEnd))
+                seq: new InstructionSequence(BinaryModuleParser.ParseBlockBody(reader, IsEnd))
             );
             return this;
         }
@@ -313,7 +313,7 @@ namespace Wacs.Core.Instructions
         {
             IfBlock = new Block(
                 blockType: ValTypeParser.Parse(reader, parseBlockIndex: true, parseStorageType: false),
-                new InstructionSequence(reader.ParseUntil(BinaryModuleParser.ParseInstruction,
+                new InstructionSequence(BinaryModuleParser.ParseBlockBody(reader,
                     IsElseOrEnd))
             );
 
@@ -321,7 +321,7 @@ namespace Wacs.Core.Instructions
             {
                 ElseBlock = new Block(
                     blockType: IfBlock.BlockType,
-                    seq: new InstructionSequence(reader.ParseUntil(BinaryModuleParser.ParseInstruction,
+                    seq: new InstructionSequence(BinaryModuleParser.ParseBlockBody(reader,
                         IsEnd))
                 );
             }
@@ -1184,18 +1184,7 @@ namespace Wacs.Core.Instructions
             // type only. The structural check compares type indices against
             // this module's types, which is wrong for a function of another
             // module whose signature refers to its own types.
-            var actualDefType = funcInst switch
-            {
-                FunctionInstance ftAct => ftAct.DefType,
-                HostFunction { DefType: { } hostDefType } => hostDefType,
-                _ => null,
-            };
-            if (actualDefType != null)
-            {
-                if (!actualDefType.Matches(ftExpect, context.Frame.Module.Types))
-                    throw new TrapException($"Instruction {Op.GetMnemonic()} failed. RecursiveType differed.");
-            }
-            else if (!funcInst.Type.Matches(ftExpect.Unroll.Body, context.Frame.Module.Types))
+            if (!SignatureCheck.Matches(funcInst, ftExpect, context.Frame.Module.Types))
                 throw new TrapException($"Instruction {Op.GetMnemonic()} failed. Expected FunctionType differed.");
             //19.
             context.InvokeResolved(funcInst);
@@ -1252,18 +1241,7 @@ namespace Wacs.Core.Instructions
             // type only. The structural check compares type indices against
             // this module's types, which is wrong for a function of another
             // module whose signature refers to its own types.
-            var actualDefType = funcInst switch
-            {
-                FunctionInstance ftAct => ftAct.DefType,
-                HostFunction { DefType: { } hostDefType } => hostDefType,
-                _ => null,
-            };
-            if (actualDefType != null)
-            {
-                if (!actualDefType.Matches(ftExpect, context.Frame.Module.Types))
-                    throw new TrapException($"Instruction {Op.GetMnemonic()} failed. RecursiveType differed.");
-            }
-            else if (!funcInst.Type.Matches(ftExpect.Unroll.Body, context.Frame.Module.Types))
+            if (!SignatureCheck.Matches(funcInst, ftExpect, context.Frame.Module.Types))
                 throw new TrapException($"Instruction {Op.GetMnemonic()} failed. Expected FunctionType differed.");
             //19.
             await context.InvokeAsync(a);

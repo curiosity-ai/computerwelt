@@ -215,6 +215,18 @@ internal sealed class BcSession
         return true;
     }
 
+    /// <summary>
+    /// Refuses to recurse once the host stack is nearly spent: parentheses and unary signs
+    /// recurse, and a program of a hundred thousand of them is a syntax error, not a crash.
+    /// </summary>
+    private static void EnsureDepth()
+    {
+        if (!System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+        {
+            throw new BcException("syntax error: expression nested too deeply");
+        }
+    }
+
     private decimal ParseExpression() => ParseComparison();
 
     private decimal ParseComparison()
@@ -334,6 +346,8 @@ internal sealed class BcSession
 
     private decimal ParseUnary()
     {
+        EnsureDepth();
+
         if (Match("-"))
         {
             return -ParseUnary();
@@ -349,6 +363,8 @@ internal sealed class BcSession
 
     private decimal ParsePrimary()
     {
+        EnsureDepth();
+
         SkipSpace();
 
         if (_position >= _source.Length)

@@ -184,18 +184,31 @@ public sealed class FindBuiltin : IBuiltin
                 !await inner.EvaluateAsync(entry, cancellationToken);
         }
 
-        public sealed class And(Predicate left, Predicate right) : Predicate
+        // n-ary, evaluated in a loop: `-a b -a c ...` as a binary tree recursed once per term.
+        public sealed class And(List<Predicate> terms) : Predicate
         {
-            public override async ValueTask<bool> EvaluateAsync(FindEntry entry, CancellationToken cancellationToken) =>
-                await left.EvaluateAsync(entry, cancellationToken)
-                && await right.EvaluateAsync(entry, cancellationToken);
+            public override async ValueTask<bool> EvaluateAsync(FindEntry entry, CancellationToken cancellationToken)
+            {
+                foreach (Predicate term in terms)
+                {
+                    if (!await term.EvaluateAsync(entry, cancellationToken)) return false;
+                }
+
+                return true;
+            }
         }
 
-        public sealed class Or(Predicate left, Predicate right) : Predicate
+        public sealed class Or(List<Predicate> terms) : Predicate
         {
-            public override async ValueTask<bool> EvaluateAsync(FindEntry entry, CancellationToken cancellationToken) =>
-                await left.EvaluateAsync(entry, cancellationToken)
-                || await right.EvaluateAsync(entry, cancellationToken);
+            public override async ValueTask<bool> EvaluateAsync(FindEntry entry, CancellationToken cancellationToken)
+            {
+                foreach (Predicate term in terms)
+                {
+                    if (await term.EvaluateAsync(entry, cancellationToken)) return true;
+                }
+
+                return false;
+            }
         }
 
         public sealed class Test(Func<FindEntry, CancellationToken, ValueTask<bool>> test) : Predicate
@@ -326,6 +339,26 @@ public sealed class FindBuiltin : IBuiltin
             public string? Current => Index < Arguments.Count ? Arguments[Index] : null;
 
             public string Take() => Arguments[Index++];
+
+            /// <summary>Parentheses and negations nested at once, at most <see cref="MaxDepth"/>.</summary>
+            public int Depth { get; private set; }
+
+            public const int MaxDepth = 256;
+
+            public DepthScope Deeper()
+            {
+                if (++Depth > MaxDepth)
+                {
+                    throw new FormatException($"expression nested too deeply (more than {MaxDepth} levels)");
+                }
+
+                return new DepthScope(this);
+            }
+
+            public readonly struct DepthScope(Cursor cursor) : IDisposable
+            {
+                public void Dispose() => cursor.Depth--;
+            }
         }
 
         public static FindExpression Parse(IReadOnlyList<string> arguments, int index)
@@ -338,20 +371,20 @@ public sealed class FindBuiltin : IBuiltin
 
         private static Predicate ParseOr(Cursor cursor, FindExpression expression)
         {
-            var left = ParseAnd(cursor, expression);
+            var terms = new List<Predicate> { ParseAnd(cursor, expression) };
 
             while (cursor.Current is "-o" or "-or")
             {
                 cursor.Index++;
-                left = new Predicate.Or(left, ParseAnd(cursor, expression));
+                terms.Add(ParseAnd(cursor, expression));
             }
 
-            return left;
+            return terms.Count == 1 ? terms[0] : new Predicate.Or(terms);
         }
 
         private static Predicate ParseAnd(Cursor cursor, FindExpression expression)
         {
-            var left = ParseUnary(cursor, expression);
+            var terms = new List<Predicate> { ParseUnary(cursor, expression) };
 
             while (!cursor.AtEnd && cursor.Current is not (")" or "-o" or "-or"))
             {
@@ -365,10 +398,10 @@ public sealed class FindBuiltin : IBuiltin
                     break;
                 }
 
-                left = new Predicate.And(left, ParseUnary(cursor, expression));
+                terms.Add(ParseUnary(cursor, expression));
             }
 
-            return left;
+            return terms.Count == 1 ? terms[0] : new Predicate.And(terms);
         }
 
         private static Predicate ParseUnary(Cursor cursor, FindExpression expression)
@@ -383,12 +416,14 @@ public sealed class FindBuiltin : IBuiltin
             if (token is "!" or "-not")
             {
                 cursor.Index++;
+                using var deeper = cursor.Deeper();
                 return new Predicate.Not(ParseUnary(cursor, expression));
             }
 
             if (token == "(")
             {
                 cursor.Index++;
+                using var deeper = cursor.Deeper();
                 var inner = ParseOr(cursor, expression);
                 if (cursor.Current == ")")
                 {

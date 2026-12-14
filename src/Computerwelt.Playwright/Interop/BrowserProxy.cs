@@ -222,7 +222,14 @@ internal sealed class BrowserProxy : IAsyncDisposable
         var host = parsed.Host;
         var port = parsed.Port;
 
-        if (!policy.IsAllowed(UrlFor("https", host, port)) && !policy.IsAllowed(UrlFor("http", host, port)))
+        var url = UrlFor("https", host, port);
+
+        if (!policy.IsAllowed(url))
+        {
+            url = UrlFor("http", host, port);
+        }
+
+        if (!policy.IsAllowed(url))
         {
             await RespondAsync(browser, 403, "Forbidden", $"{host}:{port} is not among the hosts this sandbox may reach (AllowedHosts)").ConfigureAwait(false);
             return;
@@ -234,7 +241,15 @@ internal sealed class BrowserProxy : IAsyncDisposable
             return;
         }
 
-        using var server = await ConnectAsync(browser, parsed.DnsSafeHost, port).ConfigureAwait(false);
+        var addresses = await ResolveAsync(host, url, policy).ConfigureAwait(false);
+
+        if (addresses is null)
+        {
+            await RespondAsync(browser, 403, "Forbidden", $"{host}:{port} resolves to an address this sandbox may not reach").ConfigureAwait(false);
+            return;
+        }
+
+        using var server = await ConnectAsync(browser, host, addresses, port).ConfigureAwait(false);
 
         if (server is null)
         {
@@ -268,12 +283,17 @@ internal sealed class BrowserProxy : IAsyncDisposable
             return;
         }
 
-        if (!policy.IsAllowed(UrlFor("http", url.Host, url.Port)) || !AllowsPort(url.Port))
+        var checkedUrl = UrlFor("http", url.Host, url.Port);
+
+        if (!policy.IsAllowed(checkedUrl) || !AllowsPort(url.Port))
         {
             throw new RefusedException();
         }
 
-        using var server = await ConnectAsync(browser, url.DnsSafeHost, url.Port).ConfigureAwait(false);
+        var addresses = await ResolveAsync(url.Host, checkedUrl, policy).ConfigureAwait(false)
+            ?? throw new RefusedException();
+
+        using var server = await ConnectAsync(browser, url.Host, addresses, url.Port).ConfigureAwait(false);
 
         if (server is null)
         {
@@ -319,23 +339,81 @@ internal sealed class BrowserProxy : IAsyncDisposable
         await PipeAsync(browser, upstream).ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// The bypass list that sends loopback through the proxy, for the browser that understands one.
+    /// </summary>
+    /// <remarks>
+    /// <c>&lt;-loopback&gt;</c> is Chromium's syntax: it removes the implicit bypass Chromium gives
+    /// localhost, so a page's request to this machine meets the host list like any other. Firefox
+    /// and WebKit read a bypass list as host names, where it would match nothing; Firefox is sent
+    /// through the proxy for loopback by its preferences instead (<see cref="PlaywrightSession.FirefoxPolicyPrefs"/>),
+    /// and WebKit has no setting for it - which is why the README says a policy that must hold
+    /// against a hostile page needs Chromium or Firefox.
+    /// </remarks>
+    internal static string? LoopbackBypass(string browserName) => browserName == "chromium" ? "<-loopback>" : null;
+
     private bool AllowsPort(int port) => _allowedPorts is null || _allowedPorts.Contains(port);
 
-    private async Task<TcpClient?> ConnectAsync(NetworkStream browser, string host, int port)
+    /// <summary>
+    /// The addresses a connection for <paramref name="url"/> may go to, or null when any address its
+    /// host resolves to is one the policy refuses.
+    /// </summary>
+    /// <remarks>
+    /// The host list decides by name, and a name says nothing about where it leads: one under an
+    /// allowed wildcard can resolve to the cloud's metadata service, or to this machine. So the
+    /// name is resolved here, every address it gave is checked (<see cref="NavigationPolicy.AllowsConnection"/>),
+    /// and the connection is made to the addresses that were checked - never to the name again,
+    /// which a second lookup could answer differently. The name still travels to the server in the
+    /// request's <c>Host</c> header and, inside a tunnel, in TLS's SNI, both written by the browser.
+    /// </remarks>
+    internal async Task<IPAddress[]?> ResolveAsync(string host, string url, NavigationPolicy policy)
     {
-        var server = new TcpClient();
+        var (name, literal) = NavigationPolicy.Normalize(host);
+        IPAddress[] addresses;
 
-        try
+        if (literal is not null)
         {
-            await server.ConnectAsync(host, port, _stopping.Token).ConfigureAwait(false);
-            return server;
+            addresses = [literal];
         }
-        catch (SocketException exception)
+        else
         {
-            server.Dispose();
-            await RespondAsync(browser, 502, "Bad Gateway", $"{host}:{port} could not be reached: {exception.SocketErrorCode}").ConfigureAwait(false);
-            return null;
+            try
+            {
+                addresses = await Dns.GetHostAddressesAsync(name, _stopping.Token).ConfigureAwait(false);
+            }
+            catch (SocketException)
+            {
+                return null;
+            }
         }
+
+        addresses = [.. addresses.Select(AddressPolicy.Canonical).Distinct()];
+
+        return addresses.Length > 0 && addresses.All(a => policy.AllowsConnection(url, a)) ? addresses : null;
+    }
+
+    private async Task<TcpClient?> ConnectAsync(NetworkStream browser, string host, IPAddress[] addresses, int port)
+    {
+        SocketError error = SocketError.HostNotFound;
+
+        foreach (var address in addresses)
+        {
+            var server = new TcpClient(address.AddressFamily);
+
+            try
+            {
+                await server.ConnectAsync(address, port, _stopping.Token).ConfigureAwait(false);
+                return server;
+            }
+            catch (SocketException exception)
+            {
+                server.Dispose();
+                error = exception.SocketErrorCode;
+            }
+        }
+
+        await RespondAsync(browser, 502, "Bad Gateway", $"{host}:{port} could not be reached: {error}").ConfigureAwait(false);
+        return null;
     }
 
     private async Task PipeAsync(NetworkStream browser, NetworkStream server)
@@ -469,10 +547,10 @@ internal sealed class BrowserProxy : IAsyncDisposable
         public string Password { get; }
 
         /// <summary>What a context is opened with, so its traffic signs in as this registration.</summary>
-        public Microsoft.Playwright.Proxy ToProxy() => new()
+        public Microsoft.Playwright.Proxy ToProxy(string browserName) => new()
         {
             Server = _proxy.Server,
-            Bypass = "<-loopback>",
+            Bypass = LoopbackBypass(browserName),
             Username = Username,
             Password = Password,
         };

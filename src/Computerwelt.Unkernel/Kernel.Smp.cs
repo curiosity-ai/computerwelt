@@ -248,6 +248,11 @@ public sealed partial class Kernel
         {
             if (!kmod.IsMemory64)
                 throw new ArgumentException("GuestMemoryAccess.Wrapped needs the wasm64 kernel", nameof(KernelOptions.MemoryAccess));
+            // The mask reaches the next power of two, and all of it is space on disk (allocated up
+            // front, so that a write can never fault on a full disk): a memory of another size would
+            // pay for up to twice itself in space the guest cannot use.
+            if (!System.Numerics.BitOperations.IsPow2((ulong)bytes))
+                throw new ArgumentException($"GuestMemoryAccess.Wrapped needs a power-of-two memory size, not {bytes >> 20} MiB", nameof(KernelOptions.MemoryMiB));
             // The mask's reach and the tail of offsets past it, all in this memory's own mapping.
             capacity = WasmSharedCode.WrapCapacity(bytes);
             _wrapMask = WasmSharedCode.WrapMaskFor(bytes);
@@ -257,7 +262,23 @@ public sealed partial class Kernel
         Mapping = _opts.HugePages && OperatingSystem.IsLinux()
             ? _opts.Restore?.AnonymousMemory(capacity) ?? MappedMemory.CreateAnonymous(capacity, hugePages: true)
             : _opts.Restore?.CopyOnWriteMemory(capacity) ?? MappedMemory.Create(capacity);
+        // The boot's own use, taken where the mapping is made: instantiating writes the data
+        // segments into it, and a Stop or Dispose racing the boot must not unmap it under that.
+        // BootAsync gives it back once the first stack runs (or the boot is refused).
+        if (Mapping.AddUser()) Volatile.Write(ref _bootHeld, 1);
+        // An exit that came while the memory was made (a huge-pages restore copies the snapshot
+        // first) found no mapping to dispose.
+        if (_result is not null) Mapping.Dispose();
         return new MemoryInstance(type, Mapping);
+    }
+
+    /// <summary>Whether the boot holds a use of <see cref="Mapping"/> (taken in AllocateGuestMemory).</summary>
+    int _bootHeld;
+
+    /// <summary>Gives back the use AllocateGuestMemory took for the boot, once, whoever asks first.</summary>
+    void ReleaseBootUse()
+    {
+        if (Interlocked.Exchange(ref _bootHeld, 0) == 1) Mapping?.RemoveUser();
     }
 
     /// <summary>The wrap mask of this kernel's memory (GuestMemoryAccess.Wrapped), or 0.</summary>

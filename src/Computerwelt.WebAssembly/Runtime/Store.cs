@@ -183,8 +183,13 @@ namespace Wacs.Core.Runtime
             return addr;
         }
 
+        /// <summary>Computerwelt: the bytes of storage the runtime's wasm code holds (<see cref="HeapBudget"/>).</summary>
+        public readonly HeapBudget Heap = new();
+
         public TableAddr AddTable(TableInstance table)
         {
+            // Computerwelt: a table's growth is charged, whoever made it.
+            table.Budget ??= Heap;
             var addr = new TableAddr(Tables.Count);
             if (CurrentTransaction == null)
                 throw new InvalidOperationException("Cannot add to Store without a transaction.");

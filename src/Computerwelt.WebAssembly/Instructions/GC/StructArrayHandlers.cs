@@ -42,7 +42,7 @@ namespace Wacs.Core.Instructions.GC
             Stack<Value> vals = new();
             ctx.OpStack.PopResults(n, ref vals);
             var a = ctx.Store.AddStruct();
-            var si = new StoreStruct(a, structType, vals);
+            var si = new StoreStruct(ctx.Store.Heap, a, structType, vals);
             ctx.OpStack.PushValue(new Value(ValType.Ref | (ValType)typeIdx, si));
         }
 
@@ -53,7 +53,7 @@ namespace Wacs.Core.Instructions.GC
             var defType = ctx.Frame.Module.Types[(TypeIdx)typeIdx];
             var structType = (StructType)defType.Expansion;
             var a = ctx.Store.AddStruct();
-            var si = new StoreStruct(a, structType);
+            var si = new StoreStruct(ctx.Store.Heap, a, structType);
             ctx.OpStack.PushValue(new Value(ValType.Ref | (ValType)typeIdx, si));
         }
 
@@ -122,7 +122,7 @@ namespace Wacs.Core.Instructions.GC
             var defType = ctx.Frame.Module.Types[(TypeIdx)typeIdx];
             var arrayType = (ArrayType)defType.Expansion;
             var a = ctx.Store.AddArray();
-            var ai = new StoreArray(a, arrayType, n);
+            var ai = new StoreArray(ctx.Store.Heap, a, arrayType, n);
             ctx.OpStack.PushValue(new Value(ValType.Ref | (ValType)typeIdx, ai));
         }
 

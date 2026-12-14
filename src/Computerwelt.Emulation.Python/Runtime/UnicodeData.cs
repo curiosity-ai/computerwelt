@@ -233,7 +233,15 @@ public static class UnicodeData
 
         foreach (var codePoint in decomposed)
         {
-            builder.Append(char.ConvertFromUtf32(codePoint));
+            // A lone surrogate is its own code point, passed through as CPython passes it.
+            if (codePoint is >= 0xD800 and <= 0xDFFF)
+            {
+                builder.Append((char)codePoint);
+            }
+            else
+            {
+                builder.Append(char.ConvertFromUtf32(codePoint));
+            }
         }
 
         return builder.ToString();

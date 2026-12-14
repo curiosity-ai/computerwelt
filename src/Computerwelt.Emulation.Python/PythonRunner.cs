@@ -78,6 +78,12 @@ public sealed class PythonRunner
     /// </remarks>
     public IPyFileSystem? FileSystem { get; set; }
 
+    /// <summary>
+    /// <see cref="FileSystem"/> as the program reaches it: a path with a NUL in it is refused
+    /// as CPython refuses it (<see cref="NullCheckedFileSystem"/>).
+    /// </summary>
+    private IPyFileSystem? RunFileSystem => FileSystem is null ? null : NullCheckedFileSystem.Wrap(FileSystem);
+
     /// <summary>The clock the sandbox reads, which a host may fix for reproducibility.</summary>
     public TimeProvider? TimeProvider { get; set; }
 
@@ -169,7 +175,7 @@ public sealed class PythonRunner
             : null;
 
         foreach (var (name, module) in Computerwelt.Emulation.Python.Modules.StandardLibrary.Create(
-                     machine, TimeProvider, FileSystem, Arguments, standardInput))
+                     machine, TimeProvider, RunFileSystem, Arguments, standardInput))
         {
             machine.Modules[name] = module;
         }
@@ -182,7 +188,7 @@ public sealed class PythonRunner
         }
 
         // `open` exists only when there is somewhere to open a file.
-        if (FileSystem is { } fileSystem)
+        if (RunFileSystem is { } fileSystem)
         {
             builtins.Set(new PyStr("open"), Computerwelt.Emulation.Python.Modules.OsModule.CreateOpen(fileSystem));
         }
@@ -206,7 +212,7 @@ public sealed class PythonRunner
             // One context per function per run: it reads the environment through the
             // filesystem rather than copying it, so a call made after a `cd` sees the new
             // working directory.
-            var context = new PythonHostContext(name, machine, FileSystem, TimeProvider ?? System.TimeProvider.System);
+            var context = new PythonHostContext(name, machine, RunFileSystem, TimeProvider ?? System.TimeProvider.System);
 
             globals.Set(
                 new PyStr(name),
@@ -229,8 +235,16 @@ public sealed class PythonRunner
     {
         try
         {
-            var module = Parser.Parse(source);
-            var code = Compiler.CompileModule(module, fileName);
+            // The program's own source is parsed and compiled under the run's clock, as
+            // exec()'s is: a script of a million lines is work like any other.
+            Compilation.CodeObject code;
+
+            using (machine.Enter())
+            {
+                machine.StartClock();
+                code = Compiler.CompileModule(Parser.Parse(source), fileName);
+            }
+
             var value = machine.RunModule(code);
 
             return new RunResult
@@ -285,7 +299,45 @@ public sealed class PythonRunner
                 Globals = globals,
             };
         }
+        catch (Exception failure) when (ResourceFailure(failure) is { } exception)
+        {
+            return new RunResult
+            {
+                Succeeded = false,
+                Stdout = machine.Stdout,
+                Stderr = machine.Stderr,
+                ExitCode = 1,
+                Exception = exception,
+                Traceback = exception.FormatTraceback(fileName),
+                Globals = globals,
+            };
+        }
     }
+
+    /// <summary>
+    /// The Python error a run ends with when a resource gave out underneath it or a host
+    /// exception reached the top of the run, or null for one that must reach the host — the
+    /// run's cancellation.
+    /// </summary>
+    /// <remarks>
+    /// A limit the machine enforces arrives as <see cref="ResourceLimitExceededException"/>.
+    /// The other two are the last resort behind the limits: a recursion no depth cap
+    /// anticipated reaching the host stack's margin, and the host refusing an allocation
+    /// no measurement saw coming. Each is a resource the program used up — so it ends the
+    /// program, as <c>RecursionError</c> or <c>MemoryError</c>, rather than crossing into
+    /// the host as though the host had failed.
+    /// </remarks>
+    internal static PyException? ResourceFailure(Exception failure) => failure switch
+    {
+        ResourceLimitExceededException limit => limit.Exception,
+        InsufficientExecutionStackException => new PyException(
+            PyExceptionType.RecursionError, "maximum recursion depth exceeded"),
+        OutOfMemoryException => new PyException(PyExceptionType.MemoryError, "out of memory"),
+
+        // Outside any frame — compiling the program — nothing else is caught either; what
+        // would be a host exception leaving the run is the Python error it amounts to.
+        _ => HostErrors.Translate(failure),
+    };
 
     /// <summary>
     /// Arranges for the host's libraries to be built when, and only when, a program imports
@@ -316,8 +368,8 @@ public sealed class PythonRunner
 
             // Standard modules too large to build for every run (`numpy`) come last, built on
             // first import like a library.
-            return library?.Create(new PythonHostContext(name, machine, FileSystem, timeProvider))
-                ?? Computerwelt.Emulation.Python.Modules.StandardLibrary.CreateOnDemand(machine, name, FileSystem);
+            return library?.Create(new PythonHostContext(name, machine, RunFileSystem, timeProvider))
+                ?? Computerwelt.Emulation.Python.Modules.StandardLibrary.CreateOnDemand(machine, name, RunFileSystem);
         };
     }
 

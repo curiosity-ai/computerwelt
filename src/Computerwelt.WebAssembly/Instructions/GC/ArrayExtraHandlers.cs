@@ -36,7 +36,7 @@ namespace Wacs.Core.Instructions.GC
             var defType = ctx.Frame.Module.Types[(TypeIdx)typeIdx];
             var arrayType = (ArrayType)defType.Expansion;
             var a = ctx.Store.AddArray();
-            var ai = new StoreArray(a, arrayType, val, n);
+            var ai = new StoreArray(ctx.Store.Heap, a, arrayType, val, n);
             return new Value(ValType.Ref | (ValType)typeIdx, ai);
         }
 
@@ -50,7 +50,7 @@ namespace Wacs.Core.Instructions.GC
             for (int i = 0; i < n; ++i)
                 values.Push(ctx.OpStack.PopAny());
             var a = ctx.Store.AddArray();
-            var ai = new StoreArray(a, arrayType, ref values);
+            var ai = new StoreArray(ctx.Store.Heap, a, arrayType, ref values);
             ctx.OpStack.PushValue(new Value(ValType.Ref | (ValType)typeIdx, ai));
         }
 
@@ -74,7 +74,7 @@ namespace Wacs.Core.Instructions.GC
             int end = (int)endLong;
             var b = datainst.Data.AsSpan()[(int)sU..end];
             var a = ctx.Store.AddArray();
-            var ai = new StoreArray(a, arrayType, b, n, z);
+            var ai = new StoreArray(ctx.Store.Heap, a, arrayType, b, n, z);
             return new Value(ValType.Ref | (ValType)typeIdx, ai);
         }
 
@@ -93,7 +93,7 @@ namespace Wacs.Core.Instructions.GC
                 throw new Wacs.Core.Runtime.Types.TrapException("array.new_elem: array size exceeds elements length");
             var refs = eleminst.Elements.GetRange(s, n);
             var a = ctx.Store.AddArray();
-            var ai = new StoreArray(a, arrayType, refs);
+            var ai = new StoreArray(ctx.Store.Heap, a, arrayType, refs);
             return new Value(ValType.Ref | (ValType)typeIdx, ai);
         }
 

@@ -111,7 +111,7 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
                 throw FsErrors.IsADirectory(path);
             }
 
-            return File.ReadAllBytes(host);
+            return ReadCapped(path, host);
         });
     }
 
@@ -144,6 +144,11 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
             if (kind == Kind.Directory)
             {
                 throw FsErrors.IsADirectory(path);
+            }
+
+            if (kind == Kind.File)
+            {
+                EnsureRegular(path, host);
             }
 
             using var stream = new FileStream(host, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
@@ -466,6 +471,9 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
         });
     }
 
+    /// <summary>The mode bits a script may set on a host file: permissions and the sticky bit, never set-user-ID or set-group-ID.</summary>
+    const int HostModeMask = 0x3FF;
+
     /// <inheritdoc />
     public ValueTask ChangeModeAsync(VPath path, int mode, CancellationToken cancellationToken = default)
     {
@@ -476,7 +484,9 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
             var host = ResolveExisting(path, followLeaf: true, out _);
             if (!OperatingSystem.IsWindows())
             {
-                File.SetUnixFileMode(host, (UnixFileMode)(mode & 0xFFF));
+                // Never set-user-ID or set-group-ID on the host: a file a script wrote would run as
+                // this process's user for anyone on the host who can execute it.
+                File.SetUnixFileMode(host, (UnixFileMode)(mode & HostModeMask));
             }
         });
     }
@@ -520,7 +530,9 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
         return Run(path, () =>
         {
             CheckWritable(path);
-            CheckFileSize(offset + data.Length);
+
+            // An offset near long.MaxValue must not wrap the sum past the check.
+            CheckFileSize(offset > long.MaxValue - data.Length ? long.MaxValue : offset + data.Length);
             using var handle = OpenFile(path, FileAccess.Write);
             RandomAccess.Write(handle, data.Span, offset);
         });
@@ -562,7 +574,72 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
             throw FsErrors.IsADirectory(path);
         }
 
+        EnsureRegular(path, host);
         return File.OpenHandle(host, FileMode.Open, access, FileShare.ReadWrite | FileShare.Delete);
+    }
+
+    /// <summary>
+    /// Reads a whole file, refusing one that is not a regular file or is larger than
+    /// <see cref="FsLimits.MaxFileBytes"/>.
+    /// </summary>
+    /// <remarks>
+    /// The size is checked as the bytes arrive, not only against what the host reports,
+    /// because a file can grow while it is read and some report no size at all — the
+    /// sandbox's limit is on what it is handed, whatever the host said beforehand.
+    /// </remarks>
+    private byte[] ReadCapped(VPath path, string host)
+    {
+        EnsureRegular(path, host);
+
+        var cap = Math.Min(Limits.MaxFileBytes, Array.MaxLength);
+
+        using var handle = File.OpenHandle(host, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+        var reported = RandomAccess.GetLength(handle);
+
+        if (reported > cap)
+        {
+            throw FsErrors.QuotaExceeded($"file exceeds {cap} bytes");
+        }
+
+        using var content = new MemoryStream((int)Math.Max(reported, 0));
+        var buffer = new byte[64 * 1024];
+        long offset = 0;
+
+        while (true)
+        {
+            var read = RandomAccess.Read(handle, buffer, offset);
+            if (read == 0)
+            {
+                break;
+            }
+
+            offset += read;
+            if (offset > cap)
+            {
+                throw FsErrors.QuotaExceeded($"file exceeds {cap} bytes");
+            }
+
+            content.Write(buffer, 0, read);
+        }
+
+        return content.ToArray();
+    }
+
+    /// <summary>
+    /// Refuses a host path that is not a regular file — a FIFO, a socket, a device.
+    /// </summary>
+    /// <remarks>
+    /// .NET reports all of those as ordinary files, and opening one is not harmless: a FIFO
+    /// blocks the open until a writer appears, which is forever, and a device such as
+    /// <c>/dev/zero</c> never ends. A script must not be able to hang or flood the host by
+    /// naming one it found under the root, so the type is asked of the host directly.
+    /// </remarks>
+    private static void EnsureRegular(VPath path, string host)
+    {
+        if (HostFileType.Of(host) is { } type && type != HostFileType.Regular)
+        {
+            throw FsErrors.InvalidArgument(path, "not a regular file");
+        }
     }
 
     private enum Kind
@@ -756,6 +833,12 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
 
     private void CheckFileSize(long size)
     {
+        // Sizes are summed by callers from values a script chose; a negative one wrapped.
+        if (size < 0)
+        {
+            throw FsErrors.QuotaExceeded($"file exceeds {Limits.MaxFileBytes} bytes");
+        }
+
         if (size > Limits.MaxFileBytes)
         {
             throw FsErrors.QuotaExceeded($"file exceeds {Limits.MaxFileBytes} bytes");
@@ -818,7 +901,7 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
 
             if (mode is { } m && !OperatingSystem.IsWindows())
             {
-                File.SetUnixFileMode(temp, m);
+                File.SetUnixFileMode(temp, m & (UnixFileMode)HostModeMask);
             }
 
             File.Move(temp, host, overwrite: true);

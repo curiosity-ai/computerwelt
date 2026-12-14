@@ -31,9 +31,30 @@ namespace Wacs.Core.Runtime
 
         private readonly ArrayType _definition;
 
-        //Fill values
-        public StoreArray(ArrayIdx storeIndex, ArrayType def, Value elementVals, int n)
+        /// <summary>Computerwelt: the budget charged for the array's storage, and the charge (given back when collected).</summary>
+        private HeapBudget? _budget;
+        private long _charge;
+
+        /// <summary>Computerwelt: charges the storage of <paramref name="n"/> elements before it is allocated (traps over the budget).</summary>
+        private void Charge(HeapBudget? budget, long n)
         {
+            if (budget is null)
+            {
+                System.GC.SuppressFinalize(this);
+                return;
+            }
+            long bytes = HeapBudget.ObjectBytes(n);
+            budget.Charge(bytes);
+            _charge = bytes;
+            _budget = budget;
+        }
+
+        ~StoreArray() => _budget?.Release(_charge);
+
+        //Fill values
+        public StoreArray(HeapBudget? budget, ArrayIdx storeIndex, ArrayType def, Value elementVals, int n)
+        {
+            Charge(budget, n);
             ArrayIndex = storeIndex;
             _definition = def;
             _data = new Value[n];
@@ -45,8 +66,9 @@ namespace Wacs.Core.Runtime
         }
 
         //Default values
-        public StoreArray(ArrayIdx storeIndex, ArrayType def, int n)
+        public StoreArray(HeapBudget? budget, ArrayIdx storeIndex, ArrayType def, int n)
         {
+            Charge(budget, n);
             ArrayIndex = storeIndex;
             _definition = def;
             _data = new Value[n];
@@ -60,8 +82,9 @@ namespace Wacs.Core.Runtime
         }
 
         //Fixed values
-        public StoreArray(ArrayIdx storeIndex, ArrayType def, ref Stack<Value> values)
+        public StoreArray(HeapBudget? budget, ArrayIdx storeIndex, ArrayType def, ref Stack<Value> values)
         {
+            Charge(budget, values.Count);
             ArrayIndex = storeIndex;
             _definition = def;
             int n = values.Count;
@@ -75,8 +98,9 @@ namespace Wacs.Core.Runtime
         }
 
         //Data values
-        public StoreArray(ArrayIdx storeIndex, ArrayType def, ReadOnlySpan<byte> data, int n, int stride)
+        public StoreArray(HeapBudget? budget, ArrayIdx storeIndex, ArrayType def, ReadOnlySpan<byte> data, int n, int stride)
         {
+            Charge(budget, n);
             ArrayIndex = storeIndex;
             _definition = def;
 
@@ -92,8 +116,9 @@ namespace Wacs.Core.Runtime
         }
 
         //Element values
-        public StoreArray(ArrayIdx storeIndex, ArrayType def, List<Value> values)
+        public StoreArray(HeapBudget? budget, ArrayIdx storeIndex, ArrayType def, List<Value> values)
         {
+            Charge(budget, values.Count);
             ArrayIndex = storeIndex;
             _definition = def;
             int n = values.Count;

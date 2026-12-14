@@ -9,6 +9,16 @@ public static class MathModule
     /// <summary>
     /// Rejects an infinite input, which the trigonometric functions have no answer for.
     /// </summary>
+    /// <summary>
+    /// Refuses <c>perm</c> or <c>comb</c> when the result's size — at most k digits of n —
+    /// is past what the run may hold, before any of the work is done.
+    /// </summary>
+    private static void CheckProductSize(BigInteger n, BigInteger k)
+    {
+        var bits = (double)k * Math.Max(1, n.GetBitLength());
+        VirtualMachine.CheckAllocation(bits / 8 > long.MaxValue / 2 ? long.MaxValue : (long)(bits / 8));
+    }
+
     private static double Bounded(double value) =>
         double.IsInfinity(value)
             ? throw new PyRaise(PyErrors.ValueError($"expected a finite input, got {Describe(value)}"))
@@ -343,6 +353,7 @@ public static class MathModule
 
             for (var i = BigInteger.One; i <= n; i++)
             {
+                VirtualMachine.Tick();
                 result *= i;
             }
 
@@ -374,7 +385,9 @@ public static class MathModule
                     return PyInt.From(0);
                 }
 
+                VirtualMachine.Tick();
                 result = result / BigInteger.GreatestCommonDivisor(result, value) * value;
+                VirtualMachine.CheckAllocation(result.GetByteCount());
             }
 
             return PyInt.From(result);
@@ -395,8 +408,11 @@ public static class MathModule
                 return PyInt.From(value);
             }
 
-            var guess = value;
-            var next = (guess + 1) / 2;
+            // Seeded from the bit length — a power of two at or above the root — so Newton
+            // converges in a number of steps logarithmic in the size; seeded from the
+            // value itself it took one step per bit, each a full-width division.
+            var guess = BigInteger.One << (int)((value.GetBitLength() + 1) / 2);
+            var next = (guess + (value / guess)) / 2;
 
             while (next < guess)
             {
@@ -422,10 +438,14 @@ public static class MathModule
                 return PyInt.From(0);
             }
 
+            // The result has about k * log2(n) bits; one that could never fit the memory
+            // limit is refused before a single multiplication, and the rest are timed.
+            CheckProductSize(n, k);
             var permutations = BigInteger.One;
 
             for (BigInteger i = 0; i < k; i++)
             {
+                VirtualMachine.Tick();
                 permutations *= n - i;
             }
 
@@ -449,9 +469,11 @@ public static class MathModule
 
             var result = BigInteger.One;
             k = BigInteger.Min(k, n - k);
+            CheckProductSize(n, k);
 
             for (BigInteger i = 0; i < k; i++)
             {
+                VirtualMachine.Tick();
                 result = result * (n - i) / (i + 1);
             }
 
@@ -464,6 +486,7 @@ public static class MathModule
 
             foreach (var item in VirtualMachine.RequireIterable(arguments[0]))
             {
+                VirtualMachine.Tick();
                 total = Operators.Binary("*", total, item);
             }
 

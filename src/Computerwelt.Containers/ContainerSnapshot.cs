@@ -79,6 +79,9 @@ public sealed class ContainerSnapshot
         Kernel.Encode(destination);
     }
 
+    /// <summary>The largest header a snapshot may have: a container's state is a few KiB.</summary>
+    internal const int MaxHeaderBytes = 1 << 20;
+
     /// <summary>Reads a snapshot <see cref="Encode"/> wrote.</summary>
     public static ContainerSnapshot Decode(Stream source)
     {
@@ -86,18 +89,52 @@ public sealed class ContainerSnapshot
         Span<byte> head = stackalloc byte[Magic.Length + 4];
         source.ReadExactly(head);
         if (!head[..Magic.Length].SequenceEqual(Encoding.ASCII.GetBytes(Magic))) throw new SnapshotException("not a container snapshot");
-        byte[] hb = new byte[BinaryPrimitives.ReadUInt32LittleEndian(head[Magic.Length..])];
-        source.ReadExactly(hb);
-        JsonObject h = JsonNode.Parse(hb)?.AsObject() ?? throw new SnapshotException("container snapshot: no header");
+        // A snapshot is input, possibly not one this host wrote: the header's length is bounded
+        // before anything is allocated for it, and every field is checked before it is used.
+        uint length = BinaryPrimitives.ReadUInt32LittleEndian(head[Magic.Length..]);
+        if (length > MaxHeaderBytes) throw new SnapshotException($"container snapshot: a header of {length} bytes (at most {MaxHeaderBytes})");
+        byte[] hb = new byte[length];
+        try
+        {
+            source.ReadExactly(hb);
+        }
+        catch (EndOfStreamException e)
+        {
+            throw new SnapshotException("container snapshot: the header is cut short", e);
+        }
+        JsonObject h;
+        try
+        {
+            h = JsonNode.Parse(hb)?.AsObject() ?? throw new SnapshotException("container snapshot: no header");
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException)
+        {
+            throw new SnapshotException("container snapshot: a malformed header", e);
+        }
         KernelSnapshot kernel = KernelSnapshot.Decode(source);
         try
         {
-            return new ContainerSnapshot(kernel, (string)h["image"]!, (int)h["lowers"]!,
-                [.. h["volumes"]!.AsArray().Select(n => (string)n!)], (string)h["holder"]!, (string)h["id"]!, (string)h["hostname"]!,
-                (string)h["workdir"]!, (string?)h["user"],
-                h["env"]!.AsObject().ToDictionary(kv => kv.Key, kv => (string)kv.Value!, StringComparer.Ordinal));
+            string holder = (string)h["holder"]!;
+            if (holder.Length is 0 or > 10 || !holder.All(char.IsAsciiDigit) || !int.TryParse(holder, System.Globalization.CultureInfo.InvariantCulture, out int pid) || pid <= 0)
+                throw new FormatException("the namespace holder is not a pid");
+            int lowers = (int)h["lowers"]!;
+            if (lowers is < 1 or > 128) throw new FormatException("a layer count out of range");
+            string hostname = (string)h["hostname"]!;
+            if (hostname.Length is 0 or > 64 || !hostname.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.'))
+                throw new FormatException("a hostname a container cannot have");
+            string id = (string)h["id"]!;
+            if (id.Length is 0 or > 128 || !id.All(char.IsAsciiLetterOrDigit)) throw new FormatException("an id a container cannot have");
+            string? user = (string?)h["user"];
+            if (user is not null && (user.Length > 256 || user.Any(c => c < ' ' || c is '\'' or '"' or '`' or '$' or '\\')))
+                throw new FormatException("a user a container cannot have");
+            var env = h["env"]!.AsObject().ToDictionary(kv => kv.Key, kv => (string)kv.Value!, StringComparer.Ordinal);
+            if (env.Any(kv => kv.Key.Length == 0 || kv.Key[0] == '-' || kv.Key.Contains('=') || kv.Key.Contains('\0') || kv.Value.Contains('\0')))
+                throw new FormatException("an environment variable a container cannot have");
+            return new ContainerSnapshot(kernel, (string)h["image"]!, lowers,
+                [.. h["volumes"]!.AsArray().Select(n => Container.CheckPath((string)n!, "volume"))], holder, id, hostname,
+                Container.CheckPath((string)h["workdir"]!, "workdir"), user, env);
         }
-        catch (Exception e) when (e is InvalidOperationException or NullReferenceException or FormatException or JsonException)
+        catch (Exception e) when (e is InvalidOperationException or NullReferenceException or FormatException or JsonException or ArgumentException or InvalidCastException)
         {
             throw new SnapshotException("container snapshot: a malformed header", e);
         }

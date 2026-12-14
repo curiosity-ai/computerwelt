@@ -43,6 +43,7 @@ namespace Wacs.Core
                 }
                 defs.AddRange(subs);
                 recType.ComputeHash(defs);
+                TypeCanonicalizer.Canonicalize(recType, defs, recType.DefIndex.Value);
                 foreach (var sub in subs)
                 {
                     sub.ComputeHash();

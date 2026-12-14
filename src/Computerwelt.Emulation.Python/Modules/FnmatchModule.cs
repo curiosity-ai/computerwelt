@@ -29,12 +29,11 @@ public static class FnmatchModule
             Arity.Exact("filter", arguments, 2);
 
             var pattern = Text(arguments[1], "filter");
-            var expression = Globbing.Pattern(pattern, segment: false);
 
             return new PyList([
                 .. (arguments[0].Iterate() ?? throw new PyRaise(PyErrors.TypeError(
                         $"'{arguments[0].TypeName}' object is not iterable")))
-                    .Where(name => expression.IsMatch(Text(name, "filter")))]);
+                    .Where(name => Globbing.Matches(Text(name, "filter"), pattern))]);
         }));
 
         module.Add("translate", new PyBuiltinFunction("translate", arguments =>

@@ -14,6 +14,73 @@ namespace Computerwelt.Emulation.Python.Runtime;
 /// </remarks>
 public static class Numbers
 {
+    /// <summary>
+    /// The value of a run of digits already known to be valid in <paramref name="radix"/>
+    /// (2 to 36), with no sign, prefix or separators.
+    /// </summary>
+    /// <remarks>
+    /// Multiplying the running value by the base once per digit is quadratic in the length:
+    /// a literal of a million binary digits held a run for minutes. A power-of-two base is
+    /// assembled straight into the value's bytes instead, which is linear; any other base is
+    /// taken in chunks that fit a machine word, which divides the work by the chunk's width
+    /// (those bases are capped at 4300 digits before they get here).
+    /// </remarks>
+    internal static BigInteger ParseDigits(ReadOnlySpan<char> digits, int radix)
+    {
+        static int Value(char c) => char.IsAsciiDigit(c) ? c - '0' : char.ToLowerInvariant(c) - 'a' + 10;
+
+        if ((radix & (radix - 1)) == 0)
+        {
+            var width = System.Numerics.BitOperations.Log2((uint)radix);
+            var bits = (long)digits.Length * width;
+            var bytes = new byte[(bits + 7) / 8 + 1];
+
+            for (var i = 0; i < digits.Length; i++)
+            {
+                var digit = Value(digits[digits.Length - 1 - i]);
+                var bit = (long)i * width;
+
+                for (var k = 0; k < width; k++)
+                {
+                    if (((digit >> k) & 1) != 0)
+                    {
+                        bytes[(bit + k) >> 3] |= (byte)(1 << (int)((bit + k) & 7));
+                    }
+                }
+            }
+
+            return new BigInteger(bytes, isUnsigned: true, isBigEndian: false);
+        }
+
+        var chunk = 1;
+        long scale = radix;
+
+        while (scale <= long.MaxValue / radix / radix)
+        {
+            scale *= radix;
+            chunk++;
+        }
+
+        var value = BigInteger.Zero;
+
+        for (var at = 0; at < digits.Length; at += chunk)
+        {
+            var take = Math.Min(chunk, digits.Length - at);
+            long part = 0;
+            long factor = 1;
+
+            for (var i = 0; i < take; i++)
+            {
+                part = (part * radix) + Value(digits[at + i]);
+                factor *= radix;
+            }
+
+            value = (value * factor) + part;
+        }
+
+        return value;
+    }
+
     /// <summary>The modulus, 2**61-1.</summary>
     private const long Modulus = (1L << 61) - 1;
 

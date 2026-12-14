@@ -132,6 +132,7 @@ namespace Wacs.Core.Validation
         // FluentValidation sub-context.
         public void ValidateBlock(Block instructionBlock, int index = 0)
         {
+            Wacs.Core.BinaryModuleParser.EnsureStack(); // Computerwelt: recursion over block nesting
             Block.Validator.Validate(instructionBlock, this);
             foreach (var inst in instructionBlock.Instructions)
                 ValidateInstruction(inst, this);

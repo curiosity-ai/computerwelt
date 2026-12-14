@@ -330,8 +330,13 @@ internal static class ArrayFunctions
             var each = length / count;
             var extra = length % count;
 
+            // One view per section, however few elements there are to share out:
+            // `array_split(x, 10**8)` is a hundred million arrays.
+            VirtualMachine.CheckAllocation(128L * count);
+
             for (var i = 0; i < count; i++)
             {
+                VirtualMachine.Tick();
                 bounds.Add(bounds[^1] + each + (i < extra ? 1 : 0));
             }
         }
@@ -349,6 +354,7 @@ internal static class ArrayFunctions
 
         for (var i = 0; i + 1 < bounds.Count; i++)
         {
+            VirtualMachine.Tick();
             var start = bounds[i];
             var stop = Math.Max(bounds[i + 1], start);
             var shape = (int[])array.Shape.Clone();

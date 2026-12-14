@@ -311,14 +311,15 @@ public sealed class PlaywrightSession : IAsyncDisposable
             var browser = await TypeOf(playwright, name).LaunchAsync(new BrowserTypeLaunchOptions
             {
                 Headless = Options.Headless,
-                Args = Options.LaunchArguments.Count > 0 ? Options.LaunchArguments : null,
+                Args = LaunchArguments(name),
+                FirefoxUserPrefs = name == "firefox" ? FirefoxPolicyPrefs : null,
                 Channel = Options.Channel,
                 ExecutablePath = Options.ExecutablePath,
                 Timeout = Options.LaunchTimeout,
 
                 // With no credentials: a context opened without its own sign-in to the proxy
                 // (AdoptAsync's NewContextAsync paths give every one of ours one) reaches nothing.
-                Proxy = new Proxy { Server = _proxy.Server, Bypass = "<-loopback>" },
+                Proxy = new Proxy { Server = _proxy.Server, Bypass = BrowserProxy.LoopbackBypass(name) },
             }).ConfigureAwait(false);
 
             _browsers[name] = browser;
@@ -367,7 +368,9 @@ public sealed class PlaywrightSession : IAsyncDisposable
         options.ViewportSize = Options.ViewportFor(options.ViewportSize);
 
         // A copy, so the caller's options do not come back carrying this context's credentials.
-        var opening = new BrowserNewContextOptions(options) { Proxy = registration.ToProxy() };
+        // Downloads are off whatever the caller asked: the driver would write them to the host's disk,
+        // where nothing in the sandbox should put a file.
+        var opening = new BrowserNewContextOptions(options) { Proxy = registration.ToProxy(browser.BrowserType.Name), AcceptDownloads = false };
 
         return await AdoptAsync(() => browser.NewContextAsync(opening), policy, registration).ConfigureAwait(false);
     }
@@ -416,7 +419,8 @@ public sealed class PlaywrightSession : IAsyncDisposable
         }
 
         launch.Headless = Options.Headless;
-        launch.Args = Options.LaunchArguments.Count > 0 ? Options.LaunchArguments : null;
+        launch.Args = LaunchArguments(browserName);
+        if (browserName == "firefox") launch.FirefoxUserPrefs = FirefoxPolicyPrefs;
         launch.Channel = Options.Channel;
         launch.ExecutablePath = Options.ExecutablePath;
         launch.Timeout = Options.LaunchTimeout;
@@ -428,7 +432,8 @@ public sealed class PlaywrightSession : IAsyncDisposable
         var playwright = _playwright ?? throw new ObjectDisposedException(nameof(PlaywrightSession));
         var registration = _proxy.Register(policy);
 
-        launch.Proxy = registration.ToProxy();
+        launch.Proxy = registration.ToProxy(browserName);
+        launch.AcceptDownloads = false;
 
         return await AdoptAsync(async () =>
         {
@@ -519,6 +524,11 @@ public sealed class PlaywrightSession : IAsyncDisposable
             throw;
         }
 
+        // A page the page opens - window.open, a target=_blank link - is a page like any other, so it
+        // is held to the same cap: past it, it is closed as it appears. Without this a loop of
+        // window.open calls would fill the browser every tenant shares.
+        context.Page += (_, page) => ClosePastCap(context, page, Options.MaxPagesPerContext);
+
         context.Close += OnContextClosed;
 
         lock (_contexts)
@@ -527,6 +537,21 @@ public sealed class PlaywrightSession : IAsyncDisposable
         }
 
         return context;
+    }
+
+    /// <summary>Closes <paramref name="page"/> when it takes its context past <paramref name="cap"/> pages.</summary>
+    internal static void ClosePastCap(IBrowserContext context, IPage page, int cap)
+    {
+        if (context.Pages.Count(static p => !p.IsClosed) <= cap)
+        {
+            return;
+        }
+
+        _ = page.CloseAsync().ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     // The proxy a context is opened with is what enforces its host list, so nobody else picks it.
@@ -539,6 +564,29 @@ public sealed class PlaywrightSession : IAsyncDisposable
                 + "which is what enforces PlaywrightOptions.AllowedHosts.");
         }
     }
+
+    /// <summary>
+    /// The host's launch arguments, and the ones the network policy needs. The proxy and the
+    /// request filter see HTTP: WebRTC would send STUN and TURN over UDP, resolving their names
+    /// itself, to any host a page named. Chromium is told to send no UDP that is not proxied
+    /// (none is), Firefox to have no peer connections (<see cref="FirefoxPolicyPrefs"/>).
+    /// </summary>
+    internal IReadOnlyList<string> LaunchArguments(string browserName) => browserName == "chromium"
+        ? [.. Options.LaunchArguments, "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--webrtc-ip-handling-policy=disable_non_proxied_udp"]
+        : [.. Options.LaunchArguments];
+
+    /// <summary>Firefox's preferences for the network policy: no WebRTC peer connections (their UDP bypasses the proxy).</summary>
+    internal static readonly Dictionary<string, object> FirefoxPolicyPrefs = new()
+    {
+        ["media.peerconnection.enabled"] = false,
+        ["media.peerconnection.ice.proxy_only"] = true,
+
+        // Loopback through the proxy as well: Firefox otherwise sends localhost and 127.0.0.1
+        // straight out, past the proxy that applies the host list to them. (Chromium's equivalent
+        // is the "<-loopback>" bypass rule; see BrowserProxy.LoopbackBypass.)
+        ["network.proxy.allow_hijacking_localhost"] = true,
+        ["network.proxy.no_proxies_on"] = string.Empty,
+    };
 
     private static IBrowserType TypeOf(IPlaywright playwright, string name) => name switch
     {

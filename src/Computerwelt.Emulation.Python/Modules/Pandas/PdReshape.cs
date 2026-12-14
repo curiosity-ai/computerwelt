@@ -745,9 +745,13 @@ internal static class PdReshape
             categories.RemoveAt(0);
         }
 
+        // One column per category, each as long as the series: checked before any is built.
+        Pd.CheckSize((long)categories.Count * series.Data.Length);
+
         var labels = categories.Select(c => prefix.Length == 0 ? c : new PyStr(prefix + Pd.Text(c))).ToList();
         var data = categories.Select(c =>
         {
+            VirtualMachine.Tick();
             var flags = PdColumn.Bools([.. series.Data.Values.Select(v => Pd.Same(v, c))]);
             return type == DType.Bool ? flags : flags.Cast(type, Pd.Name(type));
         }).ToList();
@@ -771,6 +775,14 @@ internal static class PdReshape
         {
             var finite = values.Where(static v => !double.IsNaN(v)).ToList();
             var (low, high) = (finite.Min(), finite.Max());
+            // pandas refuses fewer than one bin; more bins than cells is a result no frame
+            // here may hold, and refused before the edges are laid out.
+            if (count.Value < 1)
+            {
+                throw Pd.ValueError("`bins` should be a positive integer.");
+            }
+
+            Pd.CheckSize(count.Value > Pd.MaxCells ? Pd.MaxCells + 1 : (long)count.Value);
             var n = (int)count.Value;
             var span = high - low;
             edges = [.. Enumerable.Range(0, n + 1).Select(i => low + (span * i / n))];

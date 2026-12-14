@@ -36,6 +36,29 @@ public class LayerArchiveTests
     static async Task<string> Read(IFileSystem fs, string path) =>
         Encoding.UTF8.GetString(await fs.ReadFileAsync(VPath.Parse(path)));
 
+    /// <summary>
+    /// The hidden content file counts every byte a layer wrote, replaced files included: a small
+    /// layer repeating one large path once grew it without bound while the image stayed small.
+    /// </summary>
+    [Fact]
+    public async Task Rewriting_one_path_cannot_grow_the_content_file_past_its_cap()
+    {
+        string dir = Directory.CreateTempSubdirectory("layer-cap-").FullName;
+        try
+        {
+            using ImageContentFile contents = ImageContentFile.Create(dir, maxLength: 3 * 1024);
+            var fs = new InMemoryFileSystem();
+            string big = new('x', 1024);
+            var e = await Assert.ThrowsAsync<IOException>(() => LayerArchive.ApplyAsync(Layer([.. Enumerable.Repeat(("f", (string?)big), 8)]), fs, contents, CancellationToken.None));
+            Assert.Contains("more than", e.Message, StringComparison.Ordinal);
+            Assert.True(contents.Length <= 3 * 1024, contents.Length.ToString());
+        }
+        finally
+        {
+            Directory.Delete(dir, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task Whiteouts_remove_and_opaque_directories_hide_the_layers_below()
     {

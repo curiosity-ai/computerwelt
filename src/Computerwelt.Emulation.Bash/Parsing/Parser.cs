@@ -23,6 +23,17 @@ public sealed class Parser
     private readonly ExecutionBudget? _budget;
     private int _index;
     private int _hereDocumentCursor;
+    private int _depth;
+
+    /// <summary>The nesting depth a script may reach when no budget says otherwise; upstream's.</summary>
+    private const int DefaultMaxDepth = 100;
+
+    /// <summary>The ceiling a configured nesting limit is clamped to, whatever it asks for.</summary>
+    /// <remarks>
+    /// Parsing a compound command recurses in the host, so a limit configured past what the
+    /// host stack can carry would be a crash rather than an error.
+    /// </remarks>
+    private const int HardMaxDepth = 256;
 
     private Parser(string source, List<Token> tokens, IReadOnlyList<string> hereDocumentBodies, ExecutionBudget? budget)
     {
@@ -83,24 +94,58 @@ public sealed class Parser
     private static bool IsKeyword(Token token, string keyword) =>
         token.Kind == TokenKind.Word && token.Text == keyword;
 
+    private int MaxDepth => Math.Min(_budget?.Limits.MaxNestingDepth ?? DefaultMaxDepth, HardMaxDepth);
+
+    /// <summary>
+    /// Enters one level of syntactic nesting — a compound command, a group in <c>[[ ]]</c> —
+    /// refusing to go past <see cref="MaxDepth"/>.
+    /// </summary>
+    /// <remarks>
+    /// Every nested construct is a recursion here and again in the interpreter, so a script of
+    /// a hundred thousand <c>(</c> would otherwise overflow the host stack and take the whole
+    /// process down. The host-stack probe is the backstop for a frame larger than expected.
+    /// </remarks>
+    private void PushDepth()
+    {
+        if (++_depth > MaxDepth || !System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+        {
+            throw new ParseException($"AST nesting too deep ({_depth} levels, max {MaxDepth})", Current.Start);
+        }
+    }
+
+    private void PopDepth() => _depth--;
+
     private ParseException Unexpected(string expectation) =>
         new($"syntax error near unexpected token `{Current.Text}': {expectation}", Current.Start);
 
     /// <summary>The 1-based line <paramref name="offset"/> falls on.</summary>
+    /// <remarks>
+    /// Asked once per simple command, at offsets that only move forward, so the count is
+    /// carried on from the previous answer: counting from the start each time made parsing
+    /// quadratic in the length of the script.
+    /// </remarks>
     private int LineOf(int offset)
     {
-        var line = 1;
+        if (offset < _lineCursor)
+        {
+            _lineCursor = 0;
+            _lineAtCursor = 1;
+        }
 
-        for (var i = 0; i < offset && i < _source.Length; i++)
+        for (var i = _lineCursor; i < offset && i < _source.Length; i++)
         {
             if (_source[i] == '\n')
             {
-                line++;
+                _lineAtCursor++;
             }
         }
 
-        return line;
+        _lineCursor = Math.Max(_lineCursor, Math.Min(offset, _source.Length));
+        return _lineAtCursor;
     }
+
+    private int _lineCursor;
+    private int _lineAtCursor = 1;
 
     /// <summary>The source text from <paramref name="start"/> to where parsing has reached.</summary>
     private string Slice(int start)
@@ -133,7 +178,50 @@ public sealed class Parser
     }
 
     /// <summary>Parses a list of pipelines joined by <c>&amp;&amp;</c>, <c>||</c>, <c>;</c> and <c>&amp;</c>.</summary>
+    /// <remarks>
+    /// A list is built left-deep and parsed by iteration rather than by recursion on each
+    /// separator, so a line of ten thousand <c>cmd;</c> costs no host stack — the interpreter
+    /// walks the same left spine in a loop. Separators are left-associative in effect anyway:
+    /// <c>a; b; c</c> runs the same commands in the same order either way.
+    /// </remarks>
     private Node ParseList()
+    {
+        var left = ParseAndOr();
+
+        while (true)
+        {
+            _budget?.ChargeParserFuel();
+
+            switch (Current.Kind)
+            {
+                case TokenKind.Ampersand:
+                    _index++;
+                    left = new CommandList(left, ListOperator.Background, null) { Span = left.Span };
+                    SkipNewlinesAfterOperator(consumeSeparators: false);
+                    if (IsListEnd())
+                    {
+                        return left;
+                    }
+
+                    break;
+                case TokenKind.Semicolon:
+                    _index++;
+                    if (IsListEnd())
+                    {
+                        return left;
+                    }
+
+                    break;
+                default:
+                    return left;
+            }
+
+            left = new CommandList(left, ListOperator.Sequence, ParseAndOr()) { Span = left.Span };
+        }
+    }
+
+    /// <summary>Parses pipelines joined by <c>&amp;&amp;</c> and <c>||</c>.</summary>
+    private Node ParseAndOr()
     {
         var left = ParsePipeline();
 
@@ -150,25 +238,6 @@ public sealed class Parser
                 case TokenKind.OrIf:
                     op = ListOperator.Or;
                     break;
-                case TokenKind.Ampersand:
-                    _index++;
-                    left = new CommandList(left, ListOperator.Background, null) { Span = left.Span };
-                    SkipNewlinesAfterOperator(consumeSeparators: false);
-                    if (IsListEnd())
-                    {
-                        return left;
-                    }
-
-                    left = new CommandList(left, ListOperator.Sequence, ParseList()) { Span = left.Span };
-                    return left;
-                case TokenKind.Semicolon:
-                    _index++;
-                    if (IsListEnd())
-                    {
-                        return left;
-                    }
-
-                    return new CommandList(left, ListOperator.Sequence, ParseList()) { Span = left.Span };
                 default:
                     return left;
             }
@@ -229,9 +298,14 @@ public sealed class Parser
                 _index++;
             }
 
-            var timed = AtEnd || Current.Kind is TokenKind.Newline or TokenKind.Semicolon or TokenKind.RightParen
-                ? null
-                : ParsePipeline();
+            Node? timed = null;
+
+            if (!(AtEnd || Current.Kind is TokenKind.Newline or TokenKind.Semicolon or TokenKind.RightParen))
+            {
+                PushDepth();
+                timed = ParsePipeline();
+                PopDepth();
+            }
 
             return new TimedCommand(timed, posix) { Span = new Span(timeStart, Current.Start - timeStart) };
         }
@@ -259,6 +333,33 @@ public sealed class Parser
     private Node ParseCommand()
     {
         _budget?.ChargeParserFuel();
+
+        // Only a compound command nests; a simple one is a leaf and costs no depth.
+        var compound = Current.Kind is TokenKind.DoubleLeftParen or TokenKind.LeftParen
+            || (Current.Kind == TokenKind.Word
+                && (Current.Text is "if" or "while" or "until" or "for" or "select" or "coproc"
+                        or "case" or "function" or "{" or "[["
+                    || (Peek().Kind == TokenKind.LeftParen && Peek(2).Kind == TokenKind.RightParen)));
+
+        if (!compound)
+        {
+            return ParseCommandCore();
+        }
+
+        PushDepth();
+
+        try
+        {
+            return ParseCommandCore();
+        }
+        finally
+        {
+            PopDepth();
+        }
+    }
+
+    private Node ParseCommandCore()
+    {
 
         if (Current.Kind == TokenKind.Word)
         {
@@ -320,12 +421,7 @@ public sealed class Parser
         if (IsKeyword(Current, "elif"))
         {
             // `elif` is exactly a nested `if` in the else position.
-            _index++;
-            var elifCondition = ParseBlockUntil("then");
-            ExpectKeyword("then");
-            var elifThen = ParseBlockUntil("elif", "else", "fi");
-            var nested = ParseElseTail(elifCondition, elifThen, start);
-            return nested;
+            return ParseElseTail(condition, then, start);
         }
 
         if (MatchKeyword("else"))
@@ -337,19 +433,26 @@ public sealed class Parser
         return new IfCommand(condition, then, elseBranch) { Span = new Span(start, Current.Start - start) };
     }
 
+    /// <remarks>
+    /// Iterative: each <c>elif</c> is a nested <c>if</c> in the else position, but the chain
+    /// is collected first and folded from the end, so a long dispatch on <c>elif</c> costs
+    /// no host stack to parse.
+    /// </remarks>
     private Node ParseElseTail(Node condition, Node then, int start)
     {
-        Node? elseBranch = null;
+        var branches = new List<(Node Condition, Node Then)> { (condition, then) };
 
-        if (IsKeyword(Current, "elif"))
+        while (IsKeyword(Current, "elif"))
         {
+            _budget?.ChargeParserFuel();
             _index++;
             var nestedCondition = ParseBlockUntil("then");
             ExpectKeyword("then");
             var nestedThen = ParseBlockUntil("elif", "else", "fi");
-            elseBranch = ParseElseTail(nestedCondition, nestedThen, start);
-            return new IfCommand(condition, then, elseBranch) { Span = new Span(start, Current.Start - start) };
+            branches.Add((nestedCondition, nestedThen));
         }
+
+        Node? elseBranch = null;
 
         if (MatchKeyword("else"))
         {
@@ -357,7 +460,15 @@ public sealed class Parser
         }
 
         ExpectKeyword("fi");
-        return new IfCommand(condition, then, elseBranch) { Span = new Span(start, Current.Start - start) };
+
+        var span = new Span(start, Current.Start - start);
+
+        for (var i = branches.Count - 1; i >= 0; i--)
+        {
+            elseBranch = new IfCommand(branches[i].Condition, branches[i].Then, elseBranch) { Span = span };
+        }
+
+        return elseBranch!;
     }
 
     private Node ParseWhile()
@@ -722,13 +833,18 @@ public sealed class Parser
         if (IsKeyword(Current, "!"))
         {
             _index++;
-            return new ConditionalExpression.Not(ParseConditionalPrimary());
+            PushDepth();
+            var operand = ParseConditionalPrimary();
+            PopDepth();
+            return new ConditionalExpression.Not(operand);
         }
 
         if (Current.Kind == TokenKind.LeftParen)
         {
             _index++;
+            PushDepth();
             var inner = ParseConditionalOr();
+            PopDepth();
             if (!Match(TokenKind.RightParen))
             {
                 throw Unexpected("expected `)' in conditional expression");

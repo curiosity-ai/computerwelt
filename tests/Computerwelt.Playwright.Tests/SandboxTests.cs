@@ -33,7 +33,9 @@ public sealed class SandboxTests
 
     private static PlaywrightOptions Options(PlaywrightSandboxOptions sandbox) => BrowserFixture.Options with
     {
-        AllowedHosts = ["*"],
+        // "*" is the public internet; the local pages these tests serve are on loopback, which
+        // only an entry naming it reaches.
+        AllowedHosts = ["*", "127.0.0.1"],
         AllowedSchemes = ["http", "https", "about", "data", "blob", "file"],
         Sandbox = sandbox,
     };

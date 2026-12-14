@@ -125,6 +125,56 @@ public class SandboxTests(BootedSandbox fixture) : IClassFixture<BootedSandbox>
         Assert.Equal("a.txt", await fs.ReadSymlinkAsync("/back/link"));
     }
 
+    /// <summary>
+    /// The guest names the files an export copies, and names may hold newlines: a directory named
+    /// "q\n.." once forged a listing line "../evil" that wrote outside the export's target, with
+    /// the guest's setuid bit. Names now arrive whole, every path stays inside the target, and
+    /// only permission bits are carried.
+    /// </summary>
+    [Fact]
+    public async Task AnExport_StaysInsideItsTarget_WhateverTheGuestNamesItsFiles()
+    {
+        var fs = new InMemoryFileSystem();
+        ExecResult r = await Linux.ExecAsync("rm -rf /exp && mkdir -p '/exp/q\n..' && echo evil > '/exp/q\n../evil' && echo evil > /evil && " +
+            "echo ok > '/exp/new\nline' && chmod 4755 '/exp/new\nline' && ln -s 'x ./y' '/exp/l z'");
+        Assert.True(r.ExitCode == 0, r.Stderr.ToString());
+        await Linux.ExportAsync("/exp", fs, "/home/victim/export");
+        Assert.False(await fs.ExistsAsync("/evil"));
+        Assert.False(await fs.ExistsAsync("/home/victim/evil"));
+        Assert.Equal("evil\n", Encoding.UTF8.GetString(await fs.ReadFileAsync("/home/victim/export/q\n../evil")));
+        Assert.Equal("ok\n", Encoding.UTF8.GetString(await fs.ReadFileAsync("/home/victim/export/new\nline")));
+        Assert.Equal(0b111_101_101, (await fs.StatAsync("/home/victim/export/new\nline")).Mode & 0xFFF);
+        Assert.Equal("x ./y", await fs.ReadSymlinkAsync("/home/victim/export/l z"));
+        Assert.Equal(["export"], (await fs.ReadDirectoryAsync("/home/victim")).Select(e => e.Name));
+    }
+
+    /// <summary>
+    /// A guest that lies in its listing (root can replace find, a user can race it) cannot have the
+    /// export write through a link it just made: a file below a path listed as a link is refused.
+    /// </summary>
+    [Fact]
+    public async Task AnExport_NeverWritesThroughALinkItMade()
+    {
+        var fs = new InMemoryFileSystem();
+        await fs.CreateDirectoryAsync("/outside", true);
+        var shim = new InMemoryFileSystem();
+        await shim.WriteFileAsync("/find", "#!/bin/sh\nprintf 'l\\0./a\\0/outside\\n\\0f\\0./a/x\\0%s\\0' 644\n"u8.ToArray());
+        await shim.ChangeModeAsync("/find", 0b111_101_101);
+        ExecResult r = await Linux.ExecAsync("mkdir -p /lie/a /usr/local/bin && echo x > /lie/a/x");
+        await Linux.ImportAsync(shim, "/find", "/usr/local/bin/find");
+        Assert.True(r.ExitCode == 0, r.Stderr.ToString());
+        try
+        {
+            var e = await Assert.ThrowsAsync<IOException>(async () => await Linux.ExportAsync("/lie", fs, "/dst"));
+            Assert.Contains("below a symbolic link", e.Message, StringComparison.Ordinal);
+            Assert.Empty(await fs.ReadDirectoryAsync("/outside"));
+        }
+        finally
+        {
+            await Linux.ExecAsync("rm -f /usr/local/bin/find");
+        }
+    }
+
     [Fact]
     public async Task TheLinuxCommand_RunsInABashSession()
     {

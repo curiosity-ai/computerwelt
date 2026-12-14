@@ -181,7 +181,35 @@ internal static class PdQuery
             }
         }
 
-        public PyObject Expression() => Or();
+        /// <summary>How deep the expression nests at this point.</summary>
+        private int _depth;
+
+        /// <summary>
+        /// Parentheses, brackets, calls and chained unary operators each recurse once per
+        /// level, and the expression is the program's: <c>'(' * 100000</c> nests that deep.
+        /// Past the source nesting limit Python itself enforces, it is a syntax error —
+        /// never a host stack overflow.
+        /// </summary>
+        private T Nested<T>(Func<T> parse)
+        {
+            if (++_depth > Parsing.Parser.MaxNestingDepth
+                || !System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+            {
+                _depth--;
+                throw Syntax("expression is too deeply nested");
+            }
+
+            try
+            {
+                return parse();
+            }
+            finally
+            {
+                _depth--;
+            }
+        }
+
+        public PyObject Expression() => Nested(Or);
 
         private PyObject Or()
         {
@@ -209,7 +237,7 @@ internal static class PdQuery
         {
             if (Accept("not") || Accept("~"))
             {
-                var operand = Not();
+                var operand = Nested(Not);
                 return operand is PyBool flag ? PyBool.Of(!flag.Value) : Operators.Unary("~", operand);
             }
 
@@ -303,16 +331,16 @@ internal static class PdQuery
         {
             if (Accept("-"))
             {
-                return Operators.Unary("-", Unary());
+                return Operators.Unary("-", Nested(Unary));
             }
 
             if (Accept("+"))
             {
-                return Unary();
+                return Nested(Unary);
             }
 
             var value = Postfix();
-            return Accept("**") ? Operators.Binary("**", value, Unary()) : value;
+            return Accept("**") ? Operators.Binary("**", value, Nested(Unary)) : value;
         }
 
         private PyObject Postfix()

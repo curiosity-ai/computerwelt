@@ -83,14 +83,13 @@ internal sealed partial class MountTable
                 throw new MountException("EBUSY", $"cannot serve 9p on vsock port {P9.Port}: {e.Message}", e);
             }
             P9Export exp = _server.Add(fs, false, DefaultRequestTimeout, owner: 0);
+            exp.Attacher = new TaskCompletionSource<uint>(TaskCreationOptions.RunContinuationsAsynchronously);
             h = new Mount(this, exp, "/", fs, false);
             _mounts.Add("/", h);
         }
         Watch(h);
         string script = $$"""
             set -e
-            mkdir -p {{RootMountPoint}}
-            {{Kwbox}} 9p {{h.Export.Name}} {{RootMountPoint}}
             cd {{RootMountPoint}}
             mkdir -p dev proc sys run tmp
             for m in dev proc sys run; do mount --move /$m {{RootMountPoint}}/$m; done
@@ -108,10 +107,15 @@ internal sealed partial class MountTable
         GuestExecResult r;
         try
         {
-            r = await GuestRun("/bin/sh", ["-c", script], timeout, ct).ConfigureAwait(false);
+            // kw9p runs as the process the host starts, not under a shell: the export takes an
+            // attach only from that pid (P9Export.Attacher).
+            r = await GuestRun("/bin/mkdir", ["-p", RootMountPoint], timeout, ct).ConfigureAwait(false);
+            if (r.ExitCode == 0) r = await GuestRun(Kwbox, ["9p", h.Export.Name, RootMountPoint], timeout, ct, h.Export.Attacher).ConfigureAwait(false);
+            if (r.ExitCode == 0) r = await GuestRun("/bin/sh", ["-c", script], timeout, ct).ConfigureAwait(false);
         }
         catch (Exception e)
         {
+            h.Export.Attacher?.TrySetResult(0);
             h.Gone();
             if (e is OperationCanceledException) throw;
             string code = (e as GuestProcessException)?.Code ?? "";
@@ -120,6 +124,7 @@ internal sealed partial class MountTable
         }
         if (r.ExitCode != 0)
         {
+            h.Export.Attacher?.TrySetResult(0);
             h.Gone();
             string text = (r.Stderr.Length > 0 ? r.Stderr : r.Stdout).Trim();
             int nl = text.LastIndexOf('\n');
@@ -225,7 +230,7 @@ internal static class GuestRoot
     public static InMemoryFileSystem Copy(IFileSystem from)
     {
         var to = new InMemoryFileSystem(from.Limits);
-        CopyDir(from, to, VPath.Root);
+        CopyDir(from, to, VPath.Root, 0);
         return to;
     }
 
@@ -236,8 +241,12 @@ internal static class GuestRoot
         if (!t.IsCompletedSuccessfully) t.AsTask().GetAwaiter().GetResult();
     }
 
-    static void CopyDir(IFileSystem from, IFileSystem to, VPath dir)
+    /// <summary>How deep a seeded tree may go: the walk recurses, and must not exhaust a host stack.</summary>
+    const int MaxCopyDepth = 256;
+
+    static void CopyDir(IFileSystem from, IFileSystem to, VPath dir, int depth)
     {
+        if (depth > MaxCopyDepth) throw new InvalidOperationException($"the root file system nests deeper than {MaxCopyDepth} directories at {dir.Value}");
         FileMetadata dm = Sync(from.StatAsync(dir));
         foreach (DirectoryEntry e in Sync(from.ReadDirectoryAsync(dir)))
         {
@@ -247,7 +256,7 @@ internal static class GuestRoot
             {
                 case FileType.Directory:
                     Sync(to.CreateDirectoryAsync(p, true));
-                    CopyDir(from, to, p);
+                    CopyDir(from, to, p, depth + 1);
                     break;
                 case FileType.Symlink:
                     if (Sync(to.ExistsAsync(p))) Sync(to.RemoveAsync(p, true));

@@ -415,7 +415,7 @@ public sealed class KernelSnapshot
         for (int c = 0; c < cpus; c++)
         {
             uint n = Next(u32);
-            if (n > 1 << 16) throw new SnapshotException($"snapshot: {n} JIT modules on one CPU");
+            if (n > 1 << 16 || (long)n * 8 > left) throw new SnapshotException($"snapshot: {n} JIT modules on one CPU");
             var slots = new KeyValuePair<int, byte[]>[n];
             for (int i = 0; i < n; i++)
             {
@@ -445,52 +445,102 @@ public sealed class KernelSnapshot
     /// <summary>The size of the encoding.</summary>
     public long EncodedLength => Magic.Length + 4 + Header().Length + Input.Length + (long)Memory.UsedChunks * (4 + SnapshotMemory.Chunk) + JitLength;
 
-    /// <summary>Reads an encoded snapshot (js/core/snapshot.ts decodeSnapshot()).</summary>
+    /// <summary>The largest header a snapshot may have: it is JSON of a few KiB, plus the host file systems' fids.</summary>
+    internal const int MaxHeaderBytes = 64 * 1024 * 1024;
+
+    /// <summary>The most console input a snapshot may carry (what the guest had not read yet).</summary>
+    internal const int MaxInputBytes = 64 * 1024 * 1024;
+
+    /// <summary>The largest memory a snapshot may have: the wasm64 kernel's most (<see cref="Kernel.MaxMemoryMiB64"/>).</summary>
+    internal const long MaxMemoryBytes = (long)Kernel.MaxMemoryMiB64 << 20;
+
+    /// <summary>
+    /// Reads an encoded snapshot (js/core/snapshot.ts decodeSnapshot()). A snapshot is untrusted input: every size
+    /// in it is checked against what is left of <paramref name="bytes"/> and against a cap before anything of that
+    /// size is made, and anything malformed is a <see cref="SnapshotException"/>.
+    /// </summary>
     public static KernelSnapshot Decode(ReadOnlySpan<byte> bytes)
+    {
+        try
+        {
+            return DecodeSpan(bytes);
+        }
+        catch (Exception e) when (Malformed(e))
+        {
+            throw new SnapshotException("snapshot: malformed: " + e.Message, e);
+        }
+    }
+
+    static KernelSnapshot DecodeSpan(ReadOnlySpan<byte> bytes)
     {
         if (bytes.Length < Magic.Length + 4 || !bytes[..Magic.Length].SequenceEqual(Encoding.ASCII.GetBytes(Magic)))
             throw new SnapshotException("not an unkernel snapshot");
-        int p = Magic.Length;
-        int hlen = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(bytes[p..]));
+        long p = Magic.Length;
+        uint hlen = BinaryPrimitives.ReadUInt32LittleEndian(bytes[(int)p..]);
         p += 4;
-        JsonObject h = ParseHeader(bytes.Slice(p, hlen));
+        if (hlen > MaxHeaderBytes || hlen > bytes.Length - p) throw new SnapshotException("snapshot: its header is cut short");
+        JsonObject h = ParseHeader(bytes.Slice((int)p, (int)hlen));
         p += hlen;
-        int inputBytes = (int)h["inputBytes"]!.GetValue<long>();
-        byte[] input = bytes.Slice(p, inputBytes).ToArray();
+        long inputBytes = Size(h, "inputBytes", MaxInputBytes);
+        if (inputBytes > bytes.Length - p) throw new SnapshotException("snapshot: its console input is cut short");
+        byte[] input = bytes.Slice((int)p, (int)inputBytes).ToArray();
         p += inputBytes;
-        long memoryBytes = h["memoryBytes"]!.GetValue<long>();
+        long memoryBytes = Size(h, "memoryBytes", MaxMemoryBytes);
+        long chunks = Size(h, "chunks", memoryBytes / SnapshotMemory.Chunk);
+        if (chunks > (bytes.Length - p) / (4 + SnapshotMemory.Chunk)) throw new SnapshotException("snapshot: its memory is cut short");
         var memory = new SnapshotMemory(memoryBytes);
-        long chunks = h["chunks"]!.GetValue<long>();
         for (long i = 0; i < chunks; i++)
         {
-            uint c = BinaryPrimitives.ReadUInt32LittleEndian(bytes[p..]);
-            memory.Set(c, bytes.Slice(p + 4, SnapshotMemory.Chunk));
+            uint c = BinaryPrimitives.ReadUInt32LittleEndian(bytes[(int)p..]);
+            memory.Set(c, bytes.Slice((int)p + 4, SnapshotMemory.Chunk));
             p += 4 + SnapshotMemory.Chunk;
         }
         KernelSnapshot snap = FromHeader(h, memory, input);
-        if (h["jitBytes"] is JsonValue jb && jb.TryGetValue(out long jitBytes))
+        if (h["jitBytes"] is not null)
         {
-            if (jitBytes < 0 || p + jitBytes > bytes.Length) throw new SnapshotException("snapshot: its JIT modules are cut short");
-            using var ms = new MemoryStream(bytes.Slice(p, (int)jitBytes).ToArray());
+            long jitBytes = Size(h, "jitBytes", long.MaxValue);
+            if (jitBytes > bytes.Length - p) throw new SnapshotException("snapshot: its JIT modules are cut short");
+            using var ms = new MemoryStream(bytes.Slice((int)p, (int)jitBytes).ToArray());
             snap.JitSlots = ReadJit(ms, jitBytes);
         }
         return snap;
     }
 
-    /// <summary>Reads an encoded snapshot from a stream.</summary>
+    /// <summary>
+    /// Reads an encoded snapshot from a stream. A snapshot is untrusted input: every size in it is checked
+    /// against a cap (and, for a stream that can seek, against what is left of it) before anything of that size
+    /// is made, and anything malformed or cut short is a <see cref="SnapshotException"/>.
+    /// </summary>
     public static KernelSnapshot Decode(Stream source)
     {
         ArgumentNullException.ThrowIfNull(source);
+        try
+        {
+            return DecodeStream(source);
+        }
+        catch (Exception e) when (Malformed(e))
+        {
+            throw new SnapshotException("snapshot: malformed: " + e.Message, e);
+        }
+    }
+
+    static KernelSnapshot DecodeStream(Stream source)
+    {
+        // What is left of a stream that knows its length; long.MaxValue for one that does not.
+        long Left() => source.CanSeek ? source.Length - source.Position : long.MaxValue;
         Span<byte> head = stackalloc byte[Magic.Length + 4];
         source.ReadExactly(head);
         if (!head[..Magic.Length].SequenceEqual(Encoding.ASCII.GetBytes(Magic))) throw new SnapshotException("not an unkernel snapshot");
-        byte[] hbytes = new byte[BinaryPrimitives.ReadUInt32LittleEndian(head[Magic.Length..])];
-        source.ReadExactly(hbytes);
-        JsonObject h = ParseHeader(hbytes);
-        byte[] input = new byte[(int)h["inputBytes"]!.GetValue<long>()];
-        source.ReadExactly(input);
-        var memory = new SnapshotMemory(h["memoryBytes"]!.GetValue<long>());
-        long chunks = h["chunks"]!.GetValue<long>();
+        uint hlen = BinaryPrimitives.ReadUInt32LittleEndian(head[Magic.Length..]);
+        if (hlen > MaxHeaderBytes || hlen > Left()) throw new SnapshotException("snapshot: its header is cut short");
+        JsonObject h = ParseHeader(ReadBlob(source, hlen));
+        long inputBytes = Size(h, "inputBytes", MaxInputBytes);
+        if (inputBytes > Left()) throw new SnapshotException("snapshot: its console input is cut short");
+        byte[] input = ReadBlob(source, (int)inputBytes);
+        long memoryBytes = Size(h, "memoryBytes", MaxMemoryBytes);
+        long chunks = Size(h, "chunks", memoryBytes / SnapshotMemory.Chunk);
+        if (chunks > Left() / (4 + SnapshotMemory.Chunk)) throw new SnapshotException("snapshot: its memory is cut short");
+        var memory = new SnapshotMemory(memoryBytes);
         byte[] buf = new byte[4 + SnapshotMemory.Chunk];
         for (long i = 0; i < chunks; i++)
         {
@@ -498,9 +548,52 @@ public sealed class KernelSnapshot
             memory.Set(BinaryPrimitives.ReadUInt32LittleEndian(buf), buf.AsSpan(4));
         }
         KernelSnapshot snap = FromHeader(h, memory, input);
-        if (h["jitBytes"] is JsonValue jb && jb.TryGetValue(out long jitBytes)) snap.JitSlots = ReadJit(source, jitBytes);
+        if (h["jitBytes"] is not null)
+        {
+            long jitBytes = Size(h, "jitBytes", long.MaxValue);
+            if (jitBytes > Left()) throw new SnapshotException("snapshot: its JIT modules are cut short");
+            snap.JitSlots = ReadJit(source, jitBytes);
+        }
         return snap;
     }
+
+    /// <summary>
+    /// <paramref name="length"/> bytes of <paramref name="source"/> (at most a cap the caller checked), read in
+    /// pieces so that a stream that ends early has made no buffer of the size it claimed.
+    /// </summary>
+    static byte[] ReadBlob(Stream source, long length)
+    {
+        const int Piece = 1 << 20;
+        if (length <= Piece)
+        {
+            byte[] small = new byte[length];
+            source.ReadExactly(small);
+            return small;
+        }
+        using var ms = new MemoryStream();
+        byte[] piece = new byte[Piece];
+        for (long left = length; left > 0;)
+        {
+            int n = (int)Math.Min(left, Piece);
+            source.ReadExactly(piece, 0, n);
+            ms.Write(piece, 0, n);
+            left -= n;
+        }
+        return ms.ToArray();
+    }
+
+    /// <summary>A header's size field: a whole number from 0 to <paramref name="max"/>, or the snapshot is refused.</summary>
+    static long Size(JsonObject h, string name, long max)
+    {
+        if (h[name] is not JsonValue v || !v.TryGetValue(out long n)) throw new SnapshotException($"snapshot: its header has no {name}");
+        if (n < 0 || n > max) throw new SnapshotException($"snapshot: {name} {n} is out of range (0 to {max})");
+        return n;
+    }
+
+    /// <summary>What reading a malformed snapshot can throw besides a <see cref="SnapshotException"/>: refused as one.</summary>
+    static bool Malformed(Exception e) => e is not SnapshotException
+        && e is EndOfStreamException or System.Text.Json.JsonException or InvalidOperationException or FormatException or OverflowException
+            or InvalidCastException or KeyNotFoundException or ArgumentException or IndexOutOfRangeException or NullReferenceException;
 
     static JsonObject ParseHeader(ReadOnlySpan<byte> json)
     {
@@ -576,7 +669,15 @@ internal sealed class SnapshotMemory
             string directory = Wacs.Core.Runtime.Types.MappedMemory.ScratchDirectory;
             Directory.CreateDirectory(directory);
             string path = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".snapshot");
-            _file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1);
+            // Owner-only from creation: the file holds a whole guest's memory.
+            _file = new FileStream(path, new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.ReadWrite,
+                Share = FileShare.None,
+                BufferSize = 1,
+                UnixCreateMode = Wacs.Core.Runtime.Types.MappedMemory.PrivateFileMode,
+            });
             File.Delete(path);
             _file.SetLength(length);
         }

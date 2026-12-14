@@ -474,6 +474,9 @@ public sealed class WasmCode : ICompiledFunctionCode
         lock (_slots) _slots.Add((slots, index));
     }
 
+    /// <summary>Computerwelt: the function was released (<see cref="WasmEngine.Release"/>): its entry becomes <paramref name="trap"/>.</summary>
+    internal void ReleaseTo(Delegate trap) => SetEntry(trap);
+
     void SetEntry(Delegate entry)
     {
         Entry = entry;
@@ -610,6 +613,38 @@ public sealed class WasmCode : ICompiledFunctionCode
     /// more, so a background compile of it need not run.
     /// </summary>
     internal volatile bool Released;
+
+    /// <summary>
+    /// The side-array slots this code was remembered in (<see cref="Wacs.Core.Runtime.Types.TableInstance.CallTargets"/>):
+    /// cleared when it is released, so a released block is not kept alive by an entry until its
+    /// slot is reused. A few, the latest kept (a block is installed in one slot, as a rule).
+    /// </summary>
+    readonly List<(Wacs.Core.Runtime.Types.TableInstance Table, int Index)> _remembered = [];
+
+    internal void Remembered(Wacs.Core.Runtime.Types.TableInstance table, int index)
+    {
+        lock (_remembered)
+        {
+            foreach ((Wacs.Core.Runtime.Types.TableInstance t, int i) in _remembered) if (t == table && i == index) return;
+            if (_remembered.Count == 4) _remembered.RemoveAt(0);
+            _remembered.Add((table, index));
+        }
+    }
+
+    /// <summary>Drops this code's side-array entries (on release).</summary>
+    internal void ForgetRemembered()
+    {
+        lock (_remembered)
+        {
+            foreach ((Wacs.Core.Runtime.Types.TableInstance table, int index) in _remembered)
+            {
+                CallTarget?[] targets = Volatile.Read(ref table.CallTargets);
+                if ((uint)index < (uint)targets.Length && targets[index] is { } t && t.Code == this)
+                    Interlocked.CompareExchange(ref targets[index], null, t);
+            }
+            _remembered.Clear();
+        }
+    }
 
     /// <summary>
     /// Replaces the lazy stub with <paramref name="placeholder"/> until a

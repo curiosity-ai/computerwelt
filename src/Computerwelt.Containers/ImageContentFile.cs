@@ -23,17 +23,34 @@ internal sealed class ImageContentFile : IDisposable
     MemoryMappedFile? _map;
     MemoryMappedViewAccessor? _view;
 
-    ImageContentFile(FileStream stream) => _stream = stream;
+    readonly long _maxLength;
 
-    /// <summary>A new, empty content file in <paramref name="directory"/>.</summary>
-    public static ImageContentFile Create(string directory)
+    ImageContentFile(FileStream stream, long maxLength) => (_stream, _maxLength) = (stream, maxLength);
+
+    /// <summary>
+    /// A new, empty content file in <paramref name="directory"/>, refusing to grow past
+    /// <paramref name="maxLength"/> bytes. Bytes a later layer replaced or removed still count:
+    /// a small layer repeating one large file must not make the hidden file grow without bound
+    /// while the image's own total stays small.
+    /// </summary>
+    public static ImageContentFile Create(string directory, long maxLength = long.MaxValue)
     {
         System.IO.Directory.CreateDirectory(directory);
         string path = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".content");
         var options = OperatingSystem.IsWindows() ? FileOptions.DeleteOnClose : FileOptions.None;
-        var stream = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read | FileShare.Delete, BufferSize, options);
+        // Owner-only from creation: an image pulled with credentials is not for other local users.
+        var create = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.ReadWrite,
+            Share = FileShare.Read | FileShare.Delete,
+            BufferSize = BufferSize,
+            Options = options,
+        };
+        if (!OperatingSystem.IsWindows()) create.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        var stream = new FileStream(path, create);
         if (!OperatingSystem.IsWindows()) File.Delete(path);
-        return new ImageContentFile(stream);
+        return new ImageContentFile(stream, maxLength);
     }
 
     /// <summary>Bytes written so far: the image's files, with those a later layer replaced or removed still counted.</summary>
@@ -44,6 +61,8 @@ internal sealed class ImageContentFile : IDisposable
     {
         if (_map is not null) throw new InvalidOperationException("The image's files are already mapped.");
         if (length > int.MaxValue) throw new IOException("A file in the image is larger than 2 GiB.");
+        if (length > _maxLength - _length)
+            throw new IOException($"The image's layers write more than {_maxLength} bytes of files (replaced files included).");
 
         long offset = _length;
         byte[] buffer = new byte[(int)Math.Min(BufferSize, Math.Max(length, 1))];

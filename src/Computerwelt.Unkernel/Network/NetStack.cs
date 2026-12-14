@@ -84,6 +84,21 @@ public sealed class NetStack
     internal const int RcvBuf = 256 * 1024;      // guest -> backend bytes we accept before closing the window
     internal const int SndBufHigh = 512 * 1024;  // backend -> guest bytes queued before pausing the backend
     internal const int RtoMs = 1000, RtoMaxMs = 8000, MaxRetries = 8;
+    /// <summary>
+    /// Bytes from the guest a connection's backend may hold before the connection is reset.
+    /// The receive window keeps it at <see cref="RcvBuf"/>; this is the backstop for a backend
+    /// that reports less than it holds.
+    /// </summary>
+    internal const int MaxBuffered = 2 * RcvBuf;
+    /// <summary>TCP connections at once; a SYN beyond it is reset.</summary>
+    internal const int MaxTcp = 1024;
+    /// <summary>
+    /// TCP connections the guest has not finished opening (each may hold a host socket that is
+    /// connecting, or wait for the guest's ACK); a SYN beyond it is reset.
+    /// </summary>
+    internal const int MaxHalfOpen = 128;
+    /// <summary>Name lookups on the host's resolver at once; a query beyond it is answered SERVFAIL.</summary>
+    internal const int MaxDnsLookups = 32;
     /// <summary>A UDP flow without a datagram either way for this long is closed.</summary>
     internal static readonly TimeSpan UdpIdle = TimeSpan.FromSeconds(60);
     /// <summary>At most this many UDP flows; a new one closes the least recently used.</summary>
@@ -101,6 +116,9 @@ public sealed class NetStack
     string? _udpError;
     ushort _ipId = 1;
     bool _closed;
+    int _halfOpen;            // TcpConns not yet established (on the loop)
+    int _dnsLookups;          // lookups in flight (any thread)
+    long _capLogged;          // when a cap was last logged (TickCount64)
 
     internal NetStack(NetworkOptions options, Action<byte[]> output, Action<string> log)
     {
@@ -215,6 +233,18 @@ public sealed class NetStack
         _output(frame);
     }
 
+    /// <summary>A connection left the half-open state (established, or closed before it was).</summary>
+    internal void HalfOpenDone() => _halfOpen--;
+
+    /// <summary>Logs a cap that was hit, at most every few seconds (a flood would otherwise flood the log too).</summary>
+    void LogCap(string what)
+    {
+        long now = Environment.TickCount64;
+        if (now - _capLogged < 5000 && _capLogged != 0) return;
+        _capLogged = now;
+        Log("[net] " + what);
+    }
+
     internal void RemoveTcp(TcpConn c)
     {
         if (_tcp.TryGetValue(c.Key, out TcpConn? cur) && cur == c) _tcp.Remove(c.Key);
@@ -228,7 +258,8 @@ public sealed class NetStack
     {
         if (ip == Gateway) return hostLoopback ? "127.0.0.1" : null;
         if ((ip & Mask) == Subnet) return null;
-        if (ip == 0xffffffff || ip >> 28 >= 14 || ip >> 24 == 0 || ip >> 24 == 127) return null;
+        // This host, "any", link-local (instance metadata), multicast, broadcast, reserved: nowhere.
+        if (AddressPolicy.Classify(ip) == AddressClass.Denied) return null;
         return Ip4Str(ip);
     }
 
@@ -417,7 +448,14 @@ public sealed class NetStack
         }
         if (dport == 53 && (dst == DnsServer || dst == Gateway))
         {
-            _ = DnsQuery(payload.ToArray(), src, sport, dst);
+            if (Interlocked.Increment(ref _dnsLookups) > MaxDnsLookups)
+            {
+                Interlocked.Decrement(ref _dnsLookups);
+                LogCap($"dns: more than {MaxDnsLookups} lookups at once, answering SERVFAIL");
+                DnsServFail(payload.Span, src, sport, dst);
+                return;
+            }
+            _ = DnsQueryCounted(payload.ToArray(), src, sport, dst);
             return;
         }
         if (dst == 0xffffffff || dst >> 28 == 14) return;
@@ -578,6 +616,38 @@ public sealed class NetStack
         l.Add((byte)n);
     }
 
+    async Task DnsQueryCounted(byte[] q, uint src, ushort sport, uint dst)
+    {
+        try
+        {
+            await DnsQuery(q, src, sport, dst).ConfigureAwait(false);
+        }
+        finally
+        {
+            Interlocked.Decrement(ref _dnsLookups);
+        }
+    }
+
+    /// <summary>SERVFAIL for a query (its header and question echoed), without asking anyone.</summary>
+    void DnsServFail(ReadOnlySpan<byte> q, uint src, ushort sport, uint dst)
+    {
+        if (q.Length < 12 || (q[2] & 0x80) != 0) return;
+        int i = 12;
+        while (i < q.Length && q[i] != 0)
+        {
+            if ((q[i] & 0xc0) != 0) return;
+            i += 1 + q[i];
+        }
+        int qend = i + 5;
+        if (qend > q.Length || BinaryPrimitives.ReadUInt16BigEndian(q[4..]) != 1) return;
+        var r = q[..qend].ToArray();
+        BinaryPrimitives.WriteUInt16BigEndian(r.AsSpan(2), (ushort)(0x8000 | (q[2] & 1) << 8 | 0x80 | 2));
+        BinaryPrimitives.WriteUInt16BigEndian(r.AsSpan(6), 0);
+        BinaryPrimitives.WriteUInt16BigEndian(r.AsSpan(8), 0);
+        BinaryPrimitives.WriteUInt16BigEndian(r.AsSpan(10), 0);
+        SendUdp(dst, 53, src, sport, r);
+    }
+
     async Task DnsQuery(byte[] q, uint src, ushort sport, uint dst)
     {
         if (q.Length < 12) return;
@@ -669,6 +739,14 @@ public sealed class NetStack
                 return;
             }
             c?.Close();
+            if (_tcp.Count >= MaxTcp || _halfOpen >= MaxHalfOpen)
+            {
+                // Refused like a closed port: the guest's connect fails at once, and nothing is held for it.
+                Interlocked.Increment(ref Stats.Refused);
+                LogCap(_tcp.Count >= MaxTcp ? $"tcp: {MaxTcp} connections open, refusing more" : $"tcp: {MaxHalfOpen} connections half-open, refusing more");
+                SendTcp(dst, seg.DPort, seg.SPort, seg.Seq + 1, 0, null, Rst | Ack, 0, 0, default, 0);
+                return;
+            }
             for (int i = l4 + 20; i < l4 + hl && i < end;)
             {
                 byte kind = f[i];
@@ -685,6 +763,7 @@ public sealed class NetStack
             }
             c = new TcpConn(this, key, seg);
             _tcp[key] = c;
+            _halfOpen++;
             Stats.TcpOpened++;
             c.Connect();
             return;

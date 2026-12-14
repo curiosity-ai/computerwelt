@@ -148,6 +148,7 @@ public sealed class Expander
     private async ValueTask<List<string>> ExpandToFieldsAsync(Word word, bool splitting, CancellationToken cancellationToken)
     {
         _budget.ThrowIfExpired();
+        HostStack.Ensure(_budget.Limits.MaxNestingDepth);
 
         // Brace expansion runs on the whole word's source text before anything else, so it
         // is applied to the reconstructed literal form and each result re-expanded.
@@ -294,6 +295,8 @@ public sealed class Expander
 
     private async ValueTask<List<string>> ExpandPartAsync(WordPart part, bool splitting, CancellationToken cancellationToken)
     {
+        HostStack.Ensure(_budget.Limits.MaxNestingDepth);
+
         switch (part)
         {
             case WordPart.Literal literal:
@@ -340,7 +343,7 @@ public sealed class Expander
         WordPart.ProcessSubstitution substitution,
         CancellationToken cancellationToken)
     {
-        var path = VPath.Parse($"/tmp/.bashkit-procsub-{Interlocked.Increment(ref _processSubstitutionCount)}");
+        var path = VPath.Parse($"/tmp/.bashkit-procsub-{Interlocked.Increment(ref _state.ProcessSubstitutions)}");
         await _fileSystem.CreateDirectoryAsync(VPath.Parse("/tmp"), recursive: true, cancellationToken);
 
         if (substitution.Output)
@@ -374,8 +377,6 @@ public sealed class Expander
         _pendingWriters.Clear();
         return pending;
     }
-
-    private static int _processSubstitutionCount;
 
     private string ExpandTilde(string user)
     {
@@ -914,6 +915,7 @@ public sealed class Expander
                 break;
             }
 
+            _budget.ChargeWork(1 + found.Start - position + replacement.Length);
             builder.Append(value, position, found.Start - position);
             builder.Append(replacement);
 

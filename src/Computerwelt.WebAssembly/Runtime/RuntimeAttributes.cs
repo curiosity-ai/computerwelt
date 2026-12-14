@@ -85,6 +85,18 @@ namespace Wacs.Core.Runtime
         /// </summary>
         public bool ShareInstanceStateWithSharedMemory { get; set; } = true;
 
+        /// <summary>Computerwelt: the default of <see cref="MaxHeapBytes"/>, 4 GiB.</summary>
+        public const long DefaultMaxHeapBytes = 4L << 30;
+
+        /// <summary>
+        /// Computerwelt: the most bytes of storage the runtime's wasm code may hold at once
+        /// (<see cref="HeapBudget"/>): GC arrays and structs at their real size (a field is a
+        /// <see cref="Value"/>), table entries, and the memories its modules define (a memory the
+        /// host creates and passes in is the host's). An allocation past it traps, a table or
+        /// memory grow past it fails (returns -1), and an instantiation past it fails.
+        /// </summary>
+        public long MaxHeapBytes { get; set; } = DefaultMaxHeapBytes;
+
         // Cache the Unity detection result to avoid reflecting on every
         // new RuntimeAttributes().
         private static readonly bool _isUnity = ProbeUnity();

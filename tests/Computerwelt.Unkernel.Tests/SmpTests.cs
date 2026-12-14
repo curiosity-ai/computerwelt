@@ -24,9 +24,9 @@ public class SmpModuleTests
         // What js/core/kpatch.ts smpKernelFromBundle makes of the committed bundle (kernel/unkernel.wasm).
         // A checkout that embeds a fresh local build (artifacts/kernel/unkernel.wasm) has another
         // bundle, so the pin applies only to the committed one.
-        const string PinnedBundle = "d80354cd6f2b07da7c605a68e35cbe763aa2b5396db21308f294f7c1d424140c";
+        const string PinnedBundle = "5b95c1cdba6d4f1bed90e3cd2a46d1f15e1fa176bd48685c75527670b5c5668f";
         if (Convert.ToHexStringLower(SHA256.HashData(up.WireBytes)) == PinnedBundle)
-            Assert.Equal("b99c1565b14cf3d795a8a41b71b37081f285a863d4e6b70d1332b583feb22597",
+            Assert.Equal("9467c61c18b5b2f8b740dd092380807247accb6acc7b8c9555067d8e576ea0c3",
                 Convert.ToHexStringLower(SHA256.HashData(smp.WireBytes)));
         Assert.Equal(up.BundledCmdline, smp.BundledCmdline);
     }

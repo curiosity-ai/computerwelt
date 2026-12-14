@@ -84,6 +84,7 @@ namespace Wacs.Core.Bin
             BinaryWriter w, InstructionSequence seq,
             CountingStream counter, Visitor visit)
         {
+            Wacs.Core.BinaryModuleParser.EnsureStack(); // Computerwelt: recursion over block nesting
             for (int i = 0; i < seq.Count; i++)
             {
                 var inst = seq[i];

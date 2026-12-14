@@ -62,10 +62,29 @@ public sealed class PyException : PyObject
     public string BaseDisplay() => Message;
 
     /// <summary><c>BaseException.__repr__</c>.</summary>
-    public string BaseRepr() =>
-        Arguments.Count == 0
-            ? $"{ExceptionType.Name}()"
-            : $"{ExceptionType.Name}({string.Join(", ", Arguments.Select(static a => a.Repr()))})";
+    public string BaseRepr()
+    {
+        if (Arguments.Count == 0)
+        {
+            return $"{ExceptionType.Name}()";
+        }
+
+        // `ValueError(ValueError(...))` nests as deep as a loop makes it, and an exception
+        // can hold itself through a list: elided past the depth or on a cycle.
+        if (!RecursionGuard.TryEnter(this))
+        {
+            return $"{ExceptionType.Name}(...)";
+        }
+
+        try
+        {
+            return $"{ExceptionType.Name}({string.Join(", ", Arguments.Select(static a => a.Repr()))})";
+        }
+        finally
+        {
+            RecursionGuard.Exit(this);
+        }
+    }
 
     /// <summary>A method a Python subclass defines, bound to this exception.</summary>
     private PyObject? UserMethod(string name) =>
@@ -207,21 +226,44 @@ public sealed class PyException : PyObject
     public bool IsInstanceOf(PyExceptionType type) => ExceptionType.IsSubclassOf(type);
 
     /// <summary>Formats the traceback the way CPython prints it to stderr.</summary>
+    /// <remarks>
+    /// The chain of causes and contexts is walked in a loop, not by recursion, and each
+    /// exception is printed once: a program can make the chain a hundred thousand links
+    /// long, or point an exception's <c>__cause__</c> at itself, and CPython's printer
+    /// skips an exception it has already shown rather than looping on it.
+    /// </remarks>
     public string FormatTraceback(string fileName)
     {
+        var chain = new List<PyException>();
+        var seen = new HashSet<PyException>(ReferenceEqualityComparer.Instance);
+
+        for (PyException? current = this; current is not null && seen.Add(current);)
+        {
+            chain.Add(current);
+            current = current.Cause ?? (current.SuppressContext ? null : current.Context);
+        }
+
         var builder = new StringBuilder();
 
-        if (Cause is { } cause)
+        for (var i = chain.Count - 1; i >= 0; i--)
         {
-            builder.Append(cause.FormatTraceback(fileName));
-            builder.Append("\nThe above exception was the direct cause of the following exception:\n\n");
-        }
-        else if (Context is { } context && !SuppressContext)
-        {
-            builder.Append(context.FormatTraceback(fileName));
-            builder.Append("\nDuring handling of the above exception, another exception occurred:\n\n");
+            VirtualMachine.Tick();
+            chain[i].FormatOwnTraceback(fileName, builder);
+
+            if (i > 0)
+            {
+                builder.Append(chain[i - 1].Cause is not null
+                    ? "\nThe above exception was the direct cause of the following exception:\n\n"
+                    : "\nDuring handling of the above exception, another exception occurred:\n\n");
+            }
         }
 
+        return builder.ToString();
+    }
+
+    /// <summary>This exception's own block of a traceback, without its causes.</summary>
+    private void FormatOwnTraceback(string fileName, StringBuilder builder)
+    {
         builder.Append("Traceback (most recent call last):\n");
 
         foreach (var frame in Traceback)
@@ -243,8 +285,6 @@ public sealed class PyException : PyObject
         {
             builder.Append(": ").Append(text);
         }
-
-        return builder.ToString();
     }
 }
 

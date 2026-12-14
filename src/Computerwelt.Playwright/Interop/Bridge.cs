@@ -78,6 +78,12 @@ internal sealed class Bridge
     }
 
     /// <summary>
+    /// What the end of the run does: lets go of everything (<see cref="ReleaseAll"/>) with waits no
+    /// longer held to the run, whose deadline may be what ended it.
+    /// </summary>
+    public void RunCompleted() => Teardown(ReleaseAll);
+
+    /// <summary>
     /// Closes every context this run has, including the ones it picked up from an earlier run, and hands
     /// the slots back to the session. What <c>browser.close()</c> asks for, and what ends a run of a scope
     /// that does not keep its contexts.
@@ -106,15 +112,30 @@ internal sealed class Bridge
     /// running the script.
     /// </para>
     /// <para>
+    /// The wait is bounded three ways, because some driver calls have no timeout of their own
+    /// (<c>page.evaluate("new Promise(() => {})")</c> never settles). The run's cancellation and
+    /// the library's end it at once, and its deadline (<see cref="ExecutionLimits.Timeout"/>, which
+    /// over the shell is what is left of the shell's timeout) ends it within a poll; both end the
+    /// run the way the interpreter ends it between instructions — a cancellation the program
+    /// cannot catch, a <c>TimeoutError</c> it cannot catch — and close every context the run has,
+    /// so the abandoned call has nothing left to wait on. With neither, the wait still ends at
+    /// <see cref="Ceiling"/>, past every timeout the driver itself applies, as the
+    /// <c>TimeoutError</c> a driver timeout would have raised.
+    /// </para>
+    /// <para>
     /// Anything thrown is translated on the way out, so no .NET exception type is ever
     /// visible to a program.
     /// </para>
     /// </remarks>
     public T Block<T>(Func<Task<T>> work)
     {
+        var task = Start(work);
+
+        Wait(task);
+
         try
         {
-            return Task.Run(work, _cancellationToken).GetAwaiter().GetResult();
+            return task.GetAwaiter().GetResult();
         }
         catch (Exception exception)
         {
@@ -125,14 +146,216 @@ internal sealed class Bridge
     /// <summary>Runs an asynchronous driver call that produces nothing.</summary>
     public void Block(Func<Task> work)
     {
+        var task = Start(async () =>
+        {
+            await work().ConfigureAwait(false);
+            return true;
+        });
+
+        Wait(task);
+
         try
         {
-            Task.Run(work, _cancellationToken).GetAwaiter().GetResult();
+            task.GetAwaiter().GetResult();
         }
         catch (Exception exception)
         {
             throw Errors.Translate(exception);
         }
+    }
+
+    /// <summary>How often a wait looks at the run's deadline.</summary>
+    private static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(50);
+
+    /// <summary>How long closing a run's contexts may take once the run itself is over.</summary>
+    private static readonly TimeSpan TeardownWait = TimeSpan.FromSeconds(10);
+
+    /// <summary>
+    /// The longest any one driver call is waited for when nothing else ends it: the longer of the
+    /// host's two driver timeouts, and a few seconds for the driver to report its own.
+    /// </summary>
+    public TimeSpan Ceiling =>
+        TimeSpan.FromMilliseconds(Math.Max(Options.DefaultTimeout, Options.LaunchTimeout)) + TimeSpan.FromSeconds(5);
+
+    // Set while the run's contexts are being closed on its way out: the run's deadline has passed by
+    // then, or its cancellation has been asked for, and the closing must still happen.
+    private int _teardown;
+
+    /// <summary>Whether the run has been told to stop: by its own cancellation or by the library's.</summary>
+    private bool Cancelled =>
+        _cancellationToken.IsCancellationRequested || Context.Machine.Cancellation.IsCancellationRequested;
+
+    private Task<T> Start<T>(Func<Task<T>> work)
+    {
+        if (_teardown == 0)
+        {
+            Stopping();
+        }
+
+        return Task.Run(work, CancellationToken.None);
+    }
+
+    // Waits for a driver call to finish, or for the run to be over.
+    private void Wait(Task task)
+    {
+        if (_teardown > 0)
+        {
+            if (!Settle(task, TeardownWait, CancellationToken.None))
+            {
+                Abandon(task);
+                throw Errors.Timeout("the browser did not finish closing in time");
+            }
+
+            return;
+        }
+
+        var ceiling = System.Diagnostics.Stopwatch.GetTimestamp()
+            + (long)(Ceiling.TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
+
+        while (!Settle(task, PollInterval, Combined()))
+        {
+            if (Stopping(task))
+            {
+                return;
+            }
+
+            if (System.Diagnostics.Stopwatch.GetTimestamp() > ceiling)
+            {
+                Abandon(task);
+                throw Errors.Timeout(
+                    $"the browser did not answer within {Ceiling.TotalSeconds:0.#}s, the longest any call is waited for "
+                    + "(PlaywrightOptions.DefaultTimeout and LaunchTimeout)");
+            }
+        }
+
+        // A call that failed because the run was cancelled under it is the cancellation, not a
+        // driver error the program could catch.
+        if (task.IsFaulted || task.IsCanceled)
+        {
+            Stopping(task);
+        }
+    }
+
+    /// <summary>Waits up to <paramref name="time"/> for the task, cancellably; true once it has finished.</summary>
+    private static bool Settle(Task task, TimeSpan time, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return task.Wait(time, cancellationToken);
+        }
+        catch (OperationCanceledException)
+        {
+            // One of the run's tokens; reported by the caller's next look at the run.
+            return task.IsCompleted;
+        }
+        catch (AggregateException)
+        {
+            // The task failed; its exception is read and translated by Block.
+            return true;
+        }
+    }
+
+    // The token a wait is interrupted by: the run's, when the library has none of its own.
+    private CancellationToken Combined() =>
+        _cancellationToken.CanBeCanceled ? _cancellationToken : Context.Machine.Cancellation;
+
+    /// <summary>
+    /// Ends the run if it has been told to stop or has run out of time: closes its contexts, then
+    /// throws what the interpreter throws between instructions — an <see cref="OperationCanceledException"/>,
+    /// or the run's uncatchable <c>TimeoutError</c>. Returns false otherwise.
+    /// </summary>
+    private bool Stopping(Task? abandoned = null)
+    {
+        Exception? stop = null;
+
+        if (Cancelled)
+        {
+            stop = new OperationCanceledException(
+                _cancellationToken.IsCancellationRequested ? _cancellationToken : Context.Machine.Cancellation);
+        }
+        else
+        {
+            try
+            {
+                // The interpreter's own check: its deadline, its memory, its cancellation. What it
+                // throws is what the run ends with, and no `except` in the program can catch it.
+                Context.Machine.Checkpoint();
+            }
+            catch (Exception exception)
+            {
+                stop = exception;
+            }
+        }
+
+        if (stop is null)
+        {
+            return false;
+        }
+
+        if (abandoned is not null)
+        {
+            Abandon(abandoned);
+        }
+
+        Abort();
+        System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(stop);
+        return true;
+    }
+
+    /// <summary>Whether the run is being torn down - its contexts closed after its end or abort.</summary>
+    public bool Aborted { get; private set; }
+
+    // The run is over while a driver call is in flight: everything it has open is closed, for real
+    // even under KeepContextsBetweenRuns, because what an interrupted call left behind is unknown.
+    private void Abort()
+    {
+        if (Aborted)
+        {
+            return;
+        }
+
+        Aborted = true;
+        Teardown(CloseAll);
+    }
+
+    /// <summary>Runs <paramref name="work"/> with waits bounded by <see cref="TeardownWait"/> rather than by the run.</summary>
+    private void Teardown(Action work)
+    {
+        _teardown++;
+
+        try
+        {
+            work();
+        }
+        finally
+        {
+            _teardown--;
+        }
+    }
+
+    // A call nobody waits for any more: its failure, when it comes, is observed rather than left to
+    // the finalizer.
+    private static void Abandon(Task task) =>
+        task.ContinueWith(static t => _ = t.Exception, CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+
+    /// <summary>
+    /// Turns what the page returned into a Python value, held to
+    /// <see cref="PlaywrightOptions.MaxTransferBytes"/> like every other transfer.
+    /// </summary>
+    public PyObject Returned(System.Text.Json.JsonElement? element) =>
+        Values.FromScript(element, Options.MaxTransferBytes);
+
+    /// <summary>Refuses text from the browser larger than <see cref="PlaywrightOptions.MaxTransferBytes"/>.</summary>
+    public string Bounded(string text, string what)
+    {
+        if (text.Length > Options.MaxTransferBytes / 3 && Encoding.UTF8.GetByteCount(text) > Options.MaxTransferBytes)
+        {
+            throw Errors.Fail(
+                $"{what} is over PlaywrightOptions.MaxTransferBytes ({Options.MaxTransferBytes} bytes).");
+        }
+
+        return text;
     }
 
     /// <summary>

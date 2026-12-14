@@ -410,7 +410,7 @@ namespace Wacs.Core.Instructions
             // the high half of NativePointer memory addresses round-
             // trip without sign truncation.
             if (n == 0) return;
-            memSrc.AsSpan((nuint)s, (int)n).CopyTo(memDst.AsSpan((nuint)d, (int)n));
+            BulkBytes.Copy(memSrc, s, memDst, d, n);
         }
 
         public override InstructionBase Parse(BinaryReader reader)
@@ -467,10 +467,10 @@ namespace Wacs.Core.Instructions
             var at = mem.Type.Limits.AddressType;
 
             //6.
-            context.Assert( context.OpStack.Peek().IsI32,
+            context.Assert( context.OpStack.Peek().IsInt,
                 $"Instruction {Op.GetMnemonic()} failed. Wrong type on stack.");
-            //7.
-            long n = (uint)context.OpStack.PopI32();
+            //7. Computerwelt: the address type's width (an i64 on a memory64), not always an i32.
+            long n = context.OpStack.PopAddr();
             //8,9. YOLO
             var val = context.OpStack.PopAny();
             uint cU32 = val;
@@ -488,7 +488,7 @@ namespace Wacs.Core.Instructions
             // (nuint, int) overload preserves the full unsigned dst
             // range so NativePointer memories past 2 GiB don't wrap.
             if (n == 0) return;
-            mem.AsSpan((nuint)d, (int)n).Fill((byte)(0xFF & cU32));
+            BulkBytes.Fill(mem, d, (byte)(0xFF & cU32), n);
         }
 
         public override InstructionBase Parse(BinaryReader reader)
@@ -499,5 +499,42 @@ namespace Wacs.Core.Instructions
 
         public override void RenderBinary(BinaryWriter writer) =>
             writer.Write((byte)X.Value);
+    }
+
+    /// <summary>
+    /// Computerwelt: bulk copies and fills of a checked range of any length: a range past 2 GiB
+    /// (a memory64, or a mapped memory) in chunks, where one span (an int length) cannot hold it.
+    /// </summary>
+    internal static class BulkBytes
+    {
+        const int Chunk = 1 << 30;
+
+        public static void Copy(Wacs.Core.Runtime.Types.MemoryInstance src, long s, Wacs.Core.Runtime.Types.MemoryInstance dst, long d, long n)
+        {
+            if ((ulong)n <= int.MaxValue)
+            {
+                src.AsSpan((nuint)s, (int)n).CopyTo(dst.AsSpan((nuint)d, (int)n));
+                return;
+            }
+            // memmove: backwards when the destination overlaps the source's tail.
+            bool backward = ReferenceEquals(src, dst) && (ulong)d > (ulong)s;
+            for (long done = 0; done < n;)
+            {
+                int chunk = (int)System.Math.Min(n - done, Chunk);
+                long at = backward ? n - done - chunk : done;
+                src.AsSpan((nuint)(s + at), chunk).CopyTo(dst.AsSpan((nuint)(d + at), chunk));
+                done += chunk;
+            }
+        }
+
+        public static void Fill(Wacs.Core.Runtime.Types.MemoryInstance mem, long d, byte value, long n)
+        {
+            for (long done = 0; done < n;)
+            {
+                int chunk = (int)System.Math.Min(n - done, Chunk);
+                mem.AsSpan((nuint)(d + done), chunk).Fill(value);
+                done += chunk;
+            }
+        }
     }
 }

@@ -467,6 +467,20 @@ internal sealed partial class PdSeries : PyObject, IPyOperand
     {
         var quantiles = percentiles ?? [0.25, 0.5, 0.75];
 
+        // pandas' own checks — and what keeps a hundred thousand copies of one percentile
+        // from sorting the column a hundred thousand times.
+        if (quantiles.Any(static q => double.IsNaN(q) || q < 0 || q > 1))
+        {
+            throw Pd.ValueError("percentiles should all be in the interval [0, 1]");
+        }
+
+        if (quantiles.Distinct().Count() != quantiles.Count)
+        {
+            throw Pd.ValueError("percentiles cannot contain duplicates");
+        }
+
+        Pd.CheckSize((long)quantiles.Count * Math.Max(1, Data.Length));
+
         if (Data.IsNumeric && Data.Type != DType.Bool)
         {
             var labels = new List<PyObject> { new PyStr("count"), new PyStr("mean"), new PyStr("std"), new PyStr("min") };

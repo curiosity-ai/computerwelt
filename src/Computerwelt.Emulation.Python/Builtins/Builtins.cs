@@ -16,7 +16,7 @@ public static class BuiltinNamespace
     /// <summary><c>issubclass(candidate, classes)</c>, where <c>classes</c> may be a tuple of them.</summary>
     private static bool IsSubclass(PyObject candidate, PyObject classes) => (candidate, classes) switch
     {
-        (_, PyTuple options) => options.Items.Any(option => IsSubclass(candidate, option)),
+        (_, PyTuple options) => AnySubclass(candidate, options),
         (PyExceptionType left, PyExceptionType right) => left.IsSubclassOf(right),
         (PyType left, PyType right) => ReferenceEquals(left, right)
             || (ReferenceEquals(left, TypeRegistry.Bool) && ReferenceEquals(right, TypeRegistry.Int))
@@ -33,6 +33,16 @@ public static class BuiltinNamespace
             throw new PyRaise(PyErrors.TypeError("issubclass() arg 1 must be a class")),
         _ => false,
     };
+
+    /// <summary>
+    /// <c>issubclass</c> against a tuple, which may nest tuples: each level is charged to
+    /// the call depth, as CPython charges it.
+    /// </summary>
+    private static bool AnySubclass(PyObject candidate, PyTuple options)
+    {
+        using var level = RecursionGuard.Descend();
+        return options.Items.Any(option => IsSubclass(candidate, option));
+    }
 
     /// <summary>Creates the builtin namespace for a machine.</summary>
     public static PyDict Create(VirtualMachine machine) => Populate(machine, new PyDict());
@@ -565,13 +575,23 @@ public static class BuiltinNamespace
             PyInt.From(System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(arguments[0])));
 
         DefineArity("chr", 1, 1, static arguments =>
-            new PyStr(char.ConvertFromUtf32((int)RequireInt(arguments[0], "chr"))));
+        {
+            var code = RequireInt(arguments[0], "chr");
+
+            // Upstream refuses a surrogate as it refuses any value outside the range: its
+            // strings hold scalar values only.
+            return code < 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF)
+                ? throw new PyRaise(PyErrors.ValueError("chr() arg not in range(0x110000)"))
+                : new PyStr(char.ConvertFromUtf32((int)code));
+        });
 
         DefineArity("ord", 1, 1, static arguments =>
         {
             var text = arguments[0].Display();
 
-            return text.Length == 1 || char.IsSurrogatePair(text, 0)
+            return text.Length == 1
+                ? PyInt.From((long)text[0])
+                : text.Length == 2 && char.IsSurrogatePair(text, 0)
                 ? PyInt.From(char.ConvertToUtf32(text, 0))
                 : throw new PyRaise(PyErrors.TypeError(
                     $"ord() expected a character, but string of length {text.Length} found"));
@@ -1022,9 +1042,17 @@ public static class BuiltinNamespace
         return new PyStr((value.Sign < 0 ? "-" : string.Empty) + prefix + digits);
     }
 
-    /// <summary>
-    /// Reads an argument that must be an integer.
-    /// </summary>
+    /// <summary>Reads one item of an iterable of byte values: an int in <c>range(0, 256)</c>.</summary>
+    internal static byte RequireByte(PyObject value)
+    {
+        var integer = RequireInt(value, "bytes");
+
+        return integer < 0 || integer > 255
+            ? throw new PyRaise(PyErrors.ValueError("bytes must be in range(0, 256)"))
+            : (byte)integer;
+    }
+
+    /// <summary>Reads an argument that must be an integer.</summary>
     /// <remarks>
     /// A float is refused rather than truncated: <c>hex(1.5)</c> is a mistake in the call,
     /// and silently rounding it would hide one.
@@ -1068,24 +1096,8 @@ internal sealed class NotImplementedSingleton : PyObject
 /// <summary>Exposes the radix formatter without widening its visibility further.</summary>
 internal static class StringFormatterAccess
 {
-    public static string FormatRadix(BigInteger value, int radix)
-    {
-        if (value.IsZero)
-        {
-            return "0";
-        }
-
-        const string Alphabet = "0123456789abcdef";
-        var digits = new StringBuilder();
-
-        while (!value.IsZero)
-        {
-            digits.Insert(0, Alphabet[(int)(value % radix)]);
-            value /= radix;
-        }
-
-        return digits.ToString();
-    }
+    public static string FormatRadix(BigInteger value, int radix) =>
+        Runtime.StringFormatter.FormatRadix(value, radix, upper: false);
 }
 
 /// <summary>The <c>int()</c>, <c>float()</c> and <c>bytes()</c> conversions.</summary>
@@ -1311,10 +1323,9 @@ public static class Conversions
             {
                 return false;
             }
-
-            value = (value * radix) + digit;
         }
 
+        value = Numbers.ParseDigits(text, radix);
         value = negative ? -value : value;
         return true;
     }
@@ -1486,7 +1497,7 @@ public static class Conversions
 
             default:
                 return new PyBytes([.. VirtualMachine.RequireIterable(source)
-                    .Select(static item => (byte)BuiltinNamespace.RequireInt(item, "bytes"))]);
+                    .Select(static item => BuiltinNamespace.RequireByte(item))]);
         }
     }
 }

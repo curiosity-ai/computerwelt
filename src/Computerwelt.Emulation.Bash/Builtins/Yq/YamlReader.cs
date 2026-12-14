@@ -105,6 +105,34 @@ internal sealed class YamlReader
     /// <summary>Reads whatever node begins at or below <paramref name="indent"/>.</summary>
     private JsonValue? ReadBlock(int indent)
     {
+        if (++_depth > MaxDepth)
+        {
+            throw new YamlException($"document nested deeper than {MaxDepth} levels");
+        }
+
+        try
+        {
+            return ReadBlockCore(indent);
+        }
+        finally
+        {
+            _depth--;
+        }
+    }
+
+    private int _depth;
+
+    /// <summary>
+    /// How deeply a document may nest — the same cap the JSON reader applies, because every
+    /// consumer of the value (the filter, the writers) recurses on it too.
+    /// </summary>
+    private const int MaxDepth = 256;
+
+    [ThreadStatic]
+    private static int t_flowDepth;
+
+    private JsonValue? ReadBlockCore(int indent)
+    {
         SkipIgnorable();
 
         if (_index >= _lines.Count || AtDocumentBoundary())
@@ -400,6 +428,24 @@ internal sealed class YamlReader
     }
 
     private static JsonValue ParseFlowNode(string text, ref int position)
+    {
+        if (++t_flowDepth > MaxDepth)
+        {
+            t_flowDepth--;
+            throw new YamlException($"document nested deeper than {MaxDepth} levels");
+        }
+
+        try
+        {
+            return ParseFlowNodeCore(text, ref position);
+        }
+        finally
+        {
+            t_flowDepth--;
+        }
+    }
+
+    private static JsonValue ParseFlowNodeCore(string text, ref int position)
     {
         SkipFlowSpace(text, ref position);
 

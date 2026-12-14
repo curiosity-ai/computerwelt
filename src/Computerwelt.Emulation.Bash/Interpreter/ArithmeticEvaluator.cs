@@ -26,6 +26,13 @@ public sealed class ArithmeticEvaluator
     private readonly string _text;
     private int _position;
     private int _variableDepth;
+    private int _nesting;
+
+    /// <summary>
+    /// How deeply one expression may nest — parentheses, unary operators, assignments,
+    /// conditionals, right-associative powers. bash's own limit, and its message.
+    /// </summary>
+    private const int MaxNesting = 1024;
 
     private ArithmeticEvaluator(ShellState state, string text, int variableDepth)
     {
@@ -56,6 +63,23 @@ public sealed class ArithmeticEvaluator
         }
 
         return value;
+    }
+
+    /// <summary>
+    /// Enters one level of the recursive descent, refusing past <see cref="MaxNesting"/>.
+    /// </summary>
+    /// <remarks>
+    /// <c>$(( $(cat f) ))</c> evaluates whatever the file holds, and a file of a hundred
+    /// thousand <c>(</c> would otherwise recurse until the host stack ran out — a crash of
+    /// the whole process, not an error in the script. The host-stack probe covers the case
+    /// where variable expansion nests evaluators inside each other.
+    /// </remarks>
+    private void EnterNesting()
+    {
+        if (++_nesting > MaxNesting || !System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+        {
+            throw new ShellArithmeticException("expression recursion level exceeded");
+        }
     }
 
     private char Current => _position < _text.Length ? _text[_position] : '\0';
@@ -105,6 +129,14 @@ public sealed class ArithmeticEvaluator
     }
 
     private long ParseAssignment()
+    {
+        EnterNesting();
+        var value = ParseAssignmentCore();
+        _nesting--;
+        return value;
+    }
+
+    private long ParseAssignmentCore()
     {
         var save = _position;
         SkipWhitespace();
@@ -367,6 +399,14 @@ public sealed class ArithmeticEvaluator
 
     private long ParsePower()
     {
+        EnterNesting();
+        var value = ParsePowerCore();
+        _nesting--;
+        return value;
+    }
+
+    private long ParsePowerCore()
+    {
         var left = ParseUnary();
         SkipWhitespace();
 
@@ -382,6 +422,14 @@ public sealed class ArithmeticEvaluator
     }
 
     private long ParseUnary()
+    {
+        EnterNesting();
+        var value = ParseUnaryCore();
+        _nesting--;
+        return value;
+    }
+
+    private long ParseUnaryCore()
     {
         SkipWhitespace();
 

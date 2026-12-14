@@ -34,6 +34,43 @@ public static class WordParser
             return Word.Literal(raw);
         }
 
+        // A word nests words — `${x:-${y:-…}}` — and each is parsed by recursing here, with
+        // a copy of the remaining text held at every level: unbounded, that is quadratic
+        // memory and then a host stack overflow.
+        if (++t_depth > MaxDepth || !System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+        {
+            t_depth--;
+            throw new ParseException($"word nested too deeply (max {MaxDepth} levels)");
+        }
+
+        try
+        {
+            return ParseCore(raw);
+        }
+        finally
+        {
+            t_depth--;
+        }
+    }
+
+    /// <summary>How deeply words may nest inside parameter expansions.</summary>
+    private const int MaxDepth = 128;
+
+    [ThreadStatic]
+    private static int t_depth;
+
+    private static Word ParseCore(string raw)
+    {
+        if (raw.Length == 0)
+        {
+            return Word.Empty;
+        }
+
+        if (!raw.AsSpan().ContainsAny(WordSyntax))
+        {
+            return Word.Literal(raw);
+        }
+
         var parts = new List<WordPart>();
         var literal = new StringBuilder();
         var i = 0;

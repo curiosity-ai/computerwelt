@@ -62,6 +62,9 @@ internal static class PackageArchive
         await using Stream tar = await LayerArchive.DecompressAsync(archive, ct).ConfigureAwait(false);
         await using var reader = new TarReader(new TarHeaderStream(tar), leaveOpen: true);
         int placed = 0;
+        // Links this archive made: nothing is placed below one (the layer would follow it, and a
+        // link to /usr/local/bin would put the archive's files outside where it was mapped to).
+        var links = new HashSet<string>(StringComparer.Ordinal);
         while (await reader.GetNextEntryAsync(copyData: false, ct).ConfigureAwait(false) is { } entry)
         {
             string? name = LayerArchive.Normalize(entry.Name);
@@ -69,6 +72,8 @@ internal static class PackageArchive
             string? target = map(name[1..]);
             if (target is null) continue;
             VPath p = VPath.Parse(target);
+            for (VPath? up = p.Parent; up is { IsRoot: false } a; up = a.Parent)
+                if (links.Contains(a.Value)) throw new InvalidDataException($"{name}: below a symbolic link the archive made");
             if (p.Parent is { IsRoot: false } parent) await fs.CreateDirectoryAsync(parent, recursive: true, ct).ConfigureAwait(false);
             switch (entry.EntryType)
             {
@@ -89,6 +94,7 @@ internal static class PackageArchive
                 case TarEntryType.SymbolicLink:
                     if (await fs.ExistsAsync(p, ct).ConfigureAwait(false)) await fs.RemoveAsync(p, recursive: true, ct).ConfigureAwait(false);
                     await fs.CreateSymlinkAsync(entry.LinkName, p, ct).ConfigureAwait(false);
+                    links.Add(p.Value);
                     break;
                 default:
                     continue;

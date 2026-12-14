@@ -18,12 +18,32 @@ public static class BraceExpander
     {
         limits ??= ExecutionLimits.Default;
         var results = new List<string>();
-        ExpandInto(text, results, limits);
+        long work = 0;
+        ExpandInto(text, results, limits, ref work);
         return results;
     }
 
-    private static void ExpandInto(string text, List<string> results, ExecutionLimits limits)
+    /// <summary>
+    /// The characters one expansion may copy on its way to its results, in all.
+    /// </summary>
+    /// <remarks>
+    /// The item cap bounds what an expansion produces, not what it costs to get there:
+    /// <c>{a,{a,{a,…}}}</c> nested a hundred thousand deep yields one item per level but
+    /// copies the remaining text at every level, which is quadratic in time and — since each
+    /// level holds its copy while it recurses — in memory. This bounds that work.
+    /// </remarks>
+    internal const long MaxWork = 64_000_000;
+
+    private static void ExpandInto(string text, List<string> results, ExecutionLimits limits, ref long work)
     {
+        HostStack.Ensure(limits.MaxNestingDepth);
+
+        work += text.Length + 1;
+        if (work > MaxWork)
+        {
+            throw new LimitExceededException("max_brace_expansion_work", MaxWork);
+        }
+
         if (results.Count > limits.MaxBraceExpansionItems)
         {
             throw new LimitExceededException("max_brace_expansion_items", limits.MaxBraceExpansionItems);
@@ -47,11 +67,11 @@ public static class BraceExpander
         var body = text[(open + 1)..close];
         var suffix = text[(close + 1)..];
 
-        if (TryExpandRange(body) is { } range)
+        if (TryExpandRange(body, limits.MaxBraceExpansionItems) is { } range)
         {
             foreach (var item in range)
             {
-                ExpandInto(prefix + item + suffix, results, limits);
+                ExpandInto(prefix + item + suffix, results, limits, ref work);
             }
 
             return;
@@ -66,10 +86,10 @@ public static class BraceExpander
         if (alternatives.Count < 2)
         {
             var bodies = new List<string>();
-            ExpandInto(body, bodies, limits);
+            ExpandInto(body, bodies, limits, ref work);
 
             var suffixes = new List<string>();
-            ExpandInto(suffix, suffixes, limits);
+            ExpandInto(suffix, suffixes, limits, ref work);
 
             foreach (var expandedBody in bodies)
             {
@@ -84,7 +104,7 @@ public static class BraceExpander
 
         foreach (var alternative in alternatives)
         {
-            ExpandInto(prefix + alternative + suffix, results, limits);
+            ExpandInto(prefix + alternative + suffix, results, limits, ref work);
         }
     }
 
@@ -208,7 +228,7 @@ public static class BraceExpander
     /// Expands <c>{start..end}</c> or <c>{start..end..step}</c> for integers and single
     /// characters. Returns <see langword="null"/> when the body is not a range.
     /// </summary>
-    private static List<string>? TryExpandRange(string body)
+    private static List<string>? TryExpandRange(string body, long maxItems)
     {
         var parts = body.Split("..");
         if (parts.Length is not (2 or 3))
@@ -226,10 +246,19 @@ public static class BraceExpander
                 return null;
             }
 
-            step = Math.Abs(step);
+            step = step == long.MinValue ? long.MaxValue : Math.Abs(step);
             if (step == 0)
             {
                 return null;
+            }
+
+            // Counted before anything is built (the item cap used to fire after a hundred million
+            // strings), in arithmetic that cannot wrap: a range ending near long.MaxValue looped
+            // forever when the counter overflowed past it.
+            var count = (UInt128)(Int128.Abs((Int128)to - from) / step) + 1;
+            if (count > (UInt128)maxItems)
+            {
+                throw new LimitExceededException("max_brace_expansion_items", maxItems);
             }
 
             // Zero-padded endpoints make the whole sequence zero-padded to the same width.
@@ -240,19 +269,9 @@ public static class BraceExpander
             }
 
             var values = new List<string>();
-            if (from <= to)
+            for (var k = (Int128)0; k < (Int128)count; k++)
             {
-                for (var v = from; v <= to; v += step)
-                {
-                    values.Add(Format(v, width));
-                }
-            }
-            else
-            {
-                for (var v = from; v >= to; v -= step)
-                {
-                    values.Add(Format(v, width));
-                }
+                values.Add(Format((long)(from <= to ? from + k * step : from - k * step), width));
             }
 
             return values;

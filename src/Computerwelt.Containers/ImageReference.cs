@@ -64,16 +64,64 @@ public sealed record ImageReference
                 s = s[(first + 1)..];
             }
         }
+        if (!IsRegistryHost(registry)) throw new FormatException($"'{reference}': '{registry}' is not a registry host");
         if (registry is "index.docker.io" or "registry-1.docker.io") registry = DockerHub;
         if (s.Length == 0) throw new FormatException($"'{reference}': no repository");
         foreach (string part in s.Split('/'))
         {
-            if (part.Length == 0 || !part.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '.' or '_' or '-'))
-                throw new FormatException($"'{reference}': '{part}' is not a valid repository component (lowercase letters, digits, '.', '_', '-')");
+            if (!IsComponent(part))
+                throw new FormatException($"'{reference}': '{part}' is not a valid repository component (lowercase letters and digits, joined by '.', '_', '__' or dashes)");
         }
         if (registry == DockerHub && !s.Contains('/', StringComparison.Ordinal)) s = "library/" + s;
         if (tag is null && digest is null) tag = "latest";
         return new ImageReference { Registry = registry, Repository = s, Tag = tag, Digest = digest };
+    }
+
+    /// <summary>
+    /// A path component as the distribution spec has it: <c>[a-z0-9]+((\.|_|__|-+)[a-z0-9]+)*</c>.
+    /// Separators only between letters and digits, so never "." or "..": a reference names the
+    /// same repository wherever it is matched, cached or requested.
+    /// </summary>
+    static bool IsComponent(string part)
+    {
+        if (part.Length == 0 || !char.IsAsciiLetterLower(part[0]) && !char.IsAsciiDigit(part[0])) return false;
+        int i = 0;
+        while (i < part.Length)
+        {
+            char c = part[i];
+            if (char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c))
+            {
+                i++;
+                continue;
+            }
+            int start = i;
+            if (c == '.') i++;
+            else if (c == '_') i += i + 1 < part.Length && part[i + 1] == '_' ? 2 : 1;
+            else if (c == '-') while (i < part.Length && part[i] == '-') i++;
+            else return false;
+            // A separator is followed by a letter or digit.
+            if (i == start || i >= part.Length || !(char.IsAsciiLetterLower(part[i]) || char.IsAsciiDigit(part[i]))) return false;
+        }
+        return true;
+    }
+
+    /// <summary>A registry host: DNS labels of letters, digits and inner dashes, dot-separated, with an optional port; or <c>localhost</c>.</summary>
+    static bool IsRegistryHost(string host)
+    {
+        string name = host;
+        int colon = host.LastIndexOf(':');
+        if (colon >= 0)
+        {
+            string port = host[(colon + 1)..];
+            if (port.Length is 0 or > 5 || !port.All(char.IsAsciiDigit) || int.Parse(port, System.Globalization.CultureInfo.InvariantCulture) is 0 or > 65535) return false;
+            name = host[..colon];
+        }
+        if (name.Length is 0 or > 253) return false;
+        foreach (string label in name.Split('.'))
+        {
+            if (label.Length is 0 or > 63 || label[0] == '-' || label[^1] == '-' || !label.All(c => char.IsAsciiLetterOrDigit(c) || c == '-')) return false;
+        }
+        return true;
     }
 
     /// <summary>Whether <paramref name="value"/> is <c>sha256:</c> and 64 lowercase hex digits.</summary>

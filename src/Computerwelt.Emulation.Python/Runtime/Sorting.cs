@@ -49,6 +49,7 @@ public static class Sorting
 
         foreach (var item in source)
         {
+            VirtualMachine.Tick();
             decorated.Add(new Entry(key is null ? item : machine.Call(key, [item]), item));
         }
 
@@ -98,6 +99,10 @@ public static class Sorting
 
         for (var i = start; i < end; i++)
         {
+            // A sort of millions of items is one instruction to the machine; the deadline
+            // and the cancellation are checked inside it.
+            VirtualMachine.Tick();
+
             // Taking from the left run unless the right one is strictly smaller keeps the
             // sort stable — and asks `right < left`, which is the order CPython compares in.
             target[i] = left < middle && (right >= end || !Less(source[right].Key, source[left].Key))

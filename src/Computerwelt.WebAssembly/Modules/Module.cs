@@ -375,6 +375,42 @@ namespace Wacs.Core
         /// </summary>
         [ThreadStatic] public static bool AsmJsOpcodesAllowed;
 
+        /// <summary>
+        /// Computerwelt: the deepest nesting of blocks (block, loop, if, try, try_table) a function
+        /// body may have. The instruction tree is built, validated, linked and compiled by recursion
+        /// over its nesting, so the nesting is bounded rather than the native stack trusted: deeper
+        /// is a format error (V8 bounds nesting by the function size only; real modules stay far
+        /// below this: the bundled kernel's deepest is 407). Each recursive walk also checks the
+        /// native stack (<see cref="EnsureStack"/>), so a thread too small for a nesting within
+        /// the limit fails with an exception, never by overflowing.
+        /// </summary>
+        public const int MaxControlNesting = 4096;
+
+        [ThreadStatic] static int t_nesting;
+
+        /// <summary>
+        /// Computerwelt: a recursive walk's stack check: <see cref="InsufficientExecutionStackException"/>
+        /// when too little native stack is left to go deeper (it keeps 64 KiB or more in reserve).
+        /// </summary>
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        public static void EnsureStack() => System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
+
+        /// <summary>Computerwelt: parses the instructions of a nested block, up to its end (or else), bounding the nesting.</summary>
+        public static List<InstructionBase> ParseBlockBody(BinaryReader reader, Func<InstructionBase, bool> isEnd)
+        {
+            try
+            {
+                if (++t_nesting > MaxControlNesting)
+                    throw new FormatException($"control nesting deeper than {MaxControlNesting} at offset {reader.BaseStream.Position}");
+                EnsureStack();
+                return reader.ParseUntil(ParseInstruction, isEnd);
+            }
+            finally
+            {
+                t_nesting--;
+            }
+        }
+
         public static InstructionBase? ParseInstruction(BinaryReader reader)
         {
             InstructionOffsetRecorder?.Add((uint)reader.BaseStream.Position);

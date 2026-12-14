@@ -148,6 +148,12 @@ public sealed class Interpreter
     {
         Budget.ThrowIfExpired();
 
+        // The parser bounds how deeply a script can nest, but nesting also arrives at run
+        // time — functions, `eval`, substitutions — each a recursion through here. The
+        // configured caps normally end that first; this is the backstop that turns a host
+        // stack about to run out into the same limit error instead of a dead process.
+        HostStack.Ensure(Budget.Limits.MaxNestingDepth);
+
         // A pipe into a compound command feeds the whole body from one consuming stream,
         // not each command from a fresh copy: that is what makes `cmd | while read line`
         // advance line by line instead of seeing the first line forever.
@@ -310,10 +316,36 @@ public sealed class Interpreter
         return $"\nreal\t{minutes}m{rest}s\nuser\t0m0.000s\nsys\t0m0.000s\n";
     }
 
+    /// <remarks>
+    /// Lists are left-deep — <c>a &amp;&amp; b &amp;&amp; c</c> is <c>((a &amp;&amp; b) &amp;&amp; c)</c>, and a long
+    /// function body is one long chain — so the left spine is walked in a loop rather than by
+    /// recursion: the length of a script must not be a depth on the host stack. Each step is
+    /// exactly what the recursive form did with its left operand's result.
+    /// </remarks>
     private async ValueTask<ExecResult> ExecuteListAsync(CommandList list, StreamData? stdin, CancellationToken cancellationToken)
     {
-        var left = await ExecuteAsync(list.Left, stdin, cancellationToken);
+        var spine = new List<CommandList>();
+        Node leftmost = list;
 
+        while (leftmost is CommandList inner)
+        {
+            spine.Add(inner);
+            leftmost = inner.Left;
+        }
+
+        var result = await ExecuteAsync(leftmost, stdin, cancellationToken);
+
+        for (var i = spine.Count - 1; i >= 0; i--)
+        {
+            Budget.ThrowIfExpired();
+            result = await ContinueListAsync(spine[i], result, cancellationToken);
+        }
+
+        return result;
+    }
+
+    private async ValueTask<ExecResult> ContinueListAsync(CommandList list, ExecResult left, CancellationToken cancellationToken)
+    {
         if (list.Operator == ListOperator.Sequence)
         {
             left = await ApplyErrTrapAsync(left, cancellationToken);
@@ -460,31 +492,60 @@ public sealed class Interpreter
         }
     }
 
+    /// <remarks>
+    /// An <c>elif</c> is an <c>if</c> in the else branch, and a chain of them is followed in a
+    /// loop rather than by recursion, so a long dispatch costs no host stack. Each step does
+    /// what the recursive form did, with the output of the conditions already run in front.
+    /// </remarks>
     private async ValueTask<ExecResult> ExecuteIfAsync(IfCommand command, StreamData? stdin, CancellationToken cancellationToken)
     {
-        var condition = await ExecuteAsync(command.Condition, stdin, cancellationToken);
-        State.LastExitCode = condition.ExitCode;
+        var priorOut = StreamData.Empty;
+        var priorErr = StreamData.Empty;
 
-        if (!condition.ControlFlow.IsNone)
+        while (true)
         {
-            return condition;
+            var condition = await ExecuteAsync(command.Condition, stdin, cancellationToken);
+            State.LastExitCode = condition.ExitCode;
+
+            if (!condition.ControlFlow.IsNone)
+            {
+                return Prefixed(condition);
+            }
+
+            var branch = condition.ExitCode == 0 ? command.Then : command.Else;
+
+            if (branch is null)
+            {
+                // An `if` with no matching branch succeeds, whatever the condition returned.
+                return Prefixed(new ExecResult { Stdout = condition.Stdout, Stderr = condition.Stderr });
+            }
+
+            if (condition.ExitCode != 0 && branch is IfCommand next)
+            {
+                Budget.ThrowIfExpired();
+                priorOut = StreamData.Concat(priorOut, condition.Stdout);
+                priorErr = StreamData.Concat(priorErr, condition.Stderr);
+                command = next;
+                stdin = null;
+                continue;
+            }
+
+            var result = await ExecuteAsync(branch, null, cancellationToken);
+
+            return Prefixed(result with
+            {
+                Stdout = StreamData.Concat(condition.Stdout, result.Stdout),
+                Stderr = StreamData.Concat(condition.Stderr, result.Stderr),
+            });
         }
 
-        var branch = condition.ExitCode == 0 ? command.Then : command.Else;
-
-        if (branch is null)
-        {
-            // An `if` with no matching branch succeeds, whatever the condition returned.
-            return new ExecResult { Stdout = condition.Stdout, Stderr = condition.Stderr };
-        }
-
-        var result = await ExecuteAsync(branch, null, cancellationToken);
-
-        return result with
-        {
-            Stdout = StreamData.Concat(condition.Stdout, result.Stdout),
-            Stderr = StreamData.Concat(condition.Stderr, result.Stderr),
-        };
+        ExecResult Prefixed(ExecResult result) => priorOut.IsEmpty && priorErr.IsEmpty
+            ? result
+            : result with
+            {
+                Stdout = StreamData.Concat(priorOut, result.Stdout),
+                Stderr = StreamData.Concat(priorErr, result.Stderr),
+            };
     }
 
     private async ValueTask<ExecResult> ExecuteWhileAsync(WhileCommand command, StreamData? stdin, bool negate, CancellationToken cancellationToken)
@@ -1162,7 +1223,7 @@ public sealed class Interpreter
                 : stdin is { } data ? new InputStream(data.ToString()) : null;
 
             var context = new BuiltinContext(name, arguments, State, FileSystem, Budget, stdin, Hooks) { Input = input };
-            return await builtin.ExecuteAsync(context, cancellationToken);
+            return await RunBuiltinAsync(builtin, context, cancellationToken);
         }
         finally
         {
@@ -1325,6 +1386,11 @@ public sealed class Interpreter
             case AssignmentValue.Scalar scalar:
             {
                 var value = await Expander.ExpandToStringAsync(scalar.Word, cancellationToken);
+                if (value.Length + (assignment.Append ? (long)variable.Value.Length : 0) > Budget.Limits.MaxVariableBytes)
+                {
+                    throw new LimitExceededException("max_variable_bytes", Budget.Limits.MaxVariableBytes);
+                }
+
 
                 if (assignment.Index is { } rawIndex)
                 {
@@ -1444,7 +1510,16 @@ public sealed class Interpreter
         Budget.ThrowIfExpired();
         using var nesting = Budget.EnterNesting();
 
-        var parsed = ParseSubstitution(part);
+        Script parsed;
+
+        try
+        {
+            parsed = ParseSubstitution(part);
+        }
+        catch (ParseException exception)
+        {
+            return ExecResult.Error($"bash: command substitution: {exception.Message}\n", ExitCodes.Usage);
+        }
 
         // A substitution is a subshell: assignments, function definitions and traps made
         // inside it are discarded, which is what keeps `x=$(myvar=inside; ...)` from
@@ -1643,7 +1718,19 @@ public sealed class Interpreter
     public async ValueTask<ExecResult> RunFragmentAsync(string script, StreamData? stdin, CancellationToken cancellationToken)
     {
         using var nesting = Budget.EnterNesting();
-        var parsed = Parser.Parse(script, Budget);
+        Script parsed;
+
+        try
+        {
+            parsed = Parser.Parse(script, Budget);
+        }
+        catch (ParseException exception)
+        {
+            // `eval ")"` or a sourced file that does not parse is a syntax error in that
+            // command — status 2, and the script carries on — not the end of the host call.
+            return ExecResult.Error($"bash: {exception.Message}\n", ExitCodes.Usage);
+        }
+
         var nested = new Interpreter(State, FileSystem, Budget, _commands) { _standardInput = _standardInput };
         return await nested.RunAsync(parsed, stdin, cancellationToken);
     }
@@ -1665,7 +1752,30 @@ public sealed class Interpreter
 
         Budget.ChargeCommand();
         var context = new BuiltinContext(words[0], [.. words.Skip(1)], State, FileSystem, Budget, stdin, Hooks);
-        return await builtin.ExecuteAsync(context, cancellationToken);
+        return await RunBuiltinAsync(builtin, context, cancellationToken);
+    }
+
+    /// <summary>
+    /// Runs a builtin; what it failed with is its error status, as a command's would be: a file it
+    /// could not open (exit 1, the script goes on), an overflow, a regex that timed out. Only the
+    /// run's own ends (limits, the timeout, cancellation, a parse error) and the host running out of
+    /// memory or stack leave as exceptions: a host exception from one command must not end the
+    /// run, let alone reach the host.
+    /// </summary>
+    private static async ValueTask<ExecResult> RunBuiltinAsync(IBuiltin builtin, BuiltinContext context, CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await builtin.ExecuteAsync(context, cancellationToken);
+        }
+        catch (FileSystemException e)
+        {
+            return ExecResult.Error($"{context.Name}: {e.Message}\n", ExitCodes.Failure);
+        }
+        catch (Exception e) when (e is not ShellException and not OperationCanceledException and not OutOfMemoryException and not InsufficientExecutionStackException)
+        {
+            return ExecResult.Error($"{context.Name}: {e.Message}\n", ExitCodes.Failure);
+        }
     }
 
     /// <summary>True when <paramref name="name"/> resolves to a registered builtin.</summary>

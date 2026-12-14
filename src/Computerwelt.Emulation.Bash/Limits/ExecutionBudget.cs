@@ -81,10 +81,19 @@ public sealed class ExecutionBudget
     /// <summary>Charges abstract work units, for operations whose cost is not one command.</summary>
     public void ChargeWork(long units)
     {
+        long before = _workUnits;
         _workUnits += units;
         if (_workUnits > Limits.MaxWorkUnits)
         {
             throw new LimitExceededException("max_work_units", Limits.MaxWorkUnits);
+        }
+
+        // The clock and the host's cancellation are read every 64 Ki units: a builtin that loops
+        // inside one command (a sed loop, a replacement over a large value) stops at the timeout
+        // rather than when it is done.
+        if ((before ^ _workUnits) >> 16 != 0)
+        {
+            ThrowIfExpired();
         }
     }
 

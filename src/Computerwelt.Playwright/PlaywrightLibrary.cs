@@ -40,9 +40,11 @@ public sealed class PlaywrightLibrary
     /// <summary>Builds the library over a host-owned browser session.</summary>
     /// <param name="session">The browser backend, which the host owns and disposes.</param>
     /// <param name="cancellationToken">
-    /// Stops further driver calls once it is cancelled. It does not interrupt one already in
-    /// flight — the driver has no way to abandon a call it has made — so a host that needs a
-    /// hard bound sets <see cref="PlaywrightOptions.DefaultTimeout"/> as well.
+    /// Ends the run once it is cancelled, as the run's own cancellation does: a driver call in
+    /// flight stops being waited for, the run's contexts are closed, and the program ends with an
+    /// <see cref="OperationCanceledException"/> it cannot catch. The run's own cancellation and
+    /// deadline (<c>ExecutionLimits.Timeout</c>; over the shell, what is left of its timeout) are
+    /// honoured whether or not this is given.
     /// </param>
     public PlaywrightLibrary(PlaywrightSession session, CancellationToken cancellationToken = default)
     {
@@ -188,8 +190,14 @@ public sealed class PlaywrightLibrary
             // protecting from.
             context.Machine.WhenRunCompleted(() =>
             {
-                bridge.ReleaseAll();
-                scope.RunEnded();
+                try
+                {
+                    bridge.RunCompleted();
+                }
+                finally
+                {
+                    scope.RunEnded();
+                }
             });
 
             return bridge;

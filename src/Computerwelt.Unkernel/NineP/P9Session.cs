@@ -87,8 +87,10 @@ internal sealed class P9Session(P9Export exp, int msize)
             }
             return dirs[path] = a is { IsDir: true };
         }
+        if (saved.Count > P9.MaxFids) throw new MountException("EINVAL", $"{Export.Name}: the snapshot has {saved.Count} fids (at most {P9.MaxFids})");
         foreach (P9FidSnapshot s in saved)
         {
+            if (!s.Path.StartsWith('/')) throw new MountException("EINVAL", $"{Export.Name}: the snapshot has a fid at a relative path");
             var f = new Fid(s.Path, s.Type) { PathGone = s.Gone, Dir = s.Dir is null ? null : [.. s.Dir] };
             _fids[s.Fid] = f;
             if (!f.PathGone)
@@ -130,6 +132,12 @@ internal sealed class P9Session(P9Export exp, int msize)
     {
         if (f.File is { } file) _fs.Close(file);
         f.File = null;
+    }
+
+    /// <summary>A new fid number: EMFILE once the session holds <see cref="P9.MaxFids"/>.</summary>
+    void Room()
+    {
+        if (_fids.Count >= P9.MaxFids) throw new P9Exception(P9.EMFILE, $"more than {P9.MaxFids} fids");
     }
 
     Fid GetFid(uint n) => _fids.TryGetValue(n, out Fid? f) ? f : throw new P9Exception(P9.EBADF, $"unknown fid {n}");
@@ -230,6 +238,7 @@ internal sealed class P9Session(P9Export exp, int msize)
                 if (!dead())
                 {
                     if (_fids.TryGetValue(fid, out Fid? old)) CloseFile(old);
+                    else Room();
                     _fids[fid] = new Fid("/", FileType.Directory);
                 }
                 return new P9Writer(P9.Hdr + 13).Qid(a.Qid("/"));
@@ -271,6 +280,7 @@ internal sealed class P9Session(P9Export exp, int msize)
                 {
                     // A fid replaced here (newfid in use, or walked in place) closes its open file.
                     if (_fids.TryGetValue(newfid, out Fid? old)) CloseFile(old);
+                    else Room();
                     _fids[newfid] = new Fid(path, ftype);
                 }
                 var w = new P9Writer(P9.Hdr + 2 + 13 * qids.Count).U16((ushort)qids.Count);
@@ -341,7 +351,11 @@ internal sealed class P9Session(P9Export exp, int msize)
                 MountChangeKind change = MountChangeKind.Create;
                 try
                 {
-                    file = await _fs.Create(path, (int)(mode & 0xFFF)).ConfigureAwait(false);
+                    // A new file is never set-user-ID or set-group-ID: every file shows one owner,
+                    // so a user's new file would otherwise be a setuid program of that owner (root,
+                    // under a host root). Setting the bits takes a chmod, which the guest kernel
+                    // allows the owner only.
+                    file = await _fs.Create(path, (int)(mode & 0x3FF)).ConfigureAwait(false);
                 }
                 catch (P9Exception e) when (e.Errno == P9.EEXIST && (flags & P9.OExcl) == 0)
                 {
@@ -374,7 +388,7 @@ internal sealed class P9Session(P9Export exp, int msize)
                 string path = P9.Join(f.Path, name);
                 if (type == P9.Tmkdir)
                 {
-                    await _fs.Mkdir(path, (int)(r.U32() & 0xFFF)).ConfigureAwait(false);
+                    await _fs.Mkdir(path, (int)(r.U32() & 0x3FF)).ConfigureAwait(false);
                     Export.Changed(MountChangeKind.Mkdir, path);
                 }
                 else
@@ -467,7 +481,7 @@ internal sealed class P9Session(P9Export exp, int msize)
                 };
                 long size = a.Size;
                 var w = new P9Writer(P9.Hdr + 153).U64(P9.StatsBasic).Qid(a.Qid(f.Path)).U32(fmt | ((uint)a.Mode & 0xFFF))
-                    .U32(Export.Owner).U32(Export.Owner).U64((ulong)(a.IsDir ? Math.Max(2, a.NLink) : a.NLink)).U64(0).U64((ulong)size).U64(4096)
+                    .U32(Export.OwnerOf(f.Path)).U32(Export.OwnerOf(f.Path)).U64((ulong)(a.IsDir ? Math.Max(2, a.NLink) : a.NLink)).U64(0).U64((ulong)size).U64(4096)
                     .U64((ulong)((size + 511) / 512));
                 Time(w, a.ATime);
                 Time(w, a.MTime);

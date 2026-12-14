@@ -66,7 +66,7 @@ namespace Wacs.Core.Instructions.Atomic
             int expected = context.OpStack.PopI32();
             long offset = context.OpStack.PopAddr();
             long ea = CheckEa(offset);
-            int result = context.ConcurrencyPolicy.Wait32(CachedMem, ea, expected, timeoutNs);
+            int result = context.ConcurrencyPolicy.Wait32(context, CachedMem, ea, expected, timeoutNs);
             context.OpStack.PushI32(result);
         }
     }
@@ -95,7 +95,7 @@ namespace Wacs.Core.Instructions.Atomic
             long expected = context.OpStack.PopI64();
             long offset = context.OpStack.PopAddr();
             long ea = CheckEa(offset);
-            int result = context.ConcurrencyPolicy.Wait64(CachedMem, ea, expected, timeoutNs);
+            int result = context.ConcurrencyPolicy.Wait64(context, CachedMem, ea, expected, timeoutNs);
             context.OpStack.PushI32(result);
         }
     }

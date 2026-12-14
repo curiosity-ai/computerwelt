@@ -54,6 +54,11 @@ internal sealed class JqEvaluator(JqRuntime runtime)
     {
         _runtime.Budget.ThrowIfExpired();
 
+        // Recursion through user functions (`def f: f;`) and through values is not bounded
+        // by the parser's cap; the host stack running low ends the run as a limit, which no
+        // `try` in the filter can catch.
+        HostStack.Ensure(_runtime.Budget.Limits.MaxNestingDepth);
+
         switch (node)
         {
             case JqIdentity:
@@ -492,10 +497,41 @@ internal sealed class JqEvaluator(JqRuntime runtime)
     {
         if (scope.Function(node.Name, node.Arguments.Count) is { } closure)
         {
-            return Invoke(closure, node.Arguments, input, scope);
+            return Nested(Invoke(closure, node.Arguments, input, scope));
         }
 
         return JqBuiltins.Call(this, node, input, scope);
+    }
+
+    /// <summary>
+    /// The most user-filter calls in progress at once (jq's own default is far deeper, but this
+    /// one recurses on the host's stack). Counted rather than left to the stack probe: the lazy
+    /// iterators of a deep recursion are disposed recursively once a limit is hit, and that
+    /// unwinding has no probe of its own, so it must start well before the stack runs out.
+    /// </summary>
+    internal const int MaxCallDepth = 1000;
+
+    private int _callDepth;
+
+    private IEnumerable<JsonValue> Nested(IEnumerable<JsonValue> values)
+    {
+        if (++_callDepth > MaxCallDepth)
+        {
+            _callDepth--;
+            throw new LimitExceededException("max_jq_call_depth", MaxCallDepth);
+        }
+
+        try
+        {
+            foreach (JsonValue value in values)
+            {
+                yield return value;
+            }
+        }
+        finally
+        {
+            _callDepth--;
+        }
     }
 
     /// <summary>Calls a user-defined filter, binding its parameters.</summary>

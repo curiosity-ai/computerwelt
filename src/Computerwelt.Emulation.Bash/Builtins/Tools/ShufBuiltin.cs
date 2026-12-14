@@ -140,12 +140,42 @@ public sealed class ShufBuiltin : IBuiltin
                 return ExecResult.Usage(Name, $"invalid input range '{range}'");
             }
 
-            lines = [];
-
-            for (var value = low; value <= high; value++)
+            // The range is counted before anything is made: a billion numbers were a list of a
+            // billion strings before the work limit noticed (and a range up to long.MaxValue
+            // never ended). With -n and without -r only that many are drawn (Floyd's sampling);
+            // otherwise every number is output, which the output limit bounds first.
+            var size = high < low ? 0 : (UInt128)((Int128)high - low) + 1;
+            var limit = (UInt128)Math.Max(1, context.Budget.Limits.MaxOutputBytes / 2);
+            if (!repeat && count is { } wanted && size > limit)
             {
-                context.Budget.ChargeWork(1);
-                lines.Add(value.ToString(CultureInfo.InvariantCulture));
+                var drawn = new HashSet<long>();
+                var picked = new List<string>();
+                var total = (long)UInt128.Min(size, (UInt128)long.MaxValue);
+                var n = Math.Min((long)Math.Min(wanted, long.MaxValue), total);
+                for (var j = total - n; j < total; j++)
+                {
+                    context.Budget.ChargeWork(1);
+                    var t = Random.Shared.NextInt64(0, j + 1);
+                    var pick = drawn.Contains(t) ? j : t;
+                    drawn.Add(pick);
+                    picked.Add(((long)((Int128)low + pick)).ToString(CultureInfo.InvariantCulture));
+                }
+
+                lines = picked;
+            }
+            else
+            {
+                if (size > limit && !(repeat && count is not null))
+                {
+                    throw new LimitExceededException("max_output_bytes", context.Budget.Limits.MaxOutputBytes);
+                }
+
+                lines = [];
+                for (var k = (UInt128)0; k < size && k < limit; k++)
+                {
+                    context.Budget.ChargeWork(1);
+                    lines.Add(((long)((Int128)low + (Int128)k)).ToString(CultureInfo.InvariantCulture));
+                }
             }
         }
         else if (echo)

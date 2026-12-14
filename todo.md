@@ -181,6 +181,52 @@ Recorded, not fixed, because upstream defines the surface and this port follows 
 | `open(..., newline='')` | Refused, though nothing here translates line endings and it would describe what already happens. `tests/monty-spec/open__fs.py` pins the refusal; binary mode is the way to ask for exact bytes |
 | `shutil`, `argparse`, `difflib`, `tempfile`, `struct`, … | Not ported. `StandardLibrarySurfaceTests` lists the set in both directions, so adding one is a deliberate edit rather than a silent widening |
 
+### Host stack, time and memory: the limits a script used to get round
+
+A security review found three ways a script could end the host process or outlast its
+budget, all now closed, each with tests (`NestingLimitTests`, `RealFileSystemReadLimitTests`,
+and `ResourceLimitTests` in the Python and joined suites).
+
+| Hole | What it was | What bounds it now |
+|---|---|---|
+| Host stack overflow | every recursive-descent parser and evaluator had no depth guard, so `$(( $(cat f) ))` over 100k `(`, `awk`/`bc`/`expr`/`sed`/`jq`/`yq` over the same, Python source nested 200k deep, or `repr`/`==`/`hash` of a list nested a million deep killed the process — .NET cannot catch a stack overflow | depth caps where the language has one (bash parser: upstream's 100, clamped to 256, `AST nesting too deep`; arithmetic: bash's 1024, `expression recursion level exceeded`; Python source: Monty's 200, `Source is too deeply nested`, counting each link of a flat chain as Monty does; container `repr`/`==`/ordering/`hash`: charged to the call depth as upstream does — a repr past it elides as `[...]`, the rest raise `RecursionError`; jq filters and YAML: 256, the JSON reader's), and `RuntimeHelpers.TryEnsureSufficientExecutionStack` as the backstop at every recursion point (`HostStack` in the shell, `RecursionGuard.EnsureStack` in Python), raising the same errors |
+| Flat input that recursed anyway | `a; b; c` parsed right-recursively, a function body was a left-deep chain executed by recursion, `elif` recursed in parser and interpreter, and line numbers were recounted from the start for every command (parsing quadratic) | lists and `elif` chains parsed and run in loops; the line count carried forward |
+| Quadratic memory before the stack ran out | `{a,{a,…}}`, `${x:-${x:-…}}` and `@(@(…))` copied the rest of the text at every level | brace expansion's total work (64M chars), word nesting (128), extglob groups per match (256) |
+| Python timeout | checked every 1024 instructions, so one `sorted` of 2M items ran a minute past it | `VirtualMachine.Checkpoint` (cancellation, `ExecutionLimits.Timeout`, memory) called from the instruction loop and, through `Tick`, inside sorting, `join`, `repr`, iteration, sequence equality and repetition; the shell's `python` passes what is left of the shell's timeout as the deadline. A timeout is a `TimeoutError` no `except` can catch, as upstream |
+| Python memory | unbounded until `OutOfMemoryException` came out of `ExecAsync` | `ExecutionLimits.MaxMemory` (default 256 MiB, `PythonOptions.MaxMemory` in the join): what the program can reach is walked (`MemoryEstimator`) every quarter-limit the thread allocates, plus a running builtin's own work in progress; operations that size a result up front (`*`, `+`, `join`, `**`, `<<`, big-int products, `ljust`, format widths, `replace`) are refused before they allocate. A `MemoryError` no `except` can catch. `OutOfMemoryException` and `InsufficientExecutionStackException` are translated at `PythonRunner`/`PythonSession` and `Bash.ExecAsync` as a last resort |
+| `eval ")"` | `ParseException` out of `ExecAsync` | status 2 and the script carries on, for `eval`, `source`, traps, aliases and substitutions |
+| `RealFileSystem` | reading a host FIFO blocked forever (.NET reports special files as regular), reads had no size cap, `offset + length` could wrap | the host's file type is asked of the kernel (`statx`/`stat`) and anything but a regular file refused; reads held to `MaxFileBytes` as they arrive; size sums saturate |
+
+Found on the way and fixed: `if … elif` dropped the first condition and branch when an
+`elif` followed (the outer `if` was replaced by the `elif`), and `int.bit_length` shifted one
+bit at a time (quadratic, and uninterruptible).
+
+Still open: the time limit cannot interrupt a single call into host code — one big-integer
+multiplication (bounded to seconds by charging products at 16x their size), one regex match
+(bounded by the regex timeout), one extglob match. The bash interpreter's own timeout is
+still polled between commands, so a single long builtin (an extglob pattern with heavy
+backtracking) can overrun it. Memory is measured per run, approximately, at .NET object sizes;
+a host-supplied `PythonRunner.Modules` object is counted against every run that reaches it.
+
+### Python, second pass: host recursion, host exceptions, loops and allocations
+
+A second review of the Python half (`SandboxHardeningTests` in the Python and joined suites;
+every case failed before its fix) found what the first left open:
+
+| Hole | What it was | What bounds it now |
+|---|---|---|
+| Host recursion that is not a Python call | `ChainMap` holding itself or nested 100k deep, nested tuples in `isinstance`/`issubclass`, `slice`/`SimpleNamespace`/`namedtuple`/dict-view/exception `repr` and `==`, a 200k-deep `yield from` chain, a `__cause__` cycle or 100k-long chain in a traceback, `df.query`/`df.eval` over `'(' * 100000`, `with a, a, …` and comprehensions of 100k `for` clauses, itertools `combinations` recursing per element — each a process-ending stack overflow | charged to the call depth (`RecursionGuard`), elided in `repr`, cycle-checked and iterative in `FormatTraceback`; `with` items and comprehension clauses charged to the source nesting budget as upstream charges `with` items; a stack probe in the compiler; the query parser capped at the source nesting depth; itertools lazy |
+| .NET exceptions out of `Run` | the frame loop caught only `PyRaise`: `chr(-1)`, `bytes([256])`, `'%c' % 2**31`, regex timeouts, a host function's own exception, … left the sandbox | `HostErrors.Translate` in every frame: the nearest Python family by .NET type (`OverflowError`, `ValueError`, `IndexError`, `KeyError`, regex timeout as upstream's `re.PatternError`, else `RuntimeError`), catchable; cancellation, resource limits and `OutOfMemoryException` still pass through. The listed call sites raise CPython's own error and message |
+| Native loops past the timeout | `random.randint(1, 0)` looped forever; `math.comb`/`perm`/`lcm`/`prod`/`isqrt`; `hex`/`oct`/`bin`/`format` and `int(s, 16)`/radix literals quadratic; itertools materialised everything; pandas frames, dummies, products, `cut`, `describe` sized after building; `array_split`, `polyval`; `Decimal` fixed-point grouping quadratic; parsing and compiling never checked; constants, names and locals looked up linearly | validation as CPython validates; `Tick` in those loops; linear power-of-two radix conversion both ways; Newton seeded from the bit length; result sizes checked before building; parse and compile under the run's clock; dictionary-indexed slots and constants |
+| Allocations past the memory cap | `json.dumps(indent=10**8)`, `StringIO`/`BytesIO`/file `seek` then write, `strftime` of a long format, `to_bytes(10**9)`, `'x' * n` built through a growing concatenation | `CheckAllocation` before each; memory streams charged to the program by the estimator; repetition built at its final size |
+| Small correctness | `open('a\0b')` created the file; a write after a seek past the end landed at the end; `raise e` dropped `e.__cause__`; `fnmatch('[z-a]')` was a regex parse error and a star-heavy pattern exponential; host-object conversion had no total budget or depth | `ValueError: embedded null byte` at the filesystem boundary (`NullCheckedFileSystem`); writes at the position, zero-filled; the cause kept; CPython's translation of reversed ranges and a linear wildcard matcher; one item budget across nested collections, depth charged |
+
+Still open: a regex match is bounded by its 2 s timeout (then `re.PatternError`), not by the
+run's clock. A few call sites still answer through the generic translation rather than with
+CPython's wording (`date.fromordinal(2**40)`, `struct.unpack_from` with a huge offset,
+`zoneinfo` past year 9999, `re.split` with `maxsplit=2**63`). `BytesIO` stores bytes as
+decoded text, so non-UTF-8 bytes do not round trip (found, not fixed: outside this pass).
+
 ## The notebook round  (sessions, the language gaps, the data stack)
 
 The goal was a Python shell inside the product in the style of a notebook: code people
@@ -756,6 +802,17 @@ regenerated for one moved context line (`abi_version` is 7 now), with the same c
       wrote below the kernel image's end.
 - [ ] With `Stop`, the kernel stack unwinds at the snapshot point instead of answering 0
       and ending at the next suspension point: nothing at all runs after the copy.
+- [x] Host-side bounds against an untrusted kernel and snapshot (`HostBoundsTests`, `NinePTests`,
+      `JitCodeCacheTests`): 9p fids per session (16384, then EMFILE) and connections waiting to
+      attach (64, the oldest reset; 30 s to attach); export names `fsN-<128 random bits>`; Vulkan
+      streams (8); kernel stack threads per kernel (16384, then a fatal exit); the JIT code cache
+      (64 MiB of modules, LRU, unvalidated first); 64 MiB queued for a guest per vsock connection
+      (then a reset; stdin writers pace themselves at 8 MiB); poll_oneoff and vsock_send sizes checked
+      against memory first; snapshot sizes checked before allocating, only `SnapshotException` escapes.
+- [ ] The attach name still reaches the guest in kw9p's argv, readable in `/proc/PID/cmdline` by any
+      guest user for the moment between kw9p's start and its mount(2). Closing that needs kw9p to
+      read the name from stdin or an fd (a guest change); a hijack makes root's mount fail (EBUSY),
+      which removes the export.
 
 ### Measured  (`bench/Computerwelt.Unkernel.Benchmarks/compare.sh`, 4 vCPU, ms)
 
@@ -853,11 +910,28 @@ nothing (shell loop 5,850 with it).
   nothing to inline but itself; its tier-up recompiled the same code synchronously on
   the kernel's thread (with chaining on, first run of the shell loop 3,870 → 2,790 ms).
   A tier-up with no site that saw a same-instance target is skipped.
-- **call_indirect across instances compares types by hash.** WACS's canonical type
-  identity is `DefType`'s hash, so the cross-instance fast path and the slow path accept
-  a target whose type hashes the same instead of remembering the last matched
-  `DefType` object, which thrashed between kwemu's identical block types (8 M slow-path
-  calls per shell-loop run with chaining on).
+- **call_indirect across instances compares canonical types.** kwemu's identical block
+  types are distinct `DefType` objects, so remembering the last matched one thrashed (8 M
+  slow-path calls per shell-loop run with chaining on). The fast path and the side array
+  compare `DefType.Canonical`, the interned iso-recursive type (`TypeCanonicalizer`): one
+  reference compare, as the 32-bit hash it replaced was, measured the same (3.9 – 4.0 ns
+  per megamorphic call either way). The hash had been the type identity, and it is a
+  31x + value sum: two signatures with equal hashes forged a funcref from an i31.
+- **Engine hardening (a review of the engine as a sandbox for guest-generated modules).**
+  Block nesting is bounded (`BinaryModuleParser.MaxControlNesting`, 4096; the kernel's
+  deepest is 407) and every recursive walk of the instruction tree checks the native
+  stack, so a deep body is a `FormatException` or an `InsufficientExecutionStackException`,
+  not a process abort; supertype chains are at most 63 deep and declared before their
+  subtypes; typed imports (tables, globals, functions, tags) compare canonical types, and
+  every import is checked when the embedder resolves imports itself too (a guest JIT
+  module's declared memory minimum elides bounds checks); atomic.wait sleeps in 20 ms
+  slices polling the engine's interrupts and the context's cancellation, and drops empty
+  wait slots; `RuntimeAttributes.MaxHeapBytes` (4 GiB) bounds GC objects at their real
+  size (a field is a 24-byte `Value`), tables and module-defined memories; the switch
+  runtime's operand stack is bounds-checked and it refuses memory64; a released function's
+  entry traps, inline caches included. Left: GC objects pay a finalizer each (their charge
+  comes back when collected), and a failed instantiation keeps its tables' and memories'
+  charges.
 - **Left, per block entry**: see "Not at parity yet". Ideas: pass the frames to direct
   callees instead of a thread-static read; make the megamorphic cross-instance call
   cheaper (no feedback stores once a site is megamorphic); keep hot dispatch inline by
@@ -2823,3 +2897,134 @@ confirmed by running it or by reading; the critical ones checked again before fi
   threshold-heat effects in the exec-TLB patch (a restored copy keeps its countdowns; keepHost
   resets the threshold) are performance, not correctness; `Display.SetScanout` notifies while
   holding its gate.
+
+A security review (five reviewers, read-only, each finding confirmed by running it where it could
+be; the fixes by four agents in their own worktrees and by hand, merged and tested together).
+
+- Leftovers of the correctness review, closed: `Display` notifies after the virtio lock is
+  released; wrapped memory refuses a size that is not a power of two (the mask's reach is
+  preallocated on disk); a frameless frame at the frame limit takes the spare slot; side-array
+  entries of a released block are dropped; container layers are root's except a non-root user's
+  home (`MountOptions.OwnerPaths`); vsock reply queues are capped per connection (64 MiB). The
+  code image's fallback load path was already checked (its manifest names the engine before any
+  of its code runs), and the exec-TLB patch's two heat effects are intended (a host's slowness is
+  read again after a restore; a restored copy keeps its countdowns).
+- Unkernel host:
+  - Critical: a host command's pid was believed if that process ran kwbox, which root daemons
+    do: any guest user named one and ran a builtin as root. kwvsock now stamps each connection
+    request with the connecting tgid (a new kernel patch) and the claim must match it
+    (`AForgedPid_IsRefused`). Under a host root, only root in init's root and mount namespace
+    gets the root view; anyone else is served by the guest as itself.
+  - Bounded: kwblk requests (within the disk, segments summing to the request); JIT modules may
+    not define memories, tables, segments, tags or a start function; host-command arguments and
+    environment (2 MiB), commands at once (256); kwwasi handshakes (1 MiB START, 64 at once); 9p
+    fids per session (16384) and waiting connections (64), with unguessable export names;
+    Vulkan links (8); kernel stack threads (16384, fatal past it); the JIT code cache (64 MiB,
+    LRU, unvalidated entries first); snapshot decoding (every size checked before allocating,
+    only `SnapshotException` escapes); `poll_oneoff` and `vsock_send` sizes.
+  - Export (`ExportAsync`, `docker cp`): the guest's listing was split on newlines, so a name
+    holding one wrote outside the target with the guest's setuid bit. NUL-separated records,
+    paths checked to stay inside, permission bits only.
+  - Network: TCP data past the advertised window is dropped (512 KiB backstop); at most 1024
+    connections and 128 half-open; one address deny set for typed and resolved addresses
+    (0/8 reached host loopback; `*` now means public addresses only, private ones must be named);
+    HTTP/2 HEADERS count against the queue budget; incremental sniffing; `/%61dmin` and
+    `/x/..;/admin` refused; 32 pipelined requests and 64 queued answers; 32 DNS lookups; TRACE
+    refused under a secret rule; domain fronting documented.
+- Host files: `RealFileSystem` never sets set-user-ID or set-group-ID; the 9p server creates
+  nothing with them.
+- Containers: `..` in a reference escaped the image cache and let one tenant replace another's
+  cached image (and passed the allowlist): references follow the distribution grammar and cache
+  paths are checked. A cached blob is reused only for a repository it was fetched from. Manifests
+  and token answers at most 4 MiB, a blob no longer than declared, the hidden content file capped
+  by bytes written (replaced files included). Any failure of `docker` is an error exit. Image
+  links at /etc, /dev... are replaced before setup writes there; volume views act in one step.
+- 9p: an export being mounted takes an attach only from the kw9p the host started (its pid from
+  kwtty, the connection's from kwvsock's stamp): the attach name is on kw9p's command line, which
+  any user can read. The host root's boot mount runs kw9p directly for it.
+- Guest file server replies: every length is the guest's (short replies, write counts, dirent
+  name lengths, the handshake's token) and refused as its error.
+- Engine (agent): block nesting capped at 4096 and stack checks in every recursive walk; subtype
+  depth 63, matched iteratively; type identity by canonical (interned) types, not a 32-bit hash
+  (colliding signatures forged function references); `memory.atomic.wait` wakes for interrupts;
+  a heap budget (`RuntimeAttributes.MaxHeapBytes`, 4 GiB) for arrays, structs, tables and module
+  memories; import type checks run even when the host resolves imports (a JIT module could claim a
+  huge memory minimum and skip bounds checks); typed cross-module imports by canonical type; the
+  switch runtime's address arithmetic and operand stack checked; released code traps.
+- Shell and Python (agent): every recursion a script drives is bounded (bash parser at
+  `MaxNestingDepth`, arithmetic 1024, awk, jq, YAML, words, extglob, brace expansion; Python
+  source at Monty's 200, repr/eq/hash against the call depth) with stack checks as a backstop;
+  `;` lists, elif chains and left-deep chains run in loops (an elif bug dropped the first branch);
+  a Python deadline checked inside long builtins and the shell's timeout carried into `python`;
+  `ExecutionLimits.MaxMemory` (256 MiB) with prechecks on sized results; `eval ")"` is status 2;
+  `RealFileSystem` refuses FIFOs and devices and caps reads; size sums saturate.
+- Playwright: Chromium sends no unproxied UDP and Firefox has no peer connections (WebRTC went
+  around the proxy); WebKit has no switch, which the README says.
+- Second pass over these fixes (a reviewer reading the diff): a pull or `TryGet` by digest
+  skipped the blob provenance (now the manifest, config and layers must each have come from the
+  named repository, and an index's platform manifest too); an export could write through a link
+  its own listing made (files below a listed link are refused, links are made last); the volume
+  lock is per inner file system, not per view; a layer's download cap is also bounded by the
+  image limit when the manifest claims a huge size; a flood of 9p connections no longer evicts the
+  kw9p the host is waiting for; a host command runs as the process the kernel stamped (a process
+  in a pid namespace only knows its own number, so comparing it with the claim refused it); the
+  IPv4 protocol-assignment, benchmarking and 6to4-relay ranges are denied (the TEST-NETs are left
+  public: the tests use them as stand-in hosts and they route nowhere).
+- Left, documented: a process that keeps a connection after its pid is reused can make another
+  user's host command fail its single-claim check (denial of service only; the identity checks
+  hold); the host-command (256) and kwwasi-handshake (64) caps are shared by every guest user, so
+  one can fill them (per-uid shares would need the uid before the identity lookup); with an upstream
+  HTTP proxy, `DirectBackend` checks the address it resolved but sends `CONNECT name`, so the
+  proxy resolves again (a host's proxy is its own infrastructure, and many refuse CONNECT by
+  address); WebKit has no WebRTC switch; `HeapBudget` may run a full collection on the guest's
+  thread at most once per eighth of its budget.
+- Third reviewer (shell builtins, Agents, GPU), re-run against the merged tree: the shell agent's
+  fixes had closed most of its stack overflows; left were jq/yq recursive filters (the lazy
+  iterators' recursive disposal after the probe fired, now a counted call depth of 1000) and
+  find's parser and its left-deep and/or chains (n-ary now, nesting capped at 256). Also: tar
+  refuses sizes the archive cannot hold (a negative one looped forever), decompresses within the
+  file system's limit, strips a leading '/' and refuses '..' as GNU tar; printf widths and
+  precisions over 10 M are refused; brace ranges are counted before they are built (and one up to
+  long.MaxValue ends); a variable holds at most 64 M characters (`MaxVariableBytes`); shuf draws
+  `-n` from a huge range without building it; the work charge reads the clock every 64 Ki units,
+  and sed charges each step and what a substitution makes; any builtin failure that is not a limit,
+  the timeout or cancellation is its error status (exit 1), not a host exception out of `ExecAsync`;
+  Vibe's pip resolve sees a scratch /out (only the sdist fallback writes the layer); an agent
+  package entry below a link its archive made is refused. Left: `yes` fills the output limit and
+  stops (pipelines are not streamed, so a consumer that wanted more gets less); the GPU package
+  has no guest-reachable path yet, and a ported renderer will need every guest pointer and length
+  validated.
+- Fourth round (Playwright, the Python half, the Linux sandbox's lifecycle, isolation between
+  tenants):
+  - Playwright (agent): a cyclic value passed to `evaluate` is refused (it would have overflowed
+    the host's stack); every bridge wait carries the run's cancellation and deadline, and closes
+    the contexts on cancel; an address-checked proxy applies the deny set to resolved addresses
+    (`[::ffff:169.254.169.254]` and names resolving inward no longer get through), `*` meaning
+    public addresses only; downloads off; popups count against the page cap; `evaluate`, text and
+    JSON transfers within `MaxTransferBytes`; `executable_path` refused.
+  - Isolation: every `import pathlib` wrote its `PosixPath`, closed over that run's file system,
+    into the process-wide type registry that every new run's builtins are copied from, so one
+    tenant read and wrote another's files through `PosixPath(...)` or `type(p)`. A path carries its
+    run's type (`IPyHostTyped`), the built-in registry is fixed after initialisation, and types
+    made for host values live apart from it. The awk regex cache was unbounded and shared (1024
+    entries, cleared when full). Process substitution files are numbered per session. Guest memory
+    and snapshots went to `/tmp/computerwelt-memory` (predictable, default permissions, files 0644
+    until unlinked): another local user could open one in that moment and read the guest's memory
+    from then on. They go to a 0700 folder of the process's own, files 0600; image content files are
+    owner-only. Kernel stacks are capped across the process (`Kernel.MaxProcessStacks`, 24576), not
+    only per kernel. A ref or blob only a credentialed pull fetched is not served from the cache to
+    the store's own client, which asks the registry again.
+  - Lifecycle: frame reads (`Display`) copy under a use of the mapping and refuse once the kernel
+    exited (a read after Stop touched unmapped memory and killed the process); the boot holds its
+    use from where the mapping is made, so a Stop racing `Instantiate` cannot unmap memory the data
+    segments are written into; a sandbox disposed while it boots stops the kernel or never boots
+    one; a kernel disposed before booting refuses to; container snapshot headers are bounded (1 MiB)
+    and every field checked; seeding a host root caps its depth (256).
+  - Left, documented: the kwemu JIT code cache is shared by the kernels of a process, so a guest can
+    time whether a block was compiled already (another tenant ran that code); the background
+    compilers serve every kernel from one queue (no fairness between tenants); the engine's table
+    of inlined positions grows for the process's life; `docker images` lists what other tenants
+    pulled (filtered by the allowlist); sandboxes given one `HttpInterceptionOptions` share its CA
+    and leaf cache; Playwright's Landlock grants the browser the whole temporary folder (the
+    memory folder is now 0700 and the browser's own user's); a snapshot's memory size is the
+    snapshot's (at most 16 GiB, the most a guest has), not the restoring host's setting.

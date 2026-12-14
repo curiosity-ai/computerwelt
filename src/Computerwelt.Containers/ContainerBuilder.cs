@@ -340,12 +340,17 @@ public sealed class ContainerBuilder
             b.WithMemoryAccess(_memoryAccess);
             b.WithHugePages(_hugePages);
             if (_log is not null) b.WithLog(_log);
-            // The layers' files show as the container's user's (an IFileSystem keeps no owners): root
-            // for most images, as Docker shows them. Programs that trust a directory only when it is
-            // their own (.NET's named mutexes, under ~/.dotnet: the MSBuild and compiler servers) need it.
+            // The layers' files show as root's (an IFileSystem keeps no owners), as Docker shows an
+            // image's, except the home directory of a container user other than root: programs that
+            // trust a directory only when it is their own (.NET's named mutexes, under ~/.dotnet: the
+            // MSBuild and compiler servers) need it.
             string? owner = _restore is { } saved ? saved.User : _user ?? image.Config.User;
-            (int ownerUid, _, _) = await Container.ResolveUserAsync(lowers, image, owner, cancellationToken).ConfigureAwait(false);
-            var layerOptions = new MountOptions { ReadOnly = true, Owner = (uint)ownerUid };
+            (int ownerUid, _, string? ownerHome) = await Container.ResolveUserAsync(lowers, image, owner, cancellationToken).ConfigureAwait(false);
+            // A user other than root owns its home directory only; the image's other files stay
+            // root's, so the user cannot replace them through the overlay.
+            IReadOnlyList<string>? ownerPaths = ownerUid == 0 ? null
+                : ownerHome is { Length: > 1 } h && h.StartsWith('/') && !h.Split('/').Any(c => c is "." or "..") ? [h.TrimEnd('/')] : [];
+            var layerOptions = new MountOptions { ReadOnly = true, Owner = (uint)ownerUid, OwnerPaths = ownerPaths };
             for (int i = 0; i < lowers.Count; i++) b.WithMount($"{Container.LayersPath}/{i}", lowers[i], layerOptions);
             for (int i = 0; i < _volumes.Count; i++) b.WithMount($"{Container.VolumesPath}/{i}", _volumes[i].FileSystem, _volumes[i].ReadOnly);
             if (_network is not null) b.WithNetwork(_network);

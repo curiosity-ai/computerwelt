@@ -18,9 +18,20 @@ namespace Computerwelt.Emulation.Python.Modules;
 /// supplied one.
 /// </para>
 /// </remarks>
-public sealed class PyPath : PyObject
+public sealed class PyPath : PyObject, IPyHostTyped
 {
     private readonly IPyFileSystem? _fileSystem;
+
+    // The run's own `pathlib.PosixPath`, which closes over that run's filesystem. A path
+    // carries it so `type(p)` answers with the object its module exposes, never a shared one:
+    // a type registered process-wide would hand one tenant's filesystem to every other run.
+    private readonly PyObject? _type;
+
+    /// <summary>The type of a path made with no module: it constructs paths with no storage.</summary>
+    private static readonly PyType Unbound = new(
+        "pathlib.PosixPath",
+        static value => value is PyPath,
+        static (arguments, _) => PathlibModule.Construct(arguments, null));
 
     /// <summary>Creates a path.</summary>
     /// <param name="value">The path text, already normalised.</param>
@@ -30,12 +41,17 @@ public sealed class PyPath : PyObject
     /// travels with the path so that a <c>Path</c> produced by a walk carries the same cap
     /// as the one the walk started from.
     /// </param>
-    public PyPath(string value, IPyFileSystem? fileSystem = null, int maxDepth = DefaultMaxDepth)
+    /// <param name="type">The run's <c>pathlib.PosixPath</c>, which <c>type(p)</c> returns.</param>
+    public PyPath(string value, IPyFileSystem? fileSystem = null, int maxDepth = DefaultMaxDepth, PyObject? type = null)
     {
         Value = value;
         _fileSystem = fileSystem;
         MaxDepth = maxDepth;
+        _type = type;
     }
+
+    /// <inheritdoc />
+    PyObject IPyHostTyped.Type => _type ?? Unbound;
 
     /// <summary>The depth cap used when no host set one — the shell filesystem's own.</summary>
     internal const int DefaultMaxDepth = 64;
@@ -182,12 +198,12 @@ public sealed class PyPath : PyObject
     public override PyObject? GetAttribute(string name) => name switch
     {
         "name" => new PyStr(Name),
-        "parent" => new PyPath(Parent, _fileSystem, MaxDepth),
+        "parent" => new PyPath(Parent, _fileSystem, MaxDepth, _type),
         "stem" => new PyStr(Stem),
         "suffix" => new PyStr(Suffix),
         "suffixes" => new PyList([.. Suffixes().Select(static s => (PyObject)new PyStr(s))]),
         "parts" => new PyTuple([.. Parts().Select(static p => (PyObject)new PyStr(p))]),
-        "parents" => new PyList([.. Ancestors().Select(p => (PyObject)new PyPath(p, _fileSystem, MaxDepth))]),
+        "parents" => new PyList([.. Ancestors().Select(p => (PyObject)new PyPath(p, _fileSystem, MaxDepth, _type))]),
         _ => Method(name),
     };
 
@@ -243,14 +259,14 @@ public sealed class PyPath : PyObject
         {
             case "joinpath":
                 return Builtin(name, arguments =>
-                    new PyPath(arguments.Aggregate(Value, (path, part) => Join(path, Text(part))), _fileSystem, MaxDepth));
+                    new PyPath(arguments.Aggregate(Value, (path, part) => Join(path, Text(part))), _fileSystem, MaxDepth, _type));
 
             case "with_name":
-                return Builtin(name, arguments => new PyPath(Join(Parent, Text(arguments[0])), _fileSystem, MaxDepth));
+                return Builtin(name, arguments => new PyPath(Join(Parent, Text(arguments[0])), _fileSystem, MaxDepth, _type));
 
             case "with_suffix":
                 return Builtin(name, arguments =>
-                    new PyPath(Join(Parent, Stem + Text(arguments[0])), _fileSystem, MaxDepth));
+                    new PyPath(Join(Parent, Stem + Text(arguments[0])), _fileSystem, MaxDepth, _type));
 
             case "is_absolute":
                 return Builtin(name, _ => PyBool.Of(Value.StartsWith('/')));
@@ -407,14 +423,14 @@ public sealed class PyPath : PyObject
             case "iterdir":
                 return Builtin(name, _ => new PyList(
                     [.. Storage().List(Value).OrderBy(static e => e, StringComparer.Ordinal)
-                        .Select(entry => (PyObject)new PyPath(Join(Value, entry), _fileSystem, MaxDepth))]));
+                        .Select(entry => (PyObject)new PyPath(Join(Value, entry), _fileSystem, MaxDepth, _type))]));
 
             case "rename":
                 return Builtin(name, arguments =>
                 {
                     var target = Text(arguments[0]);
                     Storage().Rename(Value, target);
-                    return new PyPath(target, _fileSystem, MaxDepth);
+                    return new PyPath(target, _fileSystem, MaxDepth, _type);
                 });
 
             case "glob" or "rglob":
@@ -437,7 +453,7 @@ public sealed class PyPath : PyObject
 
                     return new PyList([
                         .. Globbing.Expand(Storage(), Value, expression, recursive: true, includeHidden: hidden, MaxDepth)
-                            .Select(match => (PyObject)new PyPath(Join(Value, match), _fileSystem, MaxDepth))]);
+                            .Select(match => (PyObject)new PyPath(Join(Value, match), _fileSystem, MaxDepth, _type))]);
                 });
 
             case "match" or "full_match":
@@ -491,7 +507,7 @@ public sealed class PyPath : PyObject
                     return new PyIterator(
                         OsModule.Walk(Storage(), Value, topDown, onError: null, machine: null, depth, MaxDepth)
                             .Select(triple => (PyObject)new PyTuple([
-                                new PyPath(((PyTuple)triple).Items[0].Display(), _fileSystem, MaxDepth),
+                                new PyPath(((PyTuple)triple).Items[0].Display(), _fileSystem, MaxDepth, _type),
                                 ((PyTuple)triple).Items[1],
                                 ((PyTuple)triple).Items[2]])),
                         "generator");
@@ -501,7 +517,8 @@ public sealed class PyPath : PyObject
                 return Builtin(name, _ => new PyPath(
                     Value.StartsWith('/') ? Value : Join(Storage().WorkingDirectory, Value),
                     _fileSystem,
-                    MaxDepth));
+                    MaxDepth,
+                    _type));
 
             default:
                 return null;
@@ -593,13 +610,14 @@ public static class PathlibModule
 
         // A type rather than a factory function, so `isinstance(p, Path)` and
         // `type(p) is Path` are both true — scripts check.
-        var path = new PyType(
+        PyType? path = null;
+        path = new PyType(
             "pathlib.PosixPath",
             static value => value is PyPath,
-            (arguments, _) => Construct(arguments, fileSystem, maxDepth));
+            (arguments, _) => Construct(arguments, fileSystem, maxDepth, path));
 
-        // Registering it makes `type(p)` resolve to the same object the module exposes.
-        TypeRegistry.All["PosixPath"] = path;
+        // Not registered anywhere process-wide: every path this type makes carries it, which
+        // is how `type(p)` resolves to the object the module exposes (IPyHostTyped).
 
         module.Add("Path", path);
         module.Add("PurePath", path);
@@ -612,10 +630,12 @@ public static class PathlibModule
     /// <param name="arguments">The segments, joined left to right.</param>
     /// <param name="fileSystem">The storage the result's I/O methods use.</param>
     /// <param name="maxDepth">How deep the result's traversals may descend.</param>
+    /// <param name="type">The run's <c>pathlib.PosixPath</c>, carried by the result.</param>
     public static PyObject Construct(
         PyObject[] arguments,
         IPyFileSystem? fileSystem,
-        int maxDepth = PyPath.DefaultMaxDepth)
+        int maxDepth = PyPath.DefaultMaxDepth,
+        PyObject? type = null)
     {
         var value = ".";
 
@@ -633,7 +653,7 @@ public static class PathlibModule
             value = value == "." ? PyPath.Normalize(text) : PyPath.Join(value, text);
         }
 
-        return new PyPath(value, fileSystem, maxDepth);
+        return new PyPath(value, fileSystem, maxDepth, type);
     }
 }
 

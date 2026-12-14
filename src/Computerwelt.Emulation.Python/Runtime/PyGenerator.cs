@@ -28,8 +28,14 @@ public sealed class PyGenerator : PyObject
     private bool _running;
 
     /// <summary>Creates a generator over a prepared frame.</summary>
-    internal PyGenerator(VirtualMachine machine, VirtualMachine.Frame frame) =>
+    internal PyGenerator(VirtualMachine machine, VirtualMachine.Frame frame)
+    {
+        Frame = frame;
         _enumerator = GeneratorRunner.Run(machine, frame, _channel).GetEnumerator();
+    }
+
+    /// <summary>The suspended frame, whose locals are memory the program holds.</summary>
+    internal VirtualMachine.Frame Frame { get; }
 
     /// <inheritdoc />
     public override string TypeName => "generator";
@@ -49,6 +55,12 @@ public sealed class PyGenerator : PyObject
         {
             throw new PyRaise(PyErrors.ValueError("generator already executing"));
         }
+
+        // A `yield from` chain a million generators long resumes each from the one above
+        // it in C#, with no frame in between: each resumption is charged to the call
+        // depth, as CPython charges it, so the chain ends in a RecursionError rather than
+        // a host stack overflow.
+        RecursionGuard.Charge();
 
         _started = true;
         _running = true;
@@ -72,6 +84,7 @@ public sealed class PyGenerator : PyObject
         finally
         {
             _running = false;
+            RecursionGuard.Release();
         }
     }
 

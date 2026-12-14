@@ -29,8 +29,28 @@ namespace Wacs.Core.Runtime.GC
         private readonly Value[] _data;
         private readonly StructType _definition;
 
-        public StoreStruct(StructIdx storeIndex, StructType def, Stack<Value> fieldVals)
+        /// <summary>Computerwelt: the budget charged for the struct's storage, and the charge (given back when collected).</summary>
+        private HeapBudget? _budget;
+        private long _charge;
+
+        private void Charge(HeapBudget? budget, long n)
         {
+            if (budget is null)
+            {
+                System.GC.SuppressFinalize(this);
+                return;
+            }
+            long bytes = HeapBudget.ObjectBytes(n);
+            budget.Charge(bytes);
+            _charge = bytes;
+            _budget = budget;
+        }
+
+        ~StoreStruct() => _budget?.Release(_charge);
+
+        public StoreStruct(HeapBudget? budget, StructIdx storeIndex, StructType def, Stack<Value> fieldVals)
+        {
+            Charge(budget, fieldVals.Count);
             StructIndex = storeIndex;
             _definition = def;
 
@@ -42,8 +62,9 @@ namespace Wacs.Core.Runtime.GC
         }
 
         //Defaults
-        public StoreStruct(StructIdx storeIndex, StructType def)
+        public StoreStruct(HeapBudget? budget, StructIdx storeIndex, StructType def)
         {
+            Charge(budget, def.FieldTypes.Length);
             StructIndex = storeIndex;
             _definition = def;
             var fieldTypes = _definition.FieldTypes;

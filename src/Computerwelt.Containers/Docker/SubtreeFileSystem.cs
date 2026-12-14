@@ -85,42 +85,88 @@ internal sealed class SubtreeFileSystem : IRandomAccessFileSystem
         return Inner(done);
     }
 
+    /// <summary>
+    /// One operation at a time: a path is resolved (every link followed within the view) and then
+    /// used, and a container writing through a view could otherwise swap a directory for a link
+    /// between the two, which the inner file system would follow outside the subtree. The lock is
+    /// the inner file system's, shared by every view of it: two volumes over overlapping
+    /// directories (or two containers sharing one) could swap a directory under each other.
+    /// </summary>
+    SemaphoreSlim Gate => s_gates.GetValue(_inner, _ => new SemaphoreSlim(1, 1));
+
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IFileSystem, SemaphoreSlim> s_gates = new();
+
+    async ValueTask<Release> LockAsync(CancellationToken ct)
+    {
+        SemaphoreSlim gate = Gate;
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        return new Release(gate);
+    }
+
+    readonly struct Release(SemaphoreSlim gate) : IDisposable
+    {
+        public void Dispose() => gate.Release();
+    }
+
     VPath Inner(List<string> segments) => segments.Count == 0 ? _root : _root.Join(string.Join('/', segments));
 
     ValueTask<VPath> Follow(VPath path, CancellationToken ct) => MapAsync(path, followLast: true, ct);
 
     ValueTask<VPath> NoFollow(VPath path, CancellationToken ct) => MapAsync(path, followLast: false, ct);
 
-    public async ValueTask<byte[]> ReadFileAsync(VPath path, CancellationToken cancellationToken = default) =>
-        await _inner.ReadFileAsync(await Follow(path, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+    public async ValueTask<byte[]> ReadFileAsync(VPath path, CancellationToken cancellationToken = default)
+    {
+        using Release held = await LockAsync(cancellationToken).ConfigureAwait(false);
+        return await _inner.ReadFileAsync(await Follow(path, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+    }
 
-    public async ValueTask WriteFileAsync(VPath path, ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default) =>
+    public async ValueTask WriteFileAsync(VPath path, ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default)
+    {
+        using Release held = await LockAsync(cancellationToken).ConfigureAwait(false);
         await _inner.WriteFileAsync(await Follow(path, cancellationToken).ConfigureAwait(false), content, cancellationToken).ConfigureAwait(false);
+    }
 
-    public async ValueTask AppendFileAsync(VPath path, ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default) =>
+    public async ValueTask AppendFileAsync(VPath path, ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default)
+    {
+        using Release held = await LockAsync(cancellationToken).ConfigureAwait(false);
         await _inner.AppendFileAsync(await Follow(path, cancellationToken).ConfigureAwait(false), content, cancellationToken).ConfigureAwait(false);
+    }
 
-    public async ValueTask CreateDirectoryAsync(VPath path, bool recursive, CancellationToken cancellationToken = default) =>
+    public async ValueTask CreateDirectoryAsync(VPath path, bool recursive, CancellationToken cancellationToken = default)
+    {
+        using Release held = await LockAsync(cancellationToken).ConfigureAwait(false);
         await _inner.CreateDirectoryAsync(await Follow(path, cancellationToken).ConfigureAwait(false), recursive, cancellationToken).ConfigureAwait(false);
+    }
 
     public async ValueTask RemoveAsync(VPath path, bool recursive, CancellationToken cancellationToken = default)
     {
+        using Release held = await LockAsync(cancellationToken).ConfigureAwait(false);
         VPath inner = await NoFollow(path, cancellationToken).ConfigureAwait(false);
         if (inner == _root) throw FsErrors.PermissionDenied(path);
         await _inner.RemoveAsync(inner, recursive, cancellationToken).ConfigureAwait(false);
     }
 
-    public async ValueTask<FileMetadata> StatAsync(VPath path, CancellationToken cancellationToken = default) =>
-        await _inner.StatAsync(await Follow(path, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+    public async ValueTask<FileMetadata> StatAsync(VPath path, CancellationToken cancellationToken = default)
+    {
+        using Release held = await LockAsync(cancellationToken).ConfigureAwait(false);
+        return await _inner.StatAsync(await Follow(path, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+    }
 
-    public async ValueTask<FileMetadata> StatLinkAsync(VPath path, CancellationToken cancellationToken = default) =>
-        await _inner.StatLinkAsync(await NoFollow(path, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+    public async ValueTask<FileMetadata> StatLinkAsync(VPath path, CancellationToken cancellationToken = default)
+    {
+        using Release held = await LockAsync(cancellationToken).ConfigureAwait(false);
+        return await _inner.StatLinkAsync(await NoFollow(path, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+    }
 
-    public async ValueTask<IReadOnlyList<DirectoryEntry>> ReadDirectoryAsync(VPath path, CancellationToken cancellationToken = default) =>
-        await _inner.ReadDirectoryAsync(await Follow(path, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+    public async ValueTask<IReadOnlyList<DirectoryEntry>> ReadDirectoryAsync(VPath path, CancellationToken cancellationToken = default)
+    {
+        using Release held = await LockAsync(cancellationToken).ConfigureAwait(false);
+        return await _inner.ReadDirectoryAsync(await Follow(path, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+    }
 
     public async ValueTask<bool> ExistsAsync(VPath path, CancellationToken cancellationToken = default)
     {
+        using Release held = await LockAsync(cancellationToken).ConfigureAwait(false);
         try
         {
             return await _inner.ExistsAsync(await Follow(path, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
@@ -133,30 +179,47 @@ internal sealed class SubtreeFileSystem : IRandomAccessFileSystem
 
     public async ValueTask RenameAsync(VPath from, VPath to, CancellationToken cancellationToken = default)
     {
+        using Release held = await LockAsync(cancellationToken).ConfigureAwait(false);
         VPath a = await NoFollow(from, cancellationToken).ConfigureAwait(false);
         VPath b = await NoFollow(to, cancellationToken).ConfigureAwait(false);
         if (a == _root || b == _root) throw FsErrors.PermissionDenied(a == _root ? from : to);
         await _inner.RenameAsync(a, b, cancellationToken).ConfigureAwait(false);
     }
 
-    public async ValueTask CopyAsync(VPath from, VPath to, CancellationToken cancellationToken = default) =>
+    public async ValueTask CopyAsync(VPath from, VPath to, CancellationToken cancellationToken = default)
+    {
+        using Release held = await LockAsync(cancellationToken).ConfigureAwait(false);
         await _inner.CopyAsync(await Follow(from, cancellationToken).ConfigureAwait(false), await Follow(to, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+    }
 
     // The target is stored as written: it is resolved, within this view, when it is followed.
-    public async ValueTask CreateSymlinkAsync(string target, VPath link, CancellationToken cancellationToken = default) =>
+    public async ValueTask CreateSymlinkAsync(string target, VPath link, CancellationToken cancellationToken = default)
+    {
+        using Release held = await LockAsync(cancellationToken).ConfigureAwait(false);
         await _inner.CreateSymlinkAsync(target, await NoFollow(link, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+    }
 
-    public async ValueTask<string> ReadSymlinkAsync(VPath path, CancellationToken cancellationToken = default) =>
-        await _inner.ReadSymlinkAsync(await NoFollow(path, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+    public async ValueTask<string> ReadSymlinkAsync(VPath path, CancellationToken cancellationToken = default)
+    {
+        using Release held = await LockAsync(cancellationToken).ConfigureAwait(false);
+        return await _inner.ReadSymlinkAsync(await NoFollow(path, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+    }
 
-    public async ValueTask ChangeModeAsync(VPath path, int mode, CancellationToken cancellationToken = default) =>
+    public async ValueTask ChangeModeAsync(VPath path, int mode, CancellationToken cancellationToken = default)
+    {
+        using Release held = await LockAsync(cancellationToken).ConfigureAwait(false);
         await _inner.ChangeModeAsync(await Follow(path, cancellationToken).ConfigureAwait(false), mode, cancellationToken).ConfigureAwait(false);
+    }
 
-    public async ValueTask SetModifiedTimeAsync(VPath path, DateTimeOffset time, CancellationToken cancellationToken = default) =>
+    public async ValueTask SetModifiedTimeAsync(VPath path, DateTimeOffset time, CancellationToken cancellationToken = default)
+    {
+        using Release held = await LockAsync(cancellationToken).ConfigureAwait(false);
         await _inner.SetModifiedTimeAsync(await Follow(path, cancellationToken).ConfigureAwait(false), time, cancellationToken).ConfigureAwait(false);
+    }
 
     public async ValueTask<int> ReadAtAsync(VPath path, long offset, Memory<byte> buffer, CancellationToken cancellationToken = default)
     {
+        using Release held = await LockAsync(cancellationToken).ConfigureAwait(false);
         VPath inner = await Follow(path, cancellationToken).ConfigureAwait(false);
         if (_inner is IRandomAccessFileSystem random) return await random.ReadAtAsync(inner, offset, buffer, cancellationToken).ConfigureAwait(false);
         byte[] all = await _inner.ReadFileAsync(inner, cancellationToken).ConfigureAwait(false);
@@ -168,6 +231,7 @@ internal sealed class SubtreeFileSystem : IRandomAccessFileSystem
 
     public async ValueTask WriteAtAsync(VPath path, long offset, ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default)
     {
+        using Release held = await LockAsync(cancellationToken).ConfigureAwait(false);
         VPath inner = await Follow(path, cancellationToken).ConfigureAwait(false);
         if (_inner is IRandomAccessFileSystem random)
         {
@@ -185,6 +249,7 @@ internal sealed class SubtreeFileSystem : IRandomAccessFileSystem
 
     public async ValueTask TruncateAsync(VPath path, long length, CancellationToken cancellationToken = default)
     {
+        using Release held = await LockAsync(cancellationToken).ConfigureAwait(false);
         VPath inner = await Follow(path, cancellationToken).ConfigureAwait(false);
         if (_inner is IRandomAccessFileSystem random)
         {

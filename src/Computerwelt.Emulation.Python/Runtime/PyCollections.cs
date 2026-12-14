@@ -16,15 +16,127 @@ internal static class RecursionGuard
     [ThreadStatic]
     private static HashSet<object>? active;
 
-    /// <summary>Enters <paramref name="value"/>, or returns false when already inside it.</summary>
+    /// <summary>
+    /// Levels charged on this thread when no machine is running — a host calling
+    /// <c>Repr</c> on a value outside a run — with the machine's own default as the limit.
+    /// </summary>
+    [ThreadStatic]
+    private static int t_unhostedDepth;
+
+    /// <summary>The limit applied with no machine running: the default call depth.</summary>
+    private static int UnhostedLimit => ExecutionLimits.Default.MaxRecursionDepth;
+
+    /// <summary>The exception for a host stack about to run out: a RecursionError, as CPython raises.</summary>
+    internal static PyRaise StackExhausted() =>
+        new(new PyException(PyExceptionType.RecursionError, "maximum recursion depth exceeded"));
+
+    /// <summary>
+    /// Charges one level of recursion in host code — a container's <c>repr</c>, <c>==</c>,
+    /// ordering or hash recursing into its elements — against the same depth the program's
+    /// own calls are charged to, as upstream does.
+    /// </summary>
+    /// <remarks>
+    /// A list nested a million deep is a few lines of Python, and walking it recurses once
+    /// per level in C#. Unbounded, that is a host stack overflow, which .NET cannot catch:
+    /// the process dies, and every tenant in it. Bounded, it is a <c>RecursionError</c> the
+    /// program can see and catch.
+    /// </remarks>
+    public static void Charge()
+    {
+        if (VirtualMachine.Running is { } machine)
+        {
+            machine.ChargeRecursion();
+            return;
+        }
+
+        if (++t_unhostedDepth > UnhostedLimit || !System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+        {
+            t_unhostedDepth--;
+            throw StackExhausted();
+        }
+    }
+
+    /// <summary>
+    /// Raises <c>RecursionError</c> when the host stack is nearly spent, charging no level.
+    /// </summary>
+    /// <remarks>
+    /// For recursion with no scope to charge a level over — an iterator pulling from an
+    /// iterator pulling from an iterator, <c>map(f, map(f, …))</c> nested a million deep.
+    /// </remarks>
+    public static void EnsureStack()
+    {
+        if (!System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+        {
+            throw StackExhausted();
+        }
+    }
+
+    /// <summary>Gives back a level taken with <see cref="Charge"/>.</summary>
+    public static void Release()
+    {
+        if (VirtualMachine.Running is { } machine)
+        {
+            machine.ReleaseRecursion();
+        }
+        else
+        {
+            t_unhostedDepth--;
+        }
+    }
+
+    /// <summary>One charged level, released when disposed.</summary>
+    public static Level Descend()
+    {
+        Charge();
+        return default;
+    }
+
+    /// <summary>A level taken by <see cref="Descend"/>; a struct, so a per-element use allocates nothing.</summary>
+    public readonly struct Level : IDisposable
+    {
+        /// <inheritdoc />
+        public void Dispose() => Release();
+    }
+
+    /// <summary>
+    /// Enters <paramref name="value"/>, or returns false when already inside it — or when
+    /// entering would pass the recursion limit.
+    /// </summary>
+    /// <remarks>
+    /// Entering charges a level of recursion (see <see cref="Charge"/>). A rendering that
+    /// cannot go deeper elides the rest as <c>...</c>, which is upstream's answer for a
+    /// repr past the limit; a comparison (<see cref="EnterComparison"/>) raises instead.
+    /// </remarks>
     public static bool TryEnter(object value)
     {
         active ??= new HashSet<object>(ReferenceEqualityComparer.Instance);
-        return active.Add(value);
+
+        if (!active.Add(value))
+        {
+            return false;
+        }
+
+        try
+        {
+            Charge();
+        }
+        catch (PyRaise raise) when (raise.Exception.ExceptionType == PyExceptionType.RecursionError)
+        {
+            active.Remove(value);
+            return false;
+        }
+
+        return true;
     }
 
     /// <summary>Leaves a container entered with <see cref="TryEnter"/>.</summary>
-    public static void Exit(object value) => active?.Remove(value);
+    public static void Exit(object value)
+    {
+        if (active?.Remove(value) == true)
+        {
+            Release();
+        }
+    }
 
     /// <summary>
     /// Enters a container for a comparison, refusing to re-enter one already being
@@ -73,6 +185,7 @@ public sealed class PyList : PyObject
     {
         for (var i = 0; i < Items.Count; i++)
         {
+            VirtualMachine.Tick();
             yield return Items[i];
         }
     }
@@ -99,6 +212,7 @@ public sealed class PyList : PyObject
                     text.Append(", ");
                 }
 
+                VirtualMachine.Tick();
                 text.Append(Items[i].Repr());
             }
 
@@ -192,6 +306,8 @@ public sealed class PyList : PyObject
 
         for (var i = 0; i < left.Count; i++)
         {
+            VirtualMachine.Tick();
+
             if (!SameOrEqual(left[i], right[i]))
             {
                 return false;
@@ -217,10 +333,15 @@ public sealed class PyList : PyObject
 
     internal static int CompareSequences(IReadOnlyList<PyObject> left, IReadOnlyList<PyObject> right)
     {
+        // Ordering recurses into the first differing pair, which may itself be a sequence.
+        using var level = RecursionGuard.Descend();
+
         var shared = Math.Min(left.Count, right.Count);
 
         for (var i = 0; i < shared; i++)
         {
+            VirtualMachine.Tick();
+
             if (SameOrEqual(left[i], right[i]))
             {
                 continue;
@@ -315,6 +436,8 @@ public class PyTuple : PyObject
     /// <inheritdoc />
     public override BigInteger PyHash()
     {
+        // A tuple of tuples hashes by recursion, as deep as the nesting goes.
+        using var level = RecursionGuard.Descend();
         var hash = new BigInteger(0x345678);
 
         foreach (var item in Items)
@@ -814,6 +937,9 @@ public sealed class PySet : PyObject
     /// <inheritdoc />
     public override string Repr()
     {
+        // A frozenset of frozensets renders by recursion.
+        using var level = RecursionGuard.Descend();
+
         // There is no empty-set literal; `set()` is the only way to write one. A frozenset
         // always names its type, since `{1, 2}` would read back as a set.
         if (_items.Count == 0)
@@ -835,6 +961,24 @@ public sealed class PySet : PyObject
             return base.PyHash();
         }
 
+        // A frozenset cannot change, so its hash is worked out once, as CPython does. That
+        // is also what lets `frozenset({y})` be built over a deeply nested `y` without
+        // re-walking the whole nesting at every level.
+        if (_cachedHash is { } cached)
+        {
+            return cached;
+        }
+
+        using var level = RecursionGuard.Descend();
+        var computed = ComputeFrozenHash();
+        _cachedHash = computed;
+        return computed;
+    }
+
+    private BigInteger? _cachedHash;
+
+    private BigInteger ComputeFrozenHash()
+    {
         // Order must not matter, so the members' hashes are combined commutatively.
         var hash = BigInteger.Zero;
 
@@ -1027,6 +1171,7 @@ public sealed class PyRange : PyObject
 
         for (BigInteger i = 0; i < count; i++)
         {
+            VirtualMachine.Tick();
             yield return PyInt.From(Start + (i * Step));
         }
     }
@@ -1159,8 +1304,24 @@ public sealed class PyView : PyObject
     }
 
     /// <inheritdoc />
-    public override string Repr() =>
-        TypeName + "([" + string.Join(", ", Members.Select(static i => i.Repr())) + "])";
+    public override string Repr()
+    {
+        // A view's members may be views of dicts holding views, nested without end, or
+        // the dict it views: elided past the depth or on a cycle, as containers are.
+        if (!RecursionGuard.TryEnter(this))
+        {
+            return "...";
+        }
+
+        try
+        {
+            return TypeName + "([" + string.Join(", ", Members.Select(static i => i.Repr())) + "])";
+        }
+        finally
+        {
+            RecursionGuard.Exit(this);
+        }
+    }
 
     /// <inheritdoc />
     /// <remarks>
@@ -1174,6 +1335,8 @@ public sealed class PyView : PyObject
         {
             return true;
         }
+
+        using var level = RecursionGuard.Descend();
 
         return IsSetLike && other switch
         {

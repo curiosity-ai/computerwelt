@@ -27,6 +27,8 @@ internal sealed class NetRoutes : INetBackend
     const uint RouteBase = (198u << 24) | (51u << 16) | (100u << 8);
     const int MaxRoutes = 254;
     const int MaxHead = 16 * 1024;
+    /// <summary>Pipelined requests parsed ahead of the one being answered; past it the rest wait unparsed (and close the guest's window).</summary>
+    internal const int MaxPipelined = 32;
 
     sealed record Route(string Name, string Ip, string? Target, HttpMessageInvoker? Handler);
 
@@ -182,7 +184,14 @@ internal sealed class NetRoutes : INetBackend
             o._loop.Post(_ => { if (!_dead) _ev.OnConnect(); }, null);
         }
 
-        public long Buffered => 0;
+        // Unparsed bytes: requests past MaxPipelined wait here, so the guest's window closes on them.
+        public long Buffered
+        {
+            get
+            {
+                lock (_lock) return _text.Length;
+            }
+        }
 
         void Emit(byte[] b)
         {
@@ -216,14 +225,16 @@ internal sealed class NetRoutes : INetBackend
 
         public void Abort() => Finish(new IOException("backend closed"));
 
-        void Parse()
+        /// <summary>Parses what it can (under the lock); true when bytes were taken.</summary>
+        bool Parse()
         {
-            while (!_closing)
+            int before = _text.Length;
+            while (!_closing && _queue.Count < MaxPipelined)
             {
                 int lead = 0;
                 while (lead + 1 < _text.Length && _text[lead] == '\r' && _text[lead + 1] == '\n') lead += 2;
                 _text.Remove(0, lead);
-                string t = _text.ToString();
+                string t = _text.ToString(0, Math.Min(_text.Length, MaxHead + 4));   // a head ends within MaxHead, or is refused
                 int i = t.IndexOf("\r\n\r\n", StringComparison.Ordinal);
                 if (i < 0)
                 {
@@ -240,6 +251,7 @@ internal sealed class NetRoutes : INetBackend
                 if (req.Close) _closing = true;
             }
             if (_closing) _text.Clear();
+            return _text.Length < before;
         }
 
         void Schedule()
@@ -256,15 +268,22 @@ internal sealed class NetRoutes : INetBackend
             {
                 Req? req;
                 bool finish = false;
+                bool drained = false;
                 lock (_lock)
                 {
                     if (_dead) return;
-                    if (!_queue.TryDequeue(out req))
+                    if (_queue.TryDequeue(out req))
+                    {
+                        // Room in the queue: requests held back unparsed come in, and the window opens.
+                        drained = _text.Length > 0 && Parse();
+                    }
+                    else
                     {
                         _running = false;
                         finish = _closing || _guestEnded;
                     }
                 }
+                if (drained) _ev.OnDrain();
                 if (req is null)
                 {
                     if (finish) Finish(null);

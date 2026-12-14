@@ -235,6 +235,7 @@ namespace Wacs.Core.Bin
 
         public static void WriteInstructions(BinaryWriter w, InstructionSequence seq)
         {
+            Wacs.Core.BinaryModuleParser.EnsureStack(); // Computerwelt: recursion over block nesting
             for (int i = 0; i < seq.Count; i++)
                 WriteInstruction(w, seq[i]!);
         }

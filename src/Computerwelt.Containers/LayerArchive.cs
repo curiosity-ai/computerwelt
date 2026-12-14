@@ -83,6 +83,9 @@ public static class LayerArchive
                 {
                     await EnsureParentAsync(fs, p, cancellationToken).ConfigureAwait(false);
                     await RemoveExistingAsync(fs, p, cancellationToken).ConfigureAwait(false);
+                    // A size the archive claims is checked before anything is allocated or written for it.
+                    if (fs is InMemoryFileSystem limited && entry.Length > limited.Limits.MaxFileBytes)
+                        throw new InvalidDataException($"{p}: {entry.Length} bytes, more than a file may hold ({limited.Limits.MaxFileBytes})");
                     if (contents is not null && fs is InMemoryFileSystem memory && entry.Length > 0 && entry.DataStream is { } stream)
                     {
                         ExternalFileContent external = await contents.AppendAsync(stream, entry.Length, cancellationToken).ConfigureAwait(false);

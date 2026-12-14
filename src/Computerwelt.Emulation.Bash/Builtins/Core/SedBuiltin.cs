@@ -120,7 +120,7 @@ public sealed class SedBuiltin : IBuiltin
                 for (var i = 0; i < inputs.Count; i++)
                 {
                     var output = new StringBuilder();
-                    var code = Run(program, TextHelpers.SplitLines(inputs[i].Content), quiet, output, files);
+                    var code = Run(program, TextHelpers.SplitLines(inputs[i].Content), quiet, output, files, context.Budget);
 
                     if (inPlace && inputs[i].Name != "-")
                     {
@@ -143,7 +143,7 @@ public sealed class SedBuiltin : IBuiltin
             else
             {
                 var lines = inputs.SelectMany(static i => TextHelpers.SplitLines(i.Content)).ToArray();
-                var code = Run(program, lines, quiet, builder, files);
+                var code = Run(program, lines, quiet, builder, files, context.Budget);
 
                 if (code != 0)
                 {
@@ -217,7 +217,7 @@ public sealed class SedBuiltin : IBuiltin
 
     /// <summary>Runs the parsed program over the input lines.</summary>
     /// <returns>The exit code a <c>q</c> or <c>Q</c> asked for, or zero.</returns>
-    private static int Run(SedProgram program, string[] lines, bool quiet, StringBuilder output, SedFiles files)
+    private static int Run(SedProgram program, string[] lines, bool quiet, StringBuilder output, SedFiles files, ExecutionBudget budget)
     {
         // Ranges are stateful, and `-s` runs the same program over each file in turn.
         program.Reset();
@@ -234,7 +234,7 @@ public sealed class SedBuiltin : IBuiltin
 
             do
             {
-                flow = Execute(program, state, quiet, output, files);
+                flow = Execute(program, state, quiet, output, files, budget);
             }
             while (flow == SedFlow.Restart);
 
@@ -266,7 +266,7 @@ public sealed class SedBuiltin : IBuiltin
     /// and <c>T</c> can be a plain assignment to the program counter. A block is an
     /// instruction that either falls through into its body or jumps past it.
     /// </remarks>
-    private static SedFlow Execute(SedProgram program, SedState state, bool quiet, StringBuilder output, SedFiles files)
+    private static SedFlow Execute(SedProgram program, SedState state, bool quiet, StringBuilder output, SedFiles files, ExecutionBudget budget)
     {
         var commands = program.Commands;
         var pc = 0;
@@ -283,6 +283,8 @@ public sealed class SedBuiltin : IBuiltin
 
             var command = commands[pc];
 
+            budget.ChargeWork(1);
+
             if (!command.Address.Matches(state))
             {
                 pc = command.Kind == SedKind.Block ? command.Jump : pc + 1;
@@ -295,6 +297,10 @@ public sealed class SedBuiltin : IBuiltin
                     state.PatternSpace = command.Substitute!.Apply(state.PatternSpace, out var changed);
                     if (changed)
                     {
+                        // A substitution costs what it produced: a loop that grows the pattern
+                        // space (`:a;s/a/aa/;ba`) runs into the work limit, and the clock, long
+                        // before the step cap.
+                        budget.ChargeWork(state.PatternSpace.Length);
                         state.Substituted = true;
 
                         if (command.Substitute.Print)
@@ -960,6 +966,13 @@ public sealed class SedBuiltin : IBuiltin
             List<SedCommand> commands,
             Dictionary<string, int> labels)
         {
+            // `{` blocks recurse; a script nested deep enough to spend the host stack is
+            // a script error, not a crash of the process.
+            if (!System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+            {
+                throw new FormatException("blocks nested too deeply");
+            }
+
             while (position < script.Length)
             {
                 SkipSeparators(script, ref position);

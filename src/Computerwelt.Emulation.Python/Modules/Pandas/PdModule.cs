@@ -82,6 +82,9 @@ public static class PdModule
         ((PyType)module.GetAttribute("MultiIndex")!).Members["from_product"] = F("from_product", ["iterables", "sortorder", "names"], a =>
         {
             var levels = Pd.List(a.Required("iterables")).Select(Pd.List).ToList();
+
+            // The product's size is known before it is built: refused up front.
+            Pd.CheckSize(levels.Aggregate(1L, static (total, level) => total > Pd.MaxCells ? total : total * level.Count) * Math.Max(1, levels.Count));
             IEnumerable<List<PyObject>> product = [[]];
             foreach (var level in levels)
             {

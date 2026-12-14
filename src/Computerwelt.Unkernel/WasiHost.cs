@@ -21,6 +21,7 @@ internal sealed class WasiHost
     public const int Success = 0;
     public const int ErrAgain = 6;
     public const int ErrBadf = 8;
+    public const int ErrFault = 21;
     public const int ErrInval = 28;
     public const int ErrNoent = 44;
     public const int ErrNotdir = 54;
@@ -374,10 +375,17 @@ internal sealed class WasiHost
         return count;
     }
 
+    /// <summary><paramref name="length"/> bytes at <paramref name="address"/> lie in guest memory, and their 32-bit addresses do not wrap.</summary>
+    bool InMemory(uint address, long length) => length >= 0 && address + length <= Math.Min(M.Length, 1L << 32);
+
     int PollOneoff(uint inp, uint @out, int nsubs, uint nevents)
     {
         _k.ThrowIfExited();
-        if (nsubs == 0) return ErrInval;
+        if (nsubs <= 0) return ErrInval;
+        // nsubs is the kernel's: the subscriptions (48 bytes each) and the events (32 each) must be in
+        // memory before anything is allocated for them, so a count past it is EFAULT, not an allocation
+        // of the kernel's choosing.
+        if (!InMemory(inp, 48L * nsubs) || !InMemory(@out, 32L * nsubs) || !InMemory(nevents, 4)) return ErrFault;
         Span<Subscription> subs = nsubs <= 8 ? stackalloc Subscription[nsubs] : new Subscription[nsubs];
         ReadSubscriptions(inp, nsubs, subs);
         // The idle wait: reset the wake signal before looking, so that a

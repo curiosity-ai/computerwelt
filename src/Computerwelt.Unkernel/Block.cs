@@ -82,6 +82,8 @@ internal sealed class BlockHost(Kernel k, IReadOnlyList<IBlockDevice> disks)
     // struct kwblk_req (packed): dev u32 @0, op u32 @4, sector u64 @8, bytes u64 @16,
     // nr_segs u32 @24, status s32 @28, segs[] {addr u64, len u64} @32.
     const int ReqSegs = 32;
+    /// <summary>The most segments one request may have (the driver sends far fewer: a request is bounded by the queue limits).</summary>
+    const uint MaxSegments = 4096;
 
     public BlockStats Stats { get; } = new();
 
@@ -113,12 +115,26 @@ internal sealed class BlockHost(Kernel k, IReadOnlyList<IBlockDevice> disks)
         GuestMemory m = k.Memory;
         int dev = (int)m.U32(p);
         int op = (int)m.U32(p + 4);
-        long off = (long)m.U64(p + 8) * 512;
-        long bytes = (long)m.U64(p + 16);
-        int nseg = (int)m.U32(p + 24);
+        ulong sector = m.U64(p + 8), rawBytes = m.U64(p + 16);
+        uint nseg = m.U32(p + 24);
         if ((uint)dev >= (uint)disks.Count) return -Enodev;
         IBlockDevice d = disks[dev];
-        if (op != OpFlush && off + bytes > d.Size) return -Eio;
+        // Every number here is the guest's: the request must lie within the disk (overflow-free),
+        // and its segments add up to exactly the request, each within one span of guest memory.
+        if (op != OpFlush)
+        {
+            ulong size = (ulong)d.Size;
+            if (sector > size / 512 || rawBytes > size - sector * 512 || nseg > MaxSegments) return -Eio;
+            ulong sum = 0;
+            for (uint i = 0; i < nseg; i++)
+            {
+                ulong len = m.U64(p + ReqSegs + 16L * i + 8);
+                if (len > int.MaxValue || len > rawBytes - sum) return -Eio;
+                sum += len;
+            }
+            if (sum != rawBytes) return -Eio;
+        }
+        long off = (long)(sector * 512), bytes = (long)rawBytes;
         try
         {
             switch (op)
@@ -126,9 +142,9 @@ internal sealed class BlockHost(Kernel k, IReadOnlyList<IBlockDevice> disks)
                 case OpRead:
                     Stats.Reads++;
                     Stats.BytesRead += bytes;
-                    for (int i = 0; i < nseg; i++)
+                    for (uint i = 0; i < nseg; i++)
                     {
-                        long addr = (long)m.U64(p + ReqSegs + 16 * i), len = (long)m.U64(p + ReqSegs + 16 * i + 8);
+                        long addr = (long)m.U64(p + ReqSegs + 16L * i), len = (long)m.U64(p + ReqSegs + 16L * i + 8);
                         d.Read(off, m.Span(addr, (int)len));
                         off += len;
                     }
@@ -137,9 +153,9 @@ internal sealed class BlockHost(Kernel k, IReadOnlyList<IBlockDevice> disks)
                     if (d.ReadOnly) return -Erofs;
                     Stats.Writes++;
                     Stats.BytesWritten += bytes;
-                    for (int i = 0; i < nseg; i++)
+                    for (uint i = 0; i < nseg; i++)
                     {
-                        long addr = (long)m.U64(p + ReqSegs + 16 * i), len = (long)m.U64(p + ReqSegs + 16 * i + 8);
+                        long addr = (long)m.U64(p + ReqSegs + 16L * i), len = (long)m.U64(p + ReqSegs + 16L * i + 8);
                         d.Write(off, m.Span(addr, (int)len));
                         off += len;
                     }

@@ -367,6 +367,40 @@ public class CommandTests(CommandSandbox fixture, ITestOutputHelper output) : IC
         Assert.Contains("Permission denied", (await Run("su alice -c 'hostcat /tmp/shared'")).Stderr.ToString(), StringComparison.Ordinal);
     }
 
+    /// <summary>A process in a pid namespace knows only its own number there: it is the kernel's stamp that names it.</summary>
+    [Fact]
+    public async Task AHostCommand_RunsFromAPidNamespace()
+    {
+        Assert.Equal("secret-ns\n", await Sh("echo secret-ns > /root/ns-file && chmod 600 /root/ns-file && unshare -p -f sh -c 'hostcat /root/ns-file'"));
+    }
+
+    /// <summary>
+    /// A command runs as the process the guest kernel says opened its connection, whatever pid it
+    /// claims: a user who hand-builds the request and names a root daemon's pid (one that runs
+    /// kwbox too, which once passed every check) is served as herself, not as root.
+    /// </summary>
+    [Fact]
+    public async Task AForgedPid_IsIgnored()
+    {
+        await Sh("id alice >/dev/null 2>&1 || adduser -D -H -u 1000 alice; echo secret > /root/secret && chmod 600 /root/secret; true");
+        string pidText = (await Sh("for p in /proc/[0-9]*; do case \"$(readlink $p/exe)\" in */usr/bin/kwbox) " +
+            "[ \"$(awk '/^Uid:/{print $5}' $p/status)\" = 0 ] && echo ${p#/proc/};; esac; done | grep -vx 1 | head -1")).Trim();
+        Assert.True(uint.TryParse(pidText, out uint pid), $"no root kwbox process found: '{pidText}'");
+        var start = new byte[21];
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(start, 1);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(start.AsSpan(8), pid);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(start.AsSpan(12), 1000);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(start.AsSpan(16), 1000);
+        start[20] = (byte)'/';
+        byte[] frames = [.. Kwtty.Frame(HostCommandTable.Arg, "hostcat"u8), .. Kwtty.Frame(HostCommandTable.Arg, "/root/secret"u8), .. Kwtty.Frame(HostCommandTable.Start, start)];
+        ExecResult r = await Linux.ExecAsync("cat > /tmp/forged; chmod 644 /tmp/forged; su alice -c '(cat /tmp/forged; sleep 2) | kwbox vsock connect 1020'", frames);
+        output.WriteLine($"[{r.ExitCode}] {r.Stdout}{r.Stderr}");
+        string said = r.Stdout.ToString() + r.Stderr.ToString();
+        Assert.DoesNotContain("secret", said.Replace("/root/secret", "", StringComparison.Ordinal), StringComparison.Ordinal);
+        // The claim is ignored: the command runs as the process that opened the connection, alice's.
+        Assert.Contains("Permission denied", said, StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task ACommandInAChroot_SeesTheChroot()
     {
@@ -522,6 +556,22 @@ public class HostRootCommandTests(HostRootCommandSandbox fixture, ITestOutputHel
         ExecResult r = await Run(script);
         Assert.True(r.ExitCode == 0, $"exit {r.ExitCode} for: {script}\nstdout: {r.Stdout}\nstderr: {r.Stderr}");
         return r.Stdout.ToString();
+    }
+
+    /// <summary>
+    /// The host root's own view is root's in init's namespaces: another user's command is served by
+    /// the guest as that user (it once read and wrote the whole root with no permission check).
+    /// </summary>
+    [Fact]
+    public async Task AnotherUsersCommand_HasThatUsersAccess_UnderAHostRoot()
+    {
+        await Sh("id alice >/dev/null 2>&1 || adduser -D -H -u 1000 alice; echo secret > /root/hr-secret && chmod 600 /root/hr-secret; true");
+        Assert.Equal("secret\n", await Sh("hostcat /root/hr-secret"));
+        ExecResult r = await Run("su alice -c 'hostcat /root/hr-secret'");
+        Assert.NotEqual(0, r.ExitCode);
+        Assert.Contains("Permission denied", r.Stderr.ToString(), StringComparison.Ordinal);
+        Assert.Contains("Permission denied", (await Run("su alice -c 'echo x | hostwrite /etc/hr-evil'")).Stderr.ToString(), StringComparison.Ordinal);
+        Assert.NotEqual(0, (await Run("test -e /etc/hr-evil")).ExitCode);
     }
 
     [Fact]

@@ -240,7 +240,15 @@ public sealed class TarBuiltin : IBuiltin
         bool gzip,
         CancellationToken cancellationToken)
     {
-        var members = await ReadArchiveAsync(context, archive, gzip, cancellationToken);
+        List<Member>? members;
+        try
+        {
+            members = await ReadArchiveAsync(context, archive, gzip, cancellationToken);
+        }
+        catch (InvalidArchiveException e)
+        {
+            return ExecResult.Error($"tar: {archive ?? "-"}: {e.Message}\n", ExitCodes.Usage);
+        }
 
         if (members is null)
         {
@@ -266,7 +274,15 @@ public sealed class TarBuiltin : IBuiltin
         string? directory,
         CancellationToken cancellationToken)
     {
-        var members = await ReadArchiveAsync(context, archive, gzip, cancellationToken);
+        List<Member>? members;
+        try
+        {
+            members = await ReadArchiveAsync(context, archive, gzip, cancellationToken);
+        }
+        catch (InvalidArchiveException e)
+        {
+            return ExecResult.Error($"tar: {archive ?? "-"}: {e.Message}\n", ExitCodes.Usage);
+        }
 
         if (members is null)
         {
@@ -295,9 +311,20 @@ public sealed class TarBuiltin : IBuiltin
                 output.Append(member.Path).Append('\n');
             }
 
-            var target = member.Path.StartsWith('/')
-                ? VPath.Parse(member.Path)
-                : VPath.Resolve(root, member.Path);
+            // As GNU tar: a leading '/' is removed, and a member that climbs with ".." is refused,
+            // so an archive writes only below the directory it is extracted into.
+            var relative = member.Path.TrimStart('/');
+            if (relative.Split('/').Any(c => c == ".."))
+            {
+                return ExecResult.Error($"{output}tar: {member.Path}: Member name contains '..'\n", ExitCodes.Usage);
+            }
+
+            if (relative.Length == 0)
+            {
+                continue;
+            }
+
+            var target = VPath.Resolve(root, relative);
 
             if (member.IsDirectory)
             {
@@ -346,10 +373,11 @@ public sealed class TarBuiltin : IBuiltin
         // requirement — which is what makes `tar -tf x.tar.gz` work.
         if (gzip || (bytes.Length > 2 && bytes[0] == 0x1f && bytes[1] == 0x8b))
         {
-            bytes = Decompress(bytes);
+            // Decompressed into at most what the file system could hold, charged as it grows.
+            bytes = Decompress(bytes, context.FileSystem.Limits.MaxTotalBytes, context);
         }
 
-        return Read(bytes);
+        return Read(bytes, context);
     }
 
     private static byte[] Compress(byte[] bytes)
@@ -364,14 +392,35 @@ public sealed class TarBuiltin : IBuiltin
         return buffer.ToArray();
     }
 
-    private static byte[] Decompress(byte[] bytes)
+    private static byte[] Decompress(byte[] bytes, long max, BuiltinContext context)
     {
         using var source = new MemoryStream(bytes);
         using var gzip = new GZipStream(source, CompressionMode.Decompress);
         using var buffer = new MemoryStream();
-        gzip.CopyTo(buffer);
+        var chunk = new byte[1 << 16];
+        try
+        {
+            for (int n; (n = gzip.Read(chunk, 0, chunk.Length)) > 0;)
+            {
+                if (buffer.Length + n > max)
+                {
+                    throw new LimitExceededException("max_total_bytes", max);
+                }
+
+                context.Budget.ChargeWork(n);
+                buffer.Write(chunk, 0, n);
+            }
+        }
+        catch (InvalidDataException)
+        {
+            throw new InvalidArchiveException("not in gzip format");
+        }
+
         return buffer.ToArray();
     }
+
+    /// <summary>An archive this builtin cannot read: the script's error, never a host exception.</summary>
+    private sealed class InvalidArchiveException(string message) : Exception(message);
 
     /// <summary>Writes members as a ustar archive, closing with the two empty blocks.</summary>
     private static byte[] Write(List<Member> members)
@@ -440,13 +489,14 @@ public sealed class TarBuiltin : IBuiltin
         return header;
     }
 
-    private static List<Member> Read(byte[] bytes)
+    private static List<Member> Read(byte[] bytes, BuiltinContext context)
     {
         var members = new List<Member>();
         var offset = 0;
 
         while (offset + BlockSize <= bytes.Length)
         {
+            context.Budget.ChargeWork(1);
             var name = Text(bytes, offset, 100);
 
             // Two consecutive empty blocks end the archive; one empty name is enough here.
@@ -457,17 +507,21 @@ public sealed class TarBuiltin : IBuiltin
 
             var prefix = Text(bytes, offset + 345, 155);
             var path = prefix.Length > 0 ? prefix + "/" + name : name;
-            var size = (int)Octal(bytes, offset + 124, 12);
+            var size64 = Octal(bytes, offset + 124, 12);
             var type = (char)bytes[offset + 156];
-            var mode = (int)Octal(bytes, offset + 100, 8);
+            var mode = (int)(Octal(bytes, offset + 100, 8) & 0xFFF);
             offset += BlockSize;
 
-            var content = new byte[Math.Max(size, 0)];
-
-            if (size > 0 && offset + size <= bytes.Length)
+            // The size is the archive's: it must fit in what is left of it (a negative or huge one
+            // looped forever or asked for gigabytes).
+            if (size64 < 0 || size64 > bytes.Length - offset)
             {
-                Array.Copy(bytes, offset, content, 0, size);
+                throw new InvalidArchiveException("Unexpected EOF in archive");
             }
+
+            var size = (int)size64;
+            var content = new byte[size];
+            Array.Copy(bytes, offset, content, 0, size);
 
             offset += (size + BlockSize - 1) / BlockSize * BlockSize;
             members.Add(new Member(path, content, type == '5' || path.EndsWith('/'), mode == 0 ? 0b110_100_100 : mode));
@@ -491,6 +545,16 @@ public sealed class TarBuiltin : IBuiltin
     private static long Octal(byte[] bytes, int offset, int length)
     {
         var text = Text(bytes, offset, length).Trim();
-        return text.Length == 0 ? 0 : Convert.ToInt64(text, 8);
+        if (text.Length == 0)
+        {
+            return 0;
+        }
+
+        if (text.Length > 21 || !text.All(c => c is >= '0' and <= '7'))
+        {
+            throw new InvalidArchiveException("This does not look like a tar archive");
+        }
+
+        return Convert.ToInt64(text, 8);
     }
 }

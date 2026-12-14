@@ -56,6 +56,19 @@ namespace Wacs.Core.Runtime.Concurrency
         /// </summary>
         int Notify(MemoryInstance mem, long addr, int maxWaiters);
 
+        /// <summary>
+        /// Computerwelt: <see cref="Wait32(MemoryInstance, long, int, long)"/> for code running in
+        /// <paramref name="context"/>, which the wait polls (<see cref="ExecContext.PollInterrupts"/>)
+        /// so that a host can stop a waiting thread: a wait the guest asked to last forever must not
+        /// outlast the host's interrupt. The default calls the context-free overload.
+        /// </summary>
+        int Wait32(ExecContext context, MemoryInstance mem, long addr, int expected, long timeoutNs)
+            => Wait32(mem, addr, expected, timeoutNs);
+
+        /// <summary>Computerwelt: <see cref="Wait64(MemoryInstance, long, long, long)"/> for code running in <paramref name="context"/>.</summary>
+        int Wait64(ExecContext context, MemoryInstance mem, long addr, long expected, long timeoutNs)
+            => Wait64(mem, addr, expected, timeoutNs);
+
         // ----- Async surface (Layer 1e) -----
         //
         // Default-implemented async variants wrap the synchronous ones on the

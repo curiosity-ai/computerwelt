@@ -35,7 +35,7 @@
     <UnkernelRoot>$([System.IO.Path]::GetFullPath('$(MSBuildThisFileDirectory)../../'))</UnkernelRoot>
     <UnkernelBuilt>$(UnkernelRoot)artifacts/kernel/unkernel.wasm</UnkernelBuilt>
     <UnkernelCommitted>$(UnkernelRoot)kernel/unkernel.wasm</UnkernelCommitted>
-    <UnkernelSha256>d80354cd6f2b07da7c605a68e35cbe763aa2b5396db21308f294f7c1d424140c</UnkernelSha256>
+    <UnkernelSha256>5b95c1cdba6d4f1bed90e3cd2a46d1f15e1fa176bd48685c75527670b5c5668f</UnkernelSha256>
   </PropertyGroup>
 
   <Target Name="ResolveUnkernelWasm" BeforeTargets="PrepareForBuild;AssignTargetPaths">

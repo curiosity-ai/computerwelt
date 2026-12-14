@@ -59,6 +59,27 @@ internal sealed class AwkParser
         }
     }
 
+    private int _nesting;
+
+    /// <summary>How deeply a program may nest blocks, statements and expressions.</summary>
+    private const int MaxNesting = 1000;
+
+    /// <summary>
+    /// Enters one level of the recursive descent, refusing past <see cref="MaxNesting"/> or
+    /// when the host stack is nearly spent.
+    /// </summary>
+    /// <remarks>
+    /// <c>awk "BEGIN{print $(cat f)}"</c> parses whatever the file holds; a file of a hundred
+    /// thousand <c>(</c> must be a syntax error, not a host stack overflow that ends the process.
+    /// </remarks>
+    private void EnterNesting()
+    {
+        if (++_nesting > MaxNesting || !System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+        {
+            throw new ShellException(ShellErrorKind.Parse, "awk: syntax error: program nested too deeply");
+        }
+    }
+
     private ShellException Error(string message) =>
         new(ShellErrorKind.Parse, $"awk: syntax error: {message}, got '{Current.Text}'");
 
@@ -188,6 +209,14 @@ internal sealed class AwkParser
     }
 
     private AwkStatement ParseStatement()
+    {
+        EnterNesting();
+        var result = ParseStatementCore();
+        _nesting--;
+        return result;
+    }
+
+    private AwkStatement ParseStatementCore()
     {
         if (Current.Is("{"))
         {
@@ -438,6 +467,14 @@ internal sealed class AwkParser
 
     private AwkExpression ParseAssignment()
     {
+        EnterNesting();
+        var result = ParseAssignmentCore();
+        _nesting--;
+        return result;
+    }
+
+    private AwkExpression ParseAssignmentCore()
+    {
         var left = ParseConditional();
 
         if (Current.Kind != AwkTokenKind.Operator)
@@ -634,6 +671,14 @@ internal sealed class AwkParser
 
     private AwkExpression ParseUnary()
     {
+        EnterNesting();
+        var result = ParseUnaryCore();
+        _nesting--;
+        return result;
+    }
+
+    private AwkExpression ParseUnaryCore()
+    {
         if (Current.Is("!") || Current.Is("-") || Current.Is("+"))
         {
             var op = Advance().Text;
@@ -644,6 +689,14 @@ internal sealed class AwkParser
     }
 
     private AwkExpression ParsePower()
+    {
+        EnterNesting();
+        var result = ParsePowerCore();
+        _nesting--;
+        return result;
+    }
+
+    private AwkExpression ParsePowerCore()
     {
         var left = ParsePostfix();
 
@@ -685,6 +738,14 @@ internal sealed class AwkParser
     }
 
     private AwkExpression ParsePrimary()
+    {
+        EnterNesting();
+        var result = ParsePrimaryCore();
+        _nesting--;
+        return result;
+    }
+
+    private AwkExpression ParsePrimaryCore()
     {
         var token = Current;
 

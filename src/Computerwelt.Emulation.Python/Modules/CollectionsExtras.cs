@@ -173,6 +173,9 @@ internal static class CollectionsExtras
 
             int[]? indices = null;
 
+            // Each tuple holds r items, sized by the argument rather than the pool.
+            VirtualMachine.CheckAllocation(12L * r);
+
             return new PyIterator(() =>
             {
                 if (indices is null)
@@ -333,6 +336,11 @@ public sealed class PyChainMap : PyObject, IPyHostTyped, IPyMapping
     /// <inheritdoc />
     public override PyObject GetItem(PyObject index)
     {
+        // A ChainMap may hold itself, or another nested a million deep; each lookup into
+        // one recurses in C#, so it is charged to the call depth (RecursionGuard), as the
+        // Python methods CPython's ChainMap is written in are.
+        using var level = RecursionGuard.Descend();
+
         foreach (var map in Maps.Items)
         {
             if (TryLookup(map, index, out var value))
@@ -363,11 +371,16 @@ public sealed class PyChainMap : PyObject, IPyHostTyped, IPyMapping
         : throw new PyRaise(PyErrors.KeyError(new PyStr("No mappings")));
 
     /// <inheritdoc />
-    public override bool Contains(PyObject item) => Maps.Items.Any(map => map.Contains(item));
+    public override bool Contains(PyObject item)
+    {
+        using var level = RecursionGuard.Descend();
+        return Maps.Items.Any(map => map.Contains(item));
+    }
 
     /// <summary>The merged mapping, in CPython's order: the last map's keys first.</summary>
     private PyDict Merged()
     {
+        using var level = RecursionGuard.Descend();
         var keys = new PyDict();
 
         for (var i = Maps.Items.Count - 1; i >= 0; i--)
@@ -395,7 +408,11 @@ public sealed class PyChainMap : PyObject, IPyHostTyped, IPyMapping
     public override int? Length() => Merged().Count;
 
     /// <inheritdoc />
-    public override bool IsTruthy() => Maps.Items.Any(static map => map.IsTruthy());
+    public override bool IsTruthy()
+    {
+        using var level = RecursionGuard.Descend();
+        return Maps.Items.Any(static map => map.IsTruthy());
+    }
 
     /// <inheritdoc />
     public override bool PyEquals(PyObject other) => other switch
@@ -425,6 +442,7 @@ public sealed class PyChainMap : PyObject, IPyHostTyped, IPyMapping
             "get" => new PyBuiltinFunction("get", arguments =>
             {
                 Arity.Between("get", arguments, 1, 2);
+                using var level = RecursionGuard.Descend();
 
                 foreach (var map in Maps.Items)
                 {
@@ -496,6 +514,7 @@ public sealed class PyChainMap : PyObject, IPyHostTyped, IPyMapping
             "setdefault" => new PyBuiltinFunction("setdefault", arguments =>
             {
                 Arity.Between("setdefault", arguments, 1, 2);
+                using var level = RecursionGuard.Descend();
 
                 foreach (var map in Maps.Items)
                 {

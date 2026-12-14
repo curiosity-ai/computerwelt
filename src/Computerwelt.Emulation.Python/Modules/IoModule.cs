@@ -79,7 +79,7 @@ public sealed class PyMemoryStream : PyObject
     private readonly bool _binary;
     private StringBuilder _buffer;
     private bool _closed;
-    private int _position;
+    private long _position;
 
     /// <summary>Creates a stream over <paramref name="initial"/>.</summary>
     /// <param name="binary">True for <c>BytesIO</c>, false for <c>StringIO</c>.</param>
@@ -127,7 +127,7 @@ public sealed class PyMemoryStream : PyObject
             "read" => new PyBuiltinFunction("read", arguments =>
             {
                 var content = _buffer.ToString();
-                var available = _position >= content.Length ? string.Empty : content[_position..];
+                var available = _position >= content.Length ? string.Empty : content[(int)_position..];
 
                 if (arguments.Length > 0 && arguments[0] is not (PyInt or PyNone))
                 {
@@ -160,17 +160,7 @@ public sealed class PyMemoryStream : PyObject
             "write" => new PyBuiltinFunction("write", arguments =>
             {
                 var text = Text(arguments.Length > 0 ? arguments[0] : PyNone.Instance);
-
-                // Writing past the end zero-fills, as CPython does, so a seek-then-write
-                // does not silently move the data somewhere else.
-                if (_position > _buffer.Length)
-                {
-                    _buffer.Append('\0', _position - _buffer.Length);
-                }
-
-                var overwritten = Math.Min(text.Length, _buffer.Length - _position);
-                _buffer.Remove(_position, overwritten).Insert(_position, text);
-                _position += text.Length;
+                Write(text);
                 return PyInt.From(text.Length);
             }),
 
@@ -178,10 +168,7 @@ public sealed class PyMemoryStream : PyObject
             {
                 foreach (var line in arguments.Length > 0 ? arguments[0].Iterate() ?? [] : [])
                 {
-                    var text = Text(line);
-                    _buffer.Remove(_position, Math.Min(text.Length, _buffer.Length - _position))
-                        .Insert(_position, text);
-                    _position += text.Length;
+                    Write(Text(line));
                 }
 
                 return PyNone.Instance;
@@ -191,8 +178,8 @@ public sealed class PyMemoryStream : PyObject
 
             "seek" => new PyBuiltinFunction("seek", arguments =>
             {
-                var offset = arguments.Length > 0 && arguments[0] is PyInt position ? (int)position.Value : 0;
-                var whence = arguments.Length > 1 && arguments[1] is PyInt from ? (int)from.Value : 0;
+                var offset = arguments.Length > 0 && arguments[0] is PyInt position ? Offset(position) : 0;
+                var whence = arguments.Length > 1 && arguments[1] is PyInt from ? Offset(from) : 0;
 
                 if (whence is not (0 or 1 or 2))
                 {
@@ -219,12 +206,17 @@ public sealed class PyMemoryStream : PyObject
             "truncate" => new PyBuiltinFunction("truncate", arguments =>
             {
                 var size = arguments.Length > 0 && arguments[0] is PyInt limit
-                    ? (int)limit.Value
+                    ? Offset(limit)
                     : _position;
+
+                if (size < 0)
+                {
+                    throw new PyRaise(PyErrors.ValueError($"negative size value {size}"));
+                }
 
                 if (size < _buffer.Length)
                 {
-                    _buffer.Length = Math.Max(size, 0);
+                    _buffer.Length = (int)size;
                 }
 
                 return PyInt.From(_buffer.Length);
@@ -266,12 +258,49 @@ public sealed class PyMemoryStream : PyObject
             return string.Empty;
         }
 
-        var newline = content.IndexOf('\n', _position);
+        var newline = content.IndexOf('\n', (int)_position);
         var end = newline < 0 ? content.Length : newline + 1;
-        var line = content[_position..end];
+        var line = content[(int)_position..end];
         _position = end;
         return line;
     }
+
+    /// <summary>How much the stream holds, in characters — what the memory measurement charges it.</summary>
+    internal int BufferedLength => _buffer.Length;
+
+    /// <summary>Writes at the current position, overwriting what is there.</summary>
+    /// <remarks>
+    /// Writing past the end zero-fills, as CPython does, so a seek-then-write does not
+    /// silently move the data somewhere else — and the gap is memory like any other, so
+    /// <c>seek(10**9)</c> then a one-character write is refused before it is filled.
+    /// </remarks>
+    private void Write(string text)
+    {
+        var end = _position + text.Length;
+
+        if (end > int.MaxValue)
+        {
+            throw new PyRaise(new PyException(PyExceptionType.MemoryError, "stream too large"));
+        }
+
+        VirtualMachine.CheckAllocation(2 * (end - _buffer.Length));
+
+        if (_position > _buffer.Length)
+        {
+            _buffer.Append('\0', (int)_position - _buffer.Length);
+        }
+
+        var at = (int)_position;
+        var overwritten = Math.Min(text.Length, _buffer.Length - at);
+        _buffer.Remove(at, overwritten).Insert(at, text);
+        _position = end;
+    }
+
+    /// <summary>A position or size argument, refused as CPython refuses one past a C <c>ssize_t</c>.</summary>
+    private static long Offset(PyInt value) =>
+        value.Value >= long.MinValue && value.Value <= long.MaxValue
+            ? (long)value.Value
+            : throw new PyRaise(PyErrors.OverflowErrorFor("Python int too large to convert to C ssize_t"));
 
     /// <summary>Hands back a chunk as the type this stream's mode reads.</summary>
     private PyObject Piece(string text) =>

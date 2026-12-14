@@ -96,7 +96,17 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var k = new Kernel(_kernelOptions);
-        _kernel = k;
+        // Published under the lock Dispose takes: a Dispose racing this boot either sees the
+        // kernel and stops it, or this sees the sandbox disposed and never boots one.
+        lock (_life)
+        {
+            if (_disposed)
+            {
+                k.Dispose();
+                throw new ObjectDisposedException(nameof(LinuxSandbox));
+            }
+            _kernel = k;
+        }
         _booting.Value = true;
         Task<ExitResult> exited = k.BootAsync();
         // The first exec waits for the guest's server: that is "booted".
@@ -309,40 +319,74 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
     public async ValueTask ExportAsync(string from, IFileSystem fileSystem, VPath to, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
-        // One listing: type, mode (octal) and path relative to `from`, NUL-separated.
+        // One listing, NUL-separated records of three fields: the type, the path relative to `from`
+        // (./...), and the mode in octal or a link's target. Every name reaches here as an argument,
+        // never through a line-splitting read: a name holding a newline cannot forge a record.
         ExecResult list = await RunAsync("/bin/sh", ["-c", """
-            cd -- "$1" 2>/dev/null || { [ -e "$1" ] && printf 'f %s .\0' "$(stat -c %a -- "$1")"; exit; }
-            find . -mindepth 1 | while IFS= read -r p; do
-              if [ -L "$p" ]; then printf 'l %s %s\0' "$(readlink -- "$p")" "$p"
-              elif [ -d "$p" ]; then printf 'd %s %s\0' "$(stat -c %a -- "$p")" "$p"
-              elif [ -f "$p" ]; then printf 'f %s %s\0' "$(stat -c %a -- "$p")" "$p"; fi
-            done
+            cd -- "$1" 2>/dev/null || { [ -e "$1" ] && printf 'f\0.\0%s\0' "$(stat -c %a -- "$1")"; exit; }
+            find . -mindepth 1 -exec sh -c '
+              for p; do
+                if [ -L "$p" ]; then printf "l\0%s\0" "$p"; readlink -- "$p"; printf "\0"
+                elif [ -d "$p" ]; then printf "d\0%s\0%s\0" "$p" "$(stat -c %a -- "$p")"
+                elif [ -f "$p" ]; then printf "f\0%s\0%s\0" "$p" "$(stat -c %a -- "$p")"; fi
+              done' sh {} +
             """, "sh", from], default, "/", cancellationToken).ConfigureAwait(false);
         if (list.ExitCode != 0 || list.StdoutTruncated) throw new IOException($"linux: listing {from}: {list.Stderr.ToString().TrimEnd()}");
-        string[] items = list.Stdout.ToString().Split('\0', StringSplitOptions.RemoveEmptyEntries);
-        if (items.Length == 0) throw new FileNotFoundException($"linux: {from}: No such file or directory");
-        if (items is [var single] && single.EndsWith(" .", StringComparison.Ordinal))
+        string[] fields = list.Stdout.ToString().Split('\0');
+        // Split leaves one empty field after the last NUL.
+        if (fields.Length < 4 || fields.Length % 3 != 1 || fields[^1].Length != 0)
+        {
+            if (fields is [""]) throw new FileNotFoundException($"linux: {from}: No such file or directory");
+            throw new IOException($"linux: listing {from}: a malformed listing");
+        }
+        if (fields is ["f", ".", var onlyMode, ""])
         {
             await fileSystem.WriteFileAsync(to, await ReadFileAsync(from, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+            _ = onlyMode;
             return;
         }
-        await fileSystem.CreateDirectoryAsync(to, true, cancellationToken).ConfigureAwait(false);
-        foreach (string item in items)
+        var records = new List<(string Kind, string Name, string Third)>();
+        for (int i = 0; i + 2 < fields.Length; i += 3)
         {
-            char kind = item[0];
-            int sp = item.IndexOf(' ', 2);
-            if (kind == 'l')
-            {
-                // A link target may hold spaces; the path is what follows the last " ./".
-                int at = item.LastIndexOf(" ./", StringComparison.Ordinal);
-                await fileSystem.CreateSymlinkAsync(item[2..at], to.Join(item[(at + 3)..]), cancellationToken).ConfigureAwait(false);
-                continue;
-            }
-            int mode = Convert.ToInt32(item[2..sp], 8);
-            VPath dst = to.Join(item[(sp + 3)..]);
-            if (kind == 'd') await fileSystem.CreateDirectoryAsync(dst, true, cancellationToken).ConfigureAwait(false);
-            else await fileSystem.WriteFileAsync(dst, await ReadFileAsync(from.TrimEnd('/') + "/" + item[(sp + 3)..], cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+            string kind = fields[i], rel = fields[i + 1], third = fields[i + 2];
+            // The path is the guest's: ./ and then names, none empty, "." or "..", so it can only
+            // name something inside the export's target.
+            if (!rel.StartsWith("./", StringComparison.Ordinal) || rel.Length == 2
+                || rel[2..].Split('/').Any(c => c.Length == 0 || c is "." or ".."))
+                throw new IOException($"linux: listing {from}: a path that leaves it ({rel.Replace("\n", "\\n", StringComparison.Ordinal)})");
+            if (kind is not ("l" or "d" or "f")) throw new IOException($"linux: listing {from}: a malformed record");
+            records.Add((kind, rel[2..], third));
+        }
+        // Nothing is written through a link this export makes: a file or directory below a path the
+        // listing gives as a link is refused (a guest that swaps a directory for a link while it is
+        // listed, or lies, would otherwise have the destination follow it out of the target), and
+        // the links themselves are made last.
+        var links = new HashSet<string>(records.Where(r => r.Kind == "l").Select(r => r.Name), StringComparer.Ordinal);
+        foreach ((string kind, string name, _) in records)
+        {
+            if (kind == "l") continue;
+            for (int slash = name.IndexOf('/'); slash > 0; slash = name.IndexOf('/', slash + 1))
+                if (links.Contains(name[..slash])) throw new IOException($"linux: listing {from}: {name} is below a symbolic link");
+            if (links.Contains(name)) throw new IOException($"linux: listing {from}: {name} is listed twice");
+        }
+        await fileSystem.CreateDirectoryAsync(to, true, cancellationToken).ConfigureAwait(false);
+        foreach ((string kind, string name, string third) in records)
+        {
+            if (kind == "l") continue;
+            VPath dst = to.Join(name);
+            if (third.Length is 0 or > 4 || !third.All(c => c is >= '0' and <= '7'))
+                throw new IOException($"linux: listing {from}: a malformed record");
+            // Permission bits only: the guest's set-user-ID, set-group-ID and sticky bits stay there.
+            int mode = Convert.ToInt32(third, 8) & 0x1FF;
+            if (kind == "d") await fileSystem.CreateDirectoryAsync(dst, true, cancellationToken).ConfigureAwait(false);
+            else await fileSystem.WriteFileAsync(dst, await ReadFileAsync(from.TrimEnd('/') + "/" + name, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
             await fileSystem.ChangeModeAsync(dst, mode, cancellationToken).ConfigureAwait(false);
+        }
+        foreach ((string kind, string name, string third) in records)
+        {
+            if (kind != "l") continue;
+            string target = third.EndsWith('\n') ? third[..^1] : third;
+            await fileSystem.CreateSymlinkAsync(target, to.Join(name), cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -403,15 +447,22 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
         return await RunAsync(a[0], rest, ctx.Stdin?.Memory ?? default, null, ct).ConfigureAwait(false);
     }, llmHint: name + " CMD [ARGS...]: run a command on a real Linux machine (aarch64, busybox-style tools); its files are separate from this shell's", help: "usage: " + name + " COMMAND [ARG]...\nRuns COMMAND in the Linux sandbox and prints its output.\n");
 
-    bool _disposed;
+    volatile bool _disposed;
+    readonly Lock _life = new();
 
     /// <summary>Stops the kernel. Disk writes not flushed by the guest are lost.</summary>
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _kernel?.Dispose();
-        _startLock.Dispose();
+        Kernel? k;
+        lock (_life)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            k = _kernel;
+        }
+        k?.Dispose();
+        // _startLock is not disposed: a StartAsync racing this may still be waiting on it, and
+        // a SemaphoreSlim whose wait handle was never asked for holds nothing to release.
     }
 
     /// <inheritdoc/>

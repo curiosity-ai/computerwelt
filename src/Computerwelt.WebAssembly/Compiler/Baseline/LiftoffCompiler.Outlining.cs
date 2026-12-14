@@ -921,6 +921,8 @@ internal sealed partial class LiftoffCompiler
 
     void EmitRegionCall(OutlinedRegion r)
     {
+        // Computerwelt: regions nest (a compile per level): a stack check, not an overflow.
+        Wacs.Core.BinaryModuleParser.EnsureStack();
         var compiler = new LiftoffCompiler(this, r);
         compiler.CompileRegion();
         try

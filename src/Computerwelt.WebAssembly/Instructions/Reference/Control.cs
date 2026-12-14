@@ -199,8 +199,7 @@ namespace Wacs.Core.Instructions.Reference
             context.Assert( context.Store.Contains(a),
                 $"Instruction call_ref failed. Invalid Function Reference {r}.");
             var funcInst = context.Store[a];
-            var ftActual = funcInst.Type;
-            if (!cachedFunctionType.Matches(ftActual, context.Frame.Module.Types))
+            if (!SignatureCheck.Matches(funcInst, context.Frame.Module.Types[X], context.Frame.Module.Types))
                 throw new TrapException($"Instruction call_ref failed. Expected FunctionType differed.");
 
             context.InvokeResolved(funcInst);
@@ -220,8 +219,7 @@ namespace Wacs.Core.Instructions.Reference
             context.Assert( context.Store.Contains(a),
                 $"Instruction call_ref failed. Invalid Function Reference {r}.");
             var funcInst = context.Store[a];
-            var ftActual = funcInst.Type;
-            if (!cachedFunctionType.Matches(ftActual, context.Frame.Module.Types))
+            if (!SignatureCheck.Matches(funcInst, context.Frame.Module.Types[X], context.Frame.Module.Types))
                 throw new TrapException($"Instruction call_ref failed. Expected FunctionType differed.");
             await context.InvokeAsync(a);
         }

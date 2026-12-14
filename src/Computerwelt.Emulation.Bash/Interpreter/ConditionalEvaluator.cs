@@ -22,6 +22,8 @@ public static class ConditionalEvaluator
         ConditionalExpression expression,
         CancellationToken cancellationToken)
     {
+        HostStack.Ensure(interpreter.Budget.Limits.MaxNestingDepth);
+
         switch (expression)
         {
             case ConditionalExpression.Not not:

@@ -4,9 +4,21 @@
 // The guest's kw9p (guest/src/kw9p.c) connects to host CID 2, port 564,
 // and mounts 9p with trans=fd on that socket and `aname=NAME`, so the
 // kernel's 9p client talks to this server directly. One server listens per
-// kernel; each mount is its own export, with an attach name Add() makes up
-// (fs1, fs2, ...), and its own connection: the first connection that
-// attaches to an export owns it, and any other gets EBUSY.
+// kernel; each mount is its own export, with an attach name Add() makes up,
+// and its own connection: the first connection that attaches to an export
+// owns it, and any other gets EBUSY.
+//
+// Any guest program may connect to port 564, not only root's kw9p, so the
+// attach name is the export's only credential until it is attached: Add()
+// makes it unguessable (fsN-<128 random bits>, where upstream has fsN), and
+// an export stays bound to its first connection after that connection ends,
+// so the name (which /proc/mounts shows once it is mounted) never opens it
+// again. A program that won the race to attach would make root's mount fail
+// with EBUSY, which removes the export (MountTable); the name is visible to
+// such a program only in kw9p's argv, for the moment between kw9p's start and
+// its mount(2), as no other channel to the guest's kw9p exists. Fids per
+// session (P9.MaxFids) and connections waiting to attach (P9.MaxUnattached,
+// P9.AttachTimeout) are capped.
 //
 // As 9p.ts:
 // - a request that does not finish within the export's timeout (30 s by
@@ -58,9 +70,24 @@ internal sealed class P9Export(P9Server server, string name, P9Backend backend, 
 
     /// <summary>The uid and gid every file shows (an IFileSystem has no owners): 1000, or 0 for the guest's root.</summary>
     public uint Owner { get; init; } = P9.DefaultOwner;
+
+    /// <summary>Only these paths (and below) show as <see cref="Owner"/>, the rest as root's; null: all of them.</summary>
+    public IReadOnlyList<string>? OwnerPaths { get; init; }
+
+    /// <summary>The owner <paramref name="path"/> shows.</summary>
+    public uint OwnerOf(string path)
+    {
+        if (OwnerPaths is not { } paths) return Owner;
+        foreach (string p in paths) if (P9.Under(path, p)) return Owner;
+        return 0;
+    }
     public P9Server Server { get; } = server;
 
-    /// <summary>The connection that attached first; it stays bound after it ends, so the export is never attached again.</summary>
+    /// <summary>
+    /// The connection that attached first; it stays bound after it ends, so the export is never attached again.
+    /// Deliberately: once mounted, its name is in the guest's /proc/mounts (source kw9p:NAME), readable by any
+    /// guest user, so letting a later connection attach would hand an unmounted export to whoever asks first.
+    /// </summary>
     internal P9Connection? Conn;
 
     public bool Connected { get; private set; }
@@ -71,6 +98,29 @@ internal sealed class P9Export(P9Server server, string name, P9Backend backend, 
 
     /// <summary>What the guest changed through it.</summary>
     public Action<MountChangeKind, string, string?>? OnChange;
+
+    /// <summary>
+    /// When set, the one process whose connection may attach: the kw9p the host started (its pid,
+    /// as the guest's kwtty reported it). The guest kernel stamps each connection with the process
+    /// that opened it, so another process that read the attach name from kw9p's command line (any
+    /// guest user can, in /proc) is refused. Null for an export restored with its connection.
+    /// </summary>
+    internal TaskCompletionSource<uint>? Attacher { get; set; }
+
+    /// <summary>How long an attach waits for the host to learn the pid it expects.</summary>
+    internal static readonly TimeSpan AttacherWait = TimeSpan.FromSeconds(30);
+
+    /// <summary>The first attach: binds <paramref name="c"/> to the export, unless another connection was bound first or it was removed.</summary>
+    internal bool TryOpen(P9Connection c)
+    {
+        lock (this)
+        {
+            if (Removed || Conn is not null) return false;
+            Conn = c;
+        }
+        Opened(c, true);
+        return true;
+    }
 
     internal void Opened(P9Connection c, bool open)
     {
@@ -137,6 +187,7 @@ internal sealed class P9Server
     readonly VsockListener _listener;
     readonly Dictionary<string, P9Export> _exports = new(StringComparer.Ordinal);
     readonly HashSet<P9Connection> _conns = [];
+    readonly LinkedList<P9Connection> _unattached = new(); // under _conns, oldest first
     bool _closed;
 
     /// <summary>Listens on port 564. Throws a <see cref="VsockException"/> EADDRINUSE if the port is taken.</summary>
@@ -159,6 +210,7 @@ internal sealed class P9Server
             VsockConnection? conn = await _listener.AcceptAsync().ConfigureAwait(false);
             if (conn is null) return;
             var c = new P9Connection(this, conn);
+            P9Connection? evicted = null;
             lock (_conns)
             {
                 if (_closed)
@@ -167,12 +219,91 @@ internal sealed class P9Server
                     continue;
                 }
                 _conns.Add(c);
+                if (_unattached.Count >= P9.MaxUnattached)
+                {
+                    // The oldest, but never a kw9p the host started and is waiting for (any guest
+                    // user can open connections, and evicting that one would fail the mount).
+                    LinkedListNode<P9Connection>? victim = _unattached.First;
+                    while (victim is not null && IsExpected(victim.Value.PeerPid)) victim = victim.Next;
+                    victim ??= _unattached.First!;
+                    evicted = victim.Value;
+                    _unattached.Remove(victim);
+                    evicted.Pending = null;
+                }
+                c.Pending = _unattached.AddLast(c);
             }
+            if (evicted is not null)
+            {
+                _log($"[9p] more than {P9.MaxUnattached} connections waiting to attach; resetting the oldest");
+                evicted.Reset();
+            }
+            _ = Task.Delay(P9.AttachTimeout).ContinueWith(_ =>
+            {
+                bool waiting;
+                lock (_conns) waiting = c.Pending is not null;
+                if (waiting)
+                {
+                    _log($"[9p] a connection did not attach within {P9.AttachTimeout.TotalSeconds} s; resetting it");
+                    c.Reset();
+                }
+            }, TaskScheduler.Default);
             _ = c.RunAsync().ContinueWith(_ =>
             {
-                lock (_conns) _conns.Remove(c);
+                lock (_conns)
+                {
+                    _conns.Remove(c);
+                    Attached(c);
+                }
             }, TaskScheduler.Default);
         }
+    }
+
+    /// <summary>Whether <paramref name="pid"/> is a kw9p the host started for an export it is mounting.</summary>
+    bool IsExpected(uint pid)
+    {
+        if (pid == 0) return false;
+        lock (_exports)
+            foreach (P9Export e in _exports.Values)
+                if (e.Attacher is { Task: { IsCompletedSuccessfully: true } t } && t.Result == pid && !e.Connected) return true;
+        return false;
+    }
+
+    /// <summary>Connections accepted that have not attached yet.</summary>
+    internal int Unattached
+    {
+        get
+        {
+            lock (_conns) return _unattached.Count;
+        }
+    }
+
+    /// <summary><paramref name="c"/> attached (or ended): it no longer counts as waiting.</summary>
+    internal void Attached(P9Connection c)
+    {
+        lock (_conns)
+        {
+            if (c.Pending is { } n)
+            {
+                _unattached.Remove(n);
+                c.Pending = null;
+            }
+        }
+    }
+
+    /// <summary>
+    /// A new export's attach name: fsN, as upstream names them, then 128 random bits, since the name is
+    /// all that tells root's kw9p from any other guest program connecting to port 564 first.
+    /// </summary>
+    static string NewName(int n) =>
+        $"fs{n.ToString(System.Globalization.CultureInfo.InvariantCulture)}-{System.Security.Cryptography.RandomNumberGenerator.GetHexString(32, lowercase: true)}";
+
+    /// <summary>The N of a name fsN or fsN-..., or 0.</summary>
+    static int Number(string name)
+    {
+        if (!name.StartsWith("fs", StringComparison.Ordinal)) return 0;
+        int dash = name.IndexOf('-', StringComparison.Ordinal);
+        ReadOnlySpan<char> digits = dash < 0 ? name.AsSpan(2) : name.AsSpan(2, dash - 2);
+        return int.TryParse(digits, System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int n) && n < int.MaxValue ? n : 0;
     }
 
     /// <summary>
@@ -180,18 +311,16 @@ internal sealed class P9Server
     /// <paramref name="conn"/> (the connection <see cref="VsockHost.Adopt"/> took over), with the
     /// saved session (9p.ts restoreExport()).
     /// </summary>
-    public async Task<P9Export> RestoreExportAsync(IFileSystem fs, bool readOnly, TimeSpan timeout, P9ExportSnapshot saved, VsockConnection conn, uint owner = P9.DefaultOwner)
+    public async Task<P9Export> RestoreExportAsync(IFileSystem fs, bool readOnly, TimeSpan timeout, P9ExportSnapshot saved, VsockConnection conn, uint owner = P9.DefaultOwner, IReadOnlyList<string>? ownerPaths = null)
     {
         P9Export e;
         lock (_exports)
         {
             if (_closed) throw new MountException("ECONNABORTED", "the 9p server is closed");
             if (_exports.ContainsKey(saved.Name)) throw new MountException("EEXIST", $"export {saved.Name} exists");
-            e = new P9Export(this, saved.Name, new P9Backend(fs, m => _log("[9p] " + m)), readOnly, timeout) { Owner = owner };
+            e = new P9Export(this, saved.Name, new P9Backend(fs, m => _log("[9p] " + m)), readOnly, timeout) { Owner = owner, OwnerPaths = ownerPaths };
             _exports.Add(e.Name, e);
-            if (saved.Name.StartsWith("fs", StringComparison.Ordinal)
-                && int.TryParse(saved.Name.AsSpan(2), System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out int n))
-                Next = Math.Max(Next, n + 1);
+            Next = Math.Max(Next, Number(saved.Name) + 1);
         }
         var session = new P9Session(e, Math.Max(4096, Math.Min(saved.MSize, P9.MSize)));
         await session.RestoreAsync(saved.Fids).ConfigureAwait(false);
@@ -207,12 +336,12 @@ internal sealed class P9Server
     }
 
     /// <summary>Serves <paramref name="fs"/> (EROFS for every change with <paramref name="readOnly"/>; requests time out after <paramref name="timeout"/>, zero for never).</summary>
-    public P9Export Add(IFileSystem fs, bool readOnly, TimeSpan timeout, uint owner = P9.DefaultOwner)
+    public P9Export Add(IFileSystem fs, bool readOnly, TimeSpan timeout, uint owner = P9.DefaultOwner, IReadOnlyList<string>? ownerPaths = null)
     {
         lock (_exports)
         {
             if (_closed) throw new MountException("ECONNABORTED", "the 9p server is closed");
-            var e = new P9Export(this, $"fs{Next++}", new P9Backend(fs, m => _log("[9p] " + m)), readOnly, timeout) { Owner = owner };
+            var e = new P9Export(this, NewName(Next++), new P9Backend(fs, m => _log("[9p] " + m)), readOnly, timeout) { Owner = owner, OwnerPaths = ownerPaths };
             _exports.Add(e.Name, e);
             return e;
         }
@@ -261,6 +390,9 @@ internal sealed class P9Connection
 
     readonly P9Server _server;
     readonly VsockConnection _conn;
+
+    /// <summary>The guest process that opened the connection (kwvsock's stamp), 0 when unknown.</summary>
+    public uint PeerPid => _conn.PeerPid;
     readonly P9FrameAssembler _asm = new(P9.MSize);
     readonly object _gate = new();
     readonly LinkedList<Request> _queue = new();
@@ -283,6 +415,9 @@ internal sealed class P9Connection
     public int MSize { get; private set; } = P9.MSize;
 
     public P9Session? Session { get; private set; }
+
+    /// <summary>Its place among the server's connections waiting to attach (under the server's lock); null once attached.</summary>
+    internal LinkedListNode<P9Connection>? Pending;
 
     public void Reset() => _conn.Reset();
 
@@ -430,14 +565,34 @@ internal sealed class P9Connection
                 lock (_gate) Send(P9.ErrorReply(tag, P9.ENOENT));
                 return;
             }
-            if (exp.Conn is not null)
+            if (exp.Attacher is { } expected)
             {
+                uint want;
+                try
+                {
+                    want = await expected.Task.WaitAsync(P9Export.AttacherWait).ConfigureAwait(false);
+                }
+                catch (Exception e) when (e is TimeoutException or OperationCanceledException)
+                {
+                    want = 0;
+                }
+                if (want == 0 || _conn.PeerPid != want)
+                {
+                    _server.Log($"[9p] {exp.Name}: attach from process {_conn.PeerPid} refused (the host started {(want == 0 ? "none" : want.ToString(System.Globalization.CultureInfo.InvariantCulture))})");
+                    lock (_gate) Send(P9.ErrorReply(tag, P9.EPERM));
+                    return;
+                }
+            }
+            // The session first, as OnConnection may look at it; dropped again if another connection owns the export.
+            Session = new P9Session(exp, MSize);
+            if (!exp.TryOpen(this))
+            {
+                Session = null;
                 _server.Log($"[9p] {exp.Name}: attach from a second connection refused");
                 lock (_gate) Send(P9.ErrorReply(tag, P9.EBUSY));
                 return;
             }
-            Session = new P9Session(exp, MSize);
-            exp.Opened(this, true);
+            _server.Attached(this);
             Interlocked.Increment(ref exp.Stats.Requests);
             StartSweeper();
         }

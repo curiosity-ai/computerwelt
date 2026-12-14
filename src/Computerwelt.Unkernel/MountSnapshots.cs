@@ -77,7 +77,7 @@ internal sealed partial class MountTable
             // The kernel's socket: guest port (the connection's remote end), host port.
             keep.Add((conn.RemotePort, conn.LocalPort));
             P9Export exp = await server.RestoreExportAsync(g.FileSystem, m.ReadOnly, g.Options?.RequestTimeout ?? DefaultRequestTimeout, m.Export, c,
-                m.Path == "/" ? 0u : g.Options?.Owner ?? P9.DefaultOwner).ConfigureAwait(false);
+                m.Path == "/" ? 0u : g.Options?.Owner ?? P9.DefaultOwner, m.Path == "/" ? null : g.Options?.OwnerPaths).ConfigureAwait(false);
             var h = new Mount(this, exp, m.Path, g.FileSystem, m.ReadOnly) { State = 1 };
             lock (_gate) _mounts[m.Path] = h;
             Watch(h);
@@ -159,7 +159,9 @@ internal sealed partial class MountTable
                     throw new FormatException($"{(string?)m["path"]}: inodes {inodes.ToJsonString()} (this host numbers a mount's files by path)");
                 JsonObject e = m["export"]!.AsObject();
                 var fids = new List<P9FidSnapshot>();
-                foreach (JsonNode? fn in e["fids"] as JsonArray ?? [])
+                JsonArray fidArray = e["fids"] as JsonArray ?? [];
+                if (fidArray.Count > P9.MaxFids) throw new FormatException($"{fidArray.Count} fids (at most {P9.MaxFids})");
+                foreach (JsonNode? fn in fidArray)
                 {
                     JsonObject f = fn!.AsObject();
                     JsonObject? open = f["open"] as JsonObject;
@@ -181,7 +183,8 @@ internal sealed partial class MountTable
             }
             return new MountsSnapshot((int?)o["next"] ?? 1, list);
         }
-        catch (Exception x) when (x is InvalidOperationException or NullReferenceException or FormatException)
+        catch (Exception x) when (x is InvalidOperationException or NullReferenceException or FormatException or InvalidCastException
+            or OverflowException or KeyNotFoundException or ArgumentException or System.Text.Json.JsonException)
         {
             throw new SnapshotException("snapshot: its host file systems (devices.vsock.mounts) are malformed: " + x.Message);
         }

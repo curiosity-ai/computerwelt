@@ -35,6 +35,9 @@ namespace Wacs.Core.Runtime
     {
         public readonly Store Store;
         public readonly RuntimeAttributes Attributes;
+
+        /// <summary>Computerwelt: the runtime's engine's interrupts, once it has an engine (<see cref="ExecContext.PollInterrupts"/>).</summary>
+        public Computerwelt.WebAssembly.Compiler.StackGuard? StackGuard;
         public readonly InstructionSequence LinkedInstructions = new();
 
         /// <summary>

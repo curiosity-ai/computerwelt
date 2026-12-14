@@ -60,6 +60,8 @@ public sealed class VulkanStats
     public long BytesIn;
     /// <summary>Bytes to the guest.</summary>
     public long BytesOut;
+    /// <summary>Guest streams reset at once because <see cref="VulkanHost"/> served as many as it serves at a time.</summary>
+    public long Refused;
 }
 
 /// <summary>The guest's Vulkan renderer link: vsock port 1018 (<see cref="Kernel.Vulkan"/>, vk.ts VkHost).</summary>
@@ -72,6 +74,9 @@ public sealed class VulkanHost
     readonly IVulkanRenderer _renderer;
     readonly HashSet<VsockConnection> _conns = [];
     VsockListener? _listener;
+
+    /// <summary>The most guest streams served at once (as <see cref="GlHost"/>'s links); more are reset.</summary>
+    internal const int MaxLinks = 8;
 
     internal VulkanHost(Kernel k, VulkanOptions options)
     {
@@ -93,7 +98,18 @@ public sealed class VulkanHost
     {
         while (await l.AcceptAsync().ConfigureAwait(false) is { } conn)
         {
-            lock (_conns) _conns.Add(conn);
+            lock (_conns)
+            {
+                // Each stream is a renderer connection the host holds (and a device's worth of state on
+                // the renderer's side): more than a few at once is a guest program holding them open, refused.
+                if (_conns.Count >= MaxLinks)
+                {
+                    Interlocked.Increment(ref Stats.Refused);
+                    conn.Reset();
+                    continue;
+                }
+                _conns.Add(conn);
+            }
             _ = Serve(conn);
         }
     }

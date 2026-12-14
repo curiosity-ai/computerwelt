@@ -522,10 +522,16 @@ public static class JsonModule
             null => null,
             PyStr text => text.Value,
             PyBool flag => flag.Value ? " " : string.Empty,
-            PyInt count => new string(' ', Math.Max(0, count.ToIndex())),
+            PyInt count => Spaces(count.ToIndex()),
             _ => throw new PyRaise(PyErrors.TypeError(
                 $"can't multiply sequence by non-int of type '{value.TypeName}'")),
         };
+
+        private static string Spaces(int count)
+        {
+            VirtualMachine.CheckAllocation(2L * count);
+            return new string(' ', Math.Max(0, count));
+        }
 
         private static (string Item, string Key) ReadSeparators(PyObject value)
         {
@@ -841,6 +847,9 @@ public static class JsonModule
         {
             if (options.Indent is { } indent)
             {
+                // Each break repeats the indent once per level, so a wide indent turns ten
+                // items into gigabytes; the document so far is checked before it grows.
+                VirtualMachine.CheckAllocation(2L * (builder.Length + ((long)depth * indent.Length)));
                 builder.Append('\n');
 
                 for (var i = 0; i < depth; i++)

@@ -211,6 +211,30 @@ namespace Wacs.Core.Runtime.Types
         /// <summary>The span at a full 64-bit effective address (no truncation to int: memories past 2 GiB).</summary>
         public Span<byte> AsSpan(long offset, int length) => Span(offset, length);
 
+        /// <summary>Computerwelt: the budget a memory a module defined is charged to, and the bytes charged.</summary>
+        HeapBudget? _budget;
+        long _charged;
+
+        internal void SetBudget(HeapBudget budget, long charged)
+        {
+            _budget = budget;
+            _charged = charged;
+        }
+
+        /// <summary>Charges the memory's budget (if it has one) up to <paramref name="bytes"/>.</summary>
+        bool ChargeTo(long bytes)
+        {
+            HeapBudget? budget = _budget;
+            if (budget is null) return true;
+            lock (budget)
+            {
+                if (bytes <= _charged) return true;
+                if (!budget.TryCharge(bytes - _charged)) return false;
+                _charged = bytes;
+                return true;
+            }
+        }
+
         /// <summary>
         /// V8Sharp: memory.grow: grows by <paramref name="numPages"/> and
         /// returns the old size in pages, or -1. Atomic for a shared memory,
@@ -251,6 +275,8 @@ namespace Wacs.Core.Runtime.Types
             };
 
             long len = newNumPages * Constants.PageSize;
+            if (!ChargeTo(len))
+                return false;
 
             var gl = _growLock;
             if (gl != null)

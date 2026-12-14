@@ -109,6 +109,9 @@ internal static class PdBuild
             {
                 var rows = index ?? PdIndex.Default(0);
                 var labels = columns ?? new PdIndex(new PdColumn(DType.Object, []));
+
+                // Checked before a column is filled, not by the frame once they all are.
+                Pd.CheckSize((long)labels.Count * rows.Count);
                 return new PdFrame(labels, [.. labels.Labels.Values.Select(_ => new PdColumn(DType.Object, Enumerable.Repeat<PyObject>(Pd.NaN, rows.Count).ToArray()))], rows);
             }
 
@@ -123,6 +126,7 @@ internal static class PdBuild
 
                 if (index is not null)
                 {
+                    Pd.CheckSize((long)result.Columns.Count * index.Count);
                     result = new PdFrame(result.Columns, [.. result.Data.Select(d => d.Take([.. Enumerable.Range(0, index.Count).Select(r => frame.Index.Find(index[r]))]))], index);
                 }
 

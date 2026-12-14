@@ -28,4 +28,16 @@ public class WrappedGuestMemoryTests
         await using LinuxSandbox checkedMachine = LinuxSandbox.CreateBuilder().FromSnapshot(snap).Build();
         Assert.Equal("kept\n599970000\n", (await checkedMachine.ExecAsync("cat /tmp/k; " + Work)).Stdout.ToString());
     }
+
+    /// <summary>
+    /// The wrap mask reaches the next power of two, all of it allocated on disk up front: a memory
+    /// of another size is refused rather than paying for up to twice itself.
+    /// </summary>
+    [Fact]
+    public void A_memory_that_is_not_a_power_of_two_is_refused()
+    {
+        using var k = new Kernel(new KernelOptions { MemoryMiB = 384, MemoryAccess = GuestMemoryAccess.Wrapped, Log = _ => { } });
+        var e = Assert.Throws<ArgumentException>(() => k.Instantiate(System.Diagnostics.Stopwatch.StartNew()));
+        Assert.Contains("power-of-two", e.Message, StringComparison.Ordinal);
+    }
 }

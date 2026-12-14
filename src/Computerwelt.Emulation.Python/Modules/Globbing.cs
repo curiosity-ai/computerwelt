@@ -42,7 +42,142 @@ public static class Globbing
     /// True to stop <c>*</c> and <c>?</c> at <c>/</c>, which is what a path pattern means.
     /// </param>
     public static bool Matches(string text, string pattern, bool segment = false) =>
-        Pattern(pattern, segment).IsMatch(text);
+        segment ? Pattern(pattern, segment).IsMatch(text) : WholeMatch(text, Tokens(pattern));
+
+    /// <summary>One element of a whole-string pattern: a star, or a test for one character.</summary>
+    private sealed record Token(bool Star, Regex? Single);
+
+    /// <summary>Tokenized whole-string patterns, keyed by their source.</summary>
+    private static readonly Dictionary<string, List<Token>> Tokenized = [];
+
+    /// <summary>
+    /// Splits a pattern into stars and single-character tests, each test compiled from the
+    /// same fragment <see cref="Translate"/> writes for it.
+    /// </summary>
+    private static List<Token> Tokens(string pattern)
+    {
+        lock (Tokenized)
+        {
+            if (Tokenized.TryGetValue(pattern, out var cached))
+            {
+                return cached;
+            }
+        }
+
+        var tokens = new List<Token>();
+        var index = 0;
+
+        while (index < pattern.Length)
+        {
+            VirtualMachine.Tick();
+            var character = pattern[index++];
+            var fragment = new StringBuilder();
+
+            switch (character)
+            {
+                case '*':
+                    while (index < pattern.Length && pattern[index] == '*')
+                    {
+                        index++;
+                    }
+
+                    tokens.Add(new Token(Star: true, null));
+                    continue;
+
+                case '?':
+                    fragment.Append('.');
+                    break;
+
+                case '[':
+                    index = CharacterClass(pattern, index, fragment);
+                    break;
+
+                default:
+                    fragment.Append(Regex.Escape(character.ToString()));
+                    break;
+            }
+
+            tokens.Add(new Token(Star: false, Single(fragment.ToString())));
+        }
+
+        lock (Tokenized)
+        {
+            if (Tokenized.Count >= CacheLimit)
+            {
+                Tokenized.Clear();
+            }
+
+            Tokenized[pattern] = tokens;
+        }
+
+        return tokens;
+    }
+
+    /// <summary>The one-character tests, shared: most patterns repeat a few literals.</summary>
+    private static readonly Dictionary<string, Regex> Singles = [];
+
+    private static Regex Single(string fragment)
+    {
+        lock (Singles)
+        {
+            if (!Singles.TryGetValue(fragment, out var single))
+            {
+                if (Singles.Count >= 4 * CacheLimit)
+                {
+                    Singles.Clear();
+                }
+
+                single = new Regex(@"\A(?:" + fragment + @")\z", RegexOptions.Singleline | RegexOptions.CultureInvariant, MatchTimeout);
+                Singles[fragment] = single;
+            }
+
+            return single;
+        }
+    }
+
+    /// <summary>
+    /// Matches a whole string against a tokenized pattern: the classic wildcard walk, which
+    /// on a mismatch retries only from the last star. A star-heavy pattern handed to a
+    /// backtracking regex engine is exponential — <c>'*a' * 5000 + 'b'</c> never finishes —
+    /// and to the non-backtracking one costly to build; this is at worst the product of
+    /// the two lengths, in steps of one character comparison each.
+    /// </summary>
+    private static bool WholeMatch(string text, List<Token> tokens)
+    {
+        int token = 0, at = 0, star = -1, starAt = 0;
+
+        while (at < text.Length)
+        {
+            VirtualMachine.Tick();
+
+            if (token < tokens.Count && !tokens[token].Star && tokens[token].Single!.IsMatch(text.AsSpan(at, 1)))
+            {
+                token++;
+                at++;
+            }
+            else if (token < tokens.Count && tokens[token].Star)
+            {
+                star = token++;
+                starAt = at;
+            }
+            else if (star >= 0)
+            {
+                token = star + 1;
+                at = ++starAt;
+            }
+            else
+            {
+                return false;
+            }
+        }
+
+        while (token < tokens.Count && tokens[token].Star)
+        {
+            token++;
+        }
+
+        return token == tokens.Count;
+    }
 
     /// <summary>Compiles a pattern, reusing an earlier compilation when there is one.</summary>
     public static Regex Pattern(string pattern, bool segment)
@@ -58,9 +193,7 @@ public static class Globbing
             // is `fnmatch.translate`'s and CPython's is written for `re.match`, which
             // anchors the start for you. `IsMatch` does not — without this, `.*` would find
             // the `.py` at the end of `top.py` and every hidden-file pattern would be wrong.
-            var built = new Regex(
-                @"\A" + Translate(pattern, segment),
-                RegexOptions.Singleline | RegexOptions.CultureInvariant);
+            var built = Build(@"\A" + Translate(pattern, segment));
 
             // A program that generates patterns in a loop must not grow this without bound;
             // dropping everything is cheaper than tracking use and no less correct.
@@ -71,6 +204,33 @@ public static class Globbing
 
             Compiled[(pattern, segment)] = built;
             return built;
+        }
+    }
+
+    /// <summary>The longest one match may take, as the <c>re</c> module allows its own.</summary>
+    private static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(2);
+
+    /// <summary>
+    /// Compiles a translated pattern with the non-backtracking engine where it can be.
+    /// </summary>
+    /// <remarks>
+    /// A shell pattern is a run of stars and literals, and on a backtracking engine
+    /// <c>'*a' * 5000 + 'b'</c> against a long string takes forever — CPython guards its
+    /// translation with atomic groups for the same reason. The non-backtracking engine
+    /// matches in linear time; the one construct it lacks, the <c>(?!)</c> an empty class
+    /// becomes, has nothing to backtrack over, and even then a match is bounded in time.
+    /// </remarks>
+    private static Regex Build(string expression)
+    {
+        const RegexOptions Options = RegexOptions.Singleline | RegexOptions.CultureInvariant;
+
+        try
+        {
+            return new Regex(expression, Options | RegexOptions.NonBacktracking, MatchTimeout);
+        }
+        catch (NotSupportedException)
+        {
+            return new Regex(expression, Options, MatchTimeout);
         }
     }
 
@@ -410,19 +570,79 @@ public static class Globbing
         }
 
         var body = pattern[index..close];
-        result.Append('[');
+        string stuff;
 
-        if (body.StartsWith('!'))
+        if (!body.Contains('-', StringComparison.Ordinal))
         {
-            result.Append('^').Append(Sanitized(body[1..]));
+            stuff = Sanitized(body);
+        }
+        else
+        {
+            // CPython's translate: split at the hyphens that make ranges, and drop a range
+            // whose bounds are reversed. `[z-a]` is empty there rather than an invalid
+            // expression, and a regex compiler handed it would refuse it.
+            var chunks = new List<string>();
+            var i = 0;
+            var k = body.StartsWith('!') ? 2 : 1;
+
+            while (true)
+            {
+                k = k < body.Length ? body.IndexOf('-', k) : -1;
+
+                if (k < 0)
+                {
+                    break;
+                }
+
+                chunks.Add(body[i..k]);
+                i = k + 1;
+                k += 3;
+            }
+
+            var last = body[i..];
+
+            if (last.Length > 0)
+            {
+                chunks.Add(last);
+            }
+            else
+            {
+                chunks[^1] += "-";
+            }
+
+            for (var c = chunks.Count - 1; c > 0; c--)
+            {
+                if (chunks[c - 1].Length > 0 && chunks[c].Length > 0 && chunks[c - 1][^1] > chunks[c][0])
+                {
+                    chunks[c - 1] = chunks[c - 1][..^1] + chunks[c][1..];
+                    chunks.RemoveAt(c);
+                }
+            }
+
+            stuff = string.Join('-', chunks.Select(static chunk =>
+                Sanitized(chunk).Replace("-", "\\-", StringComparison.Ordinal)));
+        }
+
+        if (stuff.Length == 0)
+        {
+            // An empty class never matches.
+            result.Append("(?!)");
+        }
+        else if (stuff == "!")
+        {
+            // A negated empty class matches any one character.
+            result.Append('.');
+        }
+        else if (stuff.StartsWith('!'))
+        {
+            result.Append("[^").Append(stuff[1..]).Append(']');
         }
         else
         {
             // A leading `^` is literal in a shell pattern and would negate in a regex.
-            result.Append(body.StartsWith('^') ? "\\^" + Sanitized(body[1..]) : Sanitized(body));
+            result.Append('[').Append(stuff.StartsWith('^') ? "\\" + stuff : stuff).Append(']');
         }
 
-        result.Append(']');
         return close + 1;
     }
 

@@ -272,6 +272,13 @@ internal sealed class PyRandom(bool system) : PyObject
     /// <summary>A uniform integer in <c>[0, n)</c>, drawing bits until one fits, as CPython does.</summary>
     private BigInteger RandBelow(BigInteger n)
     {
+        // Nothing is below zero: drawing until a value fits would never end. Every caller
+        // validates first; this is the backstop, CPython's own wording for the bare case.
+        if (n.Sign <= 0)
+        {
+            throw new PyRaise(PyErrors.ValueError("empty range for randrange()"));
+        }
+
         var k = n.IsZero ? 0 : (long)n.GetBitLength();
         var r = GetRandBits(k);
 
@@ -530,7 +537,13 @@ internal sealed class PyRandom(bool system) : PyObject
             case "randint":
             {
                 var args = Bind(name, arguments, keywords, 2, "a", "b");
-                return Integer(Index(args[0]!) + RandBelow(Index(args[1]!) + 1 - Index(args[0]!)));
+                var low = Index(args[0]!);
+                var high = Index(args[1]!);
+
+                // randint(a, b) is randrange(a, b + 1), and words an empty range as that.
+                return high < low
+                    ? throw new PyRaise(PyErrors.ValueError($"empty range in randrange({low}, {high + 1})"))
+                    : Integer(low + RandBelow(high + 1 - low));
             }
 
             case "choice":

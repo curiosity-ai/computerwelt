@@ -430,21 +430,22 @@ internal sealed class PyAssertions : PlaywrightObject
         {
             var timeout = Bridge.Timeout(arguments.Timeout());
 
-            try
+            // Through the bridge, so the wait is held to the run's deadline and cancellation like
+            // every other driver call.
+            Bridge.Block(async () =>
             {
-                Task.Run(() => body(arguments, timeout)).GetAwaiter().GetResult();
-            }
-            catch (Exception failure) when (failure is PlaywrightException or System.TimeoutException)
-            {
-                // Both mean the same thing to a test: the page never reached the state that
-                // was asserted. Upstream raises AssertionError for either, so a timed-out
-                // assertion is not something a test has to catch separately.
-                throw new PyRaise(PyErrors.AssertionError(failure.Message.Trim()));
-            }
-            catch (Exception exception)
-            {
-                throw Errors.Translate(exception);
-            }
+                try
+                {
+                    await body(arguments, timeout).ConfigureAwait(false);
+                }
+                catch (Exception failure) when (failure is PlaywrightException or System.TimeoutException)
+                {
+                    // Both mean the same thing to a test: the page never reached the state that
+                    // was asserted. Upstream raises AssertionError for either, so a timed-out
+                    // assertion is not something a test has to catch separately.
+                    throw new PyRaise(PyErrors.AssertionError(failure.Message.Trim()));
+                }
+            });
         });
 
     private static IReadOnlyList<string> Expected(Arguments arguments, string name) =>

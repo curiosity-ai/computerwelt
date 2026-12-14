@@ -137,7 +137,9 @@ public sealed class Container : IAsyncDisposable
         script.Append($"mount -t tmpfs -o size={_writableMiB}m,mode=755 tmpfs $B/rw\n");
         script.Append("mkdir -p $B/rw/upper $B/rw/work\n");
         script.Append($"mount -t overlay overlay -o lowerdir={lower},upperdir=$B/rw/upper,workdir=$B/rw/work $R\n");
-        script.Append("for d in dev proc sys tmp etc; do [ -d $R/$d ] || { rm -f $R/$d; mkdir -p $R/$d; }; done\n");
+        // This script runs outside the container's root: a link the image put at one of these
+        // (/etc -> /etc, /dev -> /) would point it at the machine's own, so a link is replaced too.
+        script.Append("for d in dev proc sys tmp etc; do if [ -L $R/$d ] || [ ! -d $R/$d ]; then rm -f $R/$d; mkdir -p $R/$d; fi; done\n");
         script.Append("chmod 1777 $R/tmp\n");
         script.Append("mount -o rbind /dev $R/dev\n");
         script.Append("mount -t sysfs -o ro,nosuid,nodev,noexec sysfs $R/sys || true\n");
@@ -145,7 +147,9 @@ public sealed class Container : IAsyncDisposable
         script.Append("rm -f $R/etc/hostname $R/etc/hosts\n");
         script.Append("printf '%s\\n' \"$1\" > $R/etc/hostname\n");
         script.Append("printf '127.0.0.1\\tlocalhost\\n::1\\tlocalhost ip6-localhost ip6-loopback\\n127.0.1.1\\t%s\\n' \"$1\" > $R/etc/hosts\n");
-        script.Append("[ -d \"$R$2\" ] || mkdir -p \"$R$2\"\n");
+        // The working directory is made only along a path with no link in the image (one would
+        // resolve outside the container's root here); the container's own processes see the rest.
+        if (await WorkingDirectoryIsPlainAsync(ct).ConfigureAwait(false)) script.Append("[ -d \"$R$2\" ] || mkdir -p \"$R$2\"\n");
         for (int i = 0; i < _volumes.Count; i++)
         {
             string p = Quote(_volumes[i].ContainerPath);
@@ -284,7 +288,8 @@ public sealed class Container : IAsyncDisposable
         var argv = new List<string> { "/bin/env", "-i" };
         foreach ((string k, string v) in env)
         {
-            if (k.Length == 0 || k.Contains('=', StringComparison.Ordinal) || k.Contains('\0', StringComparison.Ordinal) || v.Contains('\0', StringComparison.Ordinal))
+            // A name starting with '-' would be an option to env, not a variable.
+            if (k.Length == 0 || k[0] == '-' || k.Contains('=', StringComparison.Ordinal) || k.Contains('\0', StringComparison.Ordinal) || v.Contains('\0', StringComparison.Ordinal))
                 throw new ArgumentException($"environment variable '{k}' cannot be passed to a process");
             argv.Add($"{k}={v}");
         }
@@ -370,6 +375,19 @@ public sealed class Container : IAsyncDisposable
             }
         }
         return null;
+    }
+
+    async Task<bool> WorkingDirectoryIsPlainAsync(CancellationToken ct)
+    {
+        try
+        {
+            await CheckNoSymlinkAsync(_lowers, WorkingDirectory, ct).ConfigureAwait(false);
+            return true;
+        }
+        catch (ArgumentException)
+        {
+            return false;
+        }
     }
 
     internal static async Task CheckNoSymlinkAsync(IReadOnlyList<IFileSystem> lowers, string path, CancellationToken ct)

@@ -29,6 +29,8 @@ internal sealed class TcpConn : INetConnectionEvents
     bool _timerArmed;
     int _timerGen;
     long _lastWnd;
+    uint _rcvAdv;             // right edge of the receive window advertised to the guest (the furthest one)
+    bool _halfOpen = true;    // counted by the stack until the guest completes the handshake
     INetConnection? _handle;
 
     public TcpConn(NetStack stack, (ushort, uint, ushort) key, in Segment seg)
@@ -47,6 +49,7 @@ internal sealed class TcpConn : INetConnectionEvents
         _sndWscale = seg.WScale ?? 0;
         _rcvWscale = seg.WScale is not null ? 4 : 0;
         _sndWl = _iss + 1 + seg.Win;
+        _rcvAdv = _rcvNxt;    // nothing advertised yet: no room for data
     }
 
     static bool SeqLt(uint a, uint b) => (int)(a - b) < 0;
@@ -63,6 +66,10 @@ internal sealed class TcpConn : INetConnectionEvents
     {
         int wnd = RcvWnd();
         _lastWnd = (long)wnd << _rcvWscale;
+        // The guest may send up to the furthest edge it was ever offered (a window is never
+        // shrunk under it); nothing past it is accepted (Input).
+        uint edge = _rcvNxt + (uint)_lastWnd;
+        if (SeqLt(_rcvAdv, edge)) _rcvAdv = edge;
         _stack.SendTcp(_ip, _port, _gport, _rcvNxt, _sndUna, _sendq, flags, seq, payloadLen, opts, wnd);
     }
 
@@ -257,10 +264,18 @@ internal sealed class TcpConn : INetConnectionEvents
     {
         if (_state == State.Closed) return;
         _state = State.Closed;
+        LeaveHalfOpen();
         ClearTimer();
         _timer?.Dispose();
         _stack.RemoveTcp(this);
         _handle?.Destroy();
+    }
+
+    void LeaveHalfOpen()
+    {
+        if (!_halfOpen) return;
+        _halfOpen = false;
+        _stack.HalfOpenDone();
     }
 
     void MaybeDone()
@@ -297,6 +312,7 @@ internal sealed class TcpConn : INetConnectionEvents
             if (_state == State.SynRcvd)
             {
                 _state = State.Established;
+                LeaveHalfOpen();
                 n--;
             }
             if (_finSent && ack == _sndNxt) n--;
@@ -334,9 +350,26 @@ internal sealed class TcpConn : INetConnectionEvents
                 SendAck();
                 return;
             }
+            // Only what fits the window advertised: the rest (and a FIN after it) is dropped,
+            // and the ACK below tells the guest where the window is (a zero-window probe too).
+            int room = Math.Max(0, SeqDiff(_rcvAdv, _rcvNxt));
+            if (data.Length > room)
+            {
+                data = data[..room];
+                fin = false;
+            }
             if (!data.IsEmpty && !_guestFin)
             {
-                _handle!.Write(data);
+                // A backend that buffers past what the window allows is not keeping flow
+                // control: the connection is reset rather than buffering without bound.
+                if (_handle!.Buffered + data.Length > NetStack.MaxBuffered)
+                {
+                    _stack.Log($"[net] tcp {NetStack.Ip4Str(_ip)}:{_port}: more than {NetStack.MaxBuffered} bytes buffered toward the host, resetting");
+                    Send(NetStack.Rst | NetStack.Ack, _sndNxt);
+                    Close();
+                    return;
+                }
+                _handle.Write(data);
                 _rcvNxt += (uint)data.Length;
             }
             if (fin && !_guestFin)

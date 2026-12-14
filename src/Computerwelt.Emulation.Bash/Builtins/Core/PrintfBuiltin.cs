@@ -310,13 +310,24 @@ public sealed class PrintfBuiltin : IBuiltin
         return builder.ToString();
     }
 
+    /// <summary>
+    /// The widest field or longest precision taken: wider would be more output than a run may make
+    /// (the default output limit), and is refused before it is built rather than after.
+    /// </summary>
+    private const int MaxField = 10_000_000;
+
     private static int? ReadNumberOrStar(string format, ref int i, List<string> arguments, ref int consumed)
     {
         if (i < format.Length && format[i] == '*')
         {
             i++;
             var value = consumed < arguments.Count ? arguments[consumed++] : "0";
-            return int.TryParse(value, CultureInfo.InvariantCulture, out var parsed) ? parsed : 0;
+            if (!long.TryParse(value, CultureInfo.InvariantCulture, out var parsed))
+            {
+                return 0;
+            }
+
+            return Math.Abs(parsed) > MaxField ? throw new LimitExceededException("max_printf_field_width", MaxField) : (int)parsed;
         }
 
         var start = i;
@@ -325,7 +336,14 @@ public sealed class PrintfBuiltin : IBuiltin
             i++;
         }
 
-        return i > start ? int.Parse(format[start..i], CultureInfo.InvariantCulture) : null;
+        if (i == start)
+        {
+            return null;
+        }
+
+        return i - start > 9 || int.Parse(format[start..i], CultureInfo.InvariantCulture) > MaxField
+            ? throw new LimitExceededException("max_printf_field_width", MaxField)
+            : int.Parse(format[start..i], CultureInfo.InvariantCulture);
     }
 
     private static string ApplyConversion(char conversion, string argument, int? precision, string flags)

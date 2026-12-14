@@ -355,63 +355,52 @@ namespace Wacs.Core.Runtime
         // =========================================================================
         // Fast-path pop / push — switch-runtime only.
         // ---------------------------------------------------------------------
-        // Same semantics as the safe variants above except:
-        //   * No array bounds check (the wasm validator has already proved
-        //     Count stays in [0, MaxOpStack)).
-        //   * Access the storage slot via Unsafe.Add(ref first-element, Count)
-        //     instead of array-indexer syntax, so the JIT skips the per-op
-        //     `ldr length; cmp; bhs` sequence the bounds check would generate.
-        // The polymorphic runtime continues to go through the safe pops/pushes
-        // — these are only called from generator-emitted code that's gated
-        // behind the switch runtime.
-        //
-        // A misuse (popping below 0, pushing above MaxOpStack) in release mode
-        // produces an out-of-bounds memory access — which in managed land
-        // still traps as AccessViolation rather than corrupting memory, so
-        // the safety-belt gap is not a memory-safety hole. In Debug mode we
-        // could add DebugAssert to catch it earlier; today we trust validation.
+        // Computerwelt: the same as the safe variants, bounds-checked like them. They were
+        // unchecked (Unsafe.Add past the array) on the grounds that validation bounds the
+        // count; it bounds a function's own height, not the stack's, which every pending call
+        // deepens: a deep enough recursion wrote past the array, over the managed heap.
         // =========================================================================
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int PopI32Fast()
         {
             --Count;
-            return Unsafe.Add(ref FirstRegister(), Count).Data.Int32;
+            return _registers[Count].Data.Int32;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public uint PopU32Fast()
         {
             --Count;
-            return Unsafe.Add(ref FirstRegister(), Count).Data.UInt32;
+            return _registers[Count].Data.UInt32;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public long PopI64Fast()
         {
             --Count;
-            return Unsafe.Add(ref FirstRegister(), Count).Data.Int64;
+            return _registers[Count].Data.Int64;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ulong PopU64Fast()
         {
             --Count;
-            return Unsafe.Add(ref FirstRegister(), Count).Data.UInt64;
+            return _registers[Count].Data.UInt64;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public float PopF32Fast()
         {
             --Count;
-            return Unsafe.Add(ref FirstRegister(), Count).Data.Float32;
+            return _registers[Count].Data.Float32;
         }
 
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public double PopF64Fast()
         {
             --Count;
-            return Unsafe.Add(ref FirstRegister(), Count).Data.Float64;
+            return _registers[Count].Data.Float64;
         }
 
         /// <summary>
@@ -424,7 +413,7 @@ namespace Wacs.Core.Runtime
         public Value PopAnyFast()
         {
             --Count;
-            ref Value slot = ref Unsafe.Add(ref FirstRegister(), Count);
+            ref Value slot = ref _registers[Count];
             Value value = slot;
             slot.GcRef = null;
             return value;
@@ -433,7 +422,7 @@ namespace Wacs.Core.Runtime
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void PushI32Fast(int value)
         {
-            ref Value slot = ref Unsafe.Add(ref FirstRegister(), Count);
+            ref Value slot = ref _registers[Count];
             slot.Type = ValType.I32;
             slot.Data.Int32 = value;
             Count++;
@@ -442,7 +431,7 @@ namespace Wacs.Core.Runtime
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void PushU32Fast(uint value)
         {
-            ref Value slot = ref Unsafe.Add(ref FirstRegister(), Count);
+            ref Value slot = ref _registers[Count];
             slot.Type = ValType.I32;
             slot.Data.UInt32 = value;
             Count++;
@@ -451,7 +440,7 @@ namespace Wacs.Core.Runtime
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void PushI64Fast(long value)
         {
-            ref Value slot = ref Unsafe.Add(ref FirstRegister(), Count);
+            ref Value slot = ref _registers[Count];
             slot.Type = ValType.I64;
             slot.Data.Int64 = value;
             Count++;
@@ -460,7 +449,7 @@ namespace Wacs.Core.Runtime
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void PushU64Fast(ulong value)
         {
-            ref Value slot = ref Unsafe.Add(ref FirstRegister(), Count);
+            ref Value slot = ref _registers[Count];
             slot.Type = ValType.I64;
             slot.Data.UInt64 = value;
             Count++;
@@ -469,7 +458,7 @@ namespace Wacs.Core.Runtime
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void PushF32Fast(float value)
         {
-            ref Value slot = ref Unsafe.Add(ref FirstRegister(), Count);
+            ref Value slot = ref _registers[Count];
             slot.Type = ValType.F32;
             slot.Data.Float32 = value;
             Count++;
@@ -478,7 +467,7 @@ namespace Wacs.Core.Runtime
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void PushF64Fast(double value)
         {
-            ref Value slot = ref Unsafe.Add(ref FirstRegister(), Count);
+            ref Value slot = ref _registers[Count];
             slot.Type = ValType.F64;
             slot.Data.Float64 = value;
             Count++;
@@ -487,7 +476,7 @@ namespace Wacs.Core.Runtime
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void PushValueFast(Value value)
         {
-            Unsafe.Add(ref FirstRegister(), Count) = value;
+            _registers[Count] = value;
             Count++;
         }
 

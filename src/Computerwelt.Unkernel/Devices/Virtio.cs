@@ -356,6 +356,24 @@ internal sealed class VirtioHost
             if (_closed) return;
             action();
         }
+        RunAfter();
+    }
+
+    readonly List<Action> _after = [];
+
+    /// <summary>Work a model hands out of the lock (it calls this under <see cref="Gate"/>): run once the lock is released.</summary>
+    internal void AfterUnlock(Action action) => _after.Add(action);
+
+    void RunAfter()
+    {
+        Action[] run;
+        lock (Gate)
+        {
+            if (_after.Count == 0) return;
+            run = [.. _after];
+            _after.Clear();
+        }
+        foreach (Action a in run) a();
     }
 
     /// <summary>A queue's device failed while answering late (the model calls it under the lock).</summary>
@@ -444,15 +462,15 @@ internal sealed class VirtioHost
                 Slot? d = At(a[0].Data.Int32);
                 if (d is null) return;
                 int status = a[1].Data.Int32 & 0xff;
-                if (status == 0)
+                if (status == 0) ResetSlot(d);
+                else
                 {
-                    ResetSlot(d);
-                    return;
+                    int was = d.Status;
+                    d.Status = status;
+                    if ((status & StatusDriverOk) != 0 && (was & StatusDriverOk) == 0) d.Model.Ready(d.Queues);
                 }
-                int was = d.Status;
-                d.Status = status;
-                if ((status & StatusDriverOk) != 0 && (was & StatusDriverOk) == 0) d.Model.Ready(d.Queues);
             }
+            RunAfter();
         });
         imports.Add(U, "wasm_driver_virtio_queue_max", (a, r) =>
         {
@@ -485,6 +503,7 @@ internal sealed class VirtioHost
                     Broken(d, e);
                 }
             }
+            RunAfter();
         });
         imports.Add(U, "wasm_driver_virtio_interrupt", (a, r) =>
         {
@@ -591,6 +610,7 @@ internal sealed class VirtioHost
                 if ((d.Status & StatusDriverOk) != 0) d.Model.Ready(d.Queues);
             }
         }
+        RunAfter();
     }
 
     /// <summary>The kernel exited: every queue is dropped, late answers are ignored.</summary>
@@ -601,5 +621,6 @@ internal sealed class VirtioHost
             _closed = true;
             foreach (Slot d in _devices) DropQueues(d);
         }
+        RunAfter();
     }
 }

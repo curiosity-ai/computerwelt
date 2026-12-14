@@ -31,10 +31,7 @@ internal static class NumpyModule
     {
         // `type(a)` asks the registry for the type of a host value by its type name; making
         // that entry the module's own type object is what makes `type(a) is np.ndarray` hold.
-        lock (TypeRegistry.All)
-        {
-            TypeRegistry.All.TryAdd(NdArray.Type.Name, NdArray.Type);
-        }
+        TypeRegistry.RegisterHosted(NdArray.Type);
     }
 
     /// <summary>Calls a module function by name — the route array methods take.</summary>
@@ -886,6 +883,7 @@ internal static class NumpyModule
 
             foreach (var c in coefficients)
             {
+                VirtualMachine.Tick();
                 result = Ufuncs.Binary("add", Ufuncs.Binary("multiply", result, x), c);
             }
 
