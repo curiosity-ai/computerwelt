@@ -177,11 +177,21 @@ public sealed class ImageStore : IDisposable
 
     static string SourceOf(ImageReference r) => r.Registry + "/" + r.Repository;
 
-    bool WasFetchedFrom(string digest, ImageReference r)
+    // A fetch by a pull with credentials or a client of its own is recorded apart: the registry
+    // showed the bytes to that caller, not to the store's own client.
+    const string CredentialedMark = " credentialed";
+
+    /// <summary>
+    /// Whether <paramref name="digest"/> was fetched from <paramref name="r"/>'s repository; with
+    /// <paramref name="credentialed"/> false, only by a pull with the store's own client.
+    /// </summary>
+    bool WasFetchedFrom(string digest, ImageReference r, bool credentialed = true)
     {
         try
         {
-            return File.ReadAllLines(SourcesPath(digest)).Contains(SourceOf(r), StringComparer.Ordinal);
+            string source = SourceOf(r);
+            return File.ReadAllLines(SourcesPath(digest)).Any(line =>
+                line == source || credentialed && line == source + CredentialedMark);
         }
         catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
         {
@@ -189,12 +199,13 @@ public sealed class ImageStore : IDisposable
         }
     }
 
-    async Task RecordFetchAsync(string digest, ImageReference r, CancellationToken ct)
+    async Task RecordFetchAsync(string digest, ImageReference r, bool credentialed, CancellationToken ct)
     {
         string path = SourcesPath(digest);
+        string line = SourceOf(r) + (credentialed ? CredentialedMark : "");
         string[] known = File.Exists(path) ? await File.ReadAllLinesAsync(path, ct).ConfigureAwait(false) : [];
-        if (known.Contains(SourceOf(r), StringComparer.Ordinal)) return;
-        await WriteAtomicAsync(path, System.Text.Encoding.UTF8.GetBytes(string.Join('\n', [.. known, SourceOf(r)]) + "\n"), ct).ConfigureAwait(false);
+        if (known.Contains(line, StringComparer.Ordinal)) return;
+        await WriteAtomicAsync(path, System.Text.Encoding.UTF8.GetBytes(string.Join('\n', [.. known, line]) + "\n"), ct).ConfigureAwait(false);
     }
 
     /// <summary>Opens cached blob <paramref name="digest"/> for reading.</summary>
@@ -232,7 +243,9 @@ public sealed class ImageStore : IDisposable
         // Verifying is resolving the reference at the registry with this pull's credentials:
         // the cached blobs are still used, the manifest is what has to be shown again.
         if (verify && policy == PullPolicy.IfNotPresent) policy = PullPolicy.Always;
-        if (policy != PullPolicy.Always && TryLoad(r) is { } cached) return cached;
+        // A pull with the store's own client is not served what only a credentialed pull fetched
+        // (unless it says to trust the cache): the registry may not show that image to it at all.
+        if (policy != PullPolicy.Always && TryLoad(r, credentialed: scoped || options.VerifyCachedImage == false) is { } cached) return cached;
         if (policy == PullPolicy.Never) throw new ImagePullException($"{r.ToShortString()}: not in the image cache ({Directory}), and the pull policy is Never");
 
         using RegistryClient? own = options.Credentials is not null ? _client.WithCredentials(options.Credentials) : null;
@@ -243,14 +256,14 @@ public sealed class ImageStore : IDisposable
         if (IsIndex(mediaType, body))
         {
             await StoreBlobAsync(digest, body, cancellationToken).ConfigureAwait(false);
-            await RecordFetchAsync(digest, r, cancellationToken).ConfigureAwait(false);
+            await RecordFetchAsync(digest, r, scoped, cancellationToken).ConfigureAwait(false);
             string platformDigest = SelectPlatform(r, body);
             (body, mediaType, digest) = HasBlob(platformDigest) && WasFetchedFrom(platformDigest, r)
                 ? (await File.ReadAllBytesAsync(BlobPath(platformDigest), cancellationToken).ConfigureAwait(false), "", platformDigest)
                 : await client.GetManifestAsync(r, platformDigest, cancellationToken).ConfigureAwait(false);
         }
         await StoreBlobAsync(digest, body, cancellationToken).ConfigureAwait(false);
-        await RecordFetchAsync(digest, r, cancellationToken).ConfigureAwait(false);
+        await RecordFetchAsync(digest, r, scoped, cancellationToken).ConfigureAwait(false);
         (string configDigest, List<ImageLayer> layers) = ParseManifest(r, body);
         foreach (string blob in layers.Select(l => l.Digest).Prepend(configDigest))
         {
@@ -263,9 +276,9 @@ public sealed class ImageStore : IDisposable
             // most an image may hold), the config at most what a config needs.
             long max = blob == configDigest ? MaxConfigBytes : Math.Min(total > 0 ? total : long.MaxValue, RootFileSystemLimits.MaxTotalBytes);
             await DownloadAsync(client, r, blob, total, max, progress, cancellationToken).ConfigureAwait(false);
-            await RecordFetchAsync(blob, r, cancellationToken).ConfigureAwait(false);
+            await RecordFetchAsync(blob, r, scoped, cancellationToken).ConfigureAwait(false);
         }
-        await WriteRefAsync(r, digest, cancellationToken).ConfigureAwait(false);
+        await WriteRefAsync(r, digest, scoped, cancellationToken).ConfigureAwait(false);
         return Load(r, digest);
     }
 
@@ -403,7 +416,7 @@ public sealed class ImageStore : IDisposable
         }
     }
 
-    ContainerImage? TryLoad(ImageReference r)
+    ContainerImage? TryLoad(ImageReference r, bool credentialed = true)
     {
         string? digest = r.Digest;
         if (digest is null)
@@ -412,9 +425,11 @@ public sealed class ImageStore : IDisposable
             if (!File.Exists(file)) return null;
             try
             {
-                digest = JsonNode.Parse(File.ReadAllText(file))?["manifest"]?.GetValue<string>();
+                JsonNode? node = JsonNode.Parse(File.ReadAllText(file));
+                if (!credentialed && node?["credentialed"]?.GetValue<bool>() == true) return null;
+                digest = node?["manifest"]?.GetValue<string>();
             }
-            catch (JsonException)
+            catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException)
             {
                 return null;
             }
@@ -424,18 +439,18 @@ public sealed class ImageStore : IDisposable
         // that content was fetched from (as a pull reuses blobs), never to any name that knows the
         // digest. A tag's ref file is already that repository's own.
         bool byDigest = r.Digest is not null;
-        if (byDigest && !WasFetchedFrom(digest, r)) return null;
+        if (byDigest && !WasFetchedFrom(digest, r, credentialed)) return null;
         try
         {
             byte[] body = File.ReadAllBytes(BlobPath(digest));
             if (IsIndex("", body))
             {
                 string platformDigest = SelectPlatform(r, body);
-                if (!HasBlob(platformDigest) || byDigest && !WasFetchedFrom(platformDigest, r)) return null;
+                if (!HasBlob(platformDigest) || byDigest && !WasFetchedFrom(platformDigest, r, credentialed)) return null;
                 digest = platformDigest;
             }
             ContainerImage image = Load(r, digest);
-            bool Usable(string blob) => HasBlob(blob) && (!byDigest || WasFetchedFrom(blob, r));
+            bool Usable(string blob) => HasBlob(blob) && (!byDigest || WasFetchedFrom(blob, r, credentialed));
             return Usable(image.ConfigDigest) && image.Layers.All(l => Usable(l.Digest)) ? image : null;
         }
         catch (Exception e) when (e is JsonException or ImagePullException or IOException)
@@ -528,7 +543,7 @@ public sealed class ImageStore : IDisposable
         await WriteAtomicAsync(path, body, ct).ConfigureAwait(false);
     }
 
-    async Task WriteRefAsync(ImageReference r, string digest, CancellationToken ct)
+    async Task WriteRefAsync(ImageReference r, string digest, bool credentialed, CancellationToken ct)
     {
         if (r.Tag is null) return;
         var node = new JsonObject
@@ -537,6 +552,7 @@ public sealed class ImageStore : IDisposable
             ["manifest"] = digest,
             ["platform"] = Platform.ToString(),
             ["pulled"] = DateTimeOffset.UtcNow.ToString("O"),
+            ["credentialed"] = credentialed,
         };
         await WriteAtomicAsync(RefPath(r), System.Text.Encoding.UTF8.GetBytes(node.ToJsonString()), ct).ConfigureAwait(false);
     }

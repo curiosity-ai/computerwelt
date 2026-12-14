@@ -236,11 +236,16 @@ public sealed class RegistryTests : IDisposable
         Assert.Contains(alices, r => r.Uri.AbsolutePath.EndsWith("/manifests/1", StringComparison.Ordinal));
         Assert.DoesNotContain(alices, r => r.Uri.AbsolutePath.Contains("/blobs/", StringComparison.Ordinal));
 
-        // Opting out trusts the cache, as a pull with the store's client always has.
+        // Opting out trusts the cache.
         before = registry.Requests.Count;
         await store.PullAsync("registry.test/team/app:1", new ImagePullOptions { Credentials = n => Creds(n, "bob", "pw-b"), VerifyCachedImage = false });
-        await store.PullAsync("registry.test/team/app:1");
         Assert.Equal(before, registry.Requests.Count);
+
+        // The store's own client, with no credentials, is not served what only credentials fetched:
+        // it asks the registry, which does not show it the image.
+        await Assert.ThrowsAsync<ImagePullException>(() => store.PullAsync("registry.test/team/app:1"));
+        Assert.True(registry.Requests.Count > before);
+        await Assert.ThrowsAsync<ImagePullException>(() => store.PullAsync("registry.test/team/app:1", PullPolicy.Never));
 
         // Verification needs the registry, which Never forbids.
         await Assert.ThrowsAsync<ArgumentException>(() =>

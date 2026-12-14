@@ -217,7 +217,10 @@ public class DockerCommandTests
     {
         (Bash bash, DockerHost host) = Shell();
         await host.DisposeAsync();
-        await Assert.ThrowsAnyAsync<Exception>(async () => await bash.ExecAsync("docker ps"));
+        // An error exit, not a host exception leaving the shell.
+        ExecResult r = await bash.ExecAsync("docker ps");
+        Assert.NotEqual(0, r.ExitCode);
+        Assert.Contains("disposed", r.Stderr.ToString(), StringComparison.Ordinal);
     }
 
     [Theory]
