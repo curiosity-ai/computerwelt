@@ -262,8 +262,18 @@ public sealed partial class Kernel
         Mapping = _opts.HugePages && OperatingSystem.IsLinux()
             ? _opts.Restore?.AnonymousMemory(capacity) ?? MappedMemory.CreateAnonymous(capacity, hugePages: true)
             : _opts.Restore?.CopyOnWriteMemory(capacity) ?? MappedMemory.Create(capacity);
+        // The boot's own use, taken where the mapping is made: instantiating writes the data
+        // segments into it, and a Stop or Dispose racing the boot must not unmap it under that.
+        // BootAsync gives it back once the first stack runs (or the boot is refused).
+        _bootHeld = Mapping.AddUser();
+        // An exit that came while the memory was made (a huge-pages restore copies the snapshot
+        // first) found no mapping to dispose.
+        if (_result is not null) Mapping.Dispose();
         return new MemoryInstance(type, Mapping);
     }
+
+    /// <summary>Whether the boot holds a use of <see cref="Mapping"/> (taken in AllocateGuestMemory).</summary>
+    bool _bootHeld;
 
     /// <summary>The wrap mask of this kernel's memory (GuestMemoryAccess.Wrapped), or 0.</summary>
     long _wrapMask;

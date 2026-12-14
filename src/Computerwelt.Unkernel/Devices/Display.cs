@@ -274,12 +274,35 @@ public sealed class Display
         imports.Add("unkernel", "wasm_driver_fb_attach", (a, r) => r[0] = new Value(Attach(Ptr(a[0]), (uint)a[1].Data.Int32, (uint)a[2].Data.Int32, (uint)a[3].Data.Int32, (uint)a[4].Data.Int32)));
     }
 
+    /// <summary>
+    /// Copies the framebuffer out of guest memory, holding a use of its mapping while it does:
+    /// these are called from host threads, which may read after the kernel exited and unmapped
+    /// it (an access violation ends the process). False once the memory is gone.
+    /// </summary>
+    bool CopyGuest(long address, Span<byte> destination)
+    {
+        if (_k.Result is not null) return false;
+        Wacs.Core.Runtime.Types.MappedMemory? map = _k.Memory.Instance.Mapping;
+        if (map is not null && !map.AddUser()) return false;
+        try
+        {
+            if (_k.Result is not null) return false;
+            _k.Memory.Span(address, destination.Length).CopyTo(destination);
+            return true;
+        }
+        finally
+        {
+            map?.RemoveUser();
+        }
+    }
+
     int Attach(long addr, uint width, uint height, uint stride, uint format)
     {
         if (addr != 0)
         {
             if ((format != DisplayFormats.Xrgb8888 && format != DisplayFormats.Argb8888) || width > 0xffff || height > 0xffff
-                || stride < (ulong)width * 4 || addr % 4 != 0 || addr + (long)stride * height > _k.Memory.Length)
+                || stride < (ulong)width * 4 || stride > int.MaxValue || addr < 0 || addr % 4 != 0
+                || (long)stride * height > Array.MaxLength || addr > _k.Memory.Length - (long)stride * height)
             {
                 _k.Log($"[display] unusable framebuffer at 0x{addr:x}: {width}x{height}, stride {stride}, format 0x{format:x}");
                 return 0;
@@ -375,8 +398,7 @@ public sealed class Display
         Attachment? fb = _fb;
         if (fb is null) return null;
         var pixels = new byte[checked(fb.Mode.Stride * fb.Mode.Height)];
-        _k.Memory.Span(fb.Address, pixels.Length).CopyTo(pixels);
-        return new DisplayFrame(fb.Mode, pixels);
+        return CopyGuest(fb.Address, pixels) ? new DisplayFrame(fb.Mode, pixels) : null;
     }
 
     /// <summary>
@@ -392,8 +414,7 @@ public sealed class Display
         if (fb is null) return null;
         int n = checked(fb.Mode.Stride * fb.Mode.Height);
         if (destination.Length < n) return null;
-        _k.Memory.Span(fb.Address, n).CopyTo(destination);
-        return fb.Mode;
+        return CopyGuest(fb.Address, destination[..n]) ? fb.Mode : null;
     }
 
     /// <summary>
@@ -418,7 +439,9 @@ public sealed class Display
         mode = fb.Mode;
         int n = checked(mode.Width * mode.Height * 4);
         if (rgba is null || rgba.Length != n) rgba = new byte[n];
-        XrgbToRgba(_k.Memory.Span(fb.Address, mode.Stride * mode.Height), mode, rgba);
+        var raw = new byte[checked(mode.Stride * mode.Height)];
+        if (!CopyGuest(fb.Address, raw)) return null;
+        XrgbToRgba(raw, mode, rgba);
         return rgba;
     }
 

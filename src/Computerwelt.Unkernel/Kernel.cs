@@ -328,13 +328,28 @@ public sealed partial class Kernel : IDisposable
     /// </summary>
     public Task<ExitResult> BootAsync()
     {
+        if (_disposed) throw new ObjectDisposedException(nameof(Kernel));
         if (Interlocked.Exchange(ref _booted, 1) != 0) throw new InvalidOperationException("the kernel was booted already");
         var started = Stopwatch.StartNew();
-        (WasmRuntime runtime, ModuleInstance instance, ReadOnlyMemory<byte>? initrd) = Instantiate(started);
-        MappedMemory? bootUse = Memory.Instance.Mapping;
-        bool held = bootUse?.AddUser() ?? false; // BootAsync's own reads, until the first stack runs
+        WasmRuntime runtime;
+        ModuleInstance instance;
+        ReadOnlyMemory<byte>? initrd;
         try
         {
+            (runtime, instance, initrd) = Instantiate(started);
+        }
+        catch
+        {
+            if (_bootHeld) Mapping?.RemoveUser();
+            throw;
+        }
+        // The use AllocateGuestMemory took for the boot, held until the first stack runs.
+        MappedMemory? bootUse = Mapping;
+        bool held = _bootHeld && bootUse is not null;
+        try
+        {
+            // Stopped or disposed while instantiating: no stack is started.
+            if (_result is not null || _disposed) throw new ObjectDisposedException(nameof(Kernel), "the kernel was stopped while it booted");
             StartFirstStack(runtime, instance, initrd, started);
         }
         catch
@@ -677,9 +692,14 @@ public sealed partial class Kernel : IDisposable
     /// <summary>Stops the kernel if it still runs.</summary>
     public void Dispose()
     {
+        _disposed = true;
         if (_result is null && _booted != 0) Stop("disposed");
-        _idle.Dispose();
+        // Not disposed itself: a boot racing this one may still reach the idle wait, and a set or
+        // reset of a disposed event would throw on a kernel thread.
+        _idle.Set();
     }
+
+    volatile bool _disposed;
 }
 
 /// <summary>
