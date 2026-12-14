@@ -207,8 +207,12 @@ internal sealed class GuestFileSystem : IRandomAccessFileSystem, IAsyncDisposabl
         p.CopyTo(f, 16);
         (int e, ReadOnlyMemory<byte> r) = await CallAsync(ROpenat, f, ct).ConfigureAwait(false);
         Check(e, path);
-        return BinaryPrimitives.ReadUInt32LittleEndian(r.Span);
+        return U32(r, path);
     }
+
+    /// <summary>A reply's leading u32: the guest's server is the guest's, so a short reply is its error, not the host's.</summary>
+    static uint U32(ReadOnlyMemory<byte> r, VPath path) =>
+        r.Length >= 4 ? BinaryPrimitives.ReadUInt32LittleEndian(r.Span) : throw FsErrors.InvalidArgument(path, "a short reply from the guest's file server");
 
     async ValueTask CloseAsync(uint fd)
     {
@@ -261,8 +265,10 @@ internal sealed class GuestFileSystem : IRandomAccessFileSystem, IAsyncDisposabl
             data.Span[..len].CopyTo(f.AsSpan(8 + head));
             (int e, ReadOnlyMemory<byte> r) = await CallAsync(offset < 0 ? RWrite : RPwrite, f, ct).ConfigureAwait(false);
             Check(e, path);
-            int n = (int)BinaryPrimitives.ReadUInt32LittleEndian(r.Span);
-            if (n <= 0) throw FsErrors.QuotaExceeded($"{path}: the guest wrote nothing");
+            uint wrote = U32(r, path);
+            if (wrote == 0) throw FsErrors.QuotaExceeded($"{path}: the guest wrote nothing");
+            if (wrote > (uint)len) throw FsErrors.InvalidArgument(path, "the guest's file server says it wrote more than it was sent");
+            int n = (int)wrote;
             data = data[n..];
             if (offset >= 0) offset += n;
         }
@@ -428,8 +434,9 @@ internal sealed class GuestFileSystem : IRandomAccessFileSystem, IAsyncDisposabl
                 int at = 0, whole = 0;
                 while (at + 24 <= s.Length)
                 {
-                    int nl = (int)BinaryPrimitives.ReadUInt32LittleEndian(s[(at + 16)..]);
-                    if (at + 24 + nl > s.Length) break;
+                    uint nl32 = BinaryPrimitives.ReadUInt32LittleEndian(s[(at + 16)..]);
+                    if (nl32 > (uint)(s.Length - at - 24)) break;
+                    int nl = (int)nl32;
                     cookie = BinaryPrimitives.ReadUInt64LittleEndian(s[at..]);
                     string name = Encoding.UTF8.GetString(s.Slice(at + 24, nl));
                     if (name is not ("." or ".."))
@@ -1318,8 +1325,9 @@ internal sealed class GuestFileServers(Kernel kernel)
         for (uint i = 0; i < argc + envc; i++)
         {
             if (at + 4 > s.Length) return null;
-            int n = (int)BinaryPrimitives.ReadUInt32LittleEndian(s[at..]);
-            if (n < 0 || at + 4 + n > s.Length) return null;
+            uint n32 = BinaryPrimitives.ReadUInt32LittleEndian(s[at..]);
+            if (n32 > (uint)(s.Length - at - 4)) return null;
+            int n = (int)n32;
             ReadOnlySpan<byte> str = s.Slice(at + 4, n);
             at += 4 + n;
             if (i >= argc && str.StartsWith("KW_GUESTFS="u8)) return Encoding.ASCII.GetString(str[(TokenVariable.Length + 1)..]);
