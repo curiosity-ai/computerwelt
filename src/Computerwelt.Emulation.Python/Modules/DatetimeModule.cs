@@ -544,6 +544,33 @@ public static class DatetimeModule
     /// <summary>The Unix epoch, as a microsecond count on the same scale as an instant.</summary>
     internal static BigInteger Epoch { get; } = (BigInteger)PyDate.OrdinalOf(1970, 1, 1) * PyDelta.MicrosecondsPerDay;
 
+    /// <summary>
+    /// The instant of a POSIX timestamp, refused as CPython refuses it: past what a time_t holds it
+    /// is an OverflowError, and outside years 1 to 9999 a ValueError naming the year.
+    /// </summary>
+    internal static BigInteger FromTimestamp(double seconds)
+    {
+        if (double.IsInfinity(seconds) || Math.Abs(seconds) >= 9.2e18)
+        {
+            throw new PyRaise(PyErrors.OverflowErrorFor("timestamp out of range for platform time_t"));
+        }
+
+        var instant = Epoch + StringFormatter.Truncated(Math.Round(seconds * 1_000_000.0, MidpointRounding.ToEven));
+        var days = Floors(instant, PyDelta.MicrosecondsPerDay);
+
+        return days < 1 || days > 3652059
+            ? throw new PyRaise(PyErrors.ValueError($"year {PyDate.YearOfOrdinal((long)days)} is out of range"))
+            : instant;
+    }
+
+    /// <summary>An instant moved inside the calendar, for a zone lookup near either end of it.</summary>
+    private static BigInteger InRange(BigInteger instant)
+    {
+        var first = (BigInteger)PyDelta.MicrosecondsPerDay;
+        var last = (BigInteger)3652059 * PyDelta.MicrosecondsPerDay;
+        return instant < first ? first : instant > last ? last : instant;
+    }
+
     /// <summary>Splits a microsecond count into date and time fields.</summary>
     /// <param name="microseconds">The count, on the same scale as an instant.</param>
     /// <returns>The fields.</returns>
@@ -781,7 +808,12 @@ public static class DatetimeModule
             }),
 
             "fromordinal" => new PyBuiltinFunction("fromordinal", static arguments =>
-                PyDate.FromOrdinal((int)((PyInt)arguments[0]).Value)),
+            {
+                Arity.ExactCount("fromordinal", arguments, 1);
+                return arguments[0] is PyInt ordinal
+                    ? PyDate.FromOrdinalChecked(ordinal.Value)
+                    : throw new PyRaise(PyErrors.TypeError($"'{arguments[0].TypeName}' object cannot be interpreted as an integer"));
+            }),
 
             "min" => new PyDate(1, 1, 1),
             "max" => new PyDate(9999, 12, 31),
@@ -856,17 +888,14 @@ public static class DatetimeModule
                 }
 
                 var zone = arguments.Length > 1 ? Zone(arguments[1]) : null;
-                var instant = Epoch + StringFormatter.Truncated(Math.Round(seconds * 1_000_000.0, MidpointRounding.ToEven));
+                var instant = FromTimestamp(seconds);
 
-                return new PyDateTime(Split(instant + (zone?.OffsetAtUtc(instant) ?? BigInteger.Zero)), zone);
+                return new PyDateTime(Split(instant + (zone?.OffsetAtUtc(InRange(instant)) ?? BigInteger.Zero)), zone);
             }),
 
             "utcfromtimestamp" => new PyBuiltinFunction("utcfromtimestamp", static arguments =>
                 new PyDateTime(
-                    Split(Epoch + StringFormatter.Truncated(Math.Round(
-                        arguments[0] is PyFloat number ? number.Value * 1_000_000.0
-                            : (double)((PyInt)arguments[0]).Value * 1_000_000.0,
-                        MidpointRounding.ToEven))),
+                    Split(FromTimestamp(arguments[0] is PyFloat number ? number.Value : (double)((PyInt)arguments[0]).Value)),
                     null)),
 
             "fromisoformat" => new PyBuiltinFunction("fromisoformat", static arguments =>
@@ -874,6 +903,15 @@ public static class DatetimeModule
 
             "strptime" => new PyBuiltinFunction("strptime", static arguments =>
                 Strptime(arguments[0].Display(), arguments[1].Display())),
+
+            "fromordinal" => new PyBuiltinFunction("fromordinal", static arguments =>
+            {
+                Arity.ExactCount("fromordinal", arguments, 1);
+                var date = arguments[0] is PyInt ordinal
+                    ? PyDate.FromOrdinalChecked(ordinal.Value)
+                    : throw new PyRaise(PyErrors.TypeError($"'{arguments[0].TypeName}' object cannot be interpreted as an integer"));
+                return new PyDateTime(new Fields(date.Year, date.Month, date.Day, 0, 0, 0, 0), null);
+            }),
 
             "combine" => new PyBuiltinFunction("combine", static arguments =>
             {

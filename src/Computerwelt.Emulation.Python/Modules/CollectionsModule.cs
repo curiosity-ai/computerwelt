@@ -330,7 +330,7 @@ public static class SupportModules
         module.Add("product", static (arguments, keywords) =>
         {
             var repeat = keywords is not null && keywords.TryGetValue(new PyStr("repeat"), out var value)
-                ? RequireNumber(value)
+                ? Ssize(value)
                 : 1;
 
             if (repeat < 0)
@@ -339,6 +339,12 @@ public static class SupportModules
             }
 
             var sources = arguments.Select(static a => VirtualMachine.RequireIterable(a).ToList()).ToList();
+
+            // CPython's own bound on the pool pointers it will hold: nargs > PY_SSIZE_T_MAX / sizeof(void*) / repeat.
+            if (repeat > 0 && sources.Count > long.MaxValue / 8 / repeat)
+            {
+                throw new PyRaise(PyErrors.OverflowErrorFor("repeat argument too large"));
+            }
 
             // Every pool is held once per repeat, which a huge repeat cannot be.
             if (sources.Count > 0)
@@ -400,7 +406,7 @@ public static class SupportModules
         {
             var items = VirtualMachine.RequireIterable(arguments[0]).ToList();
             var n = items.Count;
-            var requested = arguments.Length > 1 && arguments[1] is not PyNone ? RequireNumber(arguments[1]) : n;
+            var requested = arguments.Length > 1 && arguments[1] is not PyNone ? Ssize(arguments[1]) : n;
 
             if (requested < 0)
             {
@@ -472,7 +478,7 @@ public static class SupportModules
         {
             Arity.ExactCount("combinations", arguments, 2);
             var items = VirtualMachine.RequireIterable(arguments[0]).ToList();
-            var requested = RequireNumber(arguments[1]);
+            var requested = Ssize(arguments[1]);
             var n = items.Count;
 
             if (requested < 0)

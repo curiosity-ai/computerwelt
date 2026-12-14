@@ -157,7 +157,16 @@ public sealed class PyZoneInfo : PyTzInfo, IPyHostTyped
         }
     }
 
-    private TimeSpan OffsetAtUtc(DateTime utc) => _zone.GetUtcOffset(DateTime.SpecifyKind(utc, DateTimeKind.Utc));
+    private TimeSpan OffsetAtUtc(DateTime utc) => _zone.GetUtcOffset(DateTime.SpecifyKind(Inside(utc), DateTimeKind.Utc));
+
+    // Lookups shift a moment by up to a day and an offset; at the ends of the calendar that would
+    // leave DateTime's range. A zone's rules do not change in the last or first days of it, so the
+    // lookup is made a few days inside instead, as CPython answers there.
+    private static readonly DateTime First = DateTime.MinValue.AddDays(3);
+    private static readonly DateTime Last = DateTime.MaxValue.AddDays(-3);
+
+    private static DateTime Inside(DateTime moment) =>
+        moment < First ? First : moment > Last ? Last : moment;
 
     /// <summary>
     /// The offset for a wall-clock time, read as CPython reads it with <c>fold=0</c>: in a
@@ -165,6 +174,7 @@ public sealed class PyZoneInfo : PyTzInfo, IPyHostTyped
     /// </summary>
     private TimeSpan OffsetForLocal(DateTime local)
     {
+        local = Inside(local);
         var before = OffsetAtUtc(local.AddDays(-1));
         var after = OffsetAtUtc(local.AddDays(1));
 
