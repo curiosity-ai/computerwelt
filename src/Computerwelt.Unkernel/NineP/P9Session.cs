@@ -341,7 +341,11 @@ internal sealed class P9Session(P9Export exp, int msize)
                 MountChangeKind change = MountChangeKind.Create;
                 try
                 {
-                    file = await _fs.Create(path, (int)(mode & 0xFFF)).ConfigureAwait(false);
+                    // A new file is never set-user-ID or set-group-ID: every file shows one owner,
+                    // so a user's new file would otherwise be a setuid program of that owner (root,
+                    // under a host root). Setting the bits takes a chmod, which the guest kernel
+                    // allows the owner only.
+                    file = await _fs.Create(path, (int)(mode & 0x3FF)).ConfigureAwait(false);
                 }
                 catch (P9Exception e) when (e.Errno == P9.EEXIST && (flags & P9.OExcl) == 0)
                 {
@@ -374,7 +378,7 @@ internal sealed class P9Session(P9Export exp, int msize)
                 string path = P9.Join(f.Path, name);
                 if (type == P9.Tmkdir)
                 {
-                    await _fs.Mkdir(path, (int)(r.U32() & 0xFFF)).ConfigureAwait(false);
+                    await _fs.Mkdir(path, (int)(r.U32() & 0x3FF)).ConfigureAwait(false);
                     Export.Changed(MountChangeKind.Mkdir, path);
                 }
                 else

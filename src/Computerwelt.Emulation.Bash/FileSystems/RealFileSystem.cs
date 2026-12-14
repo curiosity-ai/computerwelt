@@ -466,6 +466,9 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
         });
     }
 
+    /// <summary>The mode bits a script may set on a host file: permissions and the sticky bit, never set-user-ID or set-group-ID.</summary>
+    const int HostModeMask = 0x3FF;
+
     /// <inheritdoc />
     public ValueTask ChangeModeAsync(VPath path, int mode, CancellationToken cancellationToken = default)
     {
@@ -476,7 +479,9 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
             var host = ResolveExisting(path, followLeaf: true, out _);
             if (!OperatingSystem.IsWindows())
             {
-                File.SetUnixFileMode(host, (UnixFileMode)(mode & 0xFFF));
+                // Never set-user-ID or set-group-ID on the host: a file a script wrote would run as
+                // this process's user for anyone on the host who can execute it.
+                File.SetUnixFileMode(host, (UnixFileMode)(mode & HostModeMask));
             }
         });
     }
@@ -818,7 +823,7 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
 
             if (mode is { } m && !OperatingSystem.IsWindows())
             {
-                File.SetUnixFileMode(temp, m);
+                File.SetUnixFileMode(temp, m & (UnixFileMode)HostModeMask);
             }
 
             File.Move(temp, host, overwrite: true);

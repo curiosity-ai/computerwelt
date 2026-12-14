@@ -311,7 +311,8 @@ public sealed class PlaywrightSession : IAsyncDisposable
             var browser = await TypeOf(playwright, name).LaunchAsync(new BrowserTypeLaunchOptions
             {
                 Headless = Options.Headless,
-                Args = Options.LaunchArguments.Count > 0 ? Options.LaunchArguments : null,
+                Args = LaunchArguments(name),
+                FirefoxUserPrefs = name == "firefox" ? FirefoxPolicyPrefs : null,
                 Channel = Options.Channel,
                 ExecutablePath = Options.ExecutablePath,
                 Timeout = Options.LaunchTimeout,
@@ -416,7 +417,8 @@ public sealed class PlaywrightSession : IAsyncDisposable
         }
 
         launch.Headless = Options.Headless;
-        launch.Args = Options.LaunchArguments.Count > 0 ? Options.LaunchArguments : null;
+        launch.Args = LaunchArguments(browserName);
+        if (browserName == "firefox") launch.FirefoxUserPrefs = FirefoxPolicyPrefs;
         launch.Channel = Options.Channel;
         launch.ExecutablePath = Options.ExecutablePath;
         launch.Timeout = Options.LaunchTimeout;
@@ -539,6 +541,23 @@ public sealed class PlaywrightSession : IAsyncDisposable
                 + "which is what enforces PlaywrightOptions.AllowedHosts.");
         }
     }
+
+    /// <summary>
+    /// The host's launch arguments, and the ones the network policy needs. The proxy and the
+    /// request filter see HTTP: WebRTC would send STUN and TURN over UDP, resolving their names
+    /// itself, to any host a page named. Chromium is told to send no UDP that is not proxied
+    /// (none is), Firefox to have no peer connections (<see cref="FirefoxPolicyPrefs"/>).
+    /// </summary>
+    internal IReadOnlyList<string> LaunchArguments(string browserName) => browserName == "chromium"
+        ? [.. Options.LaunchArguments, "--force-webrtc-ip-handling-policy=disable_non_proxied_udp", "--webrtc-ip-handling-policy=disable_non_proxied_udp"]
+        : [.. Options.LaunchArguments];
+
+    /// <summary>Firefox's preferences for the network policy: no WebRTC peer connections (their UDP bypasses the proxy).</summary>
+    internal static readonly Dictionary<string, object> FirefoxPolicyPrefs = new()
+    {
+        ["media.peerconnection.enabled"] = false,
+        ["media.peerconnection.ice.proxy_only"] = true,
+    };
 
     private static IBrowserType TypeOf(IPlaywright playwright, string name) => name switch
     {
