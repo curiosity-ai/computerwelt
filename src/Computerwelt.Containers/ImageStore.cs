@@ -172,6 +172,31 @@ public sealed class ImageStore : IDisposable
     /// <summary>Whether blob <paramref name="digest"/> is cached.</summary>
     public bool HasBlob(string digest) => File.Exists(BlobPath(digest));
 
+    /// <summary>Where a blob's sources are listed: the repositories it was fetched from, one a line.</summary>
+    string SourcesPath(string digest) => BlobPath(digest) + ".from";
+
+    static string SourceOf(ImageReference r) => r.Registry + "/" + r.Repository;
+
+    bool WasFetchedFrom(string digest, ImageReference r)
+    {
+        try
+        {
+            return File.ReadAllLines(SourcesPath(digest)).Contains(SourceOf(r), StringComparer.Ordinal);
+        }
+        catch (Exception e) when (e is FileNotFoundException or DirectoryNotFoundException)
+        {
+            return false;
+        }
+    }
+
+    async Task RecordFetchAsync(string digest, ImageReference r, CancellationToken ct)
+    {
+        string path = SourcesPath(digest);
+        string[] known = File.Exists(path) ? await File.ReadAllLinesAsync(path, ct).ConfigureAwait(false) : [];
+        if (known.Contains(SourceOf(r), StringComparer.Ordinal)) return;
+        await WriteAtomicAsync(path, System.Text.Encoding.UTF8.GetBytes(string.Join('\n', [.. known, SourceOf(r)]) + "\n"), ct).ConfigureAwait(false);
+    }
+
     /// <summary>Opens cached blob <paramref name="digest"/> for reading.</summary>
     public Stream OpenBlob(string digest) =>
         new FileStream(BlobPath(digest), FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, FileOptions.Asynchronous | FileOptions.SequentialScan);
@@ -227,9 +252,16 @@ public sealed class ImageStore : IDisposable
         (string configDigest, List<ImageLayer> layers) = ParseManifest(r, body);
         foreach (string blob in layers.Select(l => l.Digest).Prepend(configDigest))
         {
-            if (HasBlob(blob)) continue;
+            // A cached blob is reused only for a repository it was fetched from. Digests are not
+            // secret: a registry anyone controls could list another tenant's private layers and
+            // have this store hand them over. Fetching proves the registry has the bytes.
+            if (HasBlob(blob) && WasFetchedFrom(blob, r)) continue;
             long total = layers.FirstOrDefault(l => l.Digest == blob)?.Size ?? 0;
-            await DownloadAsync(client, r, blob, total, progress, cancellationToken).ConfigureAwait(false);
+            // A layer takes at most the size its manifest declared (when it declared one; else the
+            // most an image may hold), the config at most what a config needs.
+            long max = blob == configDigest ? MaxConfigBytes : total > 0 ? total : RootFileSystemLimits.MaxTotalBytes;
+            await DownloadAsync(client, r, blob, total, max, progress, cancellationToken).ConfigureAwait(false);
+            await RecordFetchAsync(blob, r, cancellationToken).ConfigureAwait(false);
         }
         await WriteRefAsync(r, digest, cancellationToken).ConfigureAwait(false);
         return Load(r, digest);
@@ -458,7 +490,10 @@ public sealed class ImageStore : IDisposable
         return (configDigest, list);
     }
 
-    async Task DownloadAsync(RegistryClient client, ImageReference r, string digest, long total, IProgress<PullProgress>? progress, CancellationToken ct)
+    /// <summary>The largest image config taken.</summary>
+    const long MaxConfigBytes = 16 << 20;
+
+    async Task DownloadAsync(RegistryClient client, ImageReference r, string digest, long total, long max, IProgress<PullProgress>? progress, CancellationToken ct)
     {
         string path = BlobPath(digest);
         System.IO.Directory.CreateDirectory(Path.GetDirectoryName(path)!);
@@ -468,7 +503,7 @@ public sealed class ImageStore : IDisposable
             await using (var file = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16, FileOptions.Asynchronous))
             {
                 IProgress<long>? p = progress is null ? null : new SyncProgress<long>(n => progress.Report(new PullProgress(digest, n, total)));
-                await client.DownloadBlobAsync(r, digest, file, p, ct).ConfigureAwait(false);
+                await client.DownloadBlobAsync(r, digest, file, p, ct, max).ConfigureAwait(false);
             }
             File.Move(tmp, path, overwrite: true);
         }

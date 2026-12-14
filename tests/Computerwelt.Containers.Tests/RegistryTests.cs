@@ -42,6 +42,12 @@ sealed class FakeRegistry : HttpMessageHandler
 
     public string TokenRealm => $"https://auth.{Authority}/token";
 
+    /// <summary>When set: the manifest served instead of the registry's own (a hostile registry's).</summary>
+    public Func<FakeRegistry, byte[]>? ManifestFor { get; init; }
+
+    /// <summary>This registry's own manifest.</summary>
+    public byte[] OwnManifest => _blobs[ManifestDigest];
+
     public string ManifestDigest { get; }
     public string ConfigDigest { get; }
     public string LayerDigest { get; }
@@ -116,8 +122,8 @@ sealed class FakeRegistry : HttpMessageHandler
         if (rest.StartsWith("manifests/", StringComparison.Ordinal))
         {
             string reference = rest["manifests/".Length..];
-            if (reference != Tag && reference != ManifestDigest) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
-            var content = new ByteArrayContent(_blobs[ManifestDigest]);
+            if (reference != Tag && reference != ManifestDigest && ManifestFor is null) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            var content = new ByteArrayContent(ManifestFor?.Invoke(this) ?? _blobs[ManifestDigest]);
             content.Headers.ContentType = new MediaTypeHeaderValue("application/vnd.oci.image.manifest.v1+json");
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
         }
@@ -384,6 +390,49 @@ public sealed class RegistryTests : IDisposable
     }
 
     // ── Certificate authorities, over real TLS on loopback ──────────────────
+
+    /// <summary>
+    /// Digests are not secret: a registry that lists another repository's private layers gets no
+    /// bytes from the store's cache. A blob is reused only for a repository it was fetched from.
+    /// </summary>
+    [Fact]
+    public async Task A_cached_blob_is_not_handed_to_a_registry_that_merely_names_it()
+    {
+        var victim = new FakeRegistry { Authority = "private.test", Repository = "team/secret" };
+        var thief = new FakeRegistry { Authority = "evil.test", Repository = "x/y", ManifestFor = _ => victim.OwnManifest };
+        using var router = new HttpClient(new Router(victim, thief));
+        using var client = new RegistryClient(router);
+        using ImageStore store = Store(client);
+        await store.PullAsync("private.test/team/secret:1");
+        var e = await Assert.ThrowsAsync<ImagePullException>(() => store.PullAsync("evil.test/x/y:1"));
+        Assert.Contains("404", e.Message, StringComparison.Ordinal);
+        Assert.Contains(thief.Requests, r => r.Uri.AbsolutePath.Contains(victim.ConfigDigest, StringComparison.Ordinal));
+    }
+
+    /// <summary>A registry that sends more bytes than the manifest declared is refused as it does.</summary>
+    [Fact]
+    public async Task A_blob_longer_than_its_manifest_says_is_refused()
+    {
+        var registry = new FakeRegistry
+        {
+            Authority = "big.test",
+            Repository = "a/b",
+            ManifestFor = r => Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(r.OwnManifest).Replace($"\"digest\":\"{r.LayerDigest}\",\"size\":", $"\"digest\":\"{r.LayerDigest}\",\"size\":1,\"x\":", StringComparison.Ordinal)),
+        };
+        using var client = new RegistryClient(new HttpClient(registry));
+        using ImageStore store = Store(client);
+        var e = await Assert.ThrowsAsync<ImagePullException>(() => store.PullAsync("big.test/a/b:1"));
+        Assert.Contains("more bytes than", e.Message, StringComparison.Ordinal);
+    }
+
+    sealed class Router(params FakeRegistry[] registries) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            FakeRegistry r = registries.First(x => request.RequestUri!.Authority == x.Authority || request.RequestUri!.Authority == "auth." + x.Authority);
+            return new HttpMessageInvoker(r, disposeHandler: false).SendAsync(request, cancellationToken);
+        }
+    }
 
     sealed class TlsRegistry : IAsyncDisposable
     {

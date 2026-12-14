@@ -114,7 +114,7 @@ public sealed class RegistryClient : IDisposable
         _resolved = options.Resolve();
         _credentials = options.Credentials;
         _ownsHttp = http is null;
-        _http = http ?? new HttpClient(CreateHandler(_resolved)) { Timeout = TimeSpan.FromMinutes(30) };
+        _http = http ?? new HttpClient(CreateHandler(_resolved)) { Timeout = TimeSpan.FromMinutes(30), MaxResponseContentBufferSize = MaxManifestBytes };
     }
 
     RegistryClient(RegistryClient parent, Func<string, RegistryCredentials?>? credentials)
@@ -283,7 +283,7 @@ public sealed class RegistryClient : IDisposable
             foreach (string t in ManifestMediaTypes) m.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(t));
             return m;
         }, cancellationToken).ConfigureAwait(false);
-        byte[] body = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        byte[] body = await ReadBoundedAsync(response.Content, MaxManifestBytes, $"{image.Registry}/{image.Repository}: a manifest", cancellationToken).ConfigureAwait(false);
         string digest = "sha256:" + Convert.ToHexStringLower(SHA256.HashData(body));
         if (ImageReference.IsDigest(reference) && reference != digest)
             throw new ImagePullException($"{image.Registry}/{image.Repository}@{reference}: the registry sent a manifest whose digest is {digest}");
@@ -294,7 +294,13 @@ public sealed class RegistryClient : IDisposable
     }
 
     /// <summary>Downloads blob <paramref name="digest"/> into <paramref name="destination"/>, checking its digest; returns its length.</summary>
-    public async Task<long> DownloadBlobAsync(ImageReference image, string digest, Stream destination, IProgress<long>? progress = null, CancellationToken cancellationToken = default)
+    /// <param name="image">The image whose repository holds the blob.</param>
+    /// <param name="digest">The blob's digest.</param>
+    /// <param name="destination">Where its bytes go.</param>
+    /// <param name="progress">Bytes received so far.</param>
+    /// <param name="cancellationToken">Cancels the download.</param>
+    /// <param name="maxBytes">The most bytes taken (the size the manifest declared): a registry that sends more is refused as it does, not when the disk is full.</param>
+    public async Task<long> DownloadBlobAsync(ImageReference image, string digest, Stream destination, IProgress<long>? progress = null, CancellationToken cancellationToken = default, long maxBytes = long.MaxValue)
     {
         ArgumentNullException.ThrowIfNull(image);
         if (!ImageReference.IsDigest(digest)) throw new ImagePullException($"'{digest}' is not a sha256 digest");
@@ -302,16 +308,36 @@ public sealed class RegistryClient : IDisposable
         Uri uri = new(endpoint.Url($"blobs/{digest}"));
         using HttpResponseMessage response = await SendAsync(image, endpoint, () => new HttpRequestMessage(HttpMethod.Get, uri), cancellationToken, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
         await using Stream body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
-        return await CopyVerifiedAsync(body, destination, digest, $"{image.Registry}/{image.Repository}@{digest}", progress, cancellationToken).ConfigureAwait(false);
+        return await CopyVerifiedAsync(body, destination, digest, $"{image.Registry}/{image.Repository}@{digest}", progress, cancellationToken, maxBytes).ConfigureAwait(false);
     }
 
-    internal static async Task<long> CopyVerifiedAsync(Stream body, Stream destination, string digest, string what, IProgress<long>? progress, CancellationToken cancellationToken)
+    /// <summary>The largest manifest, index or token answer taken (the distribution spec's manifests are at most 4 MiB).</summary>
+    public const int MaxManifestBytes = 4 << 20;
+
+    /// <summary>A response body of at most <paramref name="max"/> bytes, refused as soon as it is longer.</summary>
+    internal static async Task<byte[]> ReadBoundedAsync(HttpContent content, int max, string what, CancellationToken ct)
+    {
+        if (content.Headers.ContentLength is long declared && declared > max)
+            throw new ImagePullException($"{what} of {declared} bytes is larger than {max}");
+        await using Stream body = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var buffer = new MemoryStream();
+        byte[] chunk = new byte[1 << 16];
+        for (int n; (n = await body.ReadAsync(chunk, ct).ConfigureAwait(false)) > 0;)
+        {
+            if (buffer.Length + n > max) throw new ImagePullException($"{what} is larger than {max} bytes");
+            buffer.Write(chunk, 0, n);
+        }
+        return buffer.ToArray();
+    }
+
+    internal static async Task<long> CopyVerifiedAsync(Stream body, Stream destination, string digest, string what, IProgress<long>? progress, CancellationToken cancellationToken, long maxBytes = long.MaxValue)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         byte[] buffer = new byte[1 << 16];
         long total = 0;
         for (int n; (n = await body.ReadAsync(buffer, cancellationToken).ConfigureAwait(false)) > 0;)
         {
+            if (n > maxBytes - total) throw new ImagePullException($"{what}: more bytes than the {maxBytes} its manifest declared");
             hash.AppendData(buffer, 0, n);
             await destination.WriteAsync(buffer.AsMemory(0, n), cancellationToken).ConfigureAwait(false);
             total += n;
@@ -364,8 +390,8 @@ public sealed class RegistryClient : IDisposable
             if (!response.IsSuccessStatusCode)
             {
                 string detail = "";
-                try { detail = (await response.Content.ReadAsStringAsync(ct).ConfigureAwait(false)).Trim(); }
-                catch (HttpRequestException) { }
+                try { detail = Encoding.UTF8.GetString(await ReadBoundedAsync(response.Content, 64 * 1024, "an error answer", ct).ConfigureAwait(false)).Trim(); }
+                catch (Exception e) when (e is HttpRequestException or ImagePullException or IOException) { }
                 if (detail.Length > 300) detail = detail[..300];
                 HttpStatusCode status = response.StatusCode;
                 response.Dispose();
@@ -410,7 +436,7 @@ public sealed class RegistryClient : IDisposable
         using HttpResponseMessage response = await _http.SendAsync(request, ct).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
             throw new ImagePullException($"{image}: the token service answered {(int)response.StatusCode} {response.StatusCode}");
-        using JsonDocument doc = JsonDocument.Parse(await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false));
+        using JsonDocument doc = JsonDocument.Parse(await ReadBoundedAsync(response.Content, MaxManifestBytes, $"{image}: the token service's answer", ct).ConfigureAwait(false));
         string? token = doc.RootElement.TryGetProperty("token", out JsonElement t) ? t.GetString()
             : doc.RootElement.TryGetProperty("access_token", out JsonElement at) ? at.GetString() : null;
         if (string.IsNullOrEmpty(token)) throw new ImagePullException($"{image}: the token service sent no token");

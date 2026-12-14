@@ -153,6 +153,17 @@ public class DockerCommandTests
         Assert.Empty(host.Containers);
     }
 
+    /// <summary>A registry that cannot be reached (or answers nonsense) is the command's error, never a host exception out of the shell.</summary>
+    [Fact]
+    public async Task A_failing_registry_is_an_error_exit_not_an_exception()
+    {
+        (Bash bash, DockerHost host) = Shell(new DockerOptions { AllowedImages = ["*"] });
+        await using var _ = host;
+        ExecResult r = await bash.ExecAsync("docker pull localhost:1/x/y; echo after=$?");
+        Assert.Contains("after=1", r.Stdout.ToString(), StringComparison.Ordinal);
+        Assert.Contains("Error", r.Stderr.ToString(), StringComparison.Ordinal);
+    }
+
     [Fact]
     public async Task A_volume_of_a_file_is_refused()
     {
