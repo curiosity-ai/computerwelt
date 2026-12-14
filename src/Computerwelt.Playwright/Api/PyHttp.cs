@@ -30,7 +30,7 @@ internal sealed class PyResponse : PlaywrightObject
         "text" => Method("text", arguments =>
         {
             arguments.Done(0);
-            return new PyStr(Bridge.Block(() => _response.TextAsync()));
+            return new PyStr(Bridge.Bounded(Bridge.Block(() => _response.TextAsync()), "the response body"));
         }),
 
         "body" => Method("body", arguments =>
@@ -56,7 +56,7 @@ internal sealed class PyResponse : PlaywrightObject
             // Decoded here rather than by the driver, so a body that is not JSON raises the
             // error a script catches with `except JSONDecodeError` and not a driver failure.
             var text = Bridge.Block(() => _response.TextAsync());
-            return Values.FromJsonText(text, arguments.Name);
+            return Values.FromJsonText(text, arguments.Name, Bridge.Options.MaxTransferBytes);
         }),
 
         "finished" => Action("finished", arguments =>
@@ -125,7 +125,7 @@ internal sealed class PyRequest : PlaywrightObject
             : PyNone.Instance,
 
         "post_data_json" => _request.PostData is { } body
-            ? Values.FromJsonText(body, "Request.post_data_json")
+            ? Values.FromJsonText(body, "Request.post_data_json", Bridge.Options.MaxTransferBytes)
             : PyNone.Instance,
 
         "redirected_from" => _request.RedirectedFrom is { } from

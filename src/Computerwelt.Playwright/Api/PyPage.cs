@@ -67,7 +67,7 @@ internal sealed class PyPage : PlaywrightObject
         "content" => Method("content", arguments =>
         {
             arguments.Done(0);
-            return new PyStr(Bridge.Block(() => _page.ContentAsync()));
+            return new PyStr(Bridge.Bounded(Bridge.Block(() => _page.ContentAsync()), "the page's content"));
         }),
 
         "goto" => Method("goto", Goto),
@@ -449,7 +449,7 @@ internal sealed class PyPage : PlaywrightObject
             var argument = Values.ToScript(arguments.Value(1, "arg"), arguments.Name);
             arguments.Done(2);
 
-            return Values.FromScript(Bridge.Block(() => _page.EvaluateAsync<JsonElement?>(expression, argument)));
+            return Bridge.Returned(Bridge.Block(() => _page.EvaluateAsync<JsonElement?>(expression, argument)));
         }),
 
         "eval_on_selector" => Method("eval_on_selector", arguments =>
@@ -460,7 +460,7 @@ internal sealed class PyPage : PlaywrightObject
             var strict = arguments.Bool("strict");
             arguments.Done(3);
 
-            return Values.FromScript(Bridge.Block(() => _page.EvalOnSelectorAsync<JsonElement?>(
+            return Bridge.Returned(Bridge.Block(() => _page.EvalOnSelectorAsync<JsonElement?>(
                 selector, expression, argument, new PageEvalOnSelectorOptions { Strict = strict })));
         }),
 
@@ -471,7 +471,7 @@ internal sealed class PyPage : PlaywrightObject
             var argument = Values.ToScript(arguments.Value(2, "arg"), arguments.Name);
             arguments.Done(3);
 
-            return Values.FromScript(Bridge.Block(() => _page.EvalOnSelectorAllAsync<JsonElement?>(
+            return Bridge.Returned(Bridge.Block(() => _page.EvalOnSelectorAllAsync<JsonElement?>(
                 selector, expression, argument)));
         }),
 

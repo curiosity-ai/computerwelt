@@ -319,7 +319,7 @@ public sealed class PlaywrightSession : IAsyncDisposable
 
                 // With no credentials: a context opened without its own sign-in to the proxy
                 // (AdoptAsync's NewContextAsync paths give every one of ours one) reaches nothing.
-                Proxy = new Proxy { Server = _proxy.Server, Bypass = "<-loopback>" },
+                Proxy = new Proxy { Server = _proxy.Server, Bypass = BrowserProxy.LoopbackBypass(name) },
             }).ConfigureAwait(false);
 
             _browsers[name] = browser;
@@ -368,7 +368,9 @@ public sealed class PlaywrightSession : IAsyncDisposable
         options.ViewportSize = Options.ViewportFor(options.ViewportSize);
 
         // A copy, so the caller's options do not come back carrying this context's credentials.
-        var opening = new BrowserNewContextOptions(options) { Proxy = registration.ToProxy() };
+        // Downloads are off whatever the caller asked: the driver would write them to the host's disk,
+        // where nothing in the sandbox should put a file.
+        var opening = new BrowserNewContextOptions(options) { Proxy = registration.ToProxy(browser.BrowserType.Name), AcceptDownloads = false };
 
         return await AdoptAsync(() => browser.NewContextAsync(opening), policy, registration).ConfigureAwait(false);
     }
@@ -430,7 +432,8 @@ public sealed class PlaywrightSession : IAsyncDisposable
         var playwright = _playwright ?? throw new ObjectDisposedException(nameof(PlaywrightSession));
         var registration = _proxy.Register(policy);
 
-        launch.Proxy = registration.ToProxy();
+        launch.Proxy = registration.ToProxy(browserName);
+        launch.AcceptDownloads = false;
 
         return await AdoptAsync(async () =>
         {
@@ -521,6 +524,11 @@ public sealed class PlaywrightSession : IAsyncDisposable
             throw;
         }
 
+        // A page the page opens - window.open, a target=_blank link - is a page like any other, so it
+        // is held to the same cap: past it, it is closed as it appears. Without this a loop of
+        // window.open calls would fill the browser every tenant shares.
+        context.Page += (_, page) => ClosePastCap(context, page, Options.MaxPagesPerContext);
+
         context.Close += OnContextClosed;
 
         lock (_contexts)
@@ -529,6 +537,21 @@ public sealed class PlaywrightSession : IAsyncDisposable
         }
 
         return context;
+    }
+
+    /// <summary>Closes <paramref name="page"/> when it takes its context past <paramref name="cap"/> pages.</summary>
+    internal static void ClosePastCap(IBrowserContext context, IPage page, int cap)
+    {
+        if (context.Pages.Count(static p => !p.IsClosed) <= cap)
+        {
+            return;
+        }
+
+        _ = page.CloseAsync().ContinueWith(
+            static t => _ = t.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     // The proxy a context is opened with is what enforces its host list, so nobody else picks it.
@@ -557,6 +580,12 @@ public sealed class PlaywrightSession : IAsyncDisposable
     {
         ["media.peerconnection.enabled"] = false,
         ["media.peerconnection.ice.proxy_only"] = true,
+
+        // Loopback through the proxy as well: Firefox otherwise sends localhost and 127.0.0.1
+        // straight out, past the proxy that applies the host list to them. (Chromium's equivalent
+        // is the "<-loopback>" bypass rule; see BrowserProxy.LoopbackBypass.)
+        ["network.proxy.allow_hijacking_localhost"] = true,
+        ["network.proxy.no_proxies_on"] = string.Empty,
     };
 
     private static IBrowserType TypeOf(IPlaywright playwright, string name) => name switch

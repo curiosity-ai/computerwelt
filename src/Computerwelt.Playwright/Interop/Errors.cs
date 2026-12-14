@@ -44,6 +44,10 @@ internal static class Errors
     {
         PyRaise raise => raise,
 
+        // A limit the interpreter enforces ends the run, uncatchably; it is not the driver's to
+        // soften into an `Error`.
+        ResourceLimitExceededException limit => limit,
+
         // A wait that ran out is the one failure scripts branch on, so it gets its own
         // class. The driver reports it as the framework's own timeout type; the wording
         // check covers the cases it reports through its own type instead.
@@ -56,7 +60,10 @@ internal static class Errors
         // matched first because it derives from the other.
         ObjectDisposedException => Fail("the browser session has been closed by the host"),
         InvalidOperationException invalid => Fail(invalid.Message),
-        OperationCanceledException => Fail("the operation was cancelled by the host"),
+        // Only a cancellation inside the driver gets here - a page closed under a call. The run's
+        // own cancellation never does: the bridge sees it first and ends the run with it, as an
+        // OperationCanceledException no `except` can catch (Bridge.Block).
+        OperationCanceledException => Fail("the operation was cancelled by the browser"),
 
         // Total by construction. Whatever else the driver or this package throws, a
         // sandboxed program must be able to catch it and print it, so it arrives as `Error`

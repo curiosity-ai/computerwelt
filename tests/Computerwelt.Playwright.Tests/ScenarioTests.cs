@@ -255,6 +255,44 @@ public sealed class ScenarioTests
             run(body)
             """,
 
+        ["refuses_a_value_that_holds_itself"] = """
+            def body(p, browser, page):
+                cyclic = []
+                cyclic.append(cyclic)
+
+                try:
+                    page.evaluate('x => 1', cyclic)
+                    raise Exception('a cyclic value should have been refused')
+                except ValueError as failure:
+                    assert 'circular' in str(failure)
+
+                deep = 1
+                for _ in range(1000):
+                    deep = [deep]
+
+                try:
+                    page.evaluate('x => 1', deep)
+                    raise Exception('a value nested past the cap should have been refused')
+                except ValueError as failure:
+                    assert 'levels deep' in str(failure)
+
+                shared = [1, 2]
+                assert page.evaluate('x => x[0].length + x[1].length', [shared, shared]) == 4
+
+            run(body)
+            """,
+
+        ["does_not_reveal_where_the_browser_is_installed"] = """
+            def body(p, browser, page):
+                try:
+                    p.chromium.executable_path
+                    raise Exception('the host path should not be visible')
+                except Error as failure:
+                    assert 'not available' in str(failure)
+
+            run(body)
+            """,
+
         ["navigates_to_a_data_url"] = """
             def body(p, browser, page):
                 page.goto("data:text/html,<title>Doc</title><p id='p'>from a data url</p>")

@@ -163,11 +163,11 @@ internal sealed class PyBrowserType : PlaywrightObject
     {
         "name" => new PyStr(_name),
 
-        "executable_path" => new PyStr(Bridge.Block(async () =>
-        {
-            var browser = await Bridge.Session.GetBrowserAsync(_name).ConfigureAwait(false);
-            return browser.BrowserType.ExecutablePath;
-        })),
+        // A path on the host's disk, which is nothing a sandboxed program can use and something it
+        // should not learn: the layout of the machine it runs on.
+        "executable_path" => throw Errors.Fail(
+            "executable_path is not available: the browser runs on the host, outside the sandbox, "
+            + "and where it is installed there is not visible from inside it"),
 
         "launch" => Method("launch", Launch),
 

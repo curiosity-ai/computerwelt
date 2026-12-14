@@ -164,4 +164,112 @@ public sealed class NavigationPolicyTests
 
         Assert.False(policy.IsAllowed("https://secret.example/"));
     }
+
+    private static NavigationPolicy Policy(string[] allowed, string[] denied) =>
+        new(new PlaywrightOptions { AllowedHosts = allowed, DeniedHosts = denied });
+
+    [Theory]
+    [InlineData("http://169.254.169.254/latest/meta-data/")]
+    [InlineData("http://169.254.169.254./latest/meta-data/")]
+    [InlineData("http://[::ffff:169.254.169.254]/")]
+    [InlineData("http://[::ffff:a9fe:a9fe]/")]
+    [InlineData("http://2852039166/")]
+    [InlineData("http://0xa9.0xfe.0xa9.0xfe/")]
+    public void A_denied_address_is_refused_however_it_is_spelled(string url)
+    {
+        var policy = Policy(["*"], ["169.254.169.254"]);
+
+        Assert.False(policy.IsAllowed(url));
+        Assert.Contains("DeniedHosts", policy.Refusal(url), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("http://0/")]
+    [InlineData("http://0.0.0.0/")]
+    [InlineData("http://127.0.0.1/")]
+    [InlineData("http://2130706433/")]
+    [InlineData("http://127.1/")]
+    [InlineData("http://[::1]/")]
+    [InlineData("http://[::]/")]
+    [InlineData("http://[::ffff:127.0.0.1]/")]
+    [InlineData("http://169.254.169.254/")]
+    [InlineData("http://[fe80::1]/")]
+    [InlineData("http://224.0.0.1/")]
+    [InlineData("http://localhost/")]
+    [InlineData("http://api.localhost/")]
+    [InlineData("http://localhost./")]
+    [InlineData("http://10.0.0.1/")]
+    [InlineData("http://192.168.1.1/")]
+    [InlineData("http://172.16.0.1/")]
+    [InlineData("http://[fd00::1]/")]
+    public void A_star_means_the_public_internet_and_not_this_machine_or_its_network(string url)
+    {
+        var policy = Policy("*");
+
+        Assert.False(policy.IsAllowed(url));
+        Assert.Contains("wildcard", policy.Refusal(url), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void A_star_still_allows_public_addresses_and_names()
+    {
+        var policy = Policy("*");
+
+        Assert.True(policy.IsAllowed("http://93.184.215.14/"));
+        Assert.True(policy.IsAllowed("http://[2606:2800:21f:cb07:6820:80da:af6b:8b2c]/"));
+        Assert.True(policy.IsAllowed("https://example.com./"));
+    }
+
+    [Fact]
+    public void An_internal_address_is_reachable_when_the_host_names_it()
+    {
+        Assert.True(Policy("127.0.0.1:8080").IsAllowed("http://127.0.0.1:8080/"));
+        Assert.True(Policy("127.0.0.1").IsAllowed("http://2130706433/"));
+        Assert.True(Policy("[::1]:8080").IsAllowed("http://[::1]:8080/"));
+        Assert.True(Policy("::1").IsAllowed("http://[::1]:9000/"));
+        Assert.True(Policy("10.0.0.1").IsAllowed("http://10.0.0.1/"));
+        Assert.True(Policy("localhost").IsAllowed("http://localhost./"));
+        Assert.False(Policy("[::1]:8080").IsAllowed("http://[::1]:9090/"));
+    }
+
+    [Fact]
+    public void A_suffix_wildcard_never_names_an_address_range()
+    {
+        Assert.False(Policy("*.254.169.254").IsAllowed("http://169.254.169.254/"));
+        Assert.False(Policy("*.0.0.1").IsAllowed("http://127.0.0.1/"));
+    }
+
+    [Fact]
+    public void Every_address_a_name_resolves_to_is_held_to_the_rules()
+    {
+        var url = "https://metadata.attacker.example/";
+        var metadata = System.Net.IPAddress.Parse("169.254.169.254");
+        var loopback = System.Net.IPAddress.Loopback;
+        var mapped = System.Net.IPAddress.Parse("::ffff:169.254.169.254");
+        var internalAddress = System.Net.IPAddress.Parse("10.1.2.3");
+        var publicAddress = System.Net.IPAddress.Parse("93.184.215.14");
+
+        // "*" is the public internet: a name pointing inside is refused, whatever its spelling.
+        Assert.True(Policy("*").AllowsConnection(url, publicAddress));
+        Assert.False(Policy("*").AllowsConnection(url, metadata));
+        Assert.False(Policy("*").AllowsConnection(url, mapped));
+        Assert.False(Policy("*").AllowsConnection(url, loopback));
+        Assert.False(Policy("*").AllowsConnection(url, internalAddress));
+
+        // A name the host listed may lead to its private network; never to this machine or to
+        // link-local, which the name's owner and not the host decides.
+        Assert.True(Policy("*.attacker.example").AllowsConnection(url, internalAddress));
+        Assert.True(Policy("metadata.attacker.example").AllowsConnection(url, internalAddress));
+        Assert.False(Policy("metadata.attacker.example").AllowsConnection(url, metadata));
+        Assert.False(Policy("*.attacker.example").AllowsConnection(url, loopback));
+
+        // localhost by name, and an address written out, are the host's own choice.
+        Assert.True(Policy("localhost").AllowsConnection("http://localhost:8080/", loopback));
+        Assert.True(Policy("localhost").AllowsConnection("http://localhost:8080/", System.Net.IPAddress.IPv6Loopback));
+        Assert.True(Policy("127.0.0.1").AllowsConnection("http://127.0.0.1/", loopback));
+
+        // A denied address is denied by the address too, not only by the name it was reached by.
+        Assert.False(Policy(["*.example.com"], ["10.0.0.5"]).AllowsConnection("https://a.example.com/", System.Net.IPAddress.Parse("10.0.0.5")));
+        Assert.True(Policy(["*.example.com"], ["10.0.0.5"]).AllowsConnection("https://a.example.com/", System.Net.IPAddress.Parse("10.0.0.6")));
+    }
 }

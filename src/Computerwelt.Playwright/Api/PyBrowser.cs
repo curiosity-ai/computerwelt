@@ -385,7 +385,7 @@ internal sealed class PyBrowserContext : PlaywrightObject
                 Bridge.Write(path, System.Text.Encoding.UTF8.GetBytes(state));
             }
 
-            return Values.FromJsonText(state, arguments.Name);
+            return Values.FromJsonText(state, arguments.Name, Bridge.Options.MaxTransferBytes);
         }),
 
         "route" or "unroute" or "unroute_all" or "route_from_har" or "route_web_socket" =>
@@ -419,10 +419,14 @@ internal sealed class PyBrowserContext : PlaywrightObject
             throw Errors.Fail("this browser context has been closed");
         }
 
-        if (_pages.Count >= Bridge.Options.MaxPagesPerContext)
+        // Counted in the browser, not only among the pages this script opened: a popup the page
+        // opened takes a slot too.
+        var open = Math.Max(_pages.Count, _context.Pages.Count(static p => !p.IsClosed));
+
+        if (open >= Bridge.Options.MaxPagesPerContext)
         {
             throw Errors.Fail(
-                $"this context already has {_pages.Count} pages open, which is "
+                $"this context already has {open} pages open, which is "
                 + "PlaywrightOptions.MaxPagesPerContext. Close one, or raise the cap.");
         }
 
