@@ -49,19 +49,36 @@ internal static class P9
     public const ulong StatsBasic = 0x7ff;
     public const uint V9fsMagic = 0x01021997;
 
+    /// <summary>
+    /// The most fids one session holds. The kernel's 9p client keeps one per open file and cached dentry, far
+    /// fewer than this; a fid past it (a new number in Tattach or Twalk) is answered EMFILE, so a guest cannot
+    /// make the host keep a fid table of its choosing.
+    /// </summary>
+    public const int MaxFids = 16384;
+
+    /// <summary>
+    /// The most connections a server keeps that have not attached yet. kw9p attaches as soon as it has
+    /// connected; past this the oldest waiting one is reset, so a guest program holding connections open
+    /// cannot keep a mount from being made.
+    /// </summary>
+    public const int MaxUnattached = 64;
+
+    /// <summary>How long a connection may wait before its first Tattach; then it is reset.</summary>
+    public static readonly TimeSpan AttachTimeout = TimeSpan.FromSeconds(30);
+
     /// <summary>The uid and gid the guest sees (fs.ts FS_DEFAULT_OWNER): an IFileSystem has no owners.</summary>
     public const uint DefaultOwner = 1000;
 
     // Linux (asm-generic) errno values: fs.ts ERRNO.
     public const int EPERM = 1, ENOENT = 2, EINTR = 4, EIO = 5, EBADF = 9, EACCES = 13, EBUSY = 16, EEXIST = 17, EXDEV = 18,
-        ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, EFBIG = 27, ENOSPC = 28, EROFS = 30, ENAMETOOLONG = 36,
+        ENODEV = 19, ENOTDIR = 20, EISDIR = 21, EINVAL = 22, ENFILE = 23, EMFILE = 24, EFBIG = 27, ENOSPC = 28, EROFS = 30, ENAMETOOLONG = 36,
         ENOTEMPTY = 39, ELOOP = 40, EPROTO = 71, EILSEQ = 84, EOPNOTSUPP = 95, ETIMEDOUT = 110, ESTALE = 116;
 
     public static string ErrnoName(int errno) => errno switch
     {
         EPERM => "EPERM", ENOENT => "ENOENT", EINTR => "EINTR", EIO => "EIO", EBADF => "EBADF", EACCES => "EACCES",
         EBUSY => "EBUSY", EEXIST => "EEXIST", EXDEV => "EXDEV", ENODEV => "ENODEV", ENOTDIR => "ENOTDIR", EISDIR => "EISDIR",
-        EINVAL => "EINVAL", EFBIG => "EFBIG", ENOSPC => "ENOSPC", EROFS => "EROFS", ENAMETOOLONG => "ENAMETOOLONG",
+        EINVAL => "EINVAL", ENFILE => "ENFILE", EMFILE => "EMFILE", EFBIG => "EFBIG", ENOSPC => "ENOSPC", EROFS => "EROFS", ENAMETOOLONG => "ENAMETOOLONG",
         ENOTEMPTY => "ENOTEMPTY", ELOOP => "ELOOP", EPROTO => "EPROTO", EILSEQ => "EILSEQ", EOPNOTSUPP => "EOPNOTSUPP",
         ETIMEDOUT => "ETIMEDOUT", ESTALE => "ESTALE", _ => $"errno {errno}",
     };

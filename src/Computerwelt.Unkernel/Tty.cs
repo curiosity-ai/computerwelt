@@ -338,6 +338,18 @@ public static partial class Kwtty
         {
             last = conn.Write(Frame(Data, input.Span.Slice(i, Math.Min(MaxWrite, input.Length - i))));
             if (last.IsFaulted) break;
+            // Paced: the connection holds at most VsockProtocol.MaxQueuedBytes for the guest.
+            if (conn.QueuedBytes >= VsockConnection.PaceBytes)
+            {
+                try
+                {
+                    await last.ConfigureAwait(false);
+                }
+                catch (VsockException)
+                {
+                    return;
+                }
+            }
         }
         if (!last.IsFaulted) last = conn.Write(Frame(Eof, default));
         // The frames go out in order and fail together: the last one's end is all of theirs.

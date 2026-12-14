@@ -216,6 +216,7 @@ public abstract class GuestSession : IAsyncDisposable, IDisposable
     readonly VsockConnection _conn;
     readonly Kwtty.FrameParser _parser;
     readonly object _lock = new();
+    readonly SemaphoreSlim _sendGate = new(1, 1);
     readonly OutputQueue _stdout;
     readonly OutputQueue? _stderr;
     readonly TaskCompletionSource<TtyEnd> _ended = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -536,20 +537,36 @@ public abstract class GuestSession : IAsyncDisposable, IDisposable
     /// <summary>DATA frames of at most 4096 bytes; completes once they are sent.</summary>
     private protected async Task SendDataAsync(ReadOnlyMemory<byte> data, CancellationToken ct)
     {
-        Task last = Task.CompletedTask;
-        lock (_lock)
-        {
-            if (_done) throw new GuestProcessException("EPIPE", "kwtty: the session has ended");
-            for (int i = 0; i < data.Length; i += Kwtty.MaxWrite)
-                last = _conn.Write(Kwtty.Frame(Kwtty.Data, data.Span.Slice(i, Math.Min(Kwtty.MaxWrite, data.Length - i))));
-        }
+        // One writer at a time, so that two writes' bytes do not interleave when one of them is paced.
+        await _sendGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            await last.WaitAsync(ct).ConfigureAwait(false);
+            int i = 0;
+            do
+            {
+                Task last = Task.CompletedTask;
+                lock (_lock)
+                {
+                    if (_done) throw new GuestProcessException("EPIPE", "kwtty: the session has ended");
+                    // Paced: the connection holds at most VsockProtocol.MaxQueuedBytes for the guest.
+                    // At least one frame each round, which the round then waits for.
+                    for (int start = i; i < data.Length && (i == start || _conn.QueuedBytes < VsockConnection.PaceBytes); i += Kwtty.MaxWrite)
+                        last = _conn.Write(Kwtty.Frame(Kwtty.Data, data.Span.Slice(i, Math.Min(Kwtty.MaxWrite, data.Length - i))));
+                }
+                try
+                {
+                    await last.WaitAsync(ct).ConfigureAwait(false);
+                }
+                catch (VsockException e)
+                {
+                    throw new GuestProcessException("EPIPE", $"kwtty: {(HasEnded ? "the session has ended" : "the connection failed")}", e);
+                }
+            }
+            while (i < data.Length);
         }
-        catch (VsockException e)
+        finally
         {
-            throw new GuestProcessException("EPIPE", $"kwtty: {(HasEnded ? "the session has ended" : "the connection failed")}", e);
+            _sendGate.Release();
         }
     }
 

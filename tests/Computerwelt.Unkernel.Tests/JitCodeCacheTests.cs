@@ -25,4 +25,53 @@ public class JitCodeCacheTests
         cache.Get(other, out seen);
         Assert.False(seen);
     }
+
+    static byte[] Module(int size, int n)
+    {
+        byte[] b = new byte[size];
+        BitConverter.TryWriteBytes(b, n);
+        return b;
+    }
+
+    /// <summary>
+    /// The cache is shared by every kernel in the process and fed the guest's bytes: it keeps at most
+    /// MaxBytes and MaxEntries, and what goes first is what never passed validation.
+    /// </summary>
+    [Fact]
+    public void The_cache_is_bounded_and_evicts_unvalidated_modules_first()
+    {
+        var cache = new JitCodeCache();
+        byte[] kept = Module(4096, -1);
+        Assert.NotNull(cache.Get(kept, out _));
+        cache.MarkValidated(kept);
+
+        // A guest writing modules it never runs (none validated): far more than the cap.
+        for (int i = 0; i < 200; i++) Assert.NotNull(cache.Get(Module(1 << 20, i), out bool seen));
+        Assert.True(cache.Bytes <= JitCodeCache.MaxBytes, cache.Bytes.ToString());
+        // The validated module outlived them.
+        Assert.NotNull(cache.Get((byte[])kept.Clone(), out bool keptSeen));
+        Assert.True(keptSeen);
+
+        // Validated modules are kept least recently used first: kept was used last, so it outlives older ones too.
+        for (int i = 0; i < 70; i++)
+        {
+            byte[] m = Module(1 << 20, 1000 + i);
+            cache.Get(m, out _);
+            cache.MarkValidated(m);
+            if (i % 8 == 0) cache.Get((byte[])kept.Clone(), out _);
+        }
+        Assert.True(cache.Bytes <= JitCodeCache.MaxBytes);
+        cache.Get((byte[])kept.Clone(), out keptSeen);
+        Assert.True(keptSeen);
+        // The oldest of them is gone: its bytes must be validated again.
+        cache.Get(Module(1 << 20, 1000), out bool oldSeen);
+        Assert.False(oldSeen);
+
+        // The count is capped as well.
+        var small = new JitCodeCache();
+        for (int i = 0; i < JitCodeCache.MaxEntries + 100; i++) small.Get(Module(16, i), out _);
+        Assert.Equal(JitCodeCache.MaxEntries, small.Count);
+        // A module larger than any the cache keeps is not kept.
+        Assert.Null(small.Get(new byte[JitCodeCache.MaxBytes / 16 + 1], out _));
+    }
 }

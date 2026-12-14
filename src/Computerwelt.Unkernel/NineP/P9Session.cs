@@ -87,8 +87,10 @@ internal sealed class P9Session(P9Export exp, int msize)
             }
             return dirs[path] = a is { IsDir: true };
         }
+        if (saved.Count > P9.MaxFids) throw new MountException("EINVAL", $"{Export.Name}: the snapshot has {saved.Count} fids (at most {P9.MaxFids})");
         foreach (P9FidSnapshot s in saved)
         {
+            if (!s.Path.StartsWith('/')) throw new MountException("EINVAL", $"{Export.Name}: the snapshot has a fid at a relative path");
             var f = new Fid(s.Path, s.Type) { PathGone = s.Gone, Dir = s.Dir is null ? null : [.. s.Dir] };
             _fids[s.Fid] = f;
             if (!f.PathGone)
@@ -130,6 +132,12 @@ internal sealed class P9Session(P9Export exp, int msize)
     {
         if (f.File is { } file) _fs.Close(file);
         f.File = null;
+    }
+
+    /// <summary>A new fid number: EMFILE once the session holds <see cref="P9.MaxFids"/>.</summary>
+    void Room()
+    {
+        if (_fids.Count >= P9.MaxFids) throw new P9Exception(P9.EMFILE, $"more than {P9.MaxFids} fids");
     }
 
     Fid GetFid(uint n) => _fids.TryGetValue(n, out Fid? f) ? f : throw new P9Exception(P9.EBADF, $"unknown fid {n}");
@@ -230,6 +238,7 @@ internal sealed class P9Session(P9Export exp, int msize)
                 if (!dead())
                 {
                     if (_fids.TryGetValue(fid, out Fid? old)) CloseFile(old);
+                    else Room();
                     _fids[fid] = new Fid("/", FileType.Directory);
                 }
                 return new P9Writer(P9.Hdr + 13).Qid(a.Qid("/"));
@@ -271,6 +280,7 @@ internal sealed class P9Session(P9Export exp, int msize)
                 {
                     // A fid replaced here (newfid in use, or walked in place) closes its open file.
                     if (_fids.TryGetValue(newfid, out Fid? old)) CloseFile(old);
+                    else Room();
                     _fids[newfid] = new Fid(path, ftype);
                 }
                 var w = new P9Writer(P9.Hdr + 2 + 13 * qids.Count).U16((ushort)qids.Count);

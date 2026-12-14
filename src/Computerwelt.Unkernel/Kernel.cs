@@ -478,14 +478,47 @@ public sealed partial class Kernel : IDisposable
             kept.Assign(stack, body, what, started, pinned: true);
             return;
         }
+        // Every guest task is an OS thread of this process (with a 16 MiB stack reserved): a kernel that
+        // starts more than MaxStacks at once (the untrusted kernel calls wasm_switch_to with isNew as it
+        // likes) ends, rather than exhaust the process's threads or address space for every other kernel.
+        if (Interlocked.Increment(ref _stackThreads) > MaxStacks)
+        {
+            Interlocked.Decrement(ref _stackThreads);
+            Fatal($"more than {MaxStacks} kernel stacks at once");
+            throw new StackDroppedException();
+        }
         var thread = new StackThread();
         thread.Assign(stack, body, what, started, pinned: false);
-        new Thread(() => RunStackThread(cpu, thread), TaskThreadStackSize)
+        try
         {
-            IsBackground = true,
-            Name = cpu.Index == 0 ? "unkernel task" : "unkernel task (CPU " + cpu.Index + ")",
-        }.Start();
+            new Thread(() => RunStackThread(cpu, thread), TaskThreadStackSize)
+            {
+                IsBackground = true,
+                Name = cpu.Index == 0 ? "unkernel task" : "unkernel task (CPU " + cpu.Index + ")",
+            }.Start();
+        }
+        catch (Exception e) when (e is OutOfMemoryException or ThreadStartException)
+        {
+            Interlocked.Decrement(ref _stackThreads);
+            Fatal($"cannot start a thread for a kernel stack ({Volatile.Read(ref _stackThreads)} running): {e.Message}");
+            throw new StackDroppedException();
+        }
     }
+
+    /// <summary>
+    /// The most kernel stacks (OS threads) one kernel has at once, kept idle ones included. A guest's
+    /// tasks are bounded by its pid_max (32768 by default) and its memory; this is the host's own bound,
+    /// below the default vm.max_map_count's room for thread stacks, since the kernel is untrusted.
+    /// </summary>
+    internal const int DefaultMaxStacks = 16384;
+
+    /// <summary>This kernel's bound (<see cref="DefaultMaxStacks"/>; tests lower it).</summary>
+    internal int MaxStacks = DefaultMaxStacks;
+
+    int _stackThreads;
+
+    /// <summary>Kernel stack threads alive now (running, parked or kept idle).</summary>
+    internal int LiveStacks => Volatile.Read(ref _stackThreads);
 
     /// <summary>The most stack threads kept idle: a burst of exits leaves no more than this many behind.</summary>
     const int MaxIdleThreads = 8;
@@ -495,7 +528,11 @@ public sealed partial class Kernel : IDisposable
         thread.Tid = KernelAffinity.CurrentThreadId();
         // A use of the mapped memory: it stays mapped while this thread may run kernel code.
         MappedMemory? mapping = Memory.Instance.Mapping;
-        if (mapping is not null && !mapping.AddUser()) return;
+        if (mapping is not null && !mapping.AddUser())
+        {
+            Interlocked.Decrement(ref _stackThreads);
+            return;
+        }
         try
         {
             while (thread.Take(out KernelStack? stack, out Action? body, out string? what, out long started, out bool pinned))
@@ -543,6 +580,7 @@ public sealed partial class Kernel : IDisposable
             cpu.Runtime.ReleaseExecContext();
             thread.Gate.Dispose();
             mapping?.RemoveUser();
+            Interlocked.Decrement(ref _stackThreads);
         }
     }
 

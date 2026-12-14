@@ -54,7 +54,16 @@ internal static class VsockProtocol
     public const ushort TypeStream = 1;
     public const ushort OpRequest = 1, OpResponse = 2, OpRst = 3, OpShutdown = 4, OpRw = 5, OpCreditUpdate = 6, OpCreditRequest = 7;
     public const uint ShutdownRcv = 1, ShutdownSend = 2;
-    public const int Eagain = 11, Enodev = 19;
+    public const int Eagain = 11, Enodev = 19, Einval = 22;
+    /// <summary>The largest payload a packet from the guest may carry: the credit the host gives a connection (BufferSize), past which it is a violation anyway.</summary>
+    public const int MaxPacketPayload = 256 * 1024;
+    /// <summary>
+    /// The most bytes the host keeps queued for the guest on one connection (written, not yet sent for want of
+    /// the guest's credit). Host writers that answer the guest without waiting for their writes (GL and Vulkan
+    /// replies, kwtty frames) would otherwise grow the queue for as long as a guest program asks and never
+    /// reads; past it the connection is reset.
+    /// </summary>
+    public const long MaxQueuedBytes = 64L * 1024 * 1024;
     public const uint FirstHostPort = 49152;
     public const int CloseTimeoutMs = 8000;
     public const int CreditRetryMs = 500;
@@ -139,9 +148,18 @@ internal sealed class VsockDevice(Kernel k, bool enabled)
         {
             long hdr = Ptr(a[0]), data = Ptr(a[1]);
             int n = a[2].Data.Int32;
+            // The length is the kernel's: the header and payload must be in its memory (and the payload no
+            // larger than a packet can be) before a buffer of that size is made.
+            ReadOnlySpan<byte> head = k.Memory.Span(hdr, VsockProtocol.HeaderSize);
+            if (n < 0 || n > VsockProtocol.MaxPacketPayload)
+            {
+                r[0] = new Value(-VsockProtocol.Einval);
+                return;
+            }
+            ReadOnlySpan<byte> payload = n > 0 ? k.Memory.Span(data, n) : default;
             var pkt = new byte[VsockProtocol.HeaderSize + n];
-            k.Memory.Span(hdr, VsockProtocol.HeaderSize).CopyTo(pkt);
-            if (n > 0) k.Memory.Span(data, n).CopyTo(pkt.AsSpan(VsockProtocol.HeaderSize));
+            head.CopyTo(pkt);
+            payload.CopyTo(pkt.AsSpan(VsockProtocol.HeaderSize));
             Host.Receive(pkt);
             r[0] = new Value(0);
         });
@@ -584,6 +602,7 @@ public sealed class VsockConnection : IDisposable
     // Sending.
     uint _peerBufAlloc, _peerFwdCnt, _txCnt;
     readonly Queue<TxItem> _tx = new();
+    long _txQueued; // bytes in _tx not sent yet
     bool _peerShutRcv, _closeWanted, _creditAsked;
     uint _shutSent;
     Timer? _creditTimer, _closeTimer;
@@ -796,6 +815,21 @@ public sealed class VsockConnection : IDisposable
         }
     }
 
+    /// <summary>Bytes written and not yet sent (waiting for the guest's credit); at most <see cref="VsockProtocol.MaxQueuedBytes"/>.</summary>
+    internal long QueuedBytes
+    {
+        get
+        {
+            lock (_gate) return _txQueued;
+        }
+    }
+
+    /// <summary>
+    /// Host writers that queue a lot at once (a program's stdin) wait for their earlier writes once this much
+    /// is queued, rather than reach <see cref="VsockProtocol.MaxQueuedBytes"/>.
+    /// </summary>
+    internal const long PaceBytes = 8L * 1024 * 1024;
+
     /// <summary>Sends <paramref name="data"/>; completes once all of it is sent (the guest's credit permitting).</summary>
     public Task WriteAsync(ReadOnlyMemory<byte> data, CancellationToken cancellationToken = default)
     {
@@ -813,8 +847,17 @@ public sealed class VsockConnection : IDisposable
             if (_state == State.Closed || (_shutSent & VsockProtocol.ShutdownSend) != 0 || _closeWanted)
                 return Task.FromException(new VsockException("EPIPE", "the connection is closed"));
             if (data.Length == 0) return Task.CompletedTask;
+            // A guest that never reads must not make the host hold its answers without bound. One write
+            // into an empty queue is the caller's own buffer, whatever its size; more beyond the cap reset.
+            if (_txQueued > 0 && _txQueued + data.Length > VsockProtocol.MaxQueuedBytes)
+            {
+                _host.Log($"[vsock] port {LocalPort}<-{RemotePort}: more than {VsockProtocol.MaxQueuedBytes} bytes queued for a guest that does not read; resetting");
+                ResetLocked();
+                return Task.FromException(_resetErr ?? new VsockException("ECONNRESET", "the connection was reset"));
+            }
             var item = new TxItem(data, new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously));
             _tx.Enqueue(item);
+            _txQueued += data.Length;
             Flush();
             return item.Done.Task;
         }
@@ -852,6 +895,7 @@ public sealed class VsockConnection : IDisposable
             Send(VsockProtocol.OpRw, 0, item.Data.AsSpan(item.At, n));
             _txCnt = unchecked(_txCnt + (uint)n);
             _host.Stats.BytesOut += n;
+            _txQueued -= n;
             item.At += n;
             if (item.At == item.Data.Length)
             {
@@ -865,6 +909,7 @@ public sealed class VsockConnection : IDisposable
     void FailWrites(VsockException e)
     {
         while (_tx.TryDequeue(out TxItem? t)) t.Done.TrySetException(e);
+        _txQueued = 0;
     }
 
     /// <summary>Half-close: the guest reads end of file once what was written is out.</summary>

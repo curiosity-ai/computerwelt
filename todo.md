@@ -756,6 +756,17 @@ regenerated for one moved context line (`abi_version` is 7 now), with the same c
       wrote below the kernel image's end.
 - [ ] With `Stop`, the kernel stack unwinds at the snapshot point instead of answering 0
       and ending at the next suspension point: nothing at all runs after the copy.
+- [x] Host-side bounds against an untrusted kernel and snapshot (`HostBoundsTests`, `NinePTests`,
+      `JitCodeCacheTests`): 9p fids per session (16384, then EMFILE) and connections waiting to
+      attach (64, the oldest reset; 30 s to attach); export names `fsN-<128 random bits>`; Vulkan
+      streams (8); kernel stack threads per kernel (16384, then a fatal exit); the JIT code cache
+      (64 MiB of modules, LRU, unvalidated first); 64 MiB queued for a guest per vsock connection
+      (then a reset; stdin writers pace themselves at 8 MiB); poll_oneoff and vsock_send sizes checked
+      against memory first; snapshot sizes checked before allocating, only `SnapshotException` escapes.
+- [ ] The attach name still reaches the guest in kw9p's argv, readable in `/proc/PID/cmdline` by any
+      guest user for the moment between kw9p's start and its mount(2). Closing that needs kw9p to
+      read the name from stdin or an fd (a guest change); a hijack makes root's mount fail (EBUSY),
+      which removes the export.
 
 ### Measured  (`bench/Computerwelt.Unkernel.Benchmarks/compare.sh`, 4 vCPU, ms)
 
