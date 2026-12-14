@@ -56,6 +56,12 @@ public sealed class PyGenerator : PyObject
             throw new PyRaise(PyErrors.ValueError("generator already executing"));
         }
 
+        // A `yield from` chain a million generators long resumes each from the one above
+        // it in C#, with no frame in between: each resumption is charged to the call
+        // depth, as CPython charges it, so the chain ends in a RecursionError rather than
+        // a host stack overflow.
+        RecursionGuard.Charge();
+
         _started = true;
         _running = true;
 
@@ -78,6 +84,7 @@ public sealed class PyGenerator : PyObject
         finally
         {
             _running = false;
+            RecursionGuard.Release();
         }
     }
 

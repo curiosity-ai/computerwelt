@@ -208,6 +208,25 @@ still polled between commands, so a single long builtin (an extglob pattern with
 backtracking) can overrun it. Memory is measured per run, approximately, at .NET object sizes;
 a host-supplied `PythonRunner.Modules` object is counted against every run that reaches it.
 
+### Python, second pass: host recursion, host exceptions, loops and allocations
+
+A second review of the Python half (`SandboxHardeningTests` in the Python and joined suites;
+every case failed before its fix) found what the first left open:
+
+| Hole | What it was | What bounds it now |
+|---|---|---|
+| Host recursion that is not a Python call | `ChainMap` holding itself or nested 100k deep, nested tuples in `isinstance`/`issubclass`, `slice`/`SimpleNamespace`/`namedtuple`/dict-view/exception `repr` and `==`, a 200k-deep `yield from` chain, a `__cause__` cycle or 100k-long chain in a traceback, `df.query`/`df.eval` over `'(' * 100000`, `with a, a, …` and comprehensions of 100k `for` clauses, itertools `combinations` recursing per element — each a process-ending stack overflow | charged to the call depth (`RecursionGuard`), elided in `repr`, cycle-checked and iterative in `FormatTraceback`; `with` items and comprehension clauses charged to the source nesting budget as upstream charges `with` items; a stack probe in the compiler; the query parser capped at the source nesting depth; itertools lazy |
+| .NET exceptions out of `Run` | the frame loop caught only `PyRaise`: `chr(-1)`, `bytes([256])`, `'%c' % 2**31`, regex timeouts, a host function's own exception, … left the sandbox | `HostErrors.Translate` in every frame: the nearest Python family by .NET type (`OverflowError`, `ValueError`, `IndexError`, `KeyError`, regex timeout as upstream's `re.PatternError`, else `RuntimeError`), catchable; cancellation, resource limits and `OutOfMemoryException` still pass through. The listed call sites raise CPython's own error and message |
+| Native loops past the timeout | `random.randint(1, 0)` looped forever; `math.comb`/`perm`/`lcm`/`prod`/`isqrt`; `hex`/`oct`/`bin`/`format` and `int(s, 16)`/radix literals quadratic; itertools materialised everything; pandas frames, dummies, products, `cut`, `describe` sized after building; `array_split`, `polyval`; `Decimal` fixed-point grouping quadratic; parsing and compiling never checked; constants, names and locals looked up linearly | validation as CPython validates; `Tick` in those loops; linear power-of-two radix conversion both ways; Newton seeded from the bit length; result sizes checked before building; parse and compile under the run's clock; dictionary-indexed slots and constants |
+| Allocations past the memory cap | `json.dumps(indent=10**8)`, `StringIO`/`BytesIO`/file `seek` then write, `strftime` of a long format, `to_bytes(10**9)`, `'x' * n` built through a growing concatenation | `CheckAllocation` before each; memory streams charged to the program by the estimator; repetition built at its final size |
+| Small correctness | `open('a\0b')` created the file; a write after a seek past the end landed at the end; `raise e` dropped `e.__cause__`; `fnmatch('[z-a]')` was a regex parse error and a star-heavy pattern exponential; host-object conversion had no total budget or depth | `ValueError: embedded null byte` at the filesystem boundary (`NullCheckedFileSystem`); writes at the position, zero-filled; the cause kept; CPython's translation of reversed ranges and a linear wildcard matcher; one item budget across nested collections, depth charged |
+
+Still open: a regex match is bounded by its 2 s timeout (then `re.PatternError`), not by the
+run's clock. A few call sites still answer through the generic translation rather than with
+CPython's wording (`date.fromordinal(2**40)`, `struct.unpack_from` with a huge offset,
+`zoneinfo` past year 9999, `re.split` with `maxsplit=2**63`). `BytesIO` stores bytes as
+decoded text, so non-UTF-8 bytes do not round trip (found, not fixed: outside this pass).
+
 ## The notebook round  (sessions, the language gaps, the data stack)
 
 The goal was a Python shell inside the product in the style of a notebook: code people

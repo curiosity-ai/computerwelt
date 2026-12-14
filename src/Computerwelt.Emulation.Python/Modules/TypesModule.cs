@@ -125,10 +125,15 @@ public sealed class PySimpleNamespace : PyObject, IPyHostTyped
     }
 
     /// <inheritdoc />
-    public override bool PyEquals(PyObject other) =>
-        other is PySimpleNamespace space
-        && space._attributes.Count == _attributes.Count
-        && _attributes.All(pair => space._attributes.TryGetValue(pair.Key, out var value) && SameOrEqual(pair.Value, value));
+    public override bool PyEquals(PyObject other)
+    {
+        // Namespaces nest as deep as a program likes; each level recurses in C#.
+        using var level = RecursionGuard.Descend();
+
+        return other is PySimpleNamespace space
+            && space._attributes.Count == _attributes.Count
+            && _attributes.All(pair => space._attributes.TryGetValue(pair.Key, out var value) && SameOrEqual(pair.Value, value));
+    }
 
     /// <inheritdoc />
     public override PyObject? GetAttribute(string name)
@@ -182,7 +187,11 @@ public sealed class PyMappingProxy(PyObject mapping, VirtualMachine machine, PyT
     public override string TypeName => "mappingproxy";
 
     /// <inheritdoc />
-    public override string Repr() => $"mappingproxy({mapping.Repr()})";
+    public override string Repr()
+    {
+        using var level = RecursionGuard.Descend();
+        return $"mappingproxy({mapping.Repr()})";
+    }
 
     /// <inheritdoc />
     public override string Display() => mapping.Display();
@@ -237,13 +246,13 @@ internal static class ObjectExtensions
     }
 }
 
-/// <summary>Guards a repr against a value that contains itself.</summary>
+/// <summary>
+/// Guards a repr against a value that contains itself, or that nests deeper than the call
+/// depth: either way the rest is elided (<see cref="RecursionGuard.TryEnter"/>).
+/// </summary>
 internal static class PyReprGuard
 {
-    [ThreadStatic]
-    private static HashSet<object>? active;
+    public static bool TryEnter(object value) => RecursionGuard.TryEnter(value);
 
-    public static bool TryEnter(object value) => (active ??= new HashSet<object>(ReferenceEqualityComparer.Instance)).Add(value);
-
-    public static void Exit(object value) => active?.Remove(value);
+    public static void Exit(object value) => RecursionGuard.Exit(value);
 }

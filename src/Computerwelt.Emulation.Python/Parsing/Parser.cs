@@ -1047,26 +1047,43 @@ public sealed class Parser
             _index++;
         }
 
-        do
+        // Each item after the first is a `with` nested in the one before it, compiled by
+        // recursion, so each is charged to the nesting budget as upstream charges it — a
+        // flat `with a, a, a, ...` is otherwise as deep as it is long. Given back after.
+        var saved = t_depth;
+
+        try
         {
-            if (parenthesized && Current.Is(")"))
+            do
             {
-                break;
+                if (parenthesized && Current.Is(")"))
+                {
+                    break;
+                }
+
+                if (items.Count > 0)
+                {
+                    Deeper();
+                }
+
+                var manager = ParseExpression();
+                var target = Match("as") ? ParseExpression() : null;
+                items.Add(new WithItem(manager, target));
+            }
+            while (Match(","));
+
+            if (parenthesized)
+            {
+                Expect(")");
             }
 
-            var manager = ParseExpression();
-            var target = Match("as") ? ParseExpression() : null;
-            items.Add(new WithItem(manager, target));
+            _ = isAsync;
+            return At(new With(items, ParseBlock()), token);
         }
-        while (Match(","));
-
-        if (parenthesized)
+        finally
         {
-            Expect(")");
+            t_depth = saved;
         }
-
-        _ = isAsync;
-        return At(new With(items, ParseBlock()), token);
     }
 
     /// <summary>
@@ -1609,13 +1626,16 @@ public sealed class Parser
 
     private Expression ParsePrimary()
     {
+        Runtime.VirtualMachine.Tick();
         var token = Current;
 
         switch (token.Kind)
         {
             case TokenKind.Integer:
                 _index++;
-                return At(new Literal(BigInteger.Parse(token.Text, CultureInfo.InvariantCulture)), token);
+                return At(new Literal(token.Text.Length > 2 && token.Text[1] is 'x' or 'o' or 'b'
+                    ? Runtime.Numbers.ParseDigits(token.Text.AsSpan(2), token.Text[1] switch { 'x' => 16, 'o' => 8, _ => 2 })
+                    : BigInteger.Parse(token.Text, CultureInfo.InvariantCulture)), token);
 
             case TokenKind.Float:
                 _index++;
@@ -1898,9 +1918,32 @@ public sealed class Parser
     private Expression ParseComprehensionTail(Expression element, ComprehensionKind kind, Expression? key, Token token)
     {
         var clauses = new List<ComprehensionClause>();
+        var saved = t_depth;
 
+        try
+        {
+            return ParseComprehensionClauses(element, kind, key, token, clauses);
+        }
+        finally
+        {
+            t_depth = saved;
+        }
+    }
+
+    /// <summary>
+    /// The clauses of a comprehension. Each one after the first is a loop nested in the
+    /// one before, compiled by recursion, so each is charged to the nesting budget.
+    /// </summary>
+    private Expression ParseComprehensionClauses(
+        Expression element, ComprehensionKind kind, Expression? key, Token token, List<ComprehensionClause> clauses)
+    {
         while (Current.Is("for") || Current.Is("async"))
         {
+            if (clauses.Count > 0)
+            {
+                Deeper();
+            }
+
             var isAsync = Match("async");
             Expect("for");
 

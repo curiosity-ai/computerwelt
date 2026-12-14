@@ -1304,8 +1304,24 @@ public sealed class PyView : PyObject
     }
 
     /// <inheritdoc />
-    public override string Repr() =>
-        TypeName + "([" + string.Join(", ", Members.Select(static i => i.Repr())) + "])";
+    public override string Repr()
+    {
+        // A view's members may be views of dicts holding views, nested without end, or
+        // the dict it views: elided past the depth or on a cycle, as containers are.
+        if (!RecursionGuard.TryEnter(this))
+        {
+            return "...";
+        }
+
+        try
+        {
+            return TypeName + "([" + string.Join(", ", Members.Select(static i => i.Repr())) + "])";
+        }
+        finally
+        {
+            RecursionGuard.Exit(this);
+        }
+    }
 
     /// <inheritdoc />
     /// <remarks>
@@ -1319,6 +1335,8 @@ public sealed class PyView : PyObject
         {
             return true;
         }
+
+        using var level = RecursionGuard.Descend();
 
         return IsSetLike && other switch
         {

@@ -600,7 +600,18 @@ public static class Operators
             switch (sequence)
             {
                 case PyStr text:
-                    return new PyStr(string.Concat(Enumerable.Repeat(text.Value, repeats)));
+                    // Built at its final size in one allocation: a concatenation that grows
+                    // as it goes holds several times the result before it is done.
+                    return new PyStr(repeats <= 0 || text.Value.Length == 0 ? string.Empty : string.Create(
+                        text.Value.Length * repeats,
+                        text.Value,
+                        static (span, piece) =>
+                        {
+                            for (var at = 0; at < span.Length; at += piece.Length)
+                            {
+                                piece.AsSpan().CopyTo(span[at..]);
+                            }
+                        }));
 
                 case PyList list:
                 {

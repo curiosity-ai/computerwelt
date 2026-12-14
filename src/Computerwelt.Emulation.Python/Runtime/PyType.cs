@@ -1,3 +1,5 @@
+using Computerwelt.Emulation.Python.Builtins;
+
 namespace Computerwelt.Emulation.Python.Runtime;
 
 /// <summary>
@@ -87,7 +89,7 @@ public sealed class PyType : PyCallable
                 {
                     PyBytes bytes => bytes.Value,
                     _ => [.. (data.Iterate() ?? throw new PyRaise(PyErrors.TypeError(
-                        $"cannot convert '{data.TypeName}' object to bytes"))).Select(static b => (byte)((PyInt)b).Value)],
+                        $"cannot convert '{data.TypeName}' object to bytes"))).Select(static b => BuiltinNamespace.RequireByte(b))],
                 };
 
                 var little = order?.Display() switch
@@ -507,7 +509,12 @@ public static class TypeRegistry
         switch (type)
         {
             case PyTuple tuple:
+            {
+                // A tuple of types may nest tuples, as deep as a loop builds it; CPython
+                // charges each level to the recursion limit, and so does this.
+                using var level = RecursionGuard.Descend();
                 return tuple.Items.Any(item => IsInstance(value, item));
+            }
 
             case PyExceptionType exceptionType:
                 return value is PyException exception && exception.IsInstanceOf(exceptionType);

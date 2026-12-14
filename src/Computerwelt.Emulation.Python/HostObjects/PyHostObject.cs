@@ -348,6 +348,22 @@ public sealed class PyHostObject : PyObject, IPyAttributeNames, IPyHasShape
 
     internal static PyObject ToPython(object? value, HostObjectPolicy policy)
     {
+        var budget = (long)policy.MaxItems;
+        return ToPython(value, policy, ref budget);
+    }
+
+    /// <summary>
+    /// Converts a host value, spending <paramref name="budget"/> — the items one conversion
+    /// may copy, across every collection nested in it — and charging each level of nesting
+    /// to the call depth.
+    /// </summary>
+    /// <remarks>
+    /// A host dictionary is as able to be enormous as a list is, and a collection that
+    /// contains itself — or nests a million deep — would otherwise copy forever or recurse
+    /// until the host stack gives out.
+    /// </remarks>
+    private static PyObject ToPython(object? value, HostObjectPolicy policy, ref long budget)
+    {
         switch (value)
         {
             case null: return PyNone.Instance;
@@ -373,11 +389,13 @@ public sealed class PyHostObject : PyObject, IPyAttributeNames, IPyHasShape
 
         if (value is IDictionary dictionary)
         {
+            using var level = RecursionGuard.Descend();
             var result = new PyDict();
 
             foreach (DictionaryEntry entry in dictionary)
             {
-                result.Set(ToPython(entry.Key, policy), ToPython(entry.Value, policy));
+                Spend(ref budget, policy);
+                result.Set(ToPython(entry.Key, policy, ref budget), ToPython(entry.Value, policy, ref budget));
             }
 
             return result;
@@ -391,16 +409,13 @@ public sealed class PyHostObject : PyObject, IPyAttributeNames, IPyHasShape
 
         if (value is IEnumerable sequence)
         {
+            using var level = RecursionGuard.Descend();
             var items = new List<PyObject>();
 
             foreach (var item in sequence)
             {
-                if (items.Count >= policy.MaxItems)
-                {
-                    throw new PyRaise(PyErrors.Create("MemoryError", $"more than {policy.MaxItems} items"));
-                }
-
-                items.Add(ToPython(item, policy));
+                Spend(ref budget, policy);
+                items.Add(ToPython(item, policy, ref budget));
             }
 
             return new PyList(items);
@@ -408,6 +423,17 @@ public sealed class PyHostObject : PyObject, IPyAttributeNames, IPyHasShape
 
         // A type the policy does not name never becomes an object a program can reach into: it is what it prints as.
         return new PyStr(value.ToString() ?? type.Name);
+    }
+
+    /// <summary>Takes one item from a conversion's budget, refusing past it.</summary>
+    private static void Spend(ref long budget, HostObjectPolicy policy)
+    {
+        VirtualMachine.Tick();
+
+        if (--budget < 0)
+        {
+            throw new PyRaise(PyErrors.Create("MemoryError", $"more than {policy.MaxItems} items"));
+        }
     }
 
     // ---- Python -> host

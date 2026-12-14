@@ -94,8 +94,15 @@ public sealed partial class PythonSession : IDisposable
 
         try
         {
-            var module = Parser.Parse(source);
-            var code = Compiler.CompileModule(module, fileName);
+            // Parsed and compiled under the cell's clock, as exec()'s source is.
+            Compilation.CodeObject code;
+
+            using (_machine.Enter())
+            {
+                _machine.StartClock();
+                code = Compiler.CompileModule(Parser.Parse(source), fileName);
+            }
+
             value = _machine.RunModule(code, _machine.Globals);
         }
         catch (PythonSyntaxError syntax)

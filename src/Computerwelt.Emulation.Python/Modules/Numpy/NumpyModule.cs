@@ -883,6 +883,7 @@ internal static class NumpyModule
 
             foreach (var c in coefficients)
             {
+                VirtualMachine.Tick();
                 result = Ufuncs.Binary("add", Ufuncs.Binary("multiply", result, x), c);
             }
 

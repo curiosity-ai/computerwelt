@@ -350,9 +350,17 @@ public static class DatetimeModule
     {
         var builder = new StringBuilder(format.Length);
         var weekday = PyDate.WeekdayOf(PyDate.OrdinalOf(parts.Year, parts.Month, parts.Day));
+        var steps = 0;
 
         for (var i = 0; i < format.Length; i++)
         {
+            // A directive expands to as much as nine characters, so the format string is
+            // no bound on the result: what is built so far is measured as it grows.
+            if ((++steps & 4095) == 0)
+            {
+                VirtualMachine.CheckAllocation(2L * builder.Capacity);
+            }
+
             if (format[i] != '%' || i + 1 >= format.Length)
             {
                 builder.Append(format[i]);
@@ -686,7 +694,7 @@ public static class DatetimeModule
                 + Span(given[5], 3_600_000_000L, ref fraction)
                 + Span(given[6], 7L * 86_400_000_000L, ref fraction);
 
-            return PyDelta.FromMicroseconds(total + new BigInteger(Math.Round(fraction, MidpointRounding.ToEven)));
+            return PyDelta.FromMicroseconds(total + StringFormatter.Truncated(Math.Round(fraction, MidpointRounding.ToEven)));
         }
     }
 
@@ -842,15 +850,20 @@ public static class DatetimeModule
                         $"an integer is required (got type {bad.TypeName})")),
                 };
 
+                if (double.IsNaN(seconds))
+                {
+                    throw new PyRaise(PyErrors.ValueError("Invalid value NaN (not a number)"));
+                }
+
                 var zone = arguments.Length > 1 ? Zone(arguments[1]) : null;
-                var instant = Epoch + new BigInteger(Math.Round(seconds * 1_000_000.0, MidpointRounding.ToEven));
+                var instant = Epoch + StringFormatter.Truncated(Math.Round(seconds * 1_000_000.0, MidpointRounding.ToEven));
 
                 return new PyDateTime(Split(instant + (zone?.OffsetAtUtc(instant) ?? BigInteger.Zero)), zone);
             }),
 
             "utcfromtimestamp" => new PyBuiltinFunction("utcfromtimestamp", static arguments =>
                 new PyDateTime(
-                    Split(Epoch + new BigInteger(Math.Round(
+                    Split(Epoch + StringFormatter.Truncated(Math.Round(
                         arguments[0] is PyFloat number ? number.Value * 1_000_000.0
                             : (double)((PyInt)arguments[0]).Value * 1_000_000.0,
                         MidpointRounding.ToEven))),

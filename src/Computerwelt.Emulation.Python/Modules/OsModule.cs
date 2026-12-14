@@ -1209,8 +1209,8 @@ public sealed class PyFile : PyObject
 
         "seek" => new PyBuiltinFunction("seek", arguments =>
         {
-            var offset = arguments.Length > 0 && arguments[0] is PyInt position ? (int)position.Value : 0;
-            var whence = arguments.Length > 1 && arguments[1] is PyInt from ? (int)from.Value : 0;
+            var offset = arguments.Length > 0 && arguments[0] is PyInt position ? Offset(position) : 0;
+            var whence = arguments.Length > 1 && arguments[1] is PyInt from ? Offset(from) : 0;
 
             if (whence is not (0 or 1 or 2))
             {
@@ -1224,14 +1224,20 @@ public sealed class PyFile : PyObject
                 _ => offset,
             };
 
-            // Seeking before the start is an error, not a clamp.
+            // Seeking before the start is an error, not a clamp; past the end of what this
+            // wrapper can address, an overflow, as CPython's past its off_t.
             if (target < 0)
             {
                 throw new PyRaise(new PyException(
                     PyExceptionType.OSError, "[Errno 22] Invalid argument"));
             }
 
-            _position = target;
+            if (target > int.MaxValue)
+            {
+                throw new PyRaise(PyErrors.OverflowErrorFor("Python int too large to convert to C int"));
+            }
+
+            _position = (int)target;
             return PyInt.From(_position);
         }),
 
@@ -1260,12 +1266,11 @@ public sealed class PyFile : PyObject
                 var value => Encoding.UTF8.GetBytes(value.Display()),
             };
 
-            _fileSystem.Append(_path, payload);
+            WriteAtPosition(payload);
 
-            // The position advances by what was written, so tell() tracks a write-only
-            // file too.
+            // The count is of what was given — characters for a text file; the position
+            // moved by the bytes written.
             var written = arguments[0] is PyBytes ? payload.Length : arguments[0].Display().Length;
-            _position += written;
 
             return PyInt.From(written);
         }),
@@ -1276,7 +1281,7 @@ public sealed class PyFile : PyObject
             {
                 // Bytes go out as they came in, for the same reason `write` keeps them:
                 // a binary file that re-encoded its lines would not round trip.
-                _fileSystem.Append(_path, line switch
+                WriteAtPosition(line switch
                 {
                     PyBytes bytes => bytes.Value,
                     var value => Encoding.UTF8.GetBytes(value.Display()),
@@ -1310,6 +1315,46 @@ public sealed class PyFile : PyObject
 
     /// <summary>The file's bytes, as the filesystem holds them.</summary>
     private byte[] Raw() => _fileSystem.Read(_path);
+
+    /// <summary>
+    /// Writes at the current position: at the end, as an append; in the middle, over what
+    /// is there; past the end, after a zero-filled gap — what CPython's file does. A file
+    /// opened to append writes at the end wherever it was seeked to, as O_APPEND does.
+    /// </summary>
+    private void WriteAtPosition(byte[] payload)
+    {
+        var size = _fileSystem.Size(_path);
+
+        if (Mode.Contains('a', StringComparison.Ordinal) || _position == size)
+        {
+            _fileSystem.Append(_path, payload);
+            _position = (int)Math.Min(int.MaxValue, size + payload.Length);
+            return;
+        }
+
+        var end = (long)_position + payload.Length;
+
+        // The gap is bytes like any others: `seek(10**9)` then one byte is a gigabyte.
+        VirtualMachine.CheckAllocation(Math.Max(end, size));
+
+        if (end > int.MaxValue)
+        {
+            throw new PyRaise(new PyException(PyExceptionType.OSError, "[Errno 27] File too large"));
+        }
+
+        var current = _fileSystem.Read(_path);
+        var updated = new byte[Math.Max(end, current.Length)];
+        current.CopyTo(updated, 0);
+        payload.CopyTo(updated, _position);
+        _fileSystem.Write(_path, updated);
+        _position = (int)end;
+    }
+
+    /// <summary>A position argument, refused as CPython refuses one past a C <c>ssize_t</c>.</summary>
+    private static long Offset(PyInt value) =>
+        value.Value >= long.MinValue && value.Value <= long.MaxValue
+            ? (long)value.Value
+            : throw new PyRaise(PyErrors.OverflowErrorFor("Python int too large to convert to C ssize_t"));
 
     /// <summary>The file's bytes decoded as text, which only a text-mode file does.</summary>
     private string Content() => Encoding.UTF8.GetString(Raw());

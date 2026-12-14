@@ -182,7 +182,8 @@ public static class HeapqModule
 
             if (sequence is PyList list)
             {
-                list.Items.Insert(low, x);
+                // `insort(a, x, lo=5)` past the end inserts as list.insert does: at the end.
+                list.Items.Insert(Math.Min(low, list.Items.Count), x);
             }
             else
             {

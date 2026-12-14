@@ -680,6 +680,12 @@ public static class ReModule
                 if (pattern.AsSpan(i).StartsWith("(?P<", StringComparison.Ordinal))
                 {
                     var close = pattern.IndexOf('>', i);
+
+                    if (close < 0)
+                    {
+                        throw new PyRaise(new PyException(PyExceptionType.PatternError, "missing >, unterminated name"));
+                    }
+
                     names[pattern[(i + 4)..close]] = ++group;
                     builder.Append("(?<g").Append(group).Append('>');
                     i = close;
@@ -689,7 +695,16 @@ public static class ReModule
                 if (pattern.AsSpan(i).StartsWith("(?P=", StringComparison.Ordinal))
                 {
                     var close = pattern.IndexOf(')', i);
-                    builder.Append("\\k<g").Append(names[pattern[(i + 4)..close]]).Append('>');
+                    var name = close < 0 ? pattern[(i + 4)..] : pattern[(i + 4)..close];
+
+                    if (close < 0 || !names.TryGetValue(name, out var number))
+                    {
+                        throw new PyRaise(new PyException(
+                            PyExceptionType.PatternError,
+                            close < 0 ? "missing ), unterminated name" : $"unknown group name '{name}'"));
+                    }
+
+                    builder.Append("\\k<g").Append(number).Append('>');
                     i = close;
                     continue;
                 }

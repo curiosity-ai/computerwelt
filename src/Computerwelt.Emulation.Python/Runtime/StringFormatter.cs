@@ -138,7 +138,11 @@ public static class StringFormatter
             "F" + (precision ?? 6).ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture),
         'e' or 'E' => FormatExponential(RequireFloat(value, conversion), precision ?? 6, conversion == 'E'),
         'g' or 'G' => FormatGeneral(RequireFloat(value, conversion), precision ?? 6, conversion == 'G', alternate: false),
-        'c' => value is PyInt code ? ((char)(int)code.Value).ToString() : value.Display(),
+        'c' => value is PyInt code
+            ? code.Value < 0 || code.Value > 0x10FFFF
+                ? throw new PyRaise(PyErrors.OverflowErrorFor("%c arg not in range(0x110000)"))
+                : char.ConvertFromUtf32((int)code.Value)
+            : value.Display(),
         _ => throw new PyRaise(PyErrors.ValueError(
             $"unsupported format character '{conversion}' (0x{(int)conversion:x}) at index 0")),
     };
@@ -149,10 +153,18 @@ public static class StringFormatter
     private static BigInteger RequireInt(PyObject value, char conversion) => value switch
     {
         PyInt integer => integer.Value,
-        PyFloat number => new BigInteger(Math.Truncate(number.Value)),
+        PyFloat number => Truncated(number.Value),
         _ => throw new PyRaise(PyErrors.TypeError(
             $"%{conversion} format: a real number is required, not {value.TypeName}")),
     };
+
+    /// <summary>A float's integral part, refused as CPython refuses it when there is none.</summary>
+    internal static BigInteger Truncated(double value) =>
+        double.IsNaN(value)
+            ? throw new PyRaise(PyErrors.ValueError("cannot convert float NaN to integer"))
+            : double.IsInfinity(value)
+            ? throw new PyRaise(PyErrors.OverflowErrorFor("cannot convert float infinity to integer"))
+            : new BigInteger(Math.Truncate(value));
 
     private static double RequireFloat(PyObject value, char conversion) => value switch
     {
@@ -171,11 +183,50 @@ public static class StringFormatter
 
         var negative = value.Sign < 0;
         var magnitude = BigInteger.Abs(value);
-        var digits = new StringBuilder();
         var alphabet = upper ? "0123456789ABCDEF" : "0123456789abcdef";
+
+        if (radix is 2 or 8 or 16)
+        {
+            // A power-of-two base reads its digits straight off the bits: linear, where
+            // dividing a million-digit number by the base once per digit was quadratic and
+            // held the run for minutes inside one call.
+            var width = radix == 2 ? 1 : radix == 8 ? 3 : 4;
+            var count = (magnitude.GetBitLength() + width - 1) / width;
+            VirtualMachine.CheckAllocation(2 * (count + 1));
+
+            var bytes = magnitude.ToByteArray(isUnsigned: true, isBigEndian: false);
+            var chars = new char[count + (negative ? 1 : 0)];
+
+            if (negative)
+            {
+                chars[0] = '-';
+            }
+
+            for (long d = 0; d < count; d++)
+            {
+                var digit = 0;
+
+                for (var k = 0; k < width; k++)
+                {
+                    var bit = (d * width) + k;
+
+                    if ((bit >> 3) < bytes.Length && ((bytes[bit >> 3] >> (int)(bit & 7)) & 1) != 0)
+                    {
+                        digit |= 1 << k;
+                    }
+                }
+
+                chars[chars.Length - 1 - d] = alphabet[digit];
+            }
+
+            return new string(chars);
+        }
+
+        var digits = new StringBuilder();
 
         while (!magnitude.IsZero)
         {
+            VirtualMachine.Tick();
             digits.Insert(0, alphabet[(int)(magnitude % radix)]);
             magnitude /= radix;
         }
@@ -557,7 +608,7 @@ public static class StringFormatter
         var integer = value switch
         {
             PyInt number => number.Value,
-            PyFloat number when radix == 10 => new BigInteger(Math.Truncate(number.Value)),
+            PyFloat number when radix == 10 => Truncated(number.Value),
             _ => throw new PyRaise(PyErrors.ValueError(
                 $"Unknown format code '{spec.Type}' for object of type '{value.TypeName}'")),
         };
@@ -901,7 +952,7 @@ public static class StringFormatter
             var width = 0;
             while (i < spec.Length && char.IsAsciiDigit(spec[i]))
             {
-                width = (width * 10) + (spec[i++] - '0');
+                width = Accumulate(width, spec[i++]);
             }
 
             var grouping = '\0';
@@ -938,7 +989,7 @@ public static class StringFormatter
 
                 while (i < spec.Length && char.IsAsciiDigit(spec[i]))
                 {
-                    precision = ((precision ?? 0) * 10) + (spec[i++] - '0');
+                    precision = Accumulate(precision ?? 0, spec[i++]);
                 }
 
                 // The fractional grouping may sit on either side of the digits: `._f` and
@@ -953,6 +1004,13 @@ public static class StringFormatter
 
             var type = i < spec.Length ? spec[i++] : '\0';
 
+            // A precision is a count of digits to produce, so a huge one is a huge string:
+            // refused before .NET is asked to build it.
+            if (precision is { } wanted && type is 'f' or 'F' or 'e' or 'E' or 'g' or 'G' or '%' or '\0' or 'n')
+            {
+                VirtualMachine.CheckAllocation(2L * wanted);
+            }
+
             return new FormatSpec(fill, alignment, sign, alternate, zeroPad, width, grouping, precision, type)
             {
                 FractionGrouping = fractionGrouping,
@@ -962,6 +1020,16 @@ public static class StringFormatter
                 ExplicitFill = fill != " ",
                 BothSeparators = both,
             };
+        }
+
+        /// <summary>One more digit of a width or precision, refused as CPython refuses it past a C int.</summary>
+        private static int Accumulate(int value, char digit)
+        {
+            var next = ((long)value * 10) + (digit - '0');
+
+            return next > int.MaxValue
+                ? throw new PyRaise(PyErrors.ValueError("Too many decimal digits in format string"))
+                : (int)next;
         }
     }
 }

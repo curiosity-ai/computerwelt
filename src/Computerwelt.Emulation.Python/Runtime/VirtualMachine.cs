@@ -1106,7 +1106,7 @@ public sealed class VirtualMachine
             }
 
             var cell = new PyCell();
-            var slot = code.LocalNames.IndexOf(name);
+            var slot = code.FindLocal(name);
 
             if (slot >= 0 && slot < locals.Length)
             {
@@ -1263,7 +1263,7 @@ public sealed class VirtualMachine
 
         for (var i = 0; i < supplied; i++)
         {
-            locals[code.LocalNames.IndexOf(declared[i].Name)] = positional[i];
+            locals[code.FindLocal(declared[i].Name)] = positional[i];
             bound.Add(declared[i].Name);
         }
 
@@ -1271,7 +1271,7 @@ public sealed class VirtualMachine
 
         if (parameters.VarArgs is { } varArgs)
         {
-            locals[code.LocalNames.IndexOf(varArgs)] = new PyTuple(extra);
+            locals[code.FindLocal(varArgs)] = new PyTuple(extra);
         }
         else if (extra.Count > 0)
         {
@@ -1308,7 +1308,7 @@ public sealed class VirtualMachine
             foreach (var (key, value) in keywords.Entries)
             {
                 var name = key.Display();
-                var slot = code.LocalNames.IndexOf(name);
+                var slot = code.FindLocal(name);
                 var positionalOnly = declared.Take(parameters.PositionalOnlyCount).Any(p => p.Name == name);
 
                 // A parameter before `/` can only be filled positionally; naming it is an
@@ -1351,7 +1351,7 @@ public sealed class VirtualMachine
 
         if (parameters.KeywordArgs is { } keywordArgs)
         {
-            locals[code.LocalNames.IndexOf(keywordArgs)] = leftoverKeywords;
+            locals[code.FindLocal(keywordArgs)] = leftoverKeywords;
         }
 
         // Every missing parameter is collected before reporting, because CPython names
@@ -1365,7 +1365,7 @@ public sealed class VirtualMachine
                 continue;
             }
 
-            var slot = code.LocalNames.IndexOf(parameter.Name);
+            var slot = code.FindLocal(parameter.Name);
 
             if (function.Defaults.TryGetValue(new PyStr(parameter.Name), out var defaultValue))
             {
@@ -1614,6 +1614,14 @@ public sealed class VirtualMachine
                     throw;
                 }
             }
+            catch (Exception failure) when (HostErrors.Translate(failure) is { } translated)
+            {
+                if (!Unwind(frame, translated))
+                {
+                    RecordTraceback(translated, frame);
+                    throw new PyRaise(translated);
+                }
+            }
         }
 
         return false;
@@ -1678,6 +1686,16 @@ public sealed class VirtualMachine
                     {
                         RecordTraceback(raise.Exception, frame);
                         throw;
+                    }
+                }
+                catch (Exception failure) when (HostErrors.Translate(failure) is { } translated)
+                {
+                    // A host exception from a builtin's own C#: the program sees it as the
+                    // Python error it amounts to (HostErrors), never as a host failure.
+                    if (!Unwind(frame, translated))
+                    {
+                        RecordTraceback(translated, frame);
+                        throw new PyRaise(translated);
                     }
                 }
             }
@@ -3190,7 +3208,14 @@ public sealed class VirtualMachine
         }
 
         var exception = ToException(frame.Pop());
-        exception.Cause = cause;
+
+        // Only `raise ... from ...` sets the cause; a plain `raise e` keeps the one `e`
+        // already carries, as CPython does.
+        if (argumentCount == 2)
+        {
+            exception.Cause = cause;
+        }
+
         exception.Context ??= frame.CurrentException;
         exception.SuppressContext = suppress || exception.SuppressContext;
 

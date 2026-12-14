@@ -452,13 +452,31 @@ public sealed class PySlice : PyObject
     };
 
     /// <inheritdoc />
-    public override string Repr() =>
-        $"slice({Start?.Repr() ?? "None"}, {Stop?.Repr() ?? "None"}, {Step?.Repr() ?? "None"})";
+    public override string Repr()
+    {
+        // `slice(slice(slice(...)))` is legal and nests as deep as a loop makes it.
+        if (!RecursionGuard.TryEnter(this))
+        {
+            return "...";
+        }
+
+        try
+        {
+            return $"slice({Start?.Repr() ?? "None"}, {Stop?.Repr() ?? "None"}, {Step?.Repr() ?? "None"})";
+        }
+        finally
+        {
+            RecursionGuard.Exit(this);
+        }
+    }
 
     /// <inheritdoc />
     /// <remarks>Slices compare as the (start, stop, step) triple they carry.</remarks>
-    public override bool PyEquals(PyObject other) =>
-        other is PySlice slice && Same(Start, slice.Start) && Same(Stop, slice.Stop) && Same(Step, slice.Step);
+    public override bool PyEquals(PyObject other)
+    {
+        using var level = RecursionGuard.Descend();
+        return other is PySlice slice && Same(Start, slice.Start) && Same(Stop, slice.Stop) && Same(Step, slice.Step);
+    }
 
     /// <summary>
     /// Resolves the slice against a sequence of <paramref name="length"/> elements,

@@ -251,6 +251,7 @@ internal static class MemoryEstimator
         PyFloat => 24,
         PyComplex => 32,
         PyRange => 64,
+        PyMemoryStream stream => 64 + (2L * stream.BufferedLength),
         _ => -1,
     };
 }
