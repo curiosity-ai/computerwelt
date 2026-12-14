@@ -2941,3 +2941,21 @@ be; the fixes by four agents in their own worktrees and by hand, merged and test
   `RealFileSystem` refuses FIFOs and devices and caps reads; size sums saturate.
 - Playwright: Chromium sends no unproxied UDP and Firefox has no peer connections (WebRTC went
   around the proxy); WebKit has no switch, which the README says.
+- Second pass over these fixes (a reviewer reading the diff): a pull or `TryGet` by digest
+  skipped the blob provenance (now the manifest, config and layers must each have come from the
+  named repository, and an index's platform manifest too); an export could write through a link
+  its own listing made (files below a listed link are refused, links are made last); the volume
+  lock is per inner file system, not per view; a layer's download cap is also bounded by the
+  image limit when the manifest claims a huge size; a flood of 9p connections no longer evicts the
+  kw9p the host is waiting for; a host command runs as the process the kernel stamped (a process
+  in a pid namespace only knows its own number, so comparing it with the claim refused it); the
+  IPv4 protocol-assignment, benchmarking and 6to4-relay ranges are denied (the TEST-NETs are left
+  public: the tests use them as stand-in hosts and they route nowhere).
+- Left, documented: a process that keeps a connection after its pid is reused can make another
+  user's host command fail its single-claim check (denial of service only; the identity checks
+  hold); the host-command (256) and kwwasi-handshake (64) caps are shared by every guest user, so
+  one can fill them (per-uid shares would need the uid before the identity lookup); with an upstream
+  HTTP proxy, `DirectBackend` checks the address it resolved but sends `CONNECT name`, so the
+  proxy resolves again (a host's proxy is its own infrastructure, and many refuse CONNECT by
+  address); WebKit has no WebRTC switch; `HeapBudget` may run a full collection on the guest's
+  thread at most once per eighth of its budget.

@@ -87,15 +87,20 @@ internal sealed class SubtreeFileSystem : IRandomAccessFileSystem
 
     /// <summary>
     /// One operation at a time: a path is resolved (every link followed within the view) and then
-    /// used, and a container writing through the same view could otherwise swap a directory for a
-    /// link between the two, which the inner file system would follow outside the subtree.
+    /// used, and a container writing through a view could otherwise swap a directory for a link
+    /// between the two, which the inner file system would follow outside the subtree. The lock is
+    /// the inner file system's, shared by every view of it: two volumes over overlapping
+    /// directories (or two containers sharing one) could swap a directory under each other.
     /// </summary>
-    readonly SemaphoreSlim _gate = new(1, 1);
+    SemaphoreSlim Gate => s_gates.GetValue(_inner, _ => new SemaphoreSlim(1, 1));
+
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<IFileSystem, SemaphoreSlim> s_gates = new();
 
     async ValueTask<Release> LockAsync(CancellationToken ct)
     {
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        return new Release(_gate);
+        SemaphoreSlim gate = Gate;
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        return new Release(gate);
     }
 
     readonly struct Release(SemaphoreSlim gate) : IDisposable

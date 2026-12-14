@@ -335,7 +335,7 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
             _ = onlyMode;
             return;
         }
-        await fileSystem.CreateDirectoryAsync(to, true, cancellationToken).ConfigureAwait(false);
+        var records = new List<(string Kind, string Name, string Third)>();
         for (int i = 0; i + 2 < fields.Length; i += 3)
         {
             string kind = fields[i], rel = fields[i + 1], third = fields[i + 2];
@@ -344,21 +344,39 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
             if (!rel.StartsWith("./", StringComparison.Ordinal) || rel.Length == 2
                 || rel[2..].Split('/').Any(c => c.Length == 0 || c is "." or ".."))
                 throw new IOException($"linux: listing {from}: a path that leaves it ({rel.Replace("\n", "\\n", StringComparison.Ordinal)})");
-            string name = rel[2..];
+            if (kind is not ("l" or "d" or "f")) throw new IOException($"linux: listing {from}: a malformed record");
+            records.Add((kind, rel[2..], third));
+        }
+        // Nothing is written through a link this export makes: a file or directory below a path the
+        // listing gives as a link is refused (a guest that swaps a directory for a link while it is
+        // listed, or lies, would otherwise have the destination follow it out of the target), and
+        // the links themselves are made last.
+        var links = new HashSet<string>(records.Where(r => r.Kind == "l").Select(r => r.Name), StringComparer.Ordinal);
+        foreach ((string kind, string name, _) in records)
+        {
+            if (kind == "l") continue;
+            for (int slash = name.IndexOf('/'); slash > 0; slash = name.IndexOf('/', slash + 1))
+                if (links.Contains(name[..slash])) throw new IOException($"linux: listing {from}: {name} is below a symbolic link");
+            if (links.Contains(name)) throw new IOException($"linux: listing {from}: {name} is listed twice");
+        }
+        await fileSystem.CreateDirectoryAsync(to, true, cancellationToken).ConfigureAwait(false);
+        foreach ((string kind, string name, string third) in records)
+        {
+            if (kind == "l") continue;
             VPath dst = to.Join(name);
-            if (kind == "l")
-            {
-                string target = third.EndsWith('\n') ? third[..^1] : third;
-                await fileSystem.CreateSymlinkAsync(target, dst, cancellationToken).ConfigureAwait(false);
-                continue;
-            }
-            if (kind is not ("d" or "f") || third.Length is 0 or > 4 || !third.All(c => c is >= '0' and <= '7'))
+            if (third.Length is 0 or > 4 || !third.All(c => c is >= '0' and <= '7'))
                 throw new IOException($"linux: listing {from}: a malformed record");
             // Permission bits only: the guest's set-user-ID, set-group-ID and sticky bits stay there.
             int mode = Convert.ToInt32(third, 8) & 0x1FF;
             if (kind == "d") await fileSystem.CreateDirectoryAsync(dst, true, cancellationToken).ConfigureAwait(false);
             else await fileSystem.WriteFileAsync(dst, await ReadFileAsync(from.TrimEnd('/') + "/" + name, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
             await fileSystem.ChangeModeAsync(dst, mode, cancellationToken).ConfigureAwait(false);
+        }
+        foreach ((string kind, string name, string third) in records)
+        {
+            if (kind != "l") continue;
+            string target = third.EndsWith('\n') ? third[..^1] : third;
+            await fileSystem.CreateSymlinkAsync(target, to.Join(name), cancellationToken).ConfigureAwait(false);
         }
     }
 

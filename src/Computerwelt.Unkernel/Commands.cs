@@ -588,15 +588,14 @@ internal sealed class CommandProcess(HostCommandTable table, VsockConnection con
             await Refuse("the host does not provide this command").ConfigureAwait(false);
             return;
         }
-        uint pid = BinaryPrimitives.ReadUInt32LittleEndian(start.AsSpan(8));
-        // The pid a command says it runs as is believed only when it is the process the guest
-        // kernel says opened this connection: any user could otherwise name a root daemon's pid
-        // (one that also runs kwbox) and have the command run as it.
-        if (conn.PeerPid == 0 || pid != conn.PeerPid)
+        // The process is the one the guest kernel says opened this connection (kwvsock's stamp, a
+        // pid in init's namespace), not the one the command names: any user could otherwise name a
+        // root daemon's pid (one that also runs kwbox) and have the command run as it, and a process
+        // in a pid namespace knows only its own number there.
+        uint pid = conn.PeerPid;
+        if (pid == 0)
         {
-            await Refuse(conn.PeerPid == 0
-                ? "this kernel does not say which process opened the connection (it lacks kwvsock's stamp)"
-                : $"the connection was opened by process {conn.PeerPid}, not {pid}").ConfigureAwait(false);
+            await Refuse("this kernel does not say which process opened the connection (it lacks kwvsock's stamp)").ConfigureAwait(false);
             return;
         }
         table.Claim(pid, this);

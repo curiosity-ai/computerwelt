@@ -509,6 +509,23 @@ public class NinePTests
         server.Close();
     }
 
+    /// <summary>A flood of waiting connections never evicts the kw9p the host is waiting for.</summary>
+    [Fact]
+    public async Task TheExpectedKw9p_IsNeverEvicted()
+    {
+        using var g = new Guest();
+        var server = new P9Server(g.Host, _ => { });
+        P9Export a = server.Add(new InMemoryFileSystem(), false, TimeSpan.Zero);
+        a.Attacher = new TaskCompletionSource<uint>();
+        a.Attacher.SetResult(77);
+        g.Connect(5000, pid: 77);
+        for (uint p = 1; p <= P9.MaxUnattached + 4; p++) g.Connect(5000 + p, pid: 50);
+        await g.Next(5001, VsockProtocol.OpRst);
+        g.Attach(5000, a.Name);
+        Assert.Equal(0, await g.AttachReply(5000));
+        server.Close();
+    }
+
     [Fact]
     public async Task ConnectionsWaitingToAttach_AreCapped_TheOldestReset()
     {

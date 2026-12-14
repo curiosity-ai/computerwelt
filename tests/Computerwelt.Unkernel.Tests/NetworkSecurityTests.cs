@@ -351,6 +351,8 @@ public class AddressPolicyTests
     [InlineData("127.0.0.1", "Denied")]
     [InlineData("127.255.0.9", "Denied")]
     [InlineData("169.254.169.254", "Denied")]
+    [InlineData("198.18.0.1", "Denied")]
+    [InlineData("192.0.0.170", "Denied")]
     [InlineData("224.0.0.1", "Denied")]
     [InlineData("240.0.0.1", "Denied")]
     [InlineData("255.255.255.255", "Denied")]

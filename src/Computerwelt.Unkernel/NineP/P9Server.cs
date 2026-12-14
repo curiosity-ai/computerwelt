@@ -221,8 +221,13 @@ internal sealed class P9Server
                 _conns.Add(c);
                 if (_unattached.Count >= P9.MaxUnattached)
                 {
-                    evicted = _unattached.First!.Value;
-                    _unattached.RemoveFirst();
+                    // The oldest, but never a kw9p the host started and is waiting for (any guest
+                    // user can open connections, and evicting that one would fail the mount).
+                    LinkedListNode<P9Connection>? victim = _unattached.First;
+                    while (victim is not null && IsExpected(victim.Value.PeerPid)) victim = victim.Next;
+                    victim ??= _unattached.First!;
+                    evicted = victim.Value;
+                    _unattached.Remove(victim);
                     evicted.Pending = null;
                 }
                 c.Pending = _unattached.AddLast(c);
@@ -251,6 +256,16 @@ internal sealed class P9Server
                 }
             }, TaskScheduler.Default);
         }
+    }
+
+    /// <summary>Whether <paramref name="pid"/> is a kw9p the host started for an export it is mounting.</summary>
+    bool IsExpected(uint pid)
+    {
+        if (pid == 0) return false;
+        lock (_exports)
+            foreach (P9Export e in _exports.Values)
+                if (e.Attacher is { Task: { IsCompletedSuccessfully: true } t } && t.Result == pid && !e.Connected) return true;
+        return false;
     }
 
     /// <summary>Connections accepted that have not attached yet.</summary>
@@ -375,6 +390,9 @@ internal sealed class P9Connection
 
     readonly P9Server _server;
     readonly VsockConnection _conn;
+
+    /// <summary>The guest process that opened the connection (kwvsock's stamp), 0 when unknown.</summary>
+    public uint PeerPid => _conn.PeerPid;
     readonly P9FrameAssembler _asm = new(P9.MSize);
     readonly object _gate = new();
     readonly LinkedList<Request> _queue = new();

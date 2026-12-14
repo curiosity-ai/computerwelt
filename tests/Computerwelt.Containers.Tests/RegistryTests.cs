@@ -407,6 +407,11 @@ public sealed class RegistryTests : IDisposable
         var e = await Assert.ThrowsAsync<ImagePullException>(() => store.PullAsync("evil.test/x/y:1"));
         Assert.Contains("404", e.Message, StringComparison.Ordinal);
         Assert.Contains(thief.Requests, r => r.Uri.AbsolutePath.Contains(victim.ConfigDigest, StringComparison.Ordinal));
+        // Naming the victim's manifest by digest under another repository does not serve it from the cache either.
+        Assert.Null(store.TryGet($"evil.test/x/y@{victim.ManifestDigest}"));
+        await Assert.ThrowsAsync<ImagePullException>(() => store.PullAsync($"evil.test/x/y@{victim.ManifestDigest}"));
+        // The victim's own repository still is.
+        Assert.NotNull(store.TryGet($"private.test/team/secret@{victim.ManifestDigest}"));
     }
 
     /// <summary>A registry that sends more bytes than the manifest declared is refused as it does.</summary>

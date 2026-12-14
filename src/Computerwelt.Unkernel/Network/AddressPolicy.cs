@@ -44,6 +44,9 @@ internal static class AddressPolicy
         uint a = ip >> 24;
         if (a == 0 || a == 127 || a >= 224) return AddressClass.Denied;        // "this network", loopback, multicast, reserved, broadcast
         if ((ip & 0xFFFF0000) == 0xA9FE0000) return AddressClass.Denied;      // 169.254/16 link-local (instance metadata)
+        if ((ip & 0xFFFFFF00) == 0xC0000000) return AddressClass.Denied;      // 192.0.0/24 IETF protocol assignments
+        if ((ip & 0xFFFFFF00) == 0xC0586300) return AddressClass.Denied;      // 192.88.99/24 6to4 relay anycast
+        if ((ip & 0xFFFE0000) == 0xC6120000) return AddressClass.Denied;      // 198.18/15 benchmarking
         if (a == 10) return AddressClass.Private;                              // 10/8
         if ((ip & 0xFFF00000) == 0xAC100000) return AddressClass.Private;     // 172.16/12
         if ((ip & 0xFFFF0000) == 0xC0A80000) return AddressClass.Private;     // 192.168/16

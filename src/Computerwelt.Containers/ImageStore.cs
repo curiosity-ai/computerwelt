@@ -243,12 +243,14 @@ public sealed class ImageStore : IDisposable
         if (IsIndex(mediaType, body))
         {
             await StoreBlobAsync(digest, body, cancellationToken).ConfigureAwait(false);
+            await RecordFetchAsync(digest, r, cancellationToken).ConfigureAwait(false);
             string platformDigest = SelectPlatform(r, body);
-            (body, mediaType, digest) = HasBlob(platformDigest)
+            (body, mediaType, digest) = HasBlob(platformDigest) && WasFetchedFrom(platformDigest, r)
                 ? (await File.ReadAllBytesAsync(BlobPath(platformDigest), cancellationToken).ConfigureAwait(false), "", platformDigest)
                 : await client.GetManifestAsync(r, platformDigest, cancellationToken).ConfigureAwait(false);
         }
         await StoreBlobAsync(digest, body, cancellationToken).ConfigureAwait(false);
+        await RecordFetchAsync(digest, r, cancellationToken).ConfigureAwait(false);
         (string configDigest, List<ImageLayer> layers) = ParseManifest(r, body);
         foreach (string blob in layers.Select(l => l.Digest).Prepend(configDigest))
         {
@@ -259,7 +261,7 @@ public sealed class ImageStore : IDisposable
             long total = layers.FirstOrDefault(l => l.Digest == blob)?.Size ?? 0;
             // A layer takes at most the size its manifest declared (when it declared one; else the
             // most an image may hold), the config at most what a config needs.
-            long max = blob == configDigest ? MaxConfigBytes : total > 0 ? total : RootFileSystemLimits.MaxTotalBytes;
+            long max = blob == configDigest ? MaxConfigBytes : Math.Min(total > 0 ? total : long.MaxValue, RootFileSystemLimits.MaxTotalBytes);
             await DownloadAsync(client, r, blob, total, max, progress, cancellationToken).ConfigureAwait(false);
             await RecordFetchAsync(blob, r, cancellationToken).ConfigureAwait(false);
         }
@@ -418,17 +420,23 @@ public sealed class ImageStore : IDisposable
             }
         }
         if (digest is null || !ImageReference.IsDigest(digest) || !HasBlob(digest)) return null;
+        // A reference by digest names cached content directly: it is served only to a repository
+        // that content was fetched from (as a pull reuses blobs), never to any name that knows the
+        // digest. A tag's ref file is already that repository's own.
+        bool byDigest = r.Digest is not null;
+        if (byDigest && !WasFetchedFrom(digest, r)) return null;
         try
         {
             byte[] body = File.ReadAllBytes(BlobPath(digest));
             if (IsIndex("", body))
             {
                 string platformDigest = SelectPlatform(r, body);
-                if (!HasBlob(platformDigest)) return null;
+                if (!HasBlob(platformDigest) || byDigest && !WasFetchedFrom(platformDigest, r)) return null;
                 digest = platformDigest;
             }
             ContainerImage image = Load(r, digest);
-            return HasBlob(image.ConfigDigest) && image.Layers.All(l => HasBlob(l.Digest)) ? image : null;
+            bool Usable(string blob) => HasBlob(blob) && (!byDigest || WasFetchedFrom(blob, r));
+            return Usable(image.ConfigDigest) && image.Layers.All(l => Usable(l.Digest)) ? image : null;
         }
         catch (Exception e) when (e is JsonException or ImagePullException or IOException)
         {

@@ -148,6 +148,33 @@ public class SandboxTests(BootedSandbox fixture) : IClassFixture<BootedSandbox>
         Assert.Equal(["export"], (await fs.ReadDirectoryAsync("/home/victim")).Select(e => e.Name));
     }
 
+    /// <summary>
+    /// A guest that lies in its listing (root can replace find, a user can race it) cannot have the
+    /// export write through a link it just made: a file below a path listed as a link is refused.
+    /// </summary>
+    [Fact]
+    public async Task AnExport_NeverWritesThroughALinkItMade()
+    {
+        var fs = new InMemoryFileSystem();
+        await fs.CreateDirectoryAsync("/outside", true);
+        var shim = new InMemoryFileSystem();
+        await shim.WriteFileAsync("/find", "#!/bin/sh\nprintf 'l\\0./a\\0/outside\\n\\0f\\0./a/x\\0%s\\0' 644\n"u8.ToArray());
+        await shim.ChangeModeAsync("/find", 0b111_101_101);
+        ExecResult r = await Linux.ExecAsync("mkdir -p /lie/a /usr/local/bin && echo x > /lie/a/x");
+        await Linux.ImportAsync(shim, "/find", "/usr/local/bin/find");
+        Assert.True(r.ExitCode == 0, r.Stderr.ToString());
+        try
+        {
+            var e = await Assert.ThrowsAsync<IOException>(async () => await Linux.ExportAsync("/lie", fs, "/dst"));
+            Assert.Contains("below a symbolic link", e.Message, StringComparison.Ordinal);
+            Assert.Empty(await fs.ReadDirectoryAsync("/outside"));
+        }
+        finally
+        {
+            await Linux.ExecAsync("rm -f /usr/local/bin/find");
+        }
+    }
+
     [Fact]
     public async Task TheLinuxCommand_RunsInABashSession()
     {

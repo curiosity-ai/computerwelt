@@ -367,13 +367,20 @@ public class CommandTests(CommandSandbox fixture, ITestOutputHelper output) : IC
         Assert.Contains("Permission denied", (await Run("su alice -c 'hostcat /tmp/shared'")).Stderr.ToString(), StringComparison.Ordinal);
     }
 
+    /// <summary>A process in a pid namespace knows only its own number there: it is the kernel's stamp that names it.</summary>
+    [Fact]
+    public async Task AHostCommand_RunsFromAPidNamespace()
+    {
+        Assert.Equal("secret-ns\n", await Sh("echo secret-ns > /root/ns-file && chmod 600 /root/ns-file && unshare -p -f sh -c 'hostcat /root/ns-file'"));
+    }
+
     /// <summary>
-    /// The pid a command claims is believed only when the guest kernel says that process opened
-    /// the connection: a user who hand-builds the request and names a root daemon's pid (one that
-    /// runs kwbox too, which once passed every check) is refused, not served as root.
+    /// A command runs as the process the guest kernel says opened its connection, whatever pid it
+    /// claims: a user who hand-builds the request and names a root daemon's pid (one that runs
+    /// kwbox too, which once passed every check) is served as herself, not as root.
     /// </summary>
     [Fact]
-    public async Task AForgedPid_IsRefused()
+    public async Task AForgedPid_IsIgnored()
     {
         await Sh("id alice >/dev/null 2>&1 || adduser -D -H -u 1000 alice; echo secret > /root/secret && chmod 600 /root/secret; true");
         string pidText = (await Sh("for p in /proc/[0-9]*; do case \"$(readlink $p/exe)\" in */usr/bin/kwbox) " +
@@ -390,7 +397,8 @@ public class CommandTests(CommandSandbox fixture, ITestOutputHelper output) : IC
         output.WriteLine($"[{r.ExitCode}] {r.Stdout}{r.Stderr}");
         string said = r.Stdout.ToString() + r.Stderr.ToString();
         Assert.DoesNotContain("secret", said.Replace("/root/secret", "", StringComparison.Ordinal), StringComparison.Ordinal);
-        Assert.Contains($"not {pid}", said, StringComparison.Ordinal);
+        // The claim is ignored: the command runs as the process that opened the connection, alice's.
+        Assert.Contains("Permission denied", said, StringComparison.Ordinal);
     }
 
     [Fact]
