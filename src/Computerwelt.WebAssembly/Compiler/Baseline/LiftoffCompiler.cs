@@ -49,6 +49,9 @@ internal sealed class OverLimits(double load, string what) : Exception(what)
     public double Load { get; } = load;
 }
 
+/// <summary>The function came out with a frame too large to go without its own stack check (LiftoffCompiler.CheckFrame).</summary>
+internal sealed class FrameTooLarge() : Exception("frame too large for a frameless or fast-path prologue");
+
 internal sealed partial class LiftoffCompiler
 {
     enum ControlKind : byte { Function, Block, Loop, If, TryTable, Try, TryCatch }
@@ -337,17 +340,26 @@ internal sealed partial class LiftoffCompiler
         int bestBudget = budget;
         double bestLoad = double.MaxValue;
         bool last = false;
+        bool largeFrame = false;
         for (int attempt = 1; ; attempt++)
         {
             var compiler = new LiftoffCompiler(code, tierUp, budget, enforceLimits: !last && attempt < kMaxAttempts)
             {
                 _maxILForInlining = kMaxILForInlining >> (attempt - 1),
+                _largeFrame = largeFrame,
             };
             try
             {
                 compiler.CompileFunction(inlining);
                 if (s_traceRegions && (last || attempt == kMaxAttempts)) Console.Error.WriteLine($"[wasm-outline] function #{code.FunctionIndex}: kept over RyuJIT's limits, budget {budget}");
                 return compiler;
+            }
+            catch (FrameTooLarge) when (!largeFrame)
+            {
+                // Again with the frame kept and checked at runtime (CheckFrame).
+                compiler.Abandon();
+                largeFrame = true;
+                attempt--;
             }
             catch (OverLimits over)
             {
@@ -552,6 +564,7 @@ internal sealed partial class LiftoffCompiler
         for (int i = parameters.Length; i < _localKinds.Length; i++)
         {
             _asm.Locals[i] = _il.DeclareLocal(WasmKinds.ClrType(_localKinds[i]));
+            _asm.Frame.Add(_asm.Locals[i]!.LocalType);
         }
 
         _regions = PlanRegions();
@@ -583,8 +596,44 @@ internal sealed partial class LiftoffCompiler
             EmitLeaveFrame();
             _il.Emit(OpCodes.Ret);
         }
+        CheckFrame(region: false);
         CheckLimits();
     }
+
+    /// <summary>A frame up to this many bytes may go without a stack check of its own (frameless) or check its probe against the limit alone: a caller's check leaves a 16 KiB window (RuntimeWasm.StackCheck).</summary>
+    const long kSmallFrameBytes = 16 * 1024;
+
+    /// <summary>
+    /// The largest frame compiled at all. A frame is allocated before its own stack check runs, so
+    /// it must fit in what its caller's check left (TryEnsureSufficientExecutionStack keeps 64 KiB or
+    /// more, less the 16 KiB window): larger functions run in the interpreter, whose frames are not
+    /// on the native stack.
+    /// </summary>
+    const long kMaxFrameBytes = 48 * 1024;
+
+    /// <summary>
+    /// Bounds the method's native frame by its IL locals (FrameSize, doubled for the temporaries
+    /// RyuJIT adds, plus the fixed locals of the prologue): the number of wasm locals alone missed
+    /// the operand stack's slots, so one local and a deep expression could make a frame of hundreds
+    /// of KiB with no check of its own, and a native stack overflow ends the process.
+    /// </summary>
+    void CheckFrame(bool region)
+    {
+        long estimate = 2 * (_asm.Frame.Bytes + 16L * _asm.Frame.MaxHeight) + 2048;
+        if (s_traceFrames && estimate > kSmallFrameBytes)
+            Console.Error.WriteLine($"[wasm-frame] function #{_code.FunctionIndex}{(region ? " region" : "")}: ~{estimate / 1024} KiB{(estimate > kMaxFrameBytes ? ", interpreted" : _largeFrame ? ", checked" : "")}");
+        if (estimate > kMaxFrameBytes) throw new LiftoffBailout($"a frame of about {estimate / 1024} KiB, more than a stack check leaves room for");
+        if (!region && !_largeFrame && (_frameless || _fastStack) && estimate > kSmallFrameBytes) throw new FrameTooLarge();
+    }
+
+    /// <summary>COMPUTERWELT_WASM_TRACE_FRAMES=1: print the functions whose frame CheckFrame finds large.</summary>
+    static readonly bool s_traceFrames = Environment.GetEnvironmentVariable("COMPUTERWELT_WASM_TRACE_FRAMES") == "1";
+
+    /// <summary>Compile with the frame kept and the full stack check, whatever the locals (CheckFrame found the frame large).</summary>
+    bool _largeFrame;
+
+    /// <summary>The prologue checks its probe against the limit (no runtime call) and may take the instance's active frames.</summary>
+    bool _fastStack;
 
     /// <summary>
     /// The decoding loop (WasmFullDecoder::DecodeFunctionBody) over the
@@ -624,6 +673,7 @@ internal sealed partial class LiftoffCompiler
             {
                 DecodeInstruction();
             }
+            if (_asm.Height > _asm.Frame.MaxHeight) _asm.Frame.MaxHeight = _asm.Height;
             _instIndex++;
             _asm.ReleaseTemps();
         }
@@ -655,7 +705,7 @@ internal sealed partial class LiftoffCompiler
     /// </summary>
     bool Frameless()
     {
-        if (s_framesAlways) return false;
+        if (s_framesAlways || _largeFrame) return false;
         if (_inline is not null || _collectFeedback || _tierUp) return false;
         if (_plan is not null && _plan.InlinedNodes().Skip(1).Any()) return false;
         if (_regions is not null || _totalLocals >= 1024) return false;
@@ -776,7 +826,8 @@ internal sealed partial class LiftoffCompiler
             EmitPrologueLocals(locals, paramCount);
             return;
         }
-        LocalBuilder? probe = _totalLocals < 1024 ? il.DeclareLocal(typeof(int)) : null;
+        LocalBuilder? probe = _totalLocals < 1024 && !_largeFrame ? il.DeclareLocal(typeof(int)) : null;
+        _fastStack = probe is not null;
         if (probe is not null)
         {
             // The instance's active frames when this frame lies on their thread's stack

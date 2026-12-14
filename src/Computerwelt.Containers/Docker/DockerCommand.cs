@@ -330,24 +330,25 @@ internal sealed class DockerCommand(DockerHost host, string name) : IBuiltin
             MaxOutputBytes = ctx.Budget.Limits.MaxOutputBytes,
         };
 
-        ContainerBuilder builder = Container.Create(image)
-            .WithImageStore(host.Store)
-            .WithPullPolicy(PullPolicy.Never)
-            .WithHostname(o.Last("hostname") ?? id[..12])
-            .WithMemory(memory)
-            .WithLimits(limits);
-        if (host.Options.Log is { } log) builder.WithLog(log);
-        host.Options.ConfigureContainer?.Invoke(builder);
-        builder.WithEnvironment(env);
-        if (o.Last("workdir") is { } workdir) builder.WithWorkingDirectory(workdir);
-        if (o.Last("user") is { } user) builder.WithUser(user);
-        foreach ((string path, IFileSystem fs, bool ro) in volumes) builder.WithVolume(path, fs, ro);
-        if (network && host.Options.Network is { } options) builder.WithNetwork(options);
-        if (host.Options.TrustedCertificates is { } pem) builder.WithTrustedCertificates(pem);
-
         Container machine;
         try
         {
+            // Configured inside the try: a refused setting (or the host's ConfigureContainer throwing)
+            // gives the reservation back and fails the run, rather than leaving the shell.
+            ContainerBuilder builder = Container.Create(image)
+                .WithImageStore(host.Store)
+                .WithPullPolicy(PullPolicy.Never)
+                .WithHostname(o.Last("hostname") ?? id[..12])
+                .WithMemory(memory)
+                .WithLimits(limits);
+            if (host.Options.Log is { } log) builder.WithLog(log);
+            host.Options.ConfigureContainer?.Invoke(builder);
+            builder.WithEnvironment(env);
+            if (o.Last("workdir") is { } workdir) builder.WithWorkingDirectory(workdir);
+            if (o.Last("user") is { } user) builder.WithUser(user);
+            foreach ((string path, IFileSystem fs, bool ro) in volumes) builder.WithVolume(path, fs, ro);
+            if (network && host.Options.Network is { } options) builder.WithNetwork(options);
+            if (host.Options.TrustedCertificates is { } pem) builder.WithTrustedCertificates(pem);
             machine = await Bounded(ctx, ct, t => builder.StartAsync(t)).ConfigureAwait(false);
         }
         catch (Exception e) when (e is not ShellException and not OperationCanceledException)

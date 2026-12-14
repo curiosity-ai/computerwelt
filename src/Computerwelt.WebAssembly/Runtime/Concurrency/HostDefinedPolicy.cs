@@ -78,7 +78,7 @@ namespace Wacs.Core.Runtime.Concurrency
             int current;
             lock (slot.Sync)
             {
-                current = mem.AtomicLoadInt32((int)addr);
+                current = mem.AtomicLoadInt32(addr);
                 if (current != expected) return 2;
                 slot.Waiters.Add(waiter);
             }
@@ -95,7 +95,7 @@ namespace Wacs.Core.Runtime.Concurrency
             long current;
             lock (slot.Sync)
             {
-                current = mem.AtomicLoadInt64((int)addr);
+                current = mem.AtomicLoadInt64(addr);
                 if (current != expected) return 2;
                 slot.Waiters.Add(waiter);
             }

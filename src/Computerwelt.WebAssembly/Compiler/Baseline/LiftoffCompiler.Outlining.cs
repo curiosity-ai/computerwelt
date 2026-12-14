@@ -925,6 +925,7 @@ internal sealed partial class LiftoffCompiler
         compiler.CompileRegion();
         try
         {
+            compiler.CheckFrame(region: true);
             compiler.CheckLimits();
         }
         catch (OverLimits)

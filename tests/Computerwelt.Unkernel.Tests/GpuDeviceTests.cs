@@ -176,6 +176,23 @@ public class GpuDeviceTests
         return (drv, gpu, display, k);
     }
 
+    /// <summary>
+    /// What a guest program can make the host hold is bounded: a command longer than 1 MiB is
+    /// refused before it is copied, and no more than 4096 resources exist at once.
+    /// </summary>
+    [Fact]
+    public void Commands_AndResources_AreBounded()
+    {
+        (Driver drv, VirtioGpu _, Display _, Kernel k) = Make();
+        using var _k = k;
+        byte[] huge = Cmd(P.ResourceCreate2d, (1 << 20) + 64, b => { U32(b, 24, 1); U32(b, 28, 2); U32(b, 32, 4); U32(b, 36, 2); });
+        Assert.Equal(P.ErrOutOfMemory, drv.Type(drv.Post(0, huge)));
+        for (uint id = 1; id <= 4096; id++)
+            Assert.Equal(P.OkNoData, drv.Type(drv.Post(0, Create2d(id, 2, 1, 1))));
+        Assert.Equal(P.ErrOutOfMemory, drv.Type(drv.Post(0, Create2d(5000, 2, 1, 1))));
+        drv.TakeUsed(0);
+    }
+
     [Fact]
     public void FitSize_AndTheEdid_MatchUpstream()
     {

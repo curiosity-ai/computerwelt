@@ -129,42 +129,56 @@ public sealed unsafe class HeadlessGles : IDisposable
         string reason = "";
         var thread = new Thread(() =>
         {
-            nint dpy = egl.GetPlatformDisplay(EglPlatformSurfacelessMesa, 0, null);
-            int major, minor;
-            if (dpy == 0 || egl.Initialize(dpy, &major, &minor) == 0)
+            HeadlessGles? made = null;
+            try
             {
-                reason = $"eglInitialize on the surfaceless platform failed (0x{egl.GetError():x})";
-                ready.SetResult(null);
+                nint dpy = egl.GetPlatformDisplay(EglPlatformSurfacelessMesa, 0, null);
+                int major, minor;
+                if (dpy != 0) lock (s_displays) s_displays[dpy] = s_displays.GetValueOrDefault(dpy) + 1;
+                if (dpy == 0 || egl.Initialize(dpy, &major, &minor) == 0)
+                {
+                    if (dpy != 0) lock (s_displays) s_displays[dpy]--;
+                    reason = $"eglInitialize on the surfaceless platform failed (0x{egl.GetError():x})";
+                    ready.SetResult(null);
+                    return;
+                }
+                string dext = Str(egl.QueryString(dpy, EglExtensions));
+                if (!dext.Contains("EGL_KHR_surfaceless_context", StringComparison.Ordinal) || !dext.Contains("EGL_KHR_no_config_context", StringComparison.Ordinal))
+                {
+                    reason = "EGL lacks EGL_KHR_surfaceless_context or EGL_KHR_no_config_context";
+                    Release(egl, dpy);
+                    ready.SetResult(null);
+                    return;
+                }
+                egl.BindApi(EglOpenGlEsApi);
+                int* attrs = stackalloc int[] { EglContextMajorVersion, 3, EglContextMinorVersion, 0, EglNone };
+                nint ctx = egl.CreateContext(dpy, 0, 0, attrs);
+                if (ctx == 0 || egl.MakeCurrent(dpy, 0, 0, ctx) == 0)
+                {
+                    reason = $"no OpenGL ES 3 context (0x{egl.GetError():x})";
+                    if (ctx != 0) egl.DestroyContext(dpy, ctx);
+                    Release(egl, dpy);
+                    ready.SetResult(null);
+                    return;
+                }
+                GL gl = GL.GetApi(name => Proc(egl, name));
+                var self = new HeadlessGles(egl, dpy, ctx, Thread.CurrentThread, gl, Str(egl.QueryString(dpy, EglVendor)))
+                {
+                    Renderer = gl.GetStringS(StringName.Renderer) ?? "",
+                    Version = gl.GetStringS(StringName.Version) ?? "",
+                    Extensions = (gl.GetStringS(StringName.Extensions) ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries),
+                };
+                made = self;
+                ready.SetResult(self);
+            }
+            catch (Exception e)
+            {
+                // A driver that throws while the context is made: no context, and nobody left waiting.
+                reason = "making the OpenGL ES context failed: " + e.Message;
+                ready.TrySetResult(null);
                 return;
             }
-            string dext = Str(egl.QueryString(dpy, EglExtensions));
-            if (!dext.Contains("EGL_KHR_surfaceless_context", StringComparison.Ordinal) || !dext.Contains("EGL_KHR_no_config_context", StringComparison.Ordinal))
-            {
-                reason = "EGL lacks EGL_KHR_surfaceless_context or EGL_KHR_no_config_context";
-                egl.Terminate(dpy);
-                ready.SetResult(null);
-                return;
-            }
-            egl.BindApi(EglOpenGlEsApi);
-            int* attrs = stackalloc int[] { EglContextMajorVersion, 3, EglContextMinorVersion, 0, EglNone };
-            nint ctx = egl.CreateContext(dpy, 0, 0, attrs);
-            if (ctx == 0 || egl.MakeCurrent(dpy, 0, 0, ctx) == 0)
-            {
-                reason = $"no OpenGL ES 3 context (0x{egl.GetError():x})";
-                if (ctx != 0) egl.DestroyContext(dpy, ctx);
-                egl.Terminate(dpy);
-                ready.SetResult(null);
-                return;
-            }
-            GL gl = GL.GetApi(name => Proc(egl, name));
-            var self = new HeadlessGles(egl, dpy, ctx, Thread.CurrentThread, gl, Str(egl.QueryString(dpy, EglVendor)))
-            {
-                Renderer = gl.GetStringS(StringName.Renderer) ?? "",
-                Version = gl.GetStringS(StringName.Version) ?? "",
-                Extensions = (gl.GetStringS(StringName.Extensions) ?? "").Split(' ', StringSplitOptions.RemoveEmptyEntries),
-            };
-            ready.SetResult(self);
-            self.Loop();
+            made.Loop();
         })
         {
             IsBackground = true,
@@ -184,12 +198,29 @@ public sealed unsafe class HeadlessGles : IDisposable
 
     static string Str(byte* p) => p == null ? "" : Marshal.PtrToStringUTF8((nint)p) ?? "";
 
+    /// <summary>
+    /// Uses of each EGL display: the surfaceless display is one per process, shared by every
+    /// context made on it, so it is terminated only when the last of them ends.
+    /// </summary>
+    static readonly Dictionary<nint, int> s_displays = [];
+
+    static void Release(Egl egl, nint dpy)
+    {
+        lock (s_displays)
+        {
+            if (--s_displays[dpy] > 0) return;
+            s_displays.Remove(dpy);
+            egl.Terminate(dpy);
+        }
+    }
+
     void Loop()
     {
         foreach (Action a in _work.GetConsumingEnumerable()) a();
         _egl.MakeCurrent(_display, 0, 0, 0);
         _egl.DestroyContext(_display, _context);
-        _egl.Terminate(_display);
+        Release(_egl, _display);
+        _work.Dispose();
         if (_egl.ReleaseThread != null) _egl.ReleaseThread();
     }
 
@@ -199,7 +230,7 @@ public sealed unsafe class HeadlessGles : IDisposable
         ArgumentNullException.ThrowIfNull(work);
         ObjectDisposedException.ThrowIf(_disposed != 0, this);
         var done = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _work.Add(() =>
+        if (!TryAdd(() =>
         {
             try
             {
@@ -209,7 +240,8 @@ public sealed unsafe class HeadlessGles : IDisposable
             {
                 done.SetException(e);
             }
-        });
+        }))
+            throw new ObjectDisposedException(nameof(HeadlessGles));
         return done.Task;
     }
 
@@ -218,7 +250,20 @@ public sealed unsafe class HeadlessGles : IDisposable
     {
         if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
         _work.CompleteAdding();
+        // From a work item on the context's own thread the loop ends after it returns (and disposes
+        // the queue then); from any other thread, waits for it.
         if (Thread.CurrentThread != _thread) _thread.Join();
-        _work.Dispose();
+    }
+
+    bool TryAdd(Action work)
+    {
+        try
+        {
+            return _work.TryAdd(work);
+        }
+        catch (Exception e) when (e is InvalidOperationException or ObjectDisposedException)
+        {
+            return false; // disposed between the check and the add
+        }
     }
 }

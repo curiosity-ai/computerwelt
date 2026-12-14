@@ -874,6 +874,12 @@ public sealed class WasmInstanceData : ICompiledModule
     /// turn). Only a speed-up: a thread that runs the code without calling it finds its own frames.
     /// </summary>
     public void EnterThread() => ActiveFrames = Frames;
+
+    /// <summary>
+    /// The calling thread stops running this instance's code (it is about to end): its frames are
+    /// no longer offered, so a thread created later on the same stack addresses cannot take them.
+    /// </summary>
+    public void LeaveThread() => Interlocked.CompareExchange(ref ActiveFrames, null, Frames);
     public readonly StackGuard StackGuard;
     /// <summary>The module's wire bytes (the compiler decodes function bodies from them).</summary>
     public readonly byte[] WireBytes;

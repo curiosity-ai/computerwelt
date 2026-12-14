@@ -20,9 +20,17 @@ keeps a switch's work to those: it saves, restores and clears only them, and
 the scans that retire a page read only them. Counters (-Dkwemu-stats): xtlb
 saves, restores, stale copies and misses.
 
+Fixes from a review: a nursery reset clears the code marks and rebuilds only those of the
+live address space's blocks, so it now drops the saved copies too (a restored copy could
+trust a compiled block on an unmarked page, where a store or an IC IVAU by another alias no
+longer reached it). In the Linux patch, switch_mm() to another mm on a CPU that a
+flush_tlb_all() found lazy flushes everything (that flush bumps no mm's generation, so a kept
+copy would outlive it), and kw_xgen_bump() has a full barrier after storing the generation
+(atomic64_inc_return() orders the counter, not the store after it).
+
 diff -ruN a/include/kw_emu.h b/include/kw_emu.h
---- a/include/kw_emu.h	2026-12-13 04:47:35.855917484 +0000
-+++ b/include/kw_emu.h	2026-12-13 04:47:35.857282824 +0000
+--- a/include/kw_emu.h	2026-12-13 22:59:49.456811164 +0000
++++ b/include/kw_emu.h	2026-12-13 22:59:49.458981903 +0000
 @@ -81,7 +81,7 @@
  extern "C" {
  #endif
@@ -54,8 +62,8 @@ diff -ruN a/include/kw_emu.h b/include/kw_emu.h
  void kw_flush_tlb_all(struct kw_cpu *cpu);
  void kw_flush_tlb_range(struct kw_cpu *cpu, uint64_t start, uint64_t end);
 diff -ruN a/kernel/patches/linux/series b/kernel/patches/linux/series
---- a/kernel/patches/linux/series	2026-12-13 04:47:35.905203159 +0000
-+++ b/kernel/patches/linux/series	2026-12-13 04:47:35.906512439 +0000
+--- a/kernel/patches/linux/series	2026-12-12 06:42:00.043860933 +0000
++++ b/kernel/patches/linux/series	2026-12-13 22:59:49.459191453 +0000
 @@ -44,3 +44,4 @@
  wasm-kwbt-a-Bluetooth-HCI-transport-to-the-JavaScrip.patch
  wasm-kwusb-a-USB-host-controller-served-by-the-JavaS.patch
@@ -63,8 +71,8 @@ diff -ruN a/kernel/patches/linux/series b/kernel/patches/linux/series
 +wasm-give-each-mm-a-TLB-generation-so-kwemu-keeps-it.patch
 diff -ruN a/kernel/patches/linux/wasm-give-each-mm-a-TLB-generation-so-kwemu-keeps-it.patch b/kernel/patches/linux/wasm-give-each-mm-a-TLB-generation-so-kwemu-keeps-it.patch
 --- a/kernel/patches/linux/wasm-give-each-mm-a-TLB-generation-so-kwemu-keeps-it.patch	1970-01-01 00:00:00.000000000 +0000
-+++ b/kernel/patches/linux/wasm-give-each-mm-a-TLB-generation-so-kwemu-keeps-it.patch	2026-12-13 04:47:35.909450263 +0000
-@@ -0,0 +1,202 @@
++++ b/kernel/patches/linux/wasm-give-each-mm-a-TLB-generation-so-kwemu-keeps-it.patch	2026-12-13 22:59:57.273554827 +0000
+@@ -0,0 +1,227 @@
 +From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 +From: Claude <noreply@anthropic.com>
 +Date: Sun, 13 Dec 2026 03:22:57 +0000
@@ -89,11 +97,11 @@ diff -ruN a/kernel/patches/linux/wasm-give-each-mm-a-TLB-generation-so-kwemu-kee
 +the mask, so either the flusher reaches this CPU or this CPU sees the new
 +generation.
 +---
-+ arch/wasm/include/asm/mmu.h         |  8 +++++
-+ arch/wasm/include/asm/mmu_context.h |  9 ++++++
++ arch/wasm/include/asm/mmu.h         |  8 ++++
++ arch/wasm/include/asm/mmu_context.h |  9 +++++
 + arch/wasm/kernel/kwemu_stub.c       |  2 +-
-+ arch/wasm/mm/tlb.c                  | 45 +++++++++++++++++++++++++----
-+ 4 files changed, 57 insertions(+), 7 deletions(-)
++ arch/wasm/mm/tlb.c                  | 63 +++++++++++++++++++++++++----
++ 4 files changed, 74 insertions(+), 8 deletions(-)
 +
 +diff --git a/arch/wasm/include/asm/mmu.h b/arch/wasm/include/asm/mmu.h
 +index 75a439b98..a26801a60 100644
@@ -148,10 +156,10 @@ diff -ruN a/kernel/patches/linux/wasm-give-each-mm-a-TLB-generation-so-kwemu-kee
 + 	cpu->pgd = pgd;
 + }
 +diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
-+index cc1b8b876..de4bf2bca 100644
++index cc1b8b876..6b6e6c6f9 100644
 +--- a/arch/wasm/mm/tlb.c
 ++++ b/arch/wasm/mm/tlb.c
-+@@ -30,6 +30,29 @@
++@@ -30,6 +30,37 @@
 + 
 + static u64 kw_cpu_storage[KW_CPU_SIZE / sizeof(u64)] __aligned(64);
 + 
@@ -171,17 +179,25 @@ diff -ruN a/kernel/patches/linux/wasm-give-each-mm-a-TLB-generation-so-kwemu-kee
 ++	return atomic64_inc_return(&kw_xgen_counter);
 ++}
 ++
-++/* Fully ordered (atomic64_inc_return()): before the flush and its IPIs. */
+++/*
+++ * The new generation is stored, and visible, before the flusher reads the mask
+++ * (kw_flush_cpus()): atomic64_inc_return() orders the counter, not this plain
+++ * store after it, so a full barrier follows it. It pairs with the smp_mb() in
+++ * switch_mm() between setting the mask bit and reading the generation: either
+++ * the flusher sees the CPU in the mask, or that CPU sees the new generation.
+++ */
 ++static void kw_xgen_bump(struct mm_struct *mm)
 ++{
-++	if (mm && mm != &init_mm)
+++	if (mm && mm != &init_mm) {
 ++		WRITE_ONCE(mm->context.kw_xgen, kw_xgen_next());
+++		smp_mb();
+++	}
 ++}
 ++
 + #ifdef CONFIG_SMP
 + struct kw_cpu *kw_cpus[NR_CPUS] = { (struct kw_cpu *)kw_cpu_storage };
 + 
-+@@ -54,7 +77,7 @@ static int __init kw_cpu_setup(void)
++@@ -54,7 +85,7 @@ static int __init kw_cpu_setup(void)
 + 	kw_isa_init(cpu);
 + 	cpu->phys_base = 0;
 + 	cpu->irq_pending = &wasm_host_irqs;
@@ -190,7 +206,7 @@ diff -ruN a/kernel/patches/linux/wasm-give-each-mm-a-TLB-generation-so-kwemu-kee
 + 	kw_loaded_mm = &init_mm;
 + 	return 0;
 + }
-+@@ -70,7 +93,7 @@ void kw_cpu_start(void)
++@@ -70,7 +101,7 @@ void kw_cpu_start(void)
 + 	kw_set_isa(cpu, kw_isa_enabled());
 + 	cpu->phys_base = 0;
 + 	cpu->irq_pending = kw_irq_word_of(smp_processor_id());
@@ -199,7 +215,24 @@ diff -ruN a/kernel/patches/linux/wasm-give-each-mm-a-TLB-generation-so-kwemu-kee
 + 	kw_loaded_mm = &init_mm;
 + }
 + #endif
-+@@ -160,10 +183,16 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
++@@ -147,7 +178,15 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
++ 	/* In use from here: a flusher that sees the mask bit below waits. */
++ 	this_cpu_write(kw_tlb_lazy, 0);
++ 	smp_mb();
++-	this_cpu_write(kw_tlb_stale, 0);
+++	/*
+++	 * A flush_tlb_all() that found this CPU lazy only marked it stale, and
+++	 * it bumps no mm's generation: the copy kwemu kept for next would
+++	 * outlive it. Everything goes, kept copies included.
+++	 */
+++	if (this_cpu_read(kw_tlb_stale)) {
+++		this_cpu_write(kw_tlb_stale, 0);
+++		kw_flush_tlb_all(wasm_kw_cpu);
+++	}
++ #else
++ 	if (next == kw_loaded_mm)
++ 		return;
++@@ -160,10 +199,16 @@ void switch_mm(struct mm_struct *prev, struct mm_struct *next,
 + 	 * it stays cached here.
 + 	 */
 + 	cpumask_set_cpu(smp_processor_id(), mm_cpumask(next));
@@ -218,7 +251,7 @@ diff -ruN a/kernel/patches/linux/wasm-give-each-mm-a-TLB-generation-so-kwemu-kee
 + #endif
 + 	kw_loaded_mm = next;
 + }
-+@@ -246,6 +275,7 @@ static void kw_flush_mm(struct mm_struct *mm, unsigned long start,
++@@ -246,6 +291,7 @@ static void kw_flush_mm(struct mm_struct *mm, unsigned long start,
 + {
 + 	struct kw_flush f = { .mm = mm, .start = start, .end = end };
 + 
@@ -226,7 +259,7 @@ diff -ruN a/kernel/patches/linux/wasm-give-each-mm-a-TLB-generation-so-kwemu-kee
 + 	kw_flush_cpus(mm_cpumask(mm), &f);
 + }
 + 
-+@@ -327,12 +357,14 @@ void flush_tlb_all(void)
++@@ -327,12 +373,14 @@ void flush_tlb_all(void)
 + 
 + void flush_tlb_mm(struct mm_struct *mm)
 + {
@@ -241,7 +274,7 @@ diff -ruN a/kernel/patches/linux/wasm-give-each-mm-a-TLB-generation-so-kwemu-kee
 + 	if (vma->vm_mm == kw_loaded_mm)
 + 		kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
 + 				   (addr & PAGE_MASK) + PAGE_SIZE);
-+@@ -341,6 +373,7 @@ void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
++@@ -341,6 +389,7 @@ void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
 + void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
 + 		     unsigned long end)
 + {
@@ -249,7 +282,7 @@ diff -ruN a/kernel/patches/linux/wasm-give-each-mm-a-TLB-generation-so-kwemu-kee
 + 	if (vma->vm_mm == kw_loaded_mm)
 + 		kw_flush_tlb_range(wasm_kw_cpu, start, end);
 + }
-+@@ -381,7 +414,7 @@ void kw_mm_release(struct mm_struct *mm)
++@@ -381,7 +430,7 @@ void kw_mm_release(struct mm_struct *mm)
 + 	int self = get_cpu();
 + 
 + 	if (mm == kw_loaded_mm) {
@@ -258,7 +291,7 @@ diff -ruN a/kernel/patches/linux/wasm-give-each-mm-a-TLB-generation-so-kwemu-kee
 + 		cpumask_clear_cpu(self, mm_cpumask(mm));
 + 		kw_loaded_mm = &init_mm;
 + 	}
-+@@ -390,7 +423,7 @@ void kw_mm_release(struct mm_struct *mm)
++@@ -390,7 +439,7 @@ void kw_mm_release(struct mm_struct *mm)
 + 	put_cpu();
 + #else
 + 	if (mm == kw_loaded_mm) {
@@ -268,8 +301,8 @@ diff -ruN a/kernel/patches/linux/wasm-give-each-mm-a-TLB-generation-so-kwemu-kee
 + 	}
 + #endif
 diff -ruN a/src/a64/machine.zig b/src/a64/machine.zig
---- a/src/a64/machine.zig	2026-12-13 04:47:35.883697464 +0000
-+++ b/src/a64/machine.zig	2026-12-13 04:47:35.885147525 +0000
+--- a/src/a64/machine.zig	2026-12-12 06:42:00.049296870 +0000
++++ b/src/a64/machine.zig	2026-12-13 22:59:49.459361490 +0000
 @@ -58,7 +58,7 @@
          var m: Machine = .{ .gpa = gpa, .mem = mem, .cpu = cpu };
          cpu.phys_base = @intFromPtr(mem.ptr) -% pa_base;
@@ -289,8 +322,8 @@ diff -ruN a/src/a64/machine.zig b/src/a64/machine.zig
      }
      pub fn freeCpu(m: *Machine, cpu: *Cpu) void {
 diff -ruN a/src/a64/run.zig b/src/a64/run.zig
---- a/src/a64/run.zig	2026-12-13 04:47:35.876922313 +0000
-+++ b/src/a64/run.zig	2026-12-13 04:47:35.878378058 +0000
+--- a/src/a64/run.zig	2026-12-12 11:27:12.433533233 +0000
++++ b/src/a64/run.zig	2026-12-13 22:59:49.459421830 +0000
 @@ -173,8 +173,8 @@
  fn kw_run(cpu: *Cpu, regs: *Regs) callconv(.c) u32 {
      return run(cpu, regs);
@@ -303,8 +336,8 @@ diff -ruN a/src/a64/run.zig b/src/a64/run.zig
  fn kw_flush_tlb_all(cpu: *Cpu) callconv(.c) void {
      cpu.flushAll();
 diff -ruN a/src/a64/tests_excl.zig b/src/a64/tests_excl.zig
---- a/src/a64/tests_excl.zig	2026-12-13 04:47:35.890545024 +0000
-+++ b/src/a64/tests_excl.zig	2026-12-13 04:47:35.892125538 +0000
+--- a/src/a64/tests_excl.zig	2026-12-12 06:42:00.049296870 +0000
++++ b/src/a64/tests_excl.zig	2026-12-13 22:59:49.459504589 +0000
 @@ -125,7 +125,7 @@
      // ... and so does kw_set_pgd
      m.code(0x12000, &.{ ldxr(3, 0, 1), stxr(3, 3, 0, 1), svc0 });
@@ -315,8 +348,8 @@ diff -ruN a/src/a64/tests_excl.zig b/src/a64/tests_excl.zig
      try t.expectEqual(@as(u64, 1), m.regs.x[3]);
      // Rs == Rt (CONSTRAINED UNPREDICTABLE): stores the old Rt, then the status
 diff -ruN a/src/a64/tier_tests.zig b/src/a64/tier_tests.zig
---- a/src/a64/tier_tests.zig	2026-12-13 04:47:35.897573760 +0000
-+++ b/src/a64/tier_tests.zig	2026-12-13 04:47:35.899117047 +0000
+--- a/src/a64/tier_tests.zig	2026-12-13 22:59:49.453375759 +0000
++++ b/src/a64/tier_tests.zig	2026-12-13 22:59:49.459650273 +0000
 @@ -652,7 +652,7 @@
      try t.expectEqual(@as(u64, 3), try go(&m));
      // set_pgd drops everything (same table here).
@@ -406,8 +439,8 @@ diff -ruN a/src/a64/tier_tests.zig b/src/a64/tier_tests.zig
                  const at = code_va + 4 * r.uintLessThan(u64, code_pages * 1024);
                  var one: [3]u32 = undefined;
 diff -ruN a/src/emu/harness.zig b/src/emu/harness.zig
---- a/src/emu/harness.zig	2026-12-13 04:47:35.870034626 +0000
-+++ b/src/emu/harness.zig	2026-12-13 04:47:35.871422886 +0000
+--- a/src/emu/harness.zig	2026-12-12 06:42:00.052541190 +0000
++++ b/src/emu/harness.zig	2026-12-13 22:59:49.459883633 +0000
 @@ -108,7 +108,7 @@
          kw.kw_cpu_init(m.cpu);
          m.cpu.phys_base = @intFromPtr(mem.ptr) -% pa_base;
@@ -418,8 +451,8 @@ diff -ruN a/src/emu/harness.zig b/src/emu/harness.zig
      }
  
 diff -ruN a/src/emu/kwemu.zig b/src/emu/kwemu.zig
---- a/src/emu/kwemu.zig	2026-12-13 04:47:35.863101244 +0000
-+++ b/src/emu/kwemu.zig	2026-12-13 04:47:35.864504183 +0000
+--- a/src/emu/kwemu.zig	2026-12-13 22:59:49.457517566 +0000
++++ b/src/emu/kwemu.zig	2026-12-13 23:00:13.102900579 +0000
 @@ -22,7 +22,7 @@
  const core = @import("../cpu/core.zig");
  const c = @import("kw_h"); // include/kw_emu.h via translate-c
@@ -767,7 +800,22 @@ diff -ruN a/src/emu/kwemu.zig b/src/emu/kwemu.zig
          m.* = .{ .key = 0, .mask = 0 };
      }
  
-@@ -1237,15 +1443,23 @@
+@@ -907,6 +1113,14 @@
+         // block would bring back the marks of code that is gone (another
+         // process's, an unmapped JIT page's) at every reset.
+         self.clearMarks();
++        // Computerwelt: the saved exec TLBs of switched-away address spaces
++        // go too. A block trusted through a restored entry must be one whose
++        // page stayed marked (`retireSaved` at every other mark loss), and
++        // the marks of their compiled blocks are not rebuilt below (their
++        // tgen is not this space's), so a restored copy would trust a block
++        // on an unmarked page: a store to it, or an IC IVAU by another alias,
++        // would no longer reach it, and stale compiled code would run.
++        self.dropSaved();
+         const bs: [*]volatile Block = &self.priv.blocks;
+         for (0..nblocks) |i| {
+             if (bs[i].pc == std.math.maxInt(u64) or bs[i].op == op_gone) continue;
+@@ -1237,15 +1451,23 @@
      cpu.priv.nursery = nops - ten_default;
      cpu.priv.ten_mask = ten_default - 1;
      cpu.priv.dlog.n = dlog_len + 1; // every entry may hold anything

@@ -37,14 +37,14 @@ namespace Wacs.Core.Runtime.Concurrency
 
         public int Wait32(MemoryInstance mem, long addr, int expected, long timeoutNs)
         {
-            int current = mem.AtomicLoadInt32((int)addr);
+            int current = mem.AtomicLoadInt32(addr);
             if (current != expected) return 2; // not-equal
             return BlockOrTrap(timeoutNs);
         }
 
         public int Wait64(MemoryInstance mem, long addr, long expected, long timeoutNs)
         {
-            long current = mem.AtomicLoadInt64((int)addr);
+            long current = mem.AtomicLoadInt64(addr);
             if (current != expected) return 2;
             return BlockOrTrap(timeoutNs);
         }

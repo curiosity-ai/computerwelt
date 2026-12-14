@@ -67,7 +67,7 @@ internal sealed partial class LiftoffCompiler
         _rootMethod = caller._rootMethod;
         _il = caller._il;
         _maxILForInlining = caller._maxILForInlining;
-        _asm = new LiftoffAssembler(_il) { LoadNaN = caller._asm.LoadNaN };
+        _asm = new LiftoffAssembler(_il) { LoadNaN = caller._asm.LoadNaN, Frame = caller._asm.Frame };
         _dataLocal = caller._dataLocal;
         _framesLocal = caller._framesLocal;
         _spLocal = caller._spLocal;
@@ -145,7 +145,11 @@ internal sealed partial class LiftoffCompiler
         // The callee branches: nothing of the caller may stay on the IL stack.
         _asm.SpillStackEntries(0);
         var paramLocals = new LocalBuilder[n];
-        for (int i = 0; i < n; i++) paramLocals[i] = _il.DeclareLocal(sig.ParamTypes[i]);
+        for (int i = 0; i < n; i++)
+        {
+            paramLocals[i] = _il.DeclareLocal(sig.ParamTypes[i]);
+            _asm.Frame.Add(sig.ParamTypes[i]);
+        }
         _asm.PopToStack(n);
         for (int i = n - 1; i >= 0; i--) _il.Emit(OpCodes.Stloc, paramLocals[i]);
         var inlined = new LiftoffCompiler(this, callee, node, tail);
@@ -191,6 +195,7 @@ internal sealed partial class LiftoffCompiler
         for (int i = 0; i < locals.Length; i++)
         {
             LocalBuilder local = _il.DeclareLocal(WasmKinds.ClrType(locals[i]));
+            _asm.Frame.Add(local.LocalType);
             _asm.Locals[parameters.Length + i] = local;
             if (locals[i] == WasmKind.Ref)
             {

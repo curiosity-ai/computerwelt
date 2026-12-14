@@ -25,28 +25,28 @@ namespace Wacs.Core.Instructions.Atomic
     public sealed class InstI32AtomicLoad : InstAtomicLoad
     {
         public InstI32AtomicLoad() : base((ByteCode)AtomCode.I32AtomicLoad, ValType.I32, 4) {}
-        protected override void DoLoad(ExecContext context, int ea) =>
+        protected override void DoLoad(ExecContext context, long ea) =>
             context.OpStack.PushI32(CachedMem.AtomicLoadInt32(ea));
     }
 
     public sealed class InstI64AtomicLoad : InstAtomicLoad
     {
         public InstI64AtomicLoad() : base((ByteCode)AtomCode.I64AtomicLoad, ValType.I64, 8) {}
-        protected override void DoLoad(ExecContext context, int ea) =>
+        protected override void DoLoad(ExecContext context, long ea) =>
             context.OpStack.PushI64(CachedMem.AtomicLoadInt64(ea));
     }
 
     public sealed class InstI32AtomicLoad8U : InstAtomicLoad
     {
         public InstI32AtomicLoad8U() : base((ByteCode)AtomCode.I32AtomicLoad8U, ValType.I32, 1) {}
-        protected override void DoLoad(ExecContext context, int ea) =>
+        protected override void DoLoad(ExecContext context, long ea) =>
             context.OpStack.PushU32(Volatile.Read(ref CachedMem.RefAs<byte>(ea)));
     }
 
     public sealed class InstI32AtomicLoad16U : InstAtomicLoad
     {
         public InstI32AtomicLoad16U() : base((ByteCode)AtomCode.I32AtomicLoad16U, ValType.I32, 2) {}
-        protected override void DoLoad(ExecContext context, int ea)
+        protected override void DoLoad(ExecContext context, long ea)
         {
             ref ushort cell = ref CachedMem.RefAs<ushort>(ea);
             context.OpStack.PushU32(Volatile.Read(ref cell));
@@ -56,14 +56,14 @@ namespace Wacs.Core.Instructions.Atomic
     public sealed class InstI64AtomicLoad8U : InstAtomicLoad
     {
         public InstI64AtomicLoad8U() : base((ByteCode)AtomCode.I64AtomicLoad8U, ValType.I64, 1) {}
-        protected override void DoLoad(ExecContext context, int ea) =>
+        protected override void DoLoad(ExecContext context, long ea) =>
             context.OpStack.PushU64(Volatile.Read(ref CachedMem.RefAs<byte>(ea)));
     }
 
     public sealed class InstI64AtomicLoad16U : InstAtomicLoad
     {
         public InstI64AtomicLoad16U() : base((ByteCode)AtomCode.I64AtomicLoad16U, ValType.I64, 2) {}
-        protected override void DoLoad(ExecContext context, int ea)
+        protected override void DoLoad(ExecContext context, long ea)
         {
             ref ushort cell = ref CachedMem.RefAs<ushort>(ea);
             context.OpStack.PushU64(Volatile.Read(ref cell));
@@ -73,7 +73,7 @@ namespace Wacs.Core.Instructions.Atomic
     public sealed class InstI64AtomicLoad32U : InstAtomicLoad
     {
         public InstI64AtomicLoad32U() : base((ByteCode)AtomCode.I64AtomicLoad32U, ValType.I64, 4) {}
-        protected override void DoLoad(ExecContext context, int ea)
+        protected override void DoLoad(ExecContext context, long ea)
         {
             // Reuse the typed helper; widen to u64.
             context.OpStack.PushU64((uint)CachedMem.AtomicLoadInt32(ea));
@@ -89,28 +89,28 @@ namespace Wacs.Core.Instructions.Atomic
     public sealed class InstI32AtomicStore : InstAtomicStore32
     {
         public InstI32AtomicStore() : base((ByteCode)AtomCode.I32AtomicStore, 4) {}
-        protected override void DoStore(MemoryInstance mem, int ea, int value) =>
+        protected override void DoStore(MemoryInstance mem, long ea, int value) =>
             mem.AtomicStoreInt32(ea, value);
     }
 
     public sealed class InstI64AtomicStore : InstAtomicStore64
     {
         public InstI64AtomicStore() : base((ByteCode)AtomCode.I64AtomicStore, 8) {}
-        protected override void DoStore(MemoryInstance mem, int ea, long value) =>
+        protected override void DoStore(MemoryInstance mem, long ea, long value) =>
             mem.AtomicStoreInt64(ea, value);
     }
 
     public sealed class InstI32AtomicStore8 : InstAtomicStore32
     {
         public InstI32AtomicStore8() : base((ByteCode)AtomCode.I32AtomicStore8, 1) {}
-        protected override void DoStore(MemoryInstance mem, int ea, int value) =>
+        protected override void DoStore(MemoryInstance mem, long ea, int value) =>
             Volatile.Write(ref mem.RefAs<byte>(ea), (byte)value);
     }
 
     public sealed class InstI32AtomicStore16 : InstAtomicStore32
     {
         public InstI32AtomicStore16() : base((ByteCode)AtomCode.I32AtomicStore16, 2) {}
-        protected override void DoStore(MemoryInstance mem, int ea, int value)
+        protected override void DoStore(MemoryInstance mem, long ea, int value)
         {
             ref ushort cell = ref mem.RefAs<ushort>(ea);
             Volatile.Write(ref cell, (ushort)value);
@@ -120,14 +120,14 @@ namespace Wacs.Core.Instructions.Atomic
     public sealed class InstI64AtomicStore8 : InstAtomicStore64
     {
         public InstI64AtomicStore8() : base((ByteCode)AtomCode.I64AtomicStore8, 1) {}
-        protected override void DoStore(MemoryInstance mem, int ea, long value) =>
+        protected override void DoStore(MemoryInstance mem, long ea, long value) =>
             Volatile.Write(ref mem.RefAs<byte>(ea), (byte)value);
     }
 
     public sealed class InstI64AtomicStore16 : InstAtomicStore64
     {
         public InstI64AtomicStore16() : base((ByteCode)AtomCode.I64AtomicStore16, 2) {}
-        protected override void DoStore(MemoryInstance mem, int ea, long value)
+        protected override void DoStore(MemoryInstance mem, long ea, long value)
         {
             ref ushort cell = ref mem.RefAs<ushort>(ea);
             Volatile.Write(ref cell, (ushort)value);
@@ -137,7 +137,7 @@ namespace Wacs.Core.Instructions.Atomic
     public sealed class InstI64AtomicStore32 : InstAtomicStore64
     {
         public InstI64AtomicStore32() : base((ByteCode)AtomCode.I64AtomicStore32, 4) {}
-        protected override void DoStore(MemoryInstance mem, int ea, long value) =>
+        protected override void DoStore(MemoryInstance mem, long ea, long value) =>
             mem.AtomicStoreInt32(ea, (int)value);
     }
 }

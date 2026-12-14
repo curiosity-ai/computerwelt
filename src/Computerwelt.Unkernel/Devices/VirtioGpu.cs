@@ -418,6 +418,7 @@ public sealed class VirtioGpu : IVirtioDeviceModel
         _epoch++;
         _resources.Clear();
         SetScanout(null);
+        _hostBytes = 0;
         _scanout3d = null;
         _eventsRead = 0;
         _stalled = false;
@@ -472,17 +473,46 @@ public sealed class VirtioGpu : IVirtioDeviceModel
         Drain(q);
     }
 
+    /// <summary>
+    /// The longest command the device reads (ATTACH_BACKING of 65536 entries, a 3D command buffer):
+    /// a chain's readable part is whatever the guest describes, up to 256 times its memory, and was
+    /// copied whole before the command was looked at.
+    /// </summary>
+    const int MaxCommandBytes = 1 << 20;
+
+    /// <summary>The most 2D resources a guest holds at once (each is a host object until UNREF).</summary>
+    const int MaxResources = 4096;
+
+    /// <summary>
+    /// The most host memory the scanned-out resources' copies take (a 16384 x 16384 resource's is
+    /// 1 GiB, and the guest chooses the size): past it SET_SCANOUT answers ERR_OUT_OF_MEMORY.
+    /// </summary>
+    const long MaxHostBytes = 256L << 20;
+
+    /// <summary>The bytes of the resources' host copies (<see cref="Resource.Host"/>).</summary>
+    long _hostBytes;
+
+    void FreeHost(Resource res)
+    {
+        if (res.Host is null) return;
+        _hostBytes -= res.Host.Length;
+        res.Host = null;
+    }
+
     void Drain(Virtqueue q)
     {
         while (!_stalled)
         {
             VirtqChain? chain = q.Pop();
             if (chain is null) return;
-            byte[] req = q.Read(chain);
+            // Past the limit only the header is read, for the answer (its fence and context).
+            bool tooLong = chain.ReadableLength > MaxCommandBytes;
+            byte[] req = q.Read(chain, tooLong ? Hdr : MaxCommandBytes);
             Stats.Commands++;
             ValueTask<byte[]?> res;
             try
             {
+                if (tooLong) throw new GpuError(VirtioGpuProtocol.ErrOutOfMemory, $"a command of {chain.ReadableLength} bytes");
                 res = Command(req);
             }
             catch (Exception e) when (e is not VirtioException)
@@ -624,6 +654,7 @@ public sealed class VirtioGpu : IVirtioDeviceModel
                 Need(Hdr + 16);
                 uint id = U32(Hdr), format = U32(Hdr + 4), width = U32(Hdr + 8), height = U32(Hdr + 12);
                 if (id == 0 || _resources.ContainsKey(id)) throw new GpuError(VirtioGpuProtocol.ErrInvalidResourceId, "create_2d");
+                if (_resources.Count >= MaxResources) throw new GpuError(VirtioGpuProtocol.ErrOutOfMemory, $"create_2d: {MaxResources} resources held");
                 if (!Formats.ContainsKey(format) || width == 0 || height == 0 || width > 16384 || height > 16384)
                     throw new GpuError(VirtioGpuProtocol.ErrInvalidParameter, "create_2d");
                 _resources[id] = new Resource(id, format, (int)width, (int)height);
@@ -639,6 +670,7 @@ public sealed class VirtioGpu : IVirtioDeviceModel
                     return ToBackend(req, VirtioGpuProtocol.ErrInvalidResourceId);
                 }
                 if (_scanout?.Res == res) SetScanout(null);
+                FreeHost(res);
                 _resources.Remove(id);
                 return Ok(VirtioGpuProtocol.Response(VirtioGpuProtocol.OkNoData));
             }
@@ -697,7 +729,10 @@ public sealed class VirtioGpu : IVirtioDeviceModel
                 if (Outside(r, res.Width, res.Height)) throw new GpuError(VirtioGpuProtocol.ErrInvalidParameter, "set_scanout rect");
                 if (res.Host is null)
                 {
-                    res.Host = new byte[res.Width * res.Height * 4];
+                    long need = (long)res.Width * res.Height * 4;
+                    if (_hostBytes + need > MaxHostBytes) throw new GpuError(VirtioGpuProtocol.ErrOutOfMemory, $"set_scanout: a {need >> 20} MiB copy");
+                    res.Host = new byte[need];
+                    _hostBytes += need;
                     Transfer(res, new GpuRect(0, 0, res.Width, res.Height), 0);
                 }
                 SetScanout((res, r));
@@ -808,6 +843,9 @@ public sealed class VirtioGpu : IVirtioDeviceModel
     {
         (Resource Res, GpuRect Rect)? was = _scanout;
         _scanout = s;
+        // A resource no longer scanned out gives its host copy back (made again from its backing if
+        // it is scanned out later).
+        if (was is { } old && old.Res != s?.Res) FreeHost(old.Res);
         if (_scanout3d is not null)
         {
             _scanout3d = null;

@@ -347,7 +347,7 @@ public sealed class Display
         if (s["mode"] is JsonObject m && addr != 0)
         {
             var mode = new DisplayMode(DeviceJson.Int(m["width"]), DeviceJson.Int(m["height"]), DeviceJson.Int(m["stride"]), (uint)DeviceJson.Long(m["format"]));
-            if (mode.Width > 0 && mode.Height > 0 && mode.Stride >= mode.Width * 4 && addr + (long)mode.Stride * mode.Height <= _k.Memory.Length)
+            if (mode.Width > 0 && mode.Height > 0 && mode.Stride >= mode.Width * 4L && (long)mode.Stride * mode.Height <= Array.MaxLength && addr + (long)mode.Stride * mode.Height <= _k.Memory.Length)
             {
                 _fb = new Attachment(addr, mode);
                 Notify();
@@ -366,12 +366,12 @@ public sealed class Display
     {
         if (_source is { } src)
         {
-            var px = new byte[src.Mode.Stride * src.Mode.Height];
+            var px = new byte[checked(src.Mode.Stride * src.Mode.Height)];
             return src.CopyTo(px) ? new DisplayFrame(src.Mode, px) : null;
         }
         Attachment? fb = _fb;
         if (fb is null) return null;
-        var pixels = new byte[fb.Mode.Stride * fb.Mode.Height];
+        var pixels = new byte[checked(fb.Mode.Stride * fb.Mode.Height)];
         _k.Memory.Span(fb.Address, pixels.Length).CopyTo(pixels);
         return new DisplayFrame(fb.Mode, pixels);
     }
@@ -384,10 +384,10 @@ public sealed class Display
     public DisplayMode? ReadFrame(Span<byte> destination)
     {
         if (_source is { } src)
-            return destination.Length >= src.Mode.Stride * src.Mode.Height && src.CopyTo(destination) ? src.Mode : null;
+            return destination.Length >= (long)src.Mode.Stride * src.Mode.Height && src.CopyTo(destination) ? src.Mode : null;
         Attachment? fb = _fb;
         if (fb is null) return null;
-        int n = fb.Mode.Stride * fb.Mode.Height;
+        int n = checked(fb.Mode.Stride * fb.Mode.Height);
         if (destination.Length < n) return null;
         _k.Memory.Span(fb.Address, n).CopyTo(destination);
         return fb.Mode;
@@ -402,10 +402,10 @@ public sealed class Display
         mode = default;
         if (_source is { } src)
         {
-            var px = new byte[src.Mode.Stride * src.Mode.Height];
+            var px = new byte[checked(src.Mode.Stride * src.Mode.Height)];
             if (!src.CopyTo(px)) return null;
             mode = src.Mode;
-            int size = mode.Width * mode.Height * 4;
+            int size = checked(mode.Width * mode.Height * 4);
             if (rgba is null || rgba.Length != size) rgba = new byte[size];
             XrgbToRgba(px, mode, rgba);
             return rgba;
@@ -413,7 +413,7 @@ public sealed class Display
         Attachment? fb = _fb;
         if (fb is null) return null;
         mode = fb.Mode;
-        int n = mode.Width * mode.Height * 4;
+        int n = checked(mode.Width * mode.Height * 4);
         if (rgba is null || rgba.Length != n) rgba = new byte[n];
         XrgbToRgba(_k.Memory.Span(fb.Address, mode.Stride * mode.Height), mode, rgba);
         return rgba;

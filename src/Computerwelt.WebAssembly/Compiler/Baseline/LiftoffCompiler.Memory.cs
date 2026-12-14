@@ -109,10 +109,18 @@ internal sealed partial class LiftoffCompiler
         return memory == 0 ? Math.Max(declared, _data.SharedCode.MinimumMemoryBytes) : declared;
     }
 
+    /// <summary>
+    /// Whether an access wraps instead of being checked (WasmSharedCode.WrapMask): memory 0, a
+    /// memory64, and offset + size inside the reservation's tail. The test cannot overflow: an
+    /// offset near 2^64 would otherwise pass it and land before the mapping.
+    /// </summary>
+    bool Wraps(int memory, ulong offset, int size) =>
+        memory == 0 && _data.SharedCode.WrapMask != 0 && IsMemory64(0) &&
+        offset <= (ulong)WasmSharedCode.WrapTailBytes && (ulong)size <= (ulong)WasmSharedCode.WrapTailBytes - offset;
+
     void BoundsCheck(int memory, ulong offset, int size, LocalBuilder address)
     {
-        if (memory == 0 && _data.SharedCode.WrapMask is not 0 and long mask && IsMemory64(0) &&
-            offset + (ulong)size <= WasmSharedCode.WrapTailBytes)
+        if (Wraps(memory, offset, size) && _data.SharedCode.WrapMask is long mask)
         {
             // Computerwelt, opt-in (WasmSharedCode.WrapMask): (index & mask) + offset, inside the
             // memory's mapping whatever the index (Attach checked the mapping covers it), so no
@@ -275,7 +283,9 @@ internal sealed partial class LiftoffCompiler
     /// <summary>The bounds check, or the address alone where it is implied.</summary>
     void CheckedAddress(int memory, ulong offset, int size, LocalBuilder address, int baseLocal, bool store)
     {
-        if (baseLocal < 0)
+        // A wrapping access checks nothing, so it neither records a fact nor may use one: an
+        // access a fact covers takes index + offset unmasked.
+        if (baseLocal < 0 || Wraps(memory, offset, size))
         {
             BoundsCheck(memory, offset, size, address);
             return;

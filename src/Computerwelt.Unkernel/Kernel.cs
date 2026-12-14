@@ -331,7 +331,34 @@ public sealed partial class Kernel : IDisposable
         if (Interlocked.Exchange(ref _booted, 1) != 0) throw new InvalidOperationException("the kernel was booted already");
         var started = Stopwatch.StartNew();
         (WasmRuntime runtime, ModuleInstance instance, ReadOnlyMemory<byte>? initrd) = Instantiate(started);
-        Memory.Instance.Mapping?.AddUser(); // BootAsync's own reads, until the first stack runs
+        MappedMemory? bootUse = Memory.Instance.Mapping;
+        bool held = bootUse?.AddUser() ?? false; // BootAsync's own reads, until the first stack runs
+        try
+        {
+            StartFirstStack(runtime, instance, initrd, started);
+        }
+        catch
+        {
+            // Refused before any stack ran (a snapshot from another kernel, a missing export, an
+            // initrd too large): the use goes, so the memory is unmapped when the kernel is disposed
+            // (a huge-pages restore holds a whole copy of the snapshot there).
+            if (held) bootUse!.RemoveUser();
+            throw;
+        }
+        if (held) bootUse!.RemoveUser();
+        if (_opts.Restore is { Input.Length: > 0 } withInput) Console.Write(withInput.Input.Span);
+        StartBootMounts();
+        StartBootCommands();
+        Gl?.Start();
+        Vulkan?.Start();
+        // A restored guest's virtio-gpu driver read a display size this host does not know: offer the current one.
+        if (_opts.Restore is not null) Gpu?.DisplayChanged(force: true);
+        return _exited.Task;
+    }
+
+    /// <summary>BootAsync's part between instantiating and running the first stack (all of it can refuse).</summary>
+    void StartFirstStack(WasmRuntime runtime, ModuleInstance instance, ReadOnlyMemory<byte>? initrd, Stopwatch started)
+    {
         _initrd = initrd;
 
         long Global(string name)
@@ -381,16 +408,8 @@ public sealed partial class Kernel : IDisposable
         FuncAddr entry = Func(entryName);
         InstantiateTime = started.Elapsed;
         StartStack(_cpu0, new KernelStack(_cpu0, Stats), () => runtime.Invoke(entry, []), entryName);
-        Memory.Instance.Mapping?.RemoveUser();
-        if (restore is { Input.Length: > 0 }) Console.Write(restore.Input.Span);
-        StartBootMounts();
-        StartBootCommands();
-        Gl?.Start();
-        Vulkan?.Start();
-        // A restored guest's virtio-gpu driver read a display size this host does not know: offer the current one.
-        if (restore is not null) Gpu?.DisplayChanged(force: true);
-        return _exited.Task;
     }
+
 
     /// <summary>
     /// Decodes, instantiates and attaches the compiler and the JIT host, without
@@ -520,6 +539,7 @@ public sealed partial class Kernel : IDisposable
         }
         finally
         {
+            cpu.Data?.LeaveThread();
             cpu.Runtime.ReleaseExecContext();
             thread.Gate.Dispose();
             mapping?.RemoveUser();

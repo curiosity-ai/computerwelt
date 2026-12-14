@@ -199,12 +199,14 @@ public class AtomicsTests
         t.Start();
         int woken = 0;
         var clock = System.Diagnostics.Stopwatch.StartNew();
+        // Only notify until the waiter is woken: storing the new value first raced a waiter thread
+        // that started late (it saw 1, returned "not equal", and no notify could wake it).
         while (woken == 0 && clock.Elapsed < TimeSpan.FromSeconds(10))
         {
-            waker.Call("a17", new Value(256), new Value(1));
             woken = waker.Call("notify", new Value(256), new Value(1))[0].Data.Int32;
             if (woken == 0) Thread.Sleep(1);
         }
+        waker.Call("a17", new Value(256), new Value(1));
         Assert.True(t.Join(TimeSpan.FromSeconds(10)));
         Assert.Equal(1, woken);
         Assert.Equal(0, result);

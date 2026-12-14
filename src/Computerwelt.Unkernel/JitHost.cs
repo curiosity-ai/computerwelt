@@ -354,6 +354,8 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
             // the compiler would emit for it.
             // A module equal to one that was validated already need not be again.
             ModuleInstance instance = _runtime.InstantiateModule(module, imports, new RuntimeOptions { SkipModuleValidation = seen });
+            // Validated (or equal to one that was): equal bytes may skip it from now on.
+            if (!seen) _cache?.MarkValidated(bytes);
             FuncAddr f = default;
             bool found = false;
             foreach (ExportInstance e in instance.Exports)

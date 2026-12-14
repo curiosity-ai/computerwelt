@@ -173,3 +173,65 @@ public class ActiveFramesTests
         Assert.Equal(100, runtime.Invoke(r, [new Value(100)])[0].Data.Int32);
     }
 }
+
+/// <summary>
+/// A function's frame is bounded by its IL locals, the operand stack's slots included, not by its
+/// wasm locals alone (LiftoffCompiler.CheckFrame): one local and a deep expression make a large frame,
+/// which must keep its own stack check rather than go frameless, so deep recursion through it is an
+/// error and not a native stack overflow (which ends the process).
+/// </summary>
+public class LargeFrameTests
+{
+    // L(p) = p+1 + p+1 + ... (n terms: a deep operand stack, one local); F(k) = k == 0 ? 0 : L(k) + F(k - 1)
+    static byte[] Module(int n)
+    {
+        var b = new WasmBuilder();
+        byte[] i64 = [WasmBuilder.I64];
+        var body = new List<byte>();
+        for (int i = 0; i < n; i++) body.AddRange([0x20, 0x00, 0x42, 0x01, 0x7c]);
+        for (int i = 1; i < n; i++) body.Add(0x7c);
+        int l = b.Func("L", i64, i64, body);
+        // if (k == 0) 0 else L(k) + F(k - 1)
+        b.Func("F", i64, i64, [0x20, 0x00, 0x50, 0x04, 0x7e, 0x42, 0x00, 0x05, 0x20, 0x00, 0x10, (byte)l,
+            0x20, 0x00, 0x42, 0x01, 0x7d, 0x10, (byte)(l + 1), 0x7c, 0x0b]);
+        return b.Build();
+    }
+
+    [Theory]
+    [InlineData(2000)]   // compiled, with its frame kept and checked
+    [InlineData(20000)]  // too large for any check to cover: interpreted
+    public void Deep_recursion_through_a_large_frame_is_an_error_not_a_native_overflow(int n)
+    {
+        byte[] wasm = Module(n);
+        var runtime = new WasmRuntime();
+        ModuleInstance instance = runtime.InstantiateModule(BinaryModuleParser.ParseWasm(wasm, lazyFunctionBodies: true), [], new RuntimeOptions());
+        WasmEngine engine = WasmEngine.Get(runtime);
+        engine.Attach(instance, wasm);
+        var fns = new Dictionary<string, FuncAddr>();
+        foreach (ExportInstance e in instance.Exports)
+        {
+            if (e.Value is not ExternalValue.Function f) continue;
+            fns[e.Name] = f.Address;
+            engine.CompileNow(f.Address);
+        }
+        // Not frameless any more, whatever its single local says.
+        Assert.False(engine.FindCode(fns["L"])!.Frameless);
+        Exception? error = null;
+        long shallow = -1;
+        Exception? shallowError = null;
+        var thread = new Thread(() =>
+        {
+            try { shallow = runtime.Invoke(fns["F"], [new Value(3L)])[0].Data.Int64; }
+            catch (Exception e) { shallowError = e; }
+            try { runtime.Invoke(fns["F"], [new Value(1_000_000L)]); }
+            catch (Exception e) { error = e; }
+        }, 1 << 20);
+        thread.Start();
+        thread.Join();
+        if (n == 2000) Assert.Equal(n * (3L + 1) + n * (2L + 1) + n * (1L + 1), shallow);
+        // In the interpreter an operand stack this deep is past its own limit: an error too.
+        else if (shallowError is not null) Assert.Contains("stack", shallowError.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.NotNull(error);
+        Assert.Contains("stack", error!.Message, StringComparison.OrdinalIgnoreCase);
+    }
+}
