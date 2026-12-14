@@ -151,7 +151,19 @@ public static class TimeModule
                 // The machine runs synchronously, so the wait blocks its thread. A cancelled run
                 // ends the wait with OperationCanceledException, which no `except` can catch -
                 // the same way an interrupt ends the machine between instructions.
+                // The timer behind Task.Delay is coarser than the clock `monotonic` reads, and can
+                // fire a little before it: the rest is waited out, so the program never sees less
+                // time pass than it asked to sleep.
+                // Only on the system clock: a host's own TimeProvider may never advance by itself.
+                long from = clock.GetTimestamp();
                 Task.Delay(duration, machine.Cancellation).GetAwaiter().GetResult();
+                if (ReferenceEquals(clock, TimeProvider.System))
+                {
+                    for (var left = duration - clock.GetElapsedTime(from); left > TimeSpan.Zero; left = duration - clock.GetElapsedTime(from))
+                    {
+                        Task.Delay(left > TimeSpan.FromMilliseconds(1) ? left : TimeSpan.FromMilliseconds(1), machine.Cancellation).GetAwaiter().GetResult();
+                    }
+                }
             }
 
             return PyNone.Instance;
