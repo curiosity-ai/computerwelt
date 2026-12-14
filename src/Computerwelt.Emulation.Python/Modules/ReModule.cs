@@ -1,3 +1,4 @@
+using System.Numerics;
 using System.Text;
 using System.Text.RegularExpressions;
 using Computerwelt.Emulation.Python.Runtime;
@@ -304,7 +305,15 @@ public static class ReModule
                 $"'{value.TypeName}' object cannot be interpreted as an integer"));
         }
 
-        return count.Value > int.MaxValue ? int.MaxValue
+        // CPython reads a count as a C ssize_t: past that it is an OverflowError. Inside it, a count
+        // this engine cannot reach is as good as no limit; one below the largest int leaves room
+        // for split's `maxsplit + 1` pieces.
+        if (BigInteger.Abs(count.Value) > long.MaxValue)
+        {
+            throw new PyRaise(PyErrors.OverflowErrorFor("Python int too large to convert to C ssize_t"));
+        }
+
+        return count.Value >= int.MaxValue ? int.MaxValue - 1
             : count.Value < int.MinValue ? int.MinValue
             : (int)count.Value;
     }

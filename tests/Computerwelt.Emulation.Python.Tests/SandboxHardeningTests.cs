@@ -290,7 +290,7 @@ public sealed class SandboxHardeningTests
         { "import math\nmath.lcm(*range(1, 200000))", ["MemoryError", "TimeoutError"] },
         { "import math\nmath.prod([10**1000] * 100000)", ["MemoryError", "TimeoutError"] },
         { "import itertools\nlist(itertools.product(range(2), repeat=40))", ["MemoryError", "TimeoutError"] },
-        { "import itertools\nlist(itertools.product(range(10), repeat=2**63))", ["MemoryError"] },
+        { "import itertools\nlist(itertools.product(range(10), repeat=2**40))", ["MemoryError"] },
         { "import itertools\nlist(itertools.combinations_with_replacement(range(3), 2**31))", ["MemoryError"] },
         { "import numpy as np\nnp.array_split(np.ones(3), 10**8)", ["MemoryError"] },
         { "import numpy as np\nnp.polyval([1] * 10**7, 2)", ["MemoryError", "TimeoutError"] },

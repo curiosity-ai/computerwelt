@@ -326,6 +326,52 @@ public sealed class PyDate : PyObject
     /// <returns>The weekday.</returns>
     public static int WeekdayOf(int ordinal) => (ordinal + 6) % 7;
 
+    /// <summary>
+    /// The year a proleptic Gregorian ordinal falls in, for any ordinal (CPython's ord2ymd), so an
+    /// out-of-range one can be named as CPython names it.
+    /// </summary>
+    internal static long YearOfOrdinal(long ordinal)
+    {
+        var n = ordinal - 1;
+        var n400 = Math.DivRem(n, 146097L, out n);
+        if (n < 0)
+        {
+            n += 146097;
+            n400--;
+        }
+
+        var n100 = n / 36524;
+        n %= 36524;
+        var n4 = n / 1461;
+        n %= 1461;
+        var n1 = n / 365;
+        var year = (n400 * 400) + 1 + (n100 * 100) + (n4 * 4) + n1;
+        return n1 == 4 || n100 == 4 ? year - 1 : year;
+    }
+
+    /// <summary><c>date.fromordinal</c>: refuses an ordinal as CPython does.</summary>
+    internal static PyDate FromOrdinalChecked(System.Numerics.BigInteger ordinal)
+    {
+        if (ordinal > int.MaxValue)
+        {
+            throw new PyRaise(PyErrors.OverflowErrorFor("signed integer is greater than maximum"));
+        }
+
+        if (ordinal < int.MinValue)
+        {
+            throw new PyRaise(PyErrors.OverflowErrorFor("signed integer is less than minimum"));
+        }
+
+        if (ordinal < 1)
+        {
+            throw new PyRaise(PyErrors.ValueError("ordinal must be >= 1"));
+        }
+
+        return ordinal > 3652059
+            ? throw new PyRaise(PyErrors.ValueError($"year {YearOfOrdinal((long)ordinal)} is out of range"))
+            : FromOrdinal((int)ordinal);
+    }
+
     /// <summary>Builds a date from a proleptic Gregorian ordinal.</summary>
     /// <param name="ordinal">The ordinal, with 0001-01-01 as day 1.</param>
     /// <returns>The date.</returns>

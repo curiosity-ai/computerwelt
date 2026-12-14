@@ -222,10 +222,19 @@ every case failed before its fix) found what the first left open:
 | Small correctness | `open('a\0b')` created the file; a write after a seek past the end landed at the end; `raise e` dropped `e.__cause__`; `fnmatch('[z-a]')` was a regex parse error and a star-heavy pattern exponential; host-object conversion had no total budget or depth | `ValueError: embedded null byte` at the filesystem boundary (`NullCheckedFileSystem`); writes at the position, zero-filled; the cause kept; CPython's translation of reversed ranges and a linear wildcard matcher; one item budget across nested collections, depth charged |
 
 Still open: a regex match is bounded by its 2 s timeout (then `re.PatternError`), not by the
-run's clock. A few call sites still answer through the generic translation rather than with
-CPython's wording (`date.fromordinal(2**40)`, `struct.unpack_from` with a huge offset,
-`zoneinfo` past year 9999, `re.split` with `maxsplit=2**63`). `BytesIO` stores bytes as
-decoded text, so non-UTF-8 bytes do not round trip (found, not fixed: outside this pass).
+run's clock. `BytesIO` stores bytes as decoded text, so non-UTF-8 bytes do not round trip
+(found, not fixed: outside this pass).
+
+The call sites that answered through the generic translation now raise CPython 3.13's error and
+wording (`CPythonErrorWordingTests`): `date.fromordinal` (C int overflow, `ordinal must be >= 1`,
+`year 10000 is out of range`), and `datetime.fromordinal`, which was missing; `fromtimestamp` and
+`utcfromtimestamp` name the year out of range, or overflow time_t; `zoneinfo` answers at the ends of
+the calendar (its lookups stayed inside .NET's range by moving a few days in); `re` counts are C
+ssize_t (past it an OverflowError, and `maxsplit` near the int maximum no longer wraps); the
+itertools counts are ssize_t, and `product` refuses a pool count CPython refuses (`repeat argument
+too large`). `struct.unpack_from` with a huge offset already matched. Left: `permutations(x, r)`
+with a huge `r` is empty where CPython runs out of memory allocating its indices, and zone offsets
+before the first transition come from .NET's data, which rounds local mean time to the minute.
 
 ## The notebook round  (sessions, the language gaps, the data stack)
 
