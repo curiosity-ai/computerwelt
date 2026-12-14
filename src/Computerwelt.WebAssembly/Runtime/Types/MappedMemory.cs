@@ -121,6 +121,24 @@ namespace Wacs.Core.Runtime.Types
             private static partial int munmap(nint addr, nuint length);
         }
 
+        // Declared before BackingDirectory: static initialisers run in order, and its default reads this.
+        /// <summary>
+        /// This process's own folder under the temporary folder, made on first use with mode 0700 and a
+        /// name nobody can guess or make first. A guest's memory and its snapshots go there: a shared,
+        /// predictable folder would let another local user open a file in the moment before it is
+        /// unlinked, and read that guest's memory through it from then on.
+        /// </summary>
+        static readonly Lazy<string> PrivateDirectory = new(() =>
+        {
+            string path = Directory.CreateTempSubdirectory("computerwelt-memory-").FullName;
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+            AppDomain.CurrentDomain.ProcessExit += (_, _) =>
+            {
+                try { Directory.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            };
+            return path;
+        }, LazyThreadSafetyMode.ExecutionAndPublication);
+
         /// <summary>
         /// Where regions are backed by a file (Linux only; null: anonymous shared memory everywhere).
         /// <c>$COMPUTERWELT_MEMORY_DIR</c> when set (<c>none</c> for null), else a folder in the
@@ -140,22 +158,6 @@ namespace Wacs.Core.Runtime.Types
             return OperatingSystem.IsLinux() ? PrivateDirectory.Value : null;
         }
 
-        /// <summary>
-        /// This process's own folder under the temporary folder, made on first use with mode 0700 and a
-        /// name nobody can guess or make first. A guest's memory and its snapshots go there: a shared,
-        /// predictable folder would let another local user open a file in the moment before it is
-        /// unlinked, and read that guest's memory through it from then on.
-        /// </summary>
-        static readonly Lazy<string> PrivateDirectory = new(() =>
-        {
-            string path = Directory.CreateTempSubdirectory("computerwelt-memory-").FullName;
-            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-            AppDomain.CurrentDomain.ProcessExit += (_, _) =>
-            {
-                try { Directory.Delete(path); } catch (IOException) { } catch (UnauthorizedAccessException) { }
-            };
-            return path;
-        }, LazyThreadSafetyMode.ExecutionAndPublication);
 
         /// <summary>Owner read and write only: what a file of guest memory is created with.</summary>
         public const UnixFileMode PrivateFileMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
