@@ -2975,3 +2975,37 @@ be; the fixes by four agents in their own worktrees and by hand, merged and test
   stops (pipelines are not streamed, so a consumer that wanted more gets less); the GPU package
   has no guest-reachable path yet, and a ported renderer will need every guest pointer and length
   validated.
+- Fourth round (Playwright, the Python half, the Linux sandbox's lifecycle, isolation between
+  tenants):
+  - Playwright (agent): a cyclic value passed to `evaluate` is refused (it would have overflowed
+    the host's stack); every bridge wait carries the run's cancellation and deadline, and closes
+    the contexts on cancel; an address-checked proxy applies the deny set to resolved addresses
+    (`[::ffff:169.254.169.254]` and names resolving inward no longer get through), `*` meaning
+    public addresses only; downloads off; popups count against the page cap; `evaluate`, text and
+    JSON transfers within `MaxTransferBytes`; `executable_path` refused.
+  - Isolation: every `import pathlib` wrote its `PosixPath`, closed over that run's file system,
+    into the process-wide type registry that every new run's builtins are copied from, so one
+    tenant read and wrote another's files through `PosixPath(...)` or `type(p)`. A path carries its
+    run's type (`IPyHostTyped`), the built-in registry is fixed after initialisation, and types
+    made for host values live apart from it. The awk regex cache was unbounded and shared (1024
+    entries, cleared when full). Process substitution files are numbered per session. Guest memory
+    and snapshots went to `/tmp/computerwelt-memory` (predictable, default permissions, files 0644
+    until unlinked): another local user could open one in that moment and read the guest's memory
+    from then on. They go to a 0700 folder of the process's own, files 0600; image content files are
+    owner-only. Kernel stacks are capped across the process (`Kernel.MaxProcessStacks`, 24576), not
+    only per kernel. A ref or blob only a credentialed pull fetched is not served from the cache to
+    the store's own client, which asks the registry again.
+  - Lifecycle: frame reads (`Display`) copy under a use of the mapping and refuse once the kernel
+    exited (a read after Stop touched unmapped memory and killed the process); the boot holds its
+    use from where the mapping is made, so a Stop racing `Instantiate` cannot unmap memory the data
+    segments are written into; a sandbox disposed while it boots stops the kernel or never boots
+    one; a kernel disposed before booting refuses to; container snapshot headers are bounded (1 MiB)
+    and every field checked; seeding a host root caps its depth (256).
+  - Left, documented: the kwemu JIT code cache is shared by the kernels of a process, so a guest can
+    time whether a block was compiled already (another tenant ran that code); the background
+    compilers serve every kernel from one queue (no fairness between tenants); the engine's table
+    of inlined positions grows for the process's life; `docker images` lists what other tenants
+    pulled (filtered by the allowlist); sandboxes given one `HttpInterceptionOptions` share its CA
+    and leaf cache; Playwright's Landlock grants the browser the whole temporary folder (the
+    memory folder is now 0700 and the browser's own user's); a snapshot's memory size is the
+    snapshot's (at most 16 GiB, the most a guest has), not the restoring host's setting.
