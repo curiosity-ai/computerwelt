@@ -86,6 +86,9 @@ public readonly record struct NetPolicyVerdict(bool Allowed, string? Host = null
     /// <summary>Connect there instead (either may be null: kept).</summary>
     public static NetPolicyVerdict RouteTo(string? host, int? port = null) => new(true, host, port);
 
+    /// <summary>Allowed by the <c>*</c> wildcard alone: the connection may reach only public addresses (<see cref="NetEndpoint.PublicOnly"/>).</summary>
+    internal bool PublicOnly { get; init; }
+
     /// <summary>true allows, false refuses.</summary>
     public static implicit operator NetPolicyVerdict(bool allowed) => new(allowed);
 }
@@ -111,14 +114,41 @@ public readonly record struct NetPolicyVerdict(bool Allowed, string? Host = null
 /// <c>example.org</c>, whatever address it dialled. Elsewhere the address is checked, or
 /// the name the guest looked up through this stack that resolved to it.
 /// </para>
+/// <para>
+/// Without <see cref="HttpInterception"/>, a name binds only the connection's first bytes:
+/// the first ClientHello's SNI, or the first request's <c>Host</c>. What follows is carried
+/// as it is, so a later request on a kept-alive HTTP/1.1 connection may name another host,
+/// and inside TLS the guest may ask a server that answers for many names (a CDN) for one the
+/// policy never saw (domain fronting: an allowed SNI, another <c>Host</c>). Where an allowed
+/// name shares a front with names that must not be reached, turn on
+/// <see cref="HttpInterception"/>: it terminates the connection, and a request for another
+/// host than the one the connection was allowed for is refused (<c>421</c>).
+/// </para>
+/// <para>
+/// Every connection and buffer the guest can make the host hold is bounded: at most 1024 TCP
+/// connections, 128 of them still opening (a SYN past either is reset), 256 KiB from the guest
+/// per connection (its receive window; data past the window is dropped), 256 UDP flows, 32
+/// name lookups in flight.
+/// </para>
 /// </remarks>
 public sealed record NetworkOptions
 {
     /// <summary>
     /// The hosts the guest may reach: <c>example.org</c> (any port), <c>example.org:443</c>,
     /// <c>*.example.org</c> (it and its subdomains), an IPv4 address (<c>127.0.0.1:8080</c>),
-    /// or <c>*</c> (anything). Empty by default: nothing is reachable.
+    /// or <c>*</c> (the public internet). Empty by default: nothing is reachable.
     /// </summary>
+    /// <remarks>
+    /// <c>*</c> names no host, so it covers public addresses only: an address in a private
+    /// network (10/8, 172.16/12, 192.168/16, 100.64/10), this host's loopback (the gateway with
+    /// <see cref="HostLoopback"/>) and the like are reached only through an entry that names them
+    /// (the address, or a name or <c>*.domain</c> that resolves to it) or through <see cref="Policy"/>;
+    /// a name allowed only by <c>*</c> that resolves to a private address is refused when connected.
+    /// Addresses of this host (0.0.0.0/8, 127/8), link-local addresses (169.254/16, where clouds
+    /// serve instance metadata), multicast and reserved space are never reached through a name,
+    /// nor dialled by the guest; a <see cref="Hosts"/> target or a <see cref="NetPolicyVerdict.RouteTo"/>
+    /// chosen by the host is connected as given.
+    /// </remarks>
     public IReadOnlyList<string> AllowedHosts { get; init; } = [];
 
     /// <summary>
@@ -129,7 +159,9 @@ public sealed record NetworkOptions
 
     /// <summary>
     /// TCP and UDP to the gateway (10.0.2.2) go to this host's 127.0.0.1 (net.ts
-    /// hostLoopback). The policy still decides: it sees host <c>127.0.0.1</c>.
+    /// hostLoopback). The policy still decides: it sees host <c>127.0.0.1</c>, which
+    /// <c>*</c> in <see cref="AllowedHosts"/> does not cover (list <c>127.0.0.1</c> or
+    /// <c>127.0.0.1:port</c>).
     /// </summary>
     public bool HostLoopback { get; init; }
 
@@ -221,30 +253,48 @@ internal sealed class HostAllowList
     public bool IsEmpty => !_any && _patterns.Length == 0;
 
     /// <summary>Whether <paramref name="host"/> (lower case) on <paramref name="port"/> (-1: any, for DNS) matches.</summary>
-    public bool Matches(string host, int port)
+    public bool Matches(string host, int port) => Match(host, port) != AllowMatch.None;
+
+    /// <summary>How <paramref name="host"/> (lower case) on <paramref name="port"/> (-1: any, for DNS) matches: by a pattern that names it, or only by <c>*</c>.</summary>
+    public AllowMatch Match(string host, int port)
     {
-        if (_any) return true;
         foreach ((string pattern, int pport) in _patterns)
         {
             if (pport >= 0 && port >= 0 && pport != port) continue;
             if (pattern.StartsWith("*.", StringComparison.Ordinal))
             {
-                if (host.EndsWith(pattern.AsSpan(1), StringComparison.Ordinal) || host == pattern[2..]) return true;
+                if (host.EndsWith(pattern.AsSpan(1), StringComparison.Ordinal) || host == pattern[2..]) return AllowMatch.Named;
             }
             else if (host == pattern)
             {
-                return true;
+                return AllowMatch.Named;
             }
         }
-        return false;
+        return _any ? AllowMatch.Wildcard : AllowMatch.None;
     }
 
     /// <summary>Whether the list alone allows <paramref name="info"/>, connecting where <paramref name="byName"/> says.</summary>
-    public bool Allows(NetPolicyInfo info, bool byName)
+    public bool Allows(NetPolicyInfo info, bool byName) => Check(info, byName) != AllowMatch.None;
+
+    /// <summary>How the list allows <paramref name="info"/>, connecting where <paramref name="byName"/> says.</summary>
+    public AllowMatch Check(NetPolicyInfo info, bool byName)
     {
-        if (info.Transport == NetTransport.Dns) return info.Name is { } n && Matches(n, -1);
+        if (info.Transport == NetTransport.Dns) return info.Name is { } n ? Match(n, -1) : AllowMatch.None;
         // A sniffed name binds only when the connection goes to it; then it alone counts.
-        if (byName && info.Name is { } name) return Matches(name, info.Port);
-        return Matches(info.Host, info.Port) || (info.DnsName is { } d && Matches(d, info.Port));
+        if (byName && info.Name is { } name) return Match(name, info.Port);
+        AllowMatch a = Match(info.Host, info.Port);
+        if (a != AllowMatch.Named && info.DnsName is { } d && Match(d, info.Port) is var m && m > a) a = m;
+        return a;
     }
+}
+
+/// <summary>How <see cref="HostAllowList"/> matched: not at all, only by <c>*</c>, or by a pattern that names the host.</summary>
+internal enum AllowMatch
+{
+    /// <summary>Not allowed by the list.</summary>
+    None,
+    /// <summary>Allowed by <c>*</c> alone: the public internet only.</summary>
+    Wildcard,
+    /// <summary>Allowed by a pattern naming the host (a name, <c>*.domain</c>, or an address).</summary>
+    Named,
 }

@@ -309,6 +309,22 @@ public sealed class Http2InterceptionTests
     }
 
     [Fact]
+    public void TraceUnderASecretRule_Is405_AndAnEncodedPathIs400()
+    {
+        using var rig = new InterceptRig(H2Options());
+        using var h = new H2Raw(rig);
+        h.Request(1, H2Raw.Get("/api/echo", method: "TRACE"));
+        H2Raw.Response r = h.Read(1);
+        Assert.Equal(405, r.Status);
+        Assert.DoesNotContain(Secret, r.Body, StringComparison.Ordinal);
+        h.Request(3, H2Raw.Get("/%61dmin/users"));
+        Assert.Equal(400, h.Read(3).Status);
+        h.Request(5, H2Raw.Get("/x/..;/admin"));
+        Assert.Equal(400, h.Read(5).Status);
+        Assert.Empty(rig.Tls.Heads);
+    }
+
+    [Fact]
     public void Http2_IsOffered_OnlyWhenAsked()
     {
         using var rig = new InterceptRig(new HttpInterceptionOptions());

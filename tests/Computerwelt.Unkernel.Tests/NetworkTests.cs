@@ -395,7 +395,10 @@ public class NetworkPolicyUnitTests
     [InlineData("2130706433", false, null)]
     [InlineData("0x7f000001", false, null)]
     [InlineData("10.0.2.2", false, null)]
-    [InlineData("10.0.2.2", true, "127.0.0.1")]
+    // "*" is the public internet: the gateway's loopback needs an entry naming it (AddressPolicyTests).
+    [InlineData("10.0.2.2", true, null)]
+    [InlineData("169.254.169.254", false, null)]
+    [InlineData("192.168.0.1", false, null)]
     [InlineData("10.0.2.15", false, null)]
     [InlineData("0.0.0.0", false, null)]
     [InlineData("224.0.0.1", false, null)]
@@ -420,7 +423,7 @@ public class NetworkPolicyUnitTests
         lock (inner.Connects)
         {
             if (expected is null) Assert.Empty(inner.Connects);
-            else Assert.Equal([new NetEndpoint(expected, 80)], inner.Connects);
+            else Assert.Equal([new NetEndpoint(expected, 80) { PublicOnly = true }], inner.Connects);
         }
     }
 

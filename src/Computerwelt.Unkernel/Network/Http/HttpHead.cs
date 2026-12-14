@@ -465,8 +465,12 @@ internal static class HeadParser
 
     /// <summary>
     /// Whether path is canonical: no dot segments, no empty segments, no
-    /// backslash, and no percent-encoded '.', '/', '\', or NUL, so that the
-    /// path the policy matches is the path the origin serves.
+    /// backslash, no percent-encoded '/', '\' or NUL, and no percent-encoded
+    /// unreserved character (RFC 3986 2.3: letters, digits, '-', '.', '_', '~',
+    /// which an origin decodes, so <c>/%61dmin</c> is <c>/admin</c> there), so
+    /// that the path the policy matches is the path the origin serves. A
+    /// segment's path parameters (after ';', which servers such as Tomcat strip)
+    /// do not hide a dot or empty segment: <c>/x/..;/admin</c> is refused.
     /// </summary>
     internal static bool CanonicalPath(ReadOnlySpan<byte> path)
     {
@@ -485,7 +489,7 @@ internal static class HeadParser
                 return false;
             }
             int v = (Hex(path[i + 1]) << 4) | Hex(path[i + 2]);
-            if (v is '.' or '/' or '\\' or 0)
+            if (v is '/' or '\\' or 0 || IsUnreserved(v))
             {
                 return false;
             }
@@ -498,6 +502,16 @@ internal static class HeadParser
             if (i == path.Length || path[i] == (byte)'/')
             {
                 ReadOnlySpan<byte> seg = path[segStart..i];
+                int semi = seg.IndexOf((byte)';');
+                if (semi >= 0)
+                {
+                    // "..;x", ".;", ";x": a dot or empty segment once the parameters are stripped.
+                    seg = seg[..semi];
+                    if (seg.IsEmpty)
+                    {
+                        return false;
+                    }
+                }
                 if (seg.SequenceEqual("."u8) || seg.SequenceEqual(".."u8))
                 {
                     return false;
@@ -507,6 +521,9 @@ internal static class HeadParser
         }
         return true;
     }
+
+    private static bool IsUnreserved(int c) =>
+        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c is '-' or '.' or '_' or '~';
 
     private static bool IsHex(byte b) => (b >= '0' && b <= '9') || ((b | 0x20) >= 'a' && (b | 0x20) <= 'f');
 

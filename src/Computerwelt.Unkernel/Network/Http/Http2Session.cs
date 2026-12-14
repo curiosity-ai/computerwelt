@@ -795,6 +795,12 @@ internal sealed class Http2Session
                 return;
             }
             string?[]? secrets = null;
+            if (rule is not null && rule.HasSecrets && rq.Method == "TRACE")
+            {
+                Audit("error", rq, path, "", 405, HttpSession.TraceRefusal);
+                await Respond(st, 405, Encoding.ASCII.GetBytes(HttpSession.TraceRefusal + "\n"), "error", ct).ConfigureAwait(false);
+                return;
+            }
             if (rule is not null && rule.HasSecrets)
             {
                 (secrets, string? why) = await ResolveSecrets(rule).ConfigureAwait(false);
@@ -826,7 +832,7 @@ internal sealed class Http2Session
                 HpackEncoder.WriteStatus((int)resp.StatusCode, w);
                 WriteFields(resp.Headers.NonValidated, w);
                 WriteFields(resp.Content.Headers.NonValidated, w);
-                await SendHeaders(st, w.WrittenSpan, noBody, ct).ConfigureAwait(false);
+                await SendHeaders(st, w.WrittenMemory, noBody, ct).ConfigureAwait(false);
                 headersSent = true;
                 if (noBody) return;
                 Stream body = await resp.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
@@ -843,7 +849,7 @@ internal sealed class Http2Session
                 }
                 var trailers = new ArrayBufferWriter<byte>(64);
                 WriteFields(resp.TrailingHeaders.NonValidated, trailers);
-                if (trailers.WrittenCount > 0) await SendHeaders(st, trailers.WrittenSpan, true, ct).ConfigureAwait(false);
+                if (trailers.WrittenCount > 0) await SendHeaders(st, trailers.WrittenMemory, true, ct).ConfigureAwait(false);
                 else await SendData(st, ReadOnlyMemory<byte>.Empty, true, ct).ConfigureAwait(false);
             }
         }
@@ -1071,19 +1077,28 @@ internal sealed class Http2Session
         HpackEncoder.WriteField("content-type"u8, "text/plain; charset=utf-8"u8, w);
         HpackEncoder.WriteField("content-length"u8, Encoding.ASCII.GetBytes(body.Length.ToString(System.Globalization.CultureInfo.InvariantCulture)), w);
         HpackEncoder.WriteField("x-sandbox-policy"u8, Encoding.ASCII.GetBytes(policy), w);
-        await SendHeaders(st, w.WrittenSpan, body.Length == 0, ct).ConfigureAwait(false);
+        await SendHeaders(st, w.WrittenMemory, body.Length == 0, ct).ConfigureAwait(false);
         if (body.Length > 0) await SendData(st, body, true, ct).ConfigureAwait(false);
     }
 
     // --- writing ---------------------------------------------------------------
 
-    Task SendHeaders(Stream2 st, ReadOnlySpan<byte> block, bool endStream, CancellationToken ct)
+    async Task SendHeaders(Stream2 st, ReadOnlyMemory<byte> block, bool endStream, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        byte[] buf = HeaderFrames(st, block.Span, endStream, out int n);
+        // Counted against the writer's queue like DATA: a guest that does not read stops its streams here.
+        await WaitForQueueRoom(ct).ConfigureAwait(false);
+        Enqueue(buf, n, false, control: false);
+    }
+
+    static byte[] HeaderFrames(Stream2 st, ReadOnlySpan<byte> block, bool endStream, out int n)
+    {
         // HEADERS and its CONTINUATIONs go as one unit, so nothing interleaves.
         int frames = Math.Max(1, (block.Length + MaxFrame - 1) / MaxFrame);
         byte[] buf = new byte[block.Length + 9 * frames];
-        int n = 0, at = 0;
+        int at = 0;
+        n = 0;
         for (int i = 0; i < frames; i++)
         {
             int len = Math.Min(MaxFrame, block.Length - at);
@@ -1093,8 +1108,23 @@ internal sealed class Http2Session
             n += len;
             at += len;
         }
-        Enqueue(buf, n, false, control: false);
-        return Task.CompletedTask;
+        return buf;
+    }
+
+    /// <summary>Waits until the writer's queue is under <see cref="MaxQueuedBytes"/>.</summary>
+    async ValueTask WaitForQueueRoom(CancellationToken ct)
+    {
+        while (true)
+        {
+            Task wait;
+            lock (_mu)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (Interlocked.Read(ref _outBytes) < MaxQueuedBytes) return;
+                wait = _windowChanged.Task;
+            }
+            await wait.WaitAsync(ct).ConfigureAwait(false);
+        }
     }
 
     async Task SendData(Stream2 st, ReadOnlyMemory<byte> data, bool endStream, CancellationToken ct)

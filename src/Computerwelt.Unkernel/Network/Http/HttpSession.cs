@@ -103,6 +103,9 @@ internal sealed class HttpSession
 {
     const int IdleSeconds = 300;
     const int MaxSecretBytes = 8 << 10;
+    /// <summary>Responses queued and not yet relayed; past it the request pump waits, so the guest's pipelined requests wait unread.</summary>
+    internal const int MaxQueued = 64;
+    internal const string TraceRefusal = "TRACE is not forwarded under a rule that injects a secret: the response would echo it";
 
     sealed class Pending
     {
@@ -202,6 +205,8 @@ internal sealed class HttpSession
     {
         lock (_mu)
         {
+            // A guest that pipelines requests (deny rules answer at once) and reads nothing waits here.
+            while (_inFlight >= MaxQueued && !_aborted) Monitor.Wait(_mu);
             _queue.Enqueue(p);
             _inFlight++;
             Monitor.PulseAll(_mu);
@@ -378,6 +383,11 @@ internal sealed class HttpSession
             return keep;
         }
         byte[][]? secrets = null;
+        if (rule is not null && rule.HasSecrets && h.IsMethod(buf, "TRACE"u8))
+        {
+            EnqueueError(405, TraceRefusal);
+            return false;
+        }
         if (rule is not null && rule.HasSecrets)
         {
             secrets = ResolveSecrets(rule, out string? why);

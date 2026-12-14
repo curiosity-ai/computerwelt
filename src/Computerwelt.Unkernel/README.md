@@ -193,9 +193,30 @@ address the guest dialled: allowing `example.org` lets the guest reach `example.
 and nothing that merely shares its address. Elsewhere the address is checked, or the name
 the guest looked up through this stack that resolved to it. A sniffed port is accepted
 before the policy decides, so a refusal there is a reset after the connect, as upstream.
-`HostLoopback` sends the gateway to this host's 127.0.0.1 (the policy sees `127.0.0.1`);
-`DirectBackend` never connects a *name* to loopback, so allowing a name cannot reach this
-host's own services.
+`HostLoopback` sends the gateway to this host's 127.0.0.1 (the policy sees `127.0.0.1`).
+
+Addresses have one set of rules (`AddressPolicy`), applied to what the guest dials or writes
+in a `Host` or SNI and to every address `DirectBackend` resolves a name to. This host
+(0.0.0.0/8, 127/8), link-local addresses (169.254/16, where clouds serve instance metadata),
+multicast and reserved space are never reached through a name, nor dialled by the guest; a
+name with no other address is refused. `*` means the public internet: a private address
+(10/8, 172.16/12, 192.168/16, 100.64/10), and the gateway's loopback with `HostLoopback`,
+needs an entry that names it (the address, or a name or `*.domain` resolving to it) or the
+`Policy`, and a name allowed only by `*` that resolves to a private address is refused at
+connect (`NetEndpoint.PublicOnly`). A `Hosts` target or a `RouteTo` the host chose is
+connected as given.
+
+Without HTTP interception, a name binds only a connection's first bytes (the first SNI, the
+first request's `Host`); the rest is carried as it is, so a kept-alive HTTP/1.1 connection
+can ask for another host, and an allowed SNI can front another `Host` inside TLS on a server
+that answers for many names (a CDN). Where that matters, turn on `HttpInterception` (below),
+which refuses a request for any host but the one the connection was allowed for.
+
+What the guest can make the host hold is bounded: 1024 TCP connections, 128 of them still
+opening (each may hold a host socket that is connecting: a SYN past either cap is reset),
+the receive window per connection (256 KiB; bytes past its edge are dropped, and a backend
+found holding twice that resets the connection), 256 UDP flows, 32 lookups in flight
+(SERVFAIL past it), and on a sniffed port the first 32 KiB, read once as they arrive.
 
 A snapshot keeps the network device (its MAC), as upstream: a restore needs a network with
 the same MAC, or none if the snapshot had none, and the restored guest keeps its address;
@@ -261,7 +282,8 @@ and forwarded on a new upstream connection. Without it (the default) nothing cha
   `UpstreamRoots`. A failed validation is a `502`, never a fallback to plain bytes.
 - **Parsing** is strict HTTP/1.1, as gvx's: conflicting or duplicate framing
   (`Content-Length` with `Transfer-Encoding`, two lengths), bare LF, obs-fold, control
-  bytes, dot segments and encoded slashes in the path, and an absolute target naming
+  bytes, dot segments (`..;` included) and encoded slashes or unreserved characters
+  (`/%61dmin`) in the path, and an absolute target naming
   another host are refused (`400`, `501`, `505`) and the connection is closed, so a
   request the proxy did not see can never be smuggled behind one it did. `Limits` bounds
   the request line (`414`), the header block and field count (`431`) and the time to a head
@@ -352,6 +374,10 @@ violations, and windows past 2^31-1 are connection errors.
 The caveat that no proxy can remove: an upstream that reflects request headers (an echo
 service, a debug endpoint, an error page quoting the request) hands the secret to the
 guest. Scope secret rules to the paths that need them, and to hosts that do not echo.
+`TRACE`, whose answer is the request itself, is refused (`405`) under a rule that injects a
+secret. Responses wait to be read: an HTTP/1.1 connection queues at most 64 answers (deny
+rules included) before it stops reading the guest's requests, and HTTP/2 response headers
+count against the same 1 MiB as its data.
 Interception adds two host threads per open connection (bounded by `MaxConnections`, 128);
 an HTTP/2 connection's streams run as tasks on the thread pool.
 

@@ -533,6 +533,9 @@ public class HttpInterceptionTests
     [InlineData("GET /a/.. HTTP/1.1\r\nHost: a\r\n\r\n", 400)]
     [InlineData("GET /a/%2e%2e/b HTTP/1.1\r\nHost: a\r\n\r\n", 400)]
     [InlineData("GET /a%2Fb HTTP/1.1\r\nHost: a\r\n\r\n", 400)]
+    // An encoded unreserved character is the decoded one at the origin (/%61dmin is /admin), and ..; is .. there.
+    [InlineData("GET /a/b.c/%41 HTTP/1.1\r\nHost: a\r\n\r\n", 400)]
+    [InlineData("GET /a/..;/b HTTP/1.1\r\nHost: a\r\n\r\n", 400)]
     [InlineData("GET /a%5cb HTTP/1.1\r\nHost: a\r\n\r\n", 400)]
     [InlineData("GET /a%00 HTTP/1.1\r\nHost: a\r\n\r\n", 400)]
     [InlineData("GET /a%zz HTTP/1.1\r\nHost: a\r\n\r\n", 400)]
@@ -557,7 +560,7 @@ public class HttpInterceptionTests
     [Theory]
     [InlineData("GET / HTTP/1.1\r\nHost: a\r\n\r\n")]
     [InlineData("\r\nGET / HTTP/1.1\r\nHost: a\r\n\r\n")]
-    [InlineData("GET /a/b.c/%41?x=../y HTTP/1.1\r\nHost: A.Example:8080\r\nX-Empty:\r\nX:  v  \r\n\r\n")]
+    [InlineData("GET /a/b.c/%20?x=../y HTTP/1.1\r\nHost: A.Example:8080\r\nX-Empty:\r\nX:  v  \r\n\r\n")]
     [InlineData("OPTIONS * HTTP/1.1\r\nHost: a\r\n\r\n")]
     [InlineData("GET http://a:80/x HTTP/1.1\r\nHost: a\r\n\r\n")]
     [InlineData("GET / HTTP/1.0\r\nHost: [::1]:8080\r\n\r\n")]
@@ -873,6 +876,46 @@ public class HttpInterceptionTests
         using SslStream g = rig.ConnectTls("upstream.test");
         Send(g, "GET /api/echo HTTP/1.1\r\nHost: upstream.test\r\n\r\n");
         Assert.Contains("Authorization: Bearer " + Secret, InterceptRig.ReadResponse(g), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void Https_TraceUnderASecretRule_IsRefused_SoTheEchoCannotCarryTheSecret()
+    {
+        using var rig = new InterceptRig(WithSecret());
+        using SslStream g = rig.ConnectTls("upstream.test");
+        Send(g, "TRACE /api/echo HTTP/1.1\r\nHost: upstream.test\r\n\r\n");
+        string resp = InterceptRig.ReadResponse(g);
+        Assert.StartsWith("HTTP/1.1 405", resp, StringComparison.Ordinal);
+        Assert.DoesNotContain(Secret, resp, StringComparison.Ordinal);
+        Assert.Empty(rig.Tls.Heads);
+    }
+
+    [Fact]
+    public void Http_PipelinedDeniedRequests_WaitWhileTheGuestReadsNothing()
+    {
+        using var rig = new InterceptRig(new HttpInterceptionOptions { Rules = [new HttpRule { Name = "no-admin", Action = HttpRuleAction.Deny, Path = "/admin" }] });
+        Stream g = rig.Connect(80);
+        const int n = 20000;
+        byte[] one = Encoding.ASCII.GetBytes("GET /admin HTTP/1.1\r\nHost: upstream.test\r\n\r\n");
+        byte[] all = new byte[one.Length * n];
+        for (int i = 0; i < n; i++) one.CopyTo(all, i * one.Length);
+        // The guest sends them all and never reads an answer.
+        Task send = Task.Run(() =>
+        {
+            try
+            {
+                g.Write(all);
+            }
+            catch (IOException)
+            {
+            }
+        });
+        Thread.Sleep(3000);
+        int denied;
+        lock (rig.Audit) denied = rig.Audit.Count(static r => r.Action == "deny");
+        g.Dispose();
+        // Answered: what the guest's side buffers (about 1 MiB of 403s), and a queue's worth more.
+        Assert.InRange(denied, 1, n / 2);
     }
 
     [Fact]

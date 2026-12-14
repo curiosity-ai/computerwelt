@@ -14,10 +14,14 @@ namespace Computerwelt.Unkernel.Network;
 /// </summary>
 /// <remarks>
 /// A host name it is asked to connect to (the policy connects by the name it checked)
-/// is resolved here; a name that resolves only to loopback is refused, so allowing a
-/// name never hands the guest this host's own services. A literal 127.0.0.1 (the gateway
-/// with <see cref="NetworkOptions.HostLoopback"/>, or a <see cref="NetworkOptions.Hosts"/>
-/// target) is connected as it is.
+/// is resolved here, and connected to its first address that is not this host's
+/// (0.0.0.0/8, 127/8), link-local (169.254/16: cloud instance metadata), multicast or
+/// reserved, so allowing a name never hands the guest this host's own services; for an
+/// endpoint allowed only by the <c>*</c> wildcard (<see cref="NetEndpoint.PublicOnly"/>)
+/// private addresses are skipped too. A name with no other address is refused. A literal
+/// address (the gateway with <see cref="NetworkOptions.HostLoopback"/>, or a
+/// <see cref="NetworkOptions.Hosts"/> target) is connected as it is, a public one only for
+/// a <see cref="NetEndpoint.PublicOnly"/> endpoint.
 /// </remarks>
 public sealed class DirectBackend : INetBackend
 {
@@ -109,17 +113,34 @@ public sealed class DirectBackend : INetBackend
         lock (_lock) _open.Remove(d);
     }
 
-    /// <summary>The address to connect to: a literal as it is, a name resolved here (never to loopback only).</summary>
-    static async Task<IPAddress> ResolveAsync(string host, CancellationToken ct)
+    /// <summary>
+    /// The address to connect to: a literal as it is (a public one only for a
+    /// <see cref="NetEndpoint.PublicOnly"/> endpoint), a name resolved here to its first address
+    /// that is neither this host's, link-local nor reserved (<see cref="AddressPolicy"/>), nor
+    /// private for a <see cref="NetEndpoint.PublicOnly"/> endpoint.
+    /// </summary>
+    internal static async Task<IPAddress> ResolveAsync(NetEndpoint remote, CancellationToken ct)
     {
-        if (IPAddress.TryParse(host, out IPAddress? literal)) return literal;
-        IPAddress[] addrs = await Dns.GetHostAddressesAsync(host, AddressFamily.InterNetwork, ct).ConfigureAwait(false);
+        if (IPAddress.TryParse(remote.Host, out IPAddress? literal))
+        {
+            if (remote.PublicOnly && AddressPolicy.Classify(literal) != AddressClass.Public) throw new SocketException((int)SocketError.ConnectionRefused);
+            return literal;
+        }
+        IPAddress[] addrs = await Dns.GetHostAddressesAsync(remote.Host, AddressFamily.InterNetwork, ct).ConfigureAwait(false);
         foreach (IPAddress a in addrs)
         {
-            if (!IPAddress.IsLoopback(a)) return a;
+            if (Reachable(a, remote.PublicOnly)) return a;
         }
         throw new SocketException((int)(addrs.Length == 0 ? SocketError.HostNotFound : SocketError.ConnectionRefused));
     }
+
+    /// <summary>Whether a name may be connected to <paramref name="a"/>, one of its addresses.</summary>
+    internal static bool Reachable(IPAddress a, bool publicOnly) => AddressPolicy.Classify(a) switch
+    {
+        AddressClass.Public => true,
+        AddressClass.Private => !publicOnly,
+        _ => false,
+    };
 
     sealed class Connection(DirectBackend owner, INetConnectionEvents ev) : INetConnection, IDisposable
     {
@@ -179,7 +200,7 @@ public sealed class DirectBackend : INetBackend
                 IPAddress addr;
                 try
                 {
-                    addr = await ResolveAsync(remote.Host, cts.Token).ConfigureAwait(false);
+                    addr = await ResolveAsync(remote, cts.Token).ConfigureAwait(false);
                     if (owner._proxy is { } proxy && !IPAddress.IsLoopback(addr))
                     {
                         byte[]? early = await ConnectThroughProxyAsync(proxy, remote, cts.Token).ConfigureAwait(false);
@@ -381,7 +402,7 @@ public sealed class DirectBackend : INetBackend
         {
             try
             {
-                IPAddress addr = await ResolveAsync(remote.Host, CancellationToken.None).ConfigureAwait(false);
+                IPAddress addr = await ResolveAsync(remote, CancellationToken.None).ConfigureAwait(false);
                 if (remote.Port == 0) throw new SocketException((int)SocketError.AddressNotAvailable);
                 await _socket.ConnectAsync(new IPEndPoint(addr, remote.Port)).ConfigureAwait(false);
                 ReadOnlyMemory<byte>[] queued;
