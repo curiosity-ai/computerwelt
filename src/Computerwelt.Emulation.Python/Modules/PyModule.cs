@@ -35,6 +35,9 @@ public sealed class PyModuleObject : PyObject
     /// <summary>The names the module defines, as <c>dir()</c> and <c>import *</c> see them.</summary>
     public IEnumerable<string> AttributeNames => _members.Keys;
 
+    /// <summary>The module's values, for measuring what a program holds.</summary>
+    internal IEnumerable<PyObject> MemberValues => _members.Values;
+
     private PyDict Namespace()
     {
         var dict = new PyDict();

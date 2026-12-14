@@ -121,6 +121,12 @@ public sealed partial class PythonSession : IDisposable
             errorName = "KeyboardInterrupt";
             error = "KeyboardInterrupt";
         }
+        catch (Exception failure) when (PythonRunner.ResourceFailure(failure) is { } limit)
+        {
+            exception = limit;
+            errorName = limit.TypeName;
+            error = limit.FormatTraceback(fileName);
+        }
         finally
         {
             _machine.Cancellation = default;

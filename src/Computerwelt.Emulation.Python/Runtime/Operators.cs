@@ -453,7 +453,7 @@ public static class Operators
     {
         "+" => PyInt.From(left + right),
         "-" => PyInt.From(left - right),
-        "*" => PyInt.From(left * right),
+        "*" => Product(left, right),
         "&" => PyInt.From(left & right),
         "|" => PyInt.From(left | right),
         "^" => PyInt.From(left ^ right),
@@ -469,16 +469,22 @@ public static class Operators
 
         switch (left, right)
         {
+            // Each result is allocated whole, so `s = s + s` in a loop meets the memory
+            // limit before it meets the host's allocator.
             case (PyStr x, PyStr y):
+                VirtualMachine.CheckAllocation(2L * ((long)x.Value.Length + y.Value.Length));
                 return new PyStr(x.Value + y.Value);
 
             case (PyList x, PyList y):
+                VirtualMachine.CheckAllocation(8L * ((long)x.Items.Count + y.Items.Count));
                 return new PyList([.. x.Items, .. y.Items]);
 
             case (PyTuple x, PyTuple y):
+                VirtualMachine.CheckAllocation(8L * ((long)x.Items.Count + y.Items.Count));
                 return new PyTuple([.. x.Items, .. y.Items]);
 
             case (PyBytes x, PyBytes y):
+                VirtualMachine.CheckAllocation((long)x.Value.Length + y.Value.Length);
                 return new PyBytes([.. x.Value, .. y.Value]);
         }
 
@@ -510,11 +516,37 @@ public static class Operators
             $"unsupported operand type(s) for -: '{left.TypeName}' and '{right.TypeName}'"));
     }
 
+    /// <summary>
+    /// The factor a big-integer product's size is charged at against the memory limit.
+    /// </summary>
+    /// <remarks>
+    /// One multiplication is one call into the host's big-integer code, which no deadline
+    /// can interrupt, and its time grows faster than its size. Charging a product at
+    /// sixteen times its size caps it at a sixteenth of the memory limit — 16 MiB of
+    /// result under the default — which keeps the longest single multiplication to
+    /// seconds, so the time limit still holds, at a size no ordinary program reaches.
+    /// </remarks>
+    private const long BigProductCost = 16;
+
+    /// <summary>An integer product, its size checked before it is computed.</summary>
+    private static PyInt Product(BigInteger x, BigInteger y)
+    {
+        // Squaring a number thirty times over is a few lines; the product has at most
+        // bits(x) + bits(y) bits, which is checked before it is computed.
+        VirtualMachine.CheckAllocation((x.GetBitLength() + y.GetBitLength()) / 8 * BigProductCost);
+        return PyInt.From(x * y);
+    }
+
     private static PyObject Multiply(PyObject left, PyObject right)
     {
         if (TryNumbers(left, right, out var a, out var b, out var useFloat))
         {
-            return useFloat ? new PyFloat(a * b) : PyInt.From(AsInt(left) * AsInt(right));
+            if (useFloat)
+            {
+                return new PyFloat(a * b);
+            }
+
+            return Product(AsInt(left), AsInt(right));
         }
 
         // Sequence repetition: `'ab' * 3`, `[0] * 4`. A negative count yields empty.
@@ -548,6 +580,23 @@ public static class Operators
 
             var repeats = (int)BigInteger.Max(0, count);
 
+            // The whole result is allocated at once, so its size is checked before it is:
+            // `'a' * 10**8` must be a MemoryError, not the host's allocation failing.
+            var itemSize = sequence switch
+            {
+                PyStr => 2L,
+                PyBytes => 1L,
+                _ => 8L,
+            };
+
+            VirtualMachine.CheckAllocation(itemSize * Math.Max(length, 0) * repeats);
+
+            // Past what one .NET array can hold the answer is the same with no limit set.
+            if ((long)Math.Max(length, 0) * repeats > Array.MaxLength)
+            {
+                throw new PyRaise(new PyException(PyExceptionType.MemoryError, string.Empty));
+            }
+
             switch (sequence)
             {
                 case PyStr text:
@@ -558,6 +607,7 @@ public static class Operators
                     var items = new List<PyObject>(list.Items.Count * repeats);
                     for (var i = 0; i < repeats; i++)
                     {
+                        VirtualMachine.Tick();
                         items.AddRange(list.Items);
                     }
 
@@ -569,6 +619,7 @@ public static class Operators
                     var items = new List<PyObject>(tuple.Items.Count * repeats);
                     for (var i = 0; i < repeats; i++)
                     {
+                        VirtualMachine.Tick();
                         items.AddRange(tuple.Items);
                     }
 
@@ -768,6 +819,13 @@ public static class Operators
                 {
                     throw new PyRaise(new PyException(PyExceptionType.OverflowError, "exponent too large"));
                 }
+
+                // Upstream's check_pow_size: the result has about bits(base) * exponent bits,
+                // and repeated squaring holds about four times that at its peak. Charged at
+                // four times that again, because a multiplication this large is also one
+                // the machine cannot interrupt: see BigProductCost.
+                VirtualMachine.CheckAllocation(
+                    (long)Math.Min(baseValue.GetBitLength() * (double)exponent / 8 * 4 * BigProductCost, long.MaxValue));
 
                 return PyInt.From(BigInteger.Pow(AsInt(left), (int)exponent));
             }
@@ -1080,9 +1138,13 @@ public static class Operators
             return PyInt.From(BigInteger.Zero);
         }
 
-        return shift > 1_000_000
-            ? throw new PyRaise(new PyException(PyExceptionType.OverflowError, "shift count too large"))
-            : PyInt.From(value << (int)shift);
+        if (shift > 1_000_000)
+        {
+            throw new PyRaise(new PyException(PyExceptionType.OverflowError, "shift count too large"));
+        }
+
+        VirtualMachine.CheckAllocation((value.GetBitLength() + (long)shift) / 8);
+        return PyInt.From(value << (int)shift);
     }
 
     private static PyObject ShiftRight(PyObject left, PyObject right)

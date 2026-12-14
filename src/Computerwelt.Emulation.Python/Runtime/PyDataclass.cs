@@ -12,6 +12,9 @@ public sealed class PyDataclass : PyObject
 {
     private readonly Dictionary<string, PyObject> _fields;
 
+    /// <summary>The field values, for measuring what a program holds.</summary>
+    internal IEnumerable<PyObject> FieldValues => _fields.Values;
+
     /// <summary>
     /// Methods the host exposes on this value, by name.
     /// </summary>

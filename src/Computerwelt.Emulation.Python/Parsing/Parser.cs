@@ -82,6 +82,52 @@ public sealed class Parser
     private PythonSyntaxError Error(string message) =>
         new($"invalid syntax: {message}, got '{Current.Text}'", Current.Line, Current.Column);
 
+    /// <summary>
+    /// How deeply source may nest, counting every level the compiler and the evaluator will
+    /// recurse on: a bracket, a unary operator, a block, an <c>elif</c>, and each link of a
+    /// flat chain (<c>a + b + c</c>, <c>x.y.z</c>, <c>f()()()</c>) — a chain parses by
+    /// iteration into a tree as deep as it is long. Upstream's limit and message, which
+    /// follow CPython's limit on nested parentheses.
+    /// </summary>
+    internal const int MaxNestingDepth = 200;
+
+    /// <summary>
+    /// The nesting reached so far on this thread. Thread-wide rather than per parser,
+    /// because an f-string's replacement fields are parsed by a parser of their own and
+    /// still nest inside the source around them.
+    /// </summary>
+    [ThreadStatic]
+    private static int t_depth;
+
+    /// <summary>
+    /// Enters one level of nesting, refusing past <see cref="MaxNestingDepth"/> — or when
+    /// the host stack is nearly spent, which must be a syntax error and not a host stack
+    /// overflow that takes the process down.
+    /// </summary>
+    private void Deeper()
+    {
+        if (++t_depth > MaxNestingDepth || !System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+        {
+            throw new PythonSyntaxError("Source is too deeply nested", Current.Line, Current.Column);
+        }
+    }
+
+    /// <summary>Runs <paramref name="parse"/> one level deeper, giving the level back however it ends.</summary>
+    private TResult Nested<TResult>(Func<TResult> parse)
+    {
+        var saved = t_depth;
+
+        try
+        {
+            Deeper();
+            return parse();
+        }
+        finally
+        {
+            t_depth = saved;
+        }
+    }
+
     private T At<T>(T node, Token token) where T : PyNode =>
         node with { Line = token.Line, Column = token.Column };
 
@@ -773,7 +819,9 @@ public sealed class Parser
         || Current.Kind is TokenKind.Newline or TokenKind.Dedent
         || Current.Text is ")" or "]" or "}" or ":" or "=" or ";";
 
-    private List<Statement> ParseBlock()
+    private List<Statement> ParseBlock() => Nested(ParseBlockCore);
+
+    private List<Statement> ParseBlockCore()
     {
         Expect(":");
 
@@ -823,7 +871,9 @@ public sealed class Parser
             _index++;
             var test = ParseNamedExpression();
             var body = ParseBlock();
-            var orElse = ParseElseTail();
+
+            // An `elif` is an `if` nested in the else branch, and counted as one.
+            var orElse = Nested(ParseElseTail);
             return [At(new If(test, body, orElse), token)];
         }
 
@@ -1204,7 +1254,7 @@ public sealed class Parser
         return ParseExpression();
     }
 
-    private Expression ParseExpression() => ParseConditional();
+    private Expression ParseExpression() => Nested(ParseConditional);
 
     private Expression ParseConditional()
     {
@@ -1289,7 +1339,7 @@ public sealed class Parser
         }
 
         var token = Advance();
-        return At(new UnaryOp("not", ParseNot()), token);
+        return At(new UnaryOp("not", Nested(ParseNot)), token);
     }
 
     private Expression ParseComparison()
@@ -1351,11 +1401,21 @@ public sealed class Parser
     {
         var token = Current;
         var left = next();
+        var saved = t_depth;
 
-        while (Current.Kind == TokenKind.Operator && operators.Contains(Current.Text))
+        try
         {
-            var op = Advance().Text;
-            left = At(new BinaryOp(op, left, next()), token);
+            while (Current.Kind == TokenKind.Operator && operators.Contains(Current.Text))
+            {
+                // Each link makes the left-deep tree one level deeper.
+                Deeper();
+                var op = Advance().Text;
+                left = At(new BinaryOp(op, left, next()), token);
+            }
+        }
+        finally
+        {
+            t_depth = saved;
         }
 
         return left;
@@ -1366,13 +1426,13 @@ public sealed class Parser
         if (Current.Kind == TokenKind.Operator && Current.Text is "-" or "+" or "~")
         {
             var token = Advance();
-            return At(new UnaryOp(token.Text, ParseUnary()), token);
+            return At(new UnaryOp(token.Text, Nested(ParseUnary)), token);
         }
 
         if (Current.Is("await"))
         {
             var token = Advance();
-            return At(new Await(ParseUnary()), token);
+            return At(new Await(Nested(ParseUnary)), token);
         }
 
         return ParsePower();
@@ -1390,16 +1450,36 @@ public sealed class Parser
             return left;
         }
 
-        return At(new BinaryOp("**", left, ParseUnary()), token);
+        return At(new BinaryOp("**", left, Nested(ParseUnary)), token);
     }
 
     private Expression ParsePostfix()
+    {
+        var saved = t_depth;
+
+        try
+        {
+            return ParsePostfixCore();
+        }
+        finally
+        {
+            t_depth = saved;
+        }
+    }
+
+    private Expression ParsePostfixCore()
     {
         var token = Current;
         var value = ParsePrimary();
 
         while (true)
         {
+            if (Current.Is(".") || Current.Is("(") || Current.Is("["))
+            {
+                // Each suffix wraps the value so far: the tree deepens by one.
+                Deeper();
+            }
+
             if (Match("."))
             {
                 value = At(new Attribute(value, Advance().Text), token);

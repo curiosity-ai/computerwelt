@@ -263,6 +263,9 @@ public static class StringFormatter
             return text;
         }
 
+        // A width is a size the program chose: `'%1000000000d' % 1` is a MemoryError.
+        VirtualMachine.CheckAllocation(2L * width);
+
         if (flags.Contains('-', StringComparison.Ordinal))
         {
             return text.PadRight(width);
@@ -713,6 +716,8 @@ public static class StringFormatter
             return text;
         }
 
+        VirtualMachine.CheckAllocation(2L * spec.Width);
+
         // Numbers default to right alignment; everything else to left. A leading `0` pads
         // after the sign for a number, but a string has no sign, so it keeps left alignment
         // and gains a run of zeros on the right.
@@ -786,8 +791,11 @@ public static class StringFormatter
         var fixedWidth = head + tail.Length;
         var grouped = Group(digits, spec.Grouping, size);
 
+        VirtualMachine.CheckAllocation(2L * spec.Width);
+
         for (var zeros = 1; fixedWidth + grouped.Length < spec.Width; zeros++)
         {
+            VirtualMachine.Tick();
             grouped = Group(new string('0', zeros) + digits, spec.Grouping, size);
         }
 

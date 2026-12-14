@@ -161,11 +161,261 @@ public sealed class VirtualMachine
 
     private void CheckCancellation()
     {
-        if ((_instructionCount & 0x3FF) == 0 && Cancellation.IsCancellationRequested)
+        if ((_instructionCount & 0x3FF) == 0)
+        {
+            Checkpoint();
+        }
+    }
+
+    /// <summary>When the run must end by (a <see cref="System.Diagnostics.Stopwatch"/> timestamp), or 0 for no deadline.</summary>
+    private long _deadline;
+
+    /// <summary>The thread whose allocation counter <see cref="_allocationMark"/> was read on.</summary>
+    private int _allocationThread = -1;
+
+    /// <summary>The thread's allocation count when memory was last measured.</summary>
+    private long _allocationMark;
+
+    [ThreadStatic]
+    private static int t_ticks;
+
+    /// <summary>
+    /// The thread's allocation count when the innermost builtin now running was entered, or
+    /// -1 outside one.
+    /// </summary>
+    /// <remarks>
+    /// What a builtin is building — the list <c>list(range(10**9))</c> is filling — is held
+    /// in host locals the measurement cannot reach, so while a builtin runs, everything the
+    /// thread allocated since it was entered is charged as well.
+    /// </remarks>
+    private long _builtinMark = -1;
+
+    /// <summary>Notes the entry into a builtin, returning the mark to restore when it returns.</summary>
+    private long EnterBuiltin()
+    {
+        var outer = _builtinMark;
+
+        if (_limits.MaxMemory is not null)
+        {
+            _builtinMark = GC.GetAllocatedBytesForCurrentThread();
+        }
+
+        return outer;
+    }
+
+    /// <summary>
+    /// What the innermost running builtin has allocated and is still holding, approximately.
+    /// </summary>
+    /// <remarks>
+    /// The thread's allocations since the builtin began include garbage — a callback's
+    /// temporaries — which a collection would have freed; the growth of the heap since then
+    /// excludes it. Neither alone is right; the smaller of the two is never more than what
+    /// the builtin can be holding.
+    /// </remarks>
+    private long InFlight(long allocated)
+    {
+        if (_builtinMark < 0)
+        {
+            return 0;
+        }
+
+        var sinceEntry = allocated - _builtinMark;
+
+        if (sinceEntry < (4L << 20))
+        {
+            return Math.Max(0, sinceEntry);
+        }
+
+        var heap = GC.GetTotalMemory(forceFullCollection: false);
+        ObserveHeap(allocated, heap);
+
+        return Math.Max(0, Math.Min(sinceEntry, heap - _heapAtMark!.Value.Heap));
+    }
+
+    /// <summary>
+    /// Takes the heap's size at the innermost builtin's entry — estimated, at the first
+    /// checkpoint after it has allocated a little, as the heap now less what it allocated.
+    /// </summary>
+    /// <remarks>
+    /// Reading the heap's size on every builtin call would cost every program; reading it
+    /// once a builtin turns out to allocate costs only those, and the estimate is off by at
+    /// most what one checkpoint interval allocated.
+    /// </remarks>
+    private void ObserveHeap(long allocated, long? heap = null)
+    {
+        if (_builtinMark < 0 || _heapAtMark?.Mark == _builtinMark)
+        {
+            return;
+        }
+
+        var sinceEntry = allocated - _builtinMark;
+        _heapAtMark = (_builtinMark, (heap ?? GC.GetTotalMemory(forceFullCollection: false)) - sinceEntry);
+    }
+
+    private (long Mark, long Heap)? _heapAtMark;
+
+    /// <summary>
+    /// Starts the run's clock: from here, <see cref="ExecutionLimits.Timeout"/> is counted.
+    /// Called when a run begins; a nested module run does not restart it.
+    /// </summary>
+    internal void StartClock()
+    {
+        if (_deadline == 0 && _limits.Timeout is { } timeout)
+        {
+            _deadline = System.Diagnostics.Stopwatch.GetTimestamp()
+                + (long)(timeout.TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
+        }
+    }
+
+    /// <summary>
+    /// Enforces the run's time and memory limits, and its cancellation, now.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// The instruction loop calls this every 1024 instructions, which is enough for code
+    /// that runs as bytecode and not for one instruction that runs for a minute — a
+    /// <c>sorted</c> of two million items, a <c>repr</c> of a huge list. Builtins that loop
+    /// over their input call <see cref="Tick"/>, which calls this at a bounded cost.
+    /// </para>
+    /// <para>
+    /// A timeout and a memory overrun end the program the way upstream ends it: as an error
+    /// no <c>except</c> can catch (<see cref="ResourceLimitExceededException"/>), turned into
+    /// the run's result by whoever started the run. Cancellation stays a host exception.
+    /// </para>
+    /// </remarks>
+    public void Checkpoint() => CheckpointCore(insideBuiltin: false);
+
+    private void CheckpointCore(bool insideBuiltin)
+    {
+        if (Cancellation.IsCancellationRequested)
         {
             throw new OperationCanceledException(Cancellation);
         }
+
+        if (_deadline != 0 && System.Diagnostics.Stopwatch.GetTimestamp() > _deadline)
+        {
+            throw new ResourceLimitExceededException(new PyException(
+                PyExceptionType.TimeoutError,
+                $"time limit exceeded: {_limits.Timeout!.Value.TotalSeconds:0.###}s"));
+        }
+
+        CheckMemory(insideBuiltin);
     }
+
+    /// <summary>
+    /// A per-item checkpoint for a loop inside a builtin: calls <see cref="Checkpoint"/>
+    /// on the running machine once every 64 calls, and costs an increment otherwise.
+    /// </summary>
+    public static void Tick()
+    {
+        if ((++t_ticks & 63) == 0 && s_running is { } machine)
+        {
+            machine.CheckpointCore(insideBuiltin: true);
+        }
+    }
+
+    /// <summary>
+    /// Measures what the program holds when it has allocated enough since the last
+    /// measurement to matter, and ends it with <c>MemoryError</c> past
+    /// <see cref="ExecutionLimits.MaxMemory"/>.
+    /// </summary>
+    /// <remarks>
+    /// The trigger is the thread's own allocation counter, so a run that allocates nothing
+    /// pays nothing and one sharing the process with other tenants is not charged for
+    /// theirs. The measurement walks what the program can reach (<see cref="MemoryEstimator"/>):
+    /// it is approximate, but it is this program's memory and nobody else's, and since it
+    /// runs at most once per quarter of the limit allocated, its cost is amortised.
+    /// </remarks>
+    private void CheckMemory(bool insideBuiltin)
+    {
+        if (_limits.MaxMemory is not { } limit)
+        {
+            return;
+        }
+
+        var allocated = GC.GetAllocatedBytesForCurrentThread();
+        var thread = Environment.CurrentManagedThreadId;
+
+        if (thread != _allocationThread)
+        {
+            _allocationThread = thread;
+            _allocationMark = allocated;
+            return;
+        }
+
+        if (insideBuiltin && _builtinMark >= 0 && allocated - _builtinMark >= (1L << 20))
+        {
+            ObserveHeap(allocated);
+        }
+
+        if (allocated - _allocationMark < Math.Max(limit / 4, 4L << 20))
+        {
+            return;
+        }
+
+        _allocationMark = allocated;
+
+        // A builtin's work in progress is not reachable from the program yet; count it.
+        var inFlight = insideBuiltin ? InFlight(allocated) : 0;
+
+        var used = MemoryEstimator.Estimate(this, limit - inFlight) + inFlight;
+
+        // The measurement allocates too; what it allocated is not the program's, and must
+        // not count towards the next one or the next one comes at once, and so on.
+        var afterMeasuring = GC.GetAllocatedBytesForCurrentThread();
+
+        if (_builtinMark >= 0)
+        {
+            // Nor is it the running builtin's work in progress.
+            _builtinMark += afterMeasuring - allocated;
+        }
+
+        _allocationMark = afterMeasuring;
+
+        if (used > limit)
+        {
+            throw MemoryLimit(used, limit);
+        }
+    }
+
+    /// <summary>
+    /// Refuses an allocation of about <paramref name="bytes"/> that one operation is about
+    /// to make, when it alone would pass <see cref="ExecutionLimits.MaxMemory"/>.
+    /// </summary>
+    /// <remarks>
+    /// <c>'a' * 10**9</c> asks for its whole result at once, before any periodic measurement
+    /// could see it, so the operations that size their result up front check it here first —
+    /// upstream's <c>check_large_result</c>. With no machine running, the default limit
+    /// applies, so a host calling an operator directly is protected too.
+    /// </remarks>
+    public static void CheckAllocation(long bytes)
+    {
+        if (bytes < 100_000)
+        {
+            return;
+        }
+
+        var limit = s_running is { } machine ? machine._limits.MaxMemory : ExecutionLimits.Default.MaxMemory;
+
+        if (limit is { } max && bytes > max)
+        {
+            throw MemoryLimit(bytes, max);
+        }
+
+        // A large allocation is also a moment to see whether what the program already holds
+        // has grown past the limit: a loop of a few instructions that each allocate a
+        // megabyte would otherwise overshoot by a thousand megabytes before the instruction
+        // loop's next look. Amortised, like every other measurement.
+        if (bytes >= (1L << 20) && s_running is { } running)
+        {
+            running.CheckMemory(insideBuiltin: false);
+        }
+    }
+
+    private static ResourceLimitExceededException MemoryLimit(long used, long limit) =>
+        new(new PyException(
+            PyExceptionType.MemoryError,
+            $"memory limit exceeded: {used} bytes > {limit} bytes"));
 
     /// <summary>
     /// Readies a long-lived machine for its next unit of work — a notebook cell: the
@@ -174,6 +424,7 @@ public sealed class VirtualMachine
     /// </summary>
     public void ResetForNextRun()
     {
+        _deadline = 0;
         _instructionCount = 0;
         _depth = 0;
         _stdout.Clear();
@@ -225,6 +476,7 @@ public sealed class VirtualMachine
         ArgumentNullException.ThrowIfNull(globals);
 
         using var scope = Enter();
+        StartClock();
         var frame = new Frame(code, globals, [], null);
         return Execute(frame);
     }
@@ -328,16 +580,49 @@ public sealed class VirtualMachine
         switch (callable)
         {
             case PyBuiltinFunction builtin:
-                return builtin.Invoke(arguments, keywords);
+            {
+                var outer = EnterBuiltin();
+
+                try
+                {
+                    return builtin.Invoke(arguments, keywords);
+                }
+                finally
+                {
+                    _builtinMark = outer;
+                }
+            }
 
             case PyBoundMethod method:
-                return method.Invoke(arguments, keywords);
+            {
+                var outer = EnterBuiltin();
+
+                try
+                {
+                    return method.Invoke(arguments, keywords);
+                }
+                finally
+                {
+                    _builtinMark = outer;
+                }
+            }
 
             case PyFunction function:
                 return CallFunction(function, arguments, keywords);
 
             case PyType builtinType:
-                return builtinType.Construct(arguments, keywords);
+            {
+                var outer = EnterBuiltin();
+
+                try
+                {
+                    return builtinType.Construct(arguments, keywords);
+                }
+                finally
+                {
+                    _builtinMark = outer;
+                }
+            }
 
             case PyClass type:
                 return type.Behaviour?.Call(this, type, arguments, keywords)
@@ -611,6 +896,16 @@ public sealed class VirtualMachine
     /// </remarks>
     public RecursionLevel EnterRecursion()
     {
+        ChargeRecursion();
+        return new RecursionLevel(this);
+    }
+
+    /// <summary>
+    /// Charges one level of host recursion without a scope; <see cref="ReleaseRecursion"/>
+    /// gives it back. For a guard whose enter and exit are separate calls.
+    /// </summary>
+    internal void ChargeRecursion()
+    {
         if (++_depth > RecursionLimit)
         {
             _depth--;
@@ -618,8 +913,15 @@ public sealed class VirtualMachine
                 PyExceptionType.RecursionError, "maximum recursion depth exceeded"));
         }
 
-        return new RecursionLevel(this);
+        if (!System.Runtime.CompilerServices.RuntimeHelpers.TryEnsureSufficientExecutionStack())
+        {
+            _depth--;
+            throw RecursionGuard.StackExhausted();
+        }
     }
+
+    /// <summary>Gives back a level charged with <see cref="ChargeRecursion"/>.</summary>
+    internal void ReleaseRecursion() => _depth--;
 
     /// <summary>
     /// One level of host recursion, given back when disposed — a struct, so <c>using var</c>
@@ -1236,6 +1538,48 @@ public sealed class VirtualMachine
     /// </summary>
     internal bool RunUntilYield(Frame frame)
     {
+        if (_builtinMark < 0)
+        {
+            return RunUntilYieldCore(frame);
+        }
+
+        var outer = LeaveBuiltin(out var start);
+
+        try
+        {
+            return RunUntilYieldCore(frame);
+        }
+        finally
+        {
+            ReturnToBuiltin(outer, start);
+        }
+    }
+
+    /// <summary>
+    /// Steps out of the running builtin's accounting while Python code runs inside it — a
+    /// generator it pulls from, a key function it calls.
+    /// </summary>
+    /// <remarks>
+    /// What Python code allocates is the program's to hold or drop, and is measured where
+    /// the program can reach it; counting it as the builtin's work in progress as well
+    /// would charge every temporary a callback makes. So the builtin's mark is suspended
+    /// for the frame and moved on by what the frame allocated when it returns.
+    /// </remarks>
+    private long LeaveBuiltin(out long start)
+    {
+        var outer = _builtinMark;
+        start = GC.GetAllocatedBytesForCurrentThread();
+        _builtinMark = -1;
+        return outer;
+    }
+
+    private void ReturnToBuiltin(long outer, long start) =>
+        _builtinMark = outer + (GC.GetAllocatedBytesForCurrentThread() - start);
+
+    private bool RunUntilYieldCore(Frame frame)
+    {
+        RecursionGuard.EnsureStack();
+
         while (frame.InstructionPointer < frame.Code.Instructions.Count)
         {
             var instruction = frame.Code.Instructions[frame.InstructionPointer];
@@ -1278,6 +1622,28 @@ public sealed class VirtualMachine
     /// <summary>Runs a frame to completion and returns its result.</summary>
     internal PyObject Execute(Frame frame)
     {
+        if (_builtinMark < 0)
+        {
+            return ExecuteCore(frame);
+        }
+
+        var outer = LeaveBuiltin(out var start);
+
+        try
+        {
+            return ExecuteCore(frame);
+        }
+        finally
+        {
+            ReturnToBuiltin(outer, start);
+        }
+    }
+
+    private PyObject ExecuteCore(Frame frame)
+    {
+        // Every frame is a recursion in the host, and not every route here charges the
+        // call depth (a generator resumed from inside another's `__next__`).
+        RecursionGuard.EnsureStack();
         CallStack.Add(frame);
 
         try
@@ -2993,6 +3359,37 @@ public sealed record ExecutionLimits
     /// </para>
     /// </remarks>
     public int MaxDirectoryDepth { get; init; } = 64;
+
+    /// <summary>
+    /// The longest the run may take, or <see langword="null"/> for no limit of its own.
+    /// Default null.
+    /// </summary>
+    /// <remarks>
+    /// Upstream's <c>max_duration</c>. A host running Python inside a wider budget — the
+    /// shell's <c>python</c> command — enforces that budget through the run's cancellation
+    /// instead, which is checked at the same points. Either way the check reaches inside
+    /// long-running builtins, not only between instructions. Reaching it ends the run with a
+    /// <c>TimeoutError</c> the program cannot catch.
+    /// </remarks>
+    public TimeSpan? Timeout { get; init; }
+
+    /// <summary>
+    /// The memory the program may hold, in bytes, or <see langword="null"/> for no limit.
+    /// Default 256 MiB.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Upstream's <c>max_memory</c>. What the program can reach is measured — approximately,
+    /// at the size its objects take in this process — whenever it has allocated a quarter of
+    /// the limit since the last measurement; and an operation that sizes a large result up
+    /// front (<c>'a' * n</c>, <c>str.join</c>, <c>x ** y</c>) is refused before it allocates.
+    /// </para>
+    /// <para>
+    /// Reaching it ends the run with a <c>MemoryError</c> the program cannot catch: a
+    /// program that could catch it could keep the memory it was refused.
+    /// </para>
+    /// </remarks>
+    public long? MaxMemory { get; init; } = 256L * 1024 * 1024;
 
     /// <summary>
     /// The longest a single <c>time.sleep</c> may wait. Default one hour.

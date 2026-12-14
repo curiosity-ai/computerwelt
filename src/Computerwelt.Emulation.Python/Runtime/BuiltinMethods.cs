@@ -257,6 +257,8 @@ public static class BuiltinMethods
                             builder.Append(separator);
                         }
 
+                        VirtualMachine.Tick();
+                        VirtualMachine.CheckAllocation(2L * (builder.Length + piece.Value.Length));
                         builder.Append(piece.Value);
                         first = false;
                     }
@@ -273,6 +275,19 @@ public static class BuiltinMethods
                     var count = arguments.Length > 2 ? Int(arguments[2], "count")
                         : keywords?.TryGetValue(new PyStr("count"), out var limit) == true ? Int(limit, "count")
                         : -1;
+
+                    // Upstream's check_replace_size: an expanding replacement is sized at the
+                    // most matches the text could hold, before anything is built.
+                    if (to.Length > from.Length)
+                    {
+                        long matches = from.Length == 0 ? text.Length + 1L : text.Length / from.Length;
+                        if (count >= 0)
+                        {
+                            matches = Math.Min(matches, count);
+                        }
+
+                        VirtualMachine.CheckAllocation(2L * (text.Length + (matches * (to.Length - from.Length))));
+                    }
 
                     if (count < 0)
                     {
@@ -426,6 +441,8 @@ public static class BuiltinMethods
                         return new PyStr(text);
                     }
 
+                    VirtualMachine.CheckAllocation(2L * width);
+
                     // A sign stays in front of the padding.
                     return new PyStr(text.Length > 0 && text[0] is '-' or '+'
                         ? text[0] + text[1..].PadLeft(width - 1, '0')
@@ -443,6 +460,8 @@ public static class BuiltinMethods
                     {
                         return new PyStr(text);
                     }
+
+                    VirtualMachine.CheckAllocation(2L * width);
 
                     if (name == "ljust")
                     {
@@ -544,6 +563,7 @@ public static class BuiltinMethods
                             // A tab size of zero or less deletes the tab rather than
                             // advancing to a tab stop there is no room for.
                             var advance = size > 0 ? size - (column % size) : 0;
+                            VirtualMachine.CheckAllocation(2L * ((long)builder.Length + advance));
                             builder.Append(' ', advance);
                             column += advance;
                             continue;
@@ -1608,16 +1628,9 @@ public static class BuiltinMethods
     {
         "bit_length" => Method(name, receiver, static (self, _, _) =>
         {
-            var value = BigInteger.Abs(((PyInt)self).Value);
-            var bits = 0;
-
-            while (!value.IsZero)
-            {
-                value >>= 1;
-                bits++;
-            }
-
-            return PyInt.From(bits);
+            // Read off the representation: shifting one bit at a time was quadratic, and a
+            // single call on a large number held the run past any deadline.
+            return PyInt.From(BigInteger.Abs(((PyInt)self).Value).GetBitLength());
         }),
 
         "to_bytes" => Method(name, receiver, static (self, arguments, _) =>

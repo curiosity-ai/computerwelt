@@ -181,6 +181,33 @@ Recorded, not fixed, because upstream defines the surface and this port follows 
 | `open(..., newline='')` | Refused, though nothing here translates line endings and it would describe what already happens. `tests/monty-spec/open__fs.py` pins the refusal; binary mode is the way to ask for exact bytes |
 | `shutil`, `argparse`, `difflib`, `tempfile`, `struct`, … | Not ported. `StandardLibrarySurfaceTests` lists the set in both directions, so adding one is a deliberate edit rather than a silent widening |
 
+### Host stack, time and memory: the limits a script used to get round
+
+A security review found three ways a script could end the host process or outlast its
+budget, all now closed, each with tests (`NestingLimitTests`, `RealFileSystemReadLimitTests`,
+and `ResourceLimitTests` in the Python and joined suites).
+
+| Hole | What it was | What bounds it now |
+|---|---|---|
+| Host stack overflow | every recursive-descent parser and evaluator had no depth guard, so `$(( $(cat f) ))` over 100k `(`, `awk`/`bc`/`expr`/`sed`/`jq`/`yq` over the same, Python source nested 200k deep, or `repr`/`==`/`hash` of a list nested a million deep killed the process — .NET cannot catch a stack overflow | depth caps where the language has one (bash parser: upstream's 100, clamped to 256, `AST nesting too deep`; arithmetic: bash's 1024, `expression recursion level exceeded`; Python source: Monty's 200, `Source is too deeply nested`, counting each link of a flat chain as Monty does; container `repr`/`==`/ordering/`hash`: charged to the call depth as upstream does — a repr past it elides as `[...]`, the rest raise `RecursionError`; jq filters and YAML: 256, the JSON reader's), and `RuntimeHelpers.TryEnsureSufficientExecutionStack` as the backstop at every recursion point (`HostStack` in the shell, `RecursionGuard.EnsureStack` in Python), raising the same errors |
+| Flat input that recursed anyway | `a; b; c` parsed right-recursively, a function body was a left-deep chain executed by recursion, `elif` recursed in parser and interpreter, and line numbers were recounted from the start for every command (parsing quadratic) | lists and `elif` chains parsed and run in loops; the line count carried forward |
+| Quadratic memory before the stack ran out | `{a,{a,…}}`, `${x:-${x:-…}}` and `@(@(…))` copied the rest of the text at every level | brace expansion's total work (64M chars), word nesting (128), extglob groups per match (256) |
+| Python timeout | checked every 1024 instructions, so one `sorted` of 2M items ran a minute past it | `VirtualMachine.Checkpoint` (cancellation, `ExecutionLimits.Timeout`, memory) called from the instruction loop and, through `Tick`, inside sorting, `join`, `repr`, iteration, sequence equality and repetition; the shell's `python` passes what is left of the shell's timeout as the deadline. A timeout is a `TimeoutError` no `except` can catch, as upstream |
+| Python memory | unbounded until `OutOfMemoryException` came out of `ExecAsync` | `ExecutionLimits.MaxMemory` (default 256 MiB, `PythonOptions.MaxMemory` in the join): what the program can reach is walked (`MemoryEstimator`) every quarter-limit the thread allocates, plus a running builtin's own work in progress; operations that size a result up front (`*`, `+`, `join`, `**`, `<<`, big-int products, `ljust`, format widths, `replace`) are refused before they allocate. A `MemoryError` no `except` can catch. `OutOfMemoryException` and `InsufficientExecutionStackException` are translated at `PythonRunner`/`PythonSession` and `Bash.ExecAsync` as a last resort |
+| `eval ")"` | `ParseException` out of `ExecAsync` | status 2 and the script carries on, for `eval`, `source`, traps, aliases and substitutions |
+| `RealFileSystem` | reading a host FIFO blocked forever (.NET reports special files as regular), reads had no size cap, `offset + length` could wrap | the host's file type is asked of the kernel (`statx`/`stat`) and anything but a regular file refused; reads held to `MaxFileBytes` as they arrive; size sums saturate |
+
+Found on the way and fixed: `if … elif` dropped the first condition and branch when an
+`elif` followed (the outer `if` was replaced by the `elif`), and `int.bit_length` shifted one
+bit at a time (quadratic, and uninterruptible).
+
+Still open: the time limit cannot interrupt a single call into host code — one big-integer
+multiplication (bounded to seconds by charging products at 16x their size), one regex match
+(bounded by the regex timeout), one extglob match. The bash interpreter's own timeout is
+still polled between commands, so a single long builtin (an extglob pattern with heavy
+backtracking) can overrun it. Memory is measured per run, approximately, at .NET object sizes;
+a host-supplied `PythonRunner.Modules` object is counted against every run that reaches it.
+
 ## The notebook round  (sessions, the language gaps, the data stack)
 
 The goal was a Python shell inside the product in the style of a notebook: code people

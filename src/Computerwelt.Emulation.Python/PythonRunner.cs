@@ -285,7 +285,41 @@ public sealed class PythonRunner
                 Globals = globals,
             };
         }
+        catch (Exception failure) when (ResourceFailure(failure) is { } exception)
+        {
+            return new RunResult
+            {
+                Succeeded = false,
+                Stdout = machine.Stdout,
+                Stderr = machine.Stderr,
+                ExitCode = 1,
+                Exception = exception,
+                Traceback = exception.FormatTraceback(fileName),
+                Globals = globals,
+            };
+        }
     }
+
+    /// <summary>
+    /// The Python error a run ends with when a resource gave out underneath it, or null for
+    /// any other exception.
+    /// </summary>
+    /// <remarks>
+    /// A limit the machine enforces arrives as <see cref="ResourceLimitExceededException"/>.
+    /// The other two are the last resort behind the limits: a recursion no depth cap
+    /// anticipated reaching the host stack's margin, and the host refusing an allocation
+    /// no measurement saw coming. Each is a resource the program used up — so it ends the
+    /// program, as <c>RecursionError</c> or <c>MemoryError</c>, rather than crossing into
+    /// the host as though the host had failed.
+    /// </remarks>
+    internal static PyException? ResourceFailure(Exception failure) => failure switch
+    {
+        ResourceLimitExceededException limit => limit.Exception,
+        InsufficientExecutionStackException => new PyException(
+            PyExceptionType.RecursionError, "maximum recursion depth exceeded"),
+        OutOfMemoryException => new PyException(PyExceptionType.MemoryError, "out of memory"),
+        _ => null,
+    };
 
     /// <summary>
     /// Arranges for the host's libraries to be built when, and only when, a program imports

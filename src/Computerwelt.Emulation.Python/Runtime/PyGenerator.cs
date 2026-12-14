@@ -28,8 +28,14 @@ public sealed class PyGenerator : PyObject
     private bool _running;
 
     /// <summary>Creates a generator over a prepared frame.</summary>
-    internal PyGenerator(VirtualMachine machine, VirtualMachine.Frame frame) =>
+    internal PyGenerator(VirtualMachine machine, VirtualMachine.Frame frame)
+    {
+        Frame = frame;
         _enumerator = GeneratorRunner.Run(machine, frame, _channel).GetEnumerator();
+    }
+
+    /// <summary>The suspended frame, whose locals are memory the program holds.</summary>
+    internal VirtualMachine.Frame Frame { get; }
 
     /// <inheritdoc />
     public override string TypeName => "generator";

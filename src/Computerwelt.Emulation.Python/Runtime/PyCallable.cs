@@ -338,7 +338,13 @@ public class PyIterator : PyObject
     public override string Repr() => Describe?.Invoke() ?? $"<{TypeName} object>";
 
     /// <summary>Advances the iterator. Returns null when exhausted.</summary>
-    public virtual PyObject? Next() => _advance();
+    public virtual PyObject? Next()
+    {
+        // An iterator over an iterator over an iterator advances by recursion.
+        RecursionGuard.EnsureStack();
+        VirtualMachine.Tick();
+        return _advance();
+    }
 
     /// <inheritdoc />
     public override IEnumerable<PyObject>? Iterate()

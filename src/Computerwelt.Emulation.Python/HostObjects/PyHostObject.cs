@@ -323,7 +323,7 @@ public sealed class PyHostObject : PyObject, IPyAttributeNames, IPyHasShape
         {
             throw Translate(aggregate.InnerExceptions[0]);
         }
-        catch (Exception e) when (e is not PyRaise and not OperationCanceledException)
+        catch (Exception e) when (e is not PyRaise and not OperationCanceledException and not ResourceLimitExceededException)
         {
             throw Translate(e);
         }
@@ -331,7 +331,7 @@ public sealed class PyHostObject : PyObject, IPyAttributeNames, IPyHasShape
 
     private static Exception Translate(Exception exception) => exception switch
     {
-        PyRaise or OperationCanceledException => exception,
+        PyRaise or OperationCanceledException or ResourceLimitExceededException => exception,
         TargetInvocationException { InnerException: { } inner } => Translate(inner),
         AggregateException { InnerExceptions.Count: 1 } aggregate => Translate(aggregate.InnerExceptions[0]),
         ArgumentException or FormatException => new PyRaise(PyErrors.ValueError(exception.Message)),

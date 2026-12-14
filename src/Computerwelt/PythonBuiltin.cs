@@ -61,10 +61,18 @@ public sealed class PythonBuiltin : IBuiltin
         // the surrounding shell commands wrote.
         var options = _options.MaxSleep is null ? _options with { MaxSleep = context.Budget.Limits.MaxSleep } : _options;
 
-        var runner = options.CreateRunner(new ShellFileSystem(
-            context.FileSystem,
-            () => context.State.WorkingDirectory,
-            () => context.State.ExportedEnvironment()));
+        // The program may run for what is left of the shell's timeout and no longer. The
+        // shell checks its clock between commands; the machine checks this deadline inside
+        // its instruction loop and inside long builtins, so one `sorted` of a huge list
+        // cannot hold the shell past its budget.
+        var remaining = context.Budget.Limits.Timeout - context.Budget.Elapsed;
+
+        var runner = options.CreateRunner(
+            new ShellFileSystem(
+                context.FileSystem,
+                () => context.State.WorkingDirectory,
+                () => context.State.ExportedEnvironment()),
+            remaining > TimeSpan.Zero ? remaining : TimeSpan.Zero);
 
         // A sleep is shortened to what is left of the shell's timeout, exactly as the shell's own
         // `sleep` is, so a program cannot hold the run past it.
@@ -228,6 +236,17 @@ public sealed record PythonOptions
     public TimeSpan? MaxSleep { get; init; }
 
     /// <summary>
+    /// The memory one invocation's program may hold, in bytes, or <see langword="null"/> for
+    /// no limit. Default 256 MiB, the Python default.
+    /// </summary>
+    /// <remarks>
+    /// Reaching it ends the program with a <c>MemoryError</c> it cannot catch, and the command
+    /// with status 1 — the shell and every other tenant of the process carry on. See
+    /// <see cref="PythonLimits.MaxMemory"/>.
+    /// </remarks>
+    public long? MaxMemory { get; init; } = PythonLimits.Default.MaxMemory;
+
+    /// <summary>
     /// Extra libraries the host makes importable from Python.
     /// </summary>
     /// <remarks>
@@ -265,14 +284,19 @@ public sealed record PythonOptions
         new(StringComparer.Ordinal);
 
     /// <summary>Builds a runner configured from these options, over <paramref name="fileSystem"/>.</summary>
-    public PythonRunner CreateRunner(IPyFileSystem? fileSystem)
+    public PythonRunner CreateRunner(IPyFileSystem? fileSystem) => CreateRunner(fileSystem, timeout: null);
+
+    /// <summary>Builds a runner whose runs may take no longer than <paramref name="timeout"/>.</summary>
+    internal PythonRunner CreateRunner(IPyFileSystem? fileSystem, TimeSpan? timeout)
     {
         var runner = new PythonRunner(new PythonLimits
         {
+            Timeout = timeout,
             MaxInstructions = MaxInstructions,
             MaxRecursionDepth = MaxRecursionDepth,
             MaxDirectoryDepth = MaxDirectoryDepth,
             MaxSleep = MaxSleep ?? PythonLimits.Default.MaxSleep,
+            MaxMemory = MaxMemory,
         })
         {
             FileSystem = fileSystem,
