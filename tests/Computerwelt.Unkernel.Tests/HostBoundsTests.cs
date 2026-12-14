@@ -231,4 +231,27 @@ public class HostBoundsTests
         Assert.Equal(ExitKind.Fatal, r.Kind);
         Assert.Contains("kernel stacks at once", r.Reason, StringComparison.Ordinal);
     }
+
+    [Fact]
+    public async Task KernelStacks_AreCountedForTheWholeProcess()
+    {
+        using var k = new Kernel(new KernelOptions { Log = _ => { } });
+        _ = k.BootAsync();
+        await k.ExecAsync("true", options: new GuestExecOptions { ConnectTimeout = TimeSpan.FromMinutes(2) });
+        Assert.True(Kernel.ProcessLiveStacks >= k.LiveStacks);
+        Assert.True(Kernel.MaxProcessStacks > Kernel.DefaultMaxStacks);
+    }
+
+    // --- D: files of guest memory ------------------------------------------------------------
+
+    [Fact]
+    public void GuestMemory_GoesToAFolderOnlyThisUserCanOpen()
+    {
+        if (OperatingSystem.IsWindows()) return;
+        using var region = Wacs.Core.Runtime.Types.MappedMemory.Create(1 << 16);
+        string folder = Wacs.Core.Runtime.Types.MappedMemory.ScratchDirectory;
+        if (Environment.GetEnvironmentVariable("COMPUTERWELT_MEMORY_DIR") is { Length: > 0 }) return;
+        Assert.DoesNotContain(Path.Combine(Path.GetTempPath(), "computerwelt-memory"), new[] { folder });
+        Assert.Equal(UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute, File.GetUnixFileMode(folder));
+    }
 }

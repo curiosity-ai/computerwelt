@@ -96,7 +96,17 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var k = new Kernel(_kernelOptions);
-        _kernel = k;
+        // Published under the lock Dispose takes: a Dispose racing this boot either sees the
+        // kernel and stops it, or this sees the sandbox disposed and never boots one.
+        lock (_life)
+        {
+            if (_disposed)
+            {
+                k.Dispose();
+                throw new ObjectDisposedException(nameof(LinuxSandbox));
+            }
+            _kernel = k;
+        }
         _booting.Value = true;
         Task<ExitResult> exited = k.BootAsync();
         // The first exec waits for the guest's server: that is "booted".
@@ -437,15 +447,22 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
         return await RunAsync(a[0], rest, ctx.Stdin?.Memory ?? default, null, ct).ConfigureAwait(false);
     }, llmHint: name + " CMD [ARGS...]: run a command on a real Linux machine (aarch64, busybox-style tools); its files are separate from this shell's", help: "usage: " + name + " COMMAND [ARG]...\nRuns COMMAND in the Linux sandbox and prints its output.\n");
 
-    bool _disposed;
+    volatile bool _disposed;
+    readonly Lock _life = new();
 
     /// <summary>Stops the kernel. Disk writes not flushed by the guest are lost.</summary>
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _kernel?.Dispose();
-        _startLock.Dispose();
+        Kernel? k;
+        lock (_life)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            k = _kernel;
+        }
+        k?.Dispose();
+        // _startLock is not disposed: a StartAsync racing this may still be waiting on it, and
+        // a SemaphoreSlim whose wait handle was never asked for holds nothing to release.
     }
 
     /// <inheritdoc/>

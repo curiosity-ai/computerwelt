@@ -38,7 +38,17 @@ internal sealed class ImageContentFile : IDisposable
         System.IO.Directory.CreateDirectory(directory);
         string path = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".content");
         var options = OperatingSystem.IsWindows() ? FileOptions.DeleteOnClose : FileOptions.None;
-        var stream = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.Read | FileShare.Delete, BufferSize, options);
+        // Owner-only from creation: an image pulled with credentials is not for other local users.
+        var create = new FileStreamOptions
+        {
+            Mode = FileMode.CreateNew,
+            Access = FileAccess.ReadWrite,
+            Share = FileShare.Read | FileShare.Delete,
+            BufferSize = BufferSize,
+            Options = options,
+        };
+        if (!OperatingSystem.IsWindows()) create.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        var stream = new FileStream(path, create);
         if (!OperatingSystem.IsWindows()) File.Delete(path);
         return new ImageContentFile(stream, maxLength);
     }

@@ -230,7 +230,7 @@ internal static class GuestRoot
     public static InMemoryFileSystem Copy(IFileSystem from)
     {
         var to = new InMemoryFileSystem(from.Limits);
-        CopyDir(from, to, VPath.Root);
+        CopyDir(from, to, VPath.Root, 0);
         return to;
     }
 
@@ -241,8 +241,12 @@ internal static class GuestRoot
         if (!t.IsCompletedSuccessfully) t.AsTask().GetAwaiter().GetResult();
     }
 
-    static void CopyDir(IFileSystem from, IFileSystem to, VPath dir)
+    /// <summary>How deep a seeded tree may go: the walk recurses, and must not exhaust a host stack.</summary>
+    const int MaxCopyDepth = 256;
+
+    static void CopyDir(IFileSystem from, IFileSystem to, VPath dir, int depth)
     {
+        if (depth > MaxCopyDepth) throw new InvalidOperationException($"the root file system nests deeper than {MaxCopyDepth} directories at {dir.Value}");
         FileMetadata dm = Sync(from.StatAsync(dir));
         foreach (DirectoryEntry e in Sync(from.ReadDirectoryAsync(dir)))
         {
@@ -252,7 +256,7 @@ internal static class GuestRoot
             {
                 case FileType.Directory:
                     Sync(to.CreateDirectoryAsync(p, true));
-                    CopyDir(from, to, p);
+                    CopyDir(from, to, p, depth + 1);
                     break;
                 case FileType.Symlink:
                     if (Sync(to.ExistsAsync(p))) Sync(to.RemoveAsync(p, true));

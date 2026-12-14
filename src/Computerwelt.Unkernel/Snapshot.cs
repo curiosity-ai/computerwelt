@@ -669,7 +669,15 @@ internal sealed class SnapshotMemory
             string directory = Wacs.Core.Runtime.Types.MappedMemory.ScratchDirectory;
             Directory.CreateDirectory(directory);
             string path = Path.Combine(directory, Guid.NewGuid().ToString("N") + ".snapshot");
-            _file = new FileStream(path, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None, 1);
+            // Owner-only from creation: the file holds a whole guest's memory.
+            _file = new FileStream(path, new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew,
+                Access = FileAccess.ReadWrite,
+                Share = FileShare.None,
+                BufferSize = 1,
+                UnixCreateMode = Wacs.Core.Runtime.Types.MappedMemory.PrivateFileMode,
+            });
             File.Delete(path);
             _file.SetLength(length);
         }

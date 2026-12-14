@@ -502,6 +502,15 @@ public sealed partial class Kernel : IDisposable
             Fatal($"more than {MaxStacks} kernel stacks at once");
             throw new StackDroppedException();
         }
+        // And the process's bound, across every kernel in it: two guests each under their own bound
+        // could still exhaust the process's threads or mappings between them.
+        if (Interlocked.Increment(ref s_processStackThreads) > MaxProcessStacks)
+        {
+            Interlocked.Decrement(ref s_processStackThreads);
+            Interlocked.Decrement(ref _stackThreads);
+            Fatal($"more than {MaxProcessStacks} kernel stacks in this process at once");
+            throw new StackDroppedException();
+        }
         var thread = new StackThread();
         thread.Assign(stack, body, what, started, pinned: false);
         try
@@ -514,7 +523,7 @@ public sealed partial class Kernel : IDisposable
         }
         catch (Exception e) when (e is OutOfMemoryException or ThreadStartException)
         {
-            Interlocked.Decrement(ref _stackThreads);
+            ReleaseStackThread();
             Fatal($"cannot start a thread for a kernel stack ({Volatile.Read(ref _stackThreads)} running): {e.Message}");
             throw new StackDroppedException();
         }
@@ -532,6 +541,24 @@ public sealed partial class Kernel : IDisposable
 
     int _stackThreads;
 
+    static int s_processStackThreads;
+
+    /// <summary>
+    /// The most kernel stacks (OS threads) all the kernels of this process have at once. Each guest task
+    /// is a thread with a reserved stack and its mappings, and the guest is untrusted: the default stays
+    /// well below what the default vm.max_map_count leaves for them. A kernel that would pass it ends.
+    /// </summary>
+    public static int MaxProcessStacks { get; set; } = 24576;
+
+    /// <summary>Kernel stack threads alive in this process, across every kernel.</summary>
+    internal static int ProcessLiveStacks => Volatile.Read(ref s_processStackThreads);
+
+    void ReleaseStackThread()
+    {
+        Interlocked.Decrement(ref _stackThreads);
+        Interlocked.Decrement(ref s_processStackThreads);
+    }
+
     /// <summary>Kernel stack threads alive now (running, parked or kept idle).</summary>
     internal int LiveStacks => Volatile.Read(ref _stackThreads);
 
@@ -545,7 +572,7 @@ public sealed partial class Kernel : IDisposable
         MappedMemory? mapping = Memory.Instance.Mapping;
         if (mapping is not null && !mapping.AddUser())
         {
-            Interlocked.Decrement(ref _stackThreads);
+            ReleaseStackThread();
             return;
         }
         try
@@ -595,7 +622,7 @@ public sealed partial class Kernel : IDisposable
             cpu.Runtime.ReleaseExecContext();
             thread.Gate.Dispose();
             mapping?.RemoveUser();
-            Interlocked.Decrement(ref _stackThreads);
+            ReleaseStackThread();
         }
     }
 
