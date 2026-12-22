@@ -55,6 +55,15 @@ public sealed class PyHostObject : PyObject, IPyAttributeNames, IPyHasShape
     /// <inheritdoc />
     public override string TypeName => Target.GetType().Name;
 
+    /// <inheritdoc />
+    public override void MeasureMemory(MemoryMeter meter)
+    {
+        ArgumentNullException.ThrowIfNull(meter);
+
+        // What is behind it is the host's: the program neither made it nor can drop it.
+        meter.Add(24);
+    }
+
     /// <summary>Wraps a host value for a program: converted when it is a plain value, a host object when the policy exposes its type.</summary>
     public static PyObject Wrap(object? value, HostObjectPolicy policy)
     {

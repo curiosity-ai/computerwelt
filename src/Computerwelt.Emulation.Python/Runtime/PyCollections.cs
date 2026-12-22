@@ -193,6 +193,19 @@ public sealed class PyList : PyObject
     public override string TypeName => "list";
 
     /// <inheritdoc />
+    public override void MeasureMemory(MemoryMeter meter)
+    {
+        ArgumentNullException.ThrowIfNull(meter);
+
+        meter.Add(56 + (8L * Items.Capacity));
+
+        foreach (var item in Items)
+        {
+            meter.Follow(item);
+        }
+    }
+
+    /// <inheritdoc />
     public override bool IsTruthy() => Items.Count > 0;
 
     /// <inheritdoc />
@@ -397,6 +410,21 @@ public class PyTuple : PyObject
     public override string TypeName => "tuple";
 
     /// <inheritdoc />
+    public override void MeasureMemory(MemoryMeter meter)
+    {
+        ArgumentNullException.ThrowIfNull(meter);
+
+        meter.Add(32 + (8L * Items.Count));
+
+        foreach (var item in Items)
+        {
+            meter.Follow(item);
+        }
+
+        meter.FollowFields(this, below: typeof(PyTuple));
+    }
+
+    /// <inheritdoc />
     public override bool IsTruthy() => Items.Count > 0;
 
     /// <inheritdoc />
@@ -565,6 +593,23 @@ public class PyDict : PyObject
 
     /// <inheritdoc />
     public override string TypeName => "dict";
+
+    /// <inheritdoc />
+    public override void MeasureMemory(MemoryMeter meter)
+    {
+        ArgumentNullException.ThrowIfNull(meter);
+
+        // The entries, with the index over the same keys.
+        meter.Add(96 + (40L * (_entries.Count + _index.Count) / 2));
+
+        foreach (var (key, value) in _entries)
+        {
+            meter.Follow(key);
+            meter.Follow(value);
+        }
+
+        meter.FollowFields(this, below: typeof(PyDict));
+    }
 
     /// <summary>The entries, in insertion order.</summary>
     public IReadOnlyList<KeyValuePair<PyObject, PyObject>> Entries => _entries;
@@ -918,6 +963,19 @@ public sealed class PySet : PyObject
 
     /// <inheritdoc />
     public override string TypeName => IsFrozen ? "frozenset" : "set";
+
+    /// <inheritdoc />
+    public override void MeasureMemory(MemoryMeter meter)
+    {
+        ArgumentNullException.ThrowIfNull(meter);
+
+        meter.Add(96 + (40L * _items.Count));
+
+        foreach (var item in _items.Values)
+        {
+            meter.Follow(item);
+        }
+    }
 
     /// <summary>The members, in insertion order.</summary>
     public IReadOnlyCollection<PyObject> Items => _items.Values;

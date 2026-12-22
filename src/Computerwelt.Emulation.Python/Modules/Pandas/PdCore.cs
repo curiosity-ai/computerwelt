@@ -385,6 +385,10 @@ internal sealed class PdColumn
     {
         Type = type;
         _values = values;
+
+        // Already allocated, and the moment to see what it brings the run to: a table is built
+        // a column at a time by code that runs no instructions in between.
+        VirtualMachine.CheckAllocation(8L * values.Length);
     }
 
     private PdColumn(DType type, PyObject[]? values, double[]? floats, long[]? longs, bool[]? bools)
@@ -394,6 +398,7 @@ internal sealed class PdColumn
         _floats = floats;
         _longs = longs;
         _bools = bools;
+        VirtualMachine.CheckAllocation(8L * (values?.Length ?? floats?.Length ?? longs?.Length ?? 0));
     }
 
     /// <summary>The dtype.</summary>

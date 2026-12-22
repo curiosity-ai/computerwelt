@@ -19,6 +19,10 @@ internal sealed class NdBuffer
         Kind = kind;
         Length = length;
 
+        // Refused before it is allocated when it alone passes the run's memory limit, and a
+        // moment to measure what the run already holds when it does not.
+        VirtualMachine.CheckAllocation(kind == DKind.Bool ? length : 8L * length);
+
         switch (kind)
         {
             case DKind.Bool:

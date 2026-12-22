@@ -25,6 +25,14 @@ public sealed class PyByteArray : PyObject
     public override string TypeName => "bytearray";
 
     /// <inheritdoc />
+    public override void MeasureMemory(MemoryMeter meter)
+    {
+        ArgumentNullException.ThrowIfNull(meter);
+
+        meter.Add(56 + Value.Capacity);
+    }
+
+    /// <inheritdoc />
     public override string Repr() => $"bytearray({Snapshot().Repr()})";
 
     /// <inheritdoc />

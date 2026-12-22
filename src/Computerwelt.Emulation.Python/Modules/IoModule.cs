@@ -265,9 +265,6 @@ public sealed class PyMemoryStream : PyObject
         return line;
     }
 
-    /// <summary>How much the stream holds, in characters — what the memory measurement charges it.</summary>
-    internal int BufferedLength => _buffer.Length;
-
     /// <summary>Writes at the current position, overwriting what is there.</summary>
     /// <remarks>
     /// Writing past the end zero-fills, as CPython does, so a seek-then-write does not

@@ -58,6 +58,26 @@ public sealed class PyFunction : PyCallable
     public override string TypeName => "function";
 
     /// <inheritdoc />
+    public override void MeasureMemory(MemoryMeter meter)
+    {
+        ArgumentNullException.ThrowIfNull(meter);
+
+        meter.Follow(Defaults);
+        meter.Follow(Globals);
+        meter.Follow(BoundSelf);
+        meter.FollowStorage(Code);
+
+        // What `f.name = value` stored, and the defaults laid out by position.
+        meter.FollowStorage(_fields);
+        meter.FollowStorage(_defaultsByPosition);
+
+        foreach (var cell in Closure.Values)
+        {
+            meter.Follow(cell.Value);
+        }
+    }
+
+    /// <inheritdoc />
     public override string Repr() => $"<function {Code.Name}>";
 
     /// <summary>
@@ -248,6 +268,17 @@ public sealed class PyBoundMethod : PyCallable
 
     /// <inheritdoc />
     public override string TypeName => "builtin_function_or_method";
+
+    /// <inheritdoc />
+    public override void MeasureMemory(MemoryMeter meter)
+    {
+        ArgumentNullException.ThrowIfNull(meter);
+
+        // The name is the interpreter's own; the implementation may be a closure.
+        meter.Follow(Receiver);
+        meter.FollowStorage(_implementation);
+        meter.FollowStorage(_positional);
+    }
 
     /// <inheritdoc />
     public override string Repr() => $"<built-in method {Name} of {Receiver.TypeName} object>";

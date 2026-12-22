@@ -63,6 +63,9 @@ public sealed class PyStr : PyObject
     private int[]? _offsets;
     private bool _scanned;
 
+    /// <summary>What the index of code points takes, in bytes, once something has needed one.</summary>
+    internal long IndexSize => _offsets is { } offsets ? 24 + (4L * offsets.Length) : 0;
+
     /// <summary>The number of code points, which is what Python calls the length.</summary>
     private int Count => Offsets?.Length ?? Value.Length;
 

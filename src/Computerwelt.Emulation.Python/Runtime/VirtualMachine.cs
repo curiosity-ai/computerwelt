@@ -27,6 +27,7 @@ public sealed class VirtualMachine
 
     /// <summary>What a run must allocate between two measurements of its memory (<see cref="CheckMemory"/>).</summary>
     private readonly long _measuringInterval;
+    private int _objectsMeasured;
 
     /// <summary>Characters charged against <see cref="ExecutionLimits.MaxOutputCharacters"/> so far.</summary>
     private long _outputCharacters;
@@ -393,7 +394,7 @@ public sealed class VirtualMachine
     /// <remarks>
     /// The trigger is the thread's own allocation counter, so a run that allocates nothing
     /// pays nothing and one sharing the process with other tenants is not charged for
-    /// theirs. The measurement walks what the program can reach (<see cref="MemoryEstimator"/>):
+    /// theirs. The measurement walks what the program can reach (<see cref="MemoryMeter"/>):
     /// it is approximate, but it is this program's memory and nobody else's, and since it
     /// runs at most once per quarter of the limit allocated, its cost is amortised.
     /// </remarks>
@@ -429,7 +430,7 @@ public sealed class VirtualMachine
         // A builtin's work in progress is not reachable from the program yet; count it.
         var inFlight = insideBuiltin ? InFlight(allocated) : 0;
 
-        var used = MemoryEstimator.Estimate(this, limit - inFlight) + inFlight;
+        var used = MemoryMeter.Estimate(this, limit - inFlight, ref _objectsMeasured) + inFlight;
 
         // The measurement allocates too; what it allocated is not the program's, and must
         // not count towards the next one or the next one comes at once, and so on.
@@ -1602,6 +1603,9 @@ public sealed class VirtualMachine
         /// </remarks>
         public Dictionary<string, PyCell> Cells =>
             _cells ??= new Dictionary<string, PyCell>(StringComparer.Ordinal);
+
+        /// <summary>The cells there are, without making the dictionary real.</summary>
+        internal IEnumerable<PyCell> CapturedCells => _cells is null ? [] : _cells.Values;
 
         public bool TryGetCell(string name, out PyCell cell)
         {

@@ -548,6 +548,16 @@ public sealed class PyInstance : PyObject
     public override string TypeName => Class.Name;
 
     /// <inheritdoc />
+    public override void MeasureMemory(MemoryMeter meter)
+    {
+        ArgumentNullException.ThrowIfNull(meter);
+
+        meter.Follow(Class);
+        meter.Follow(Fields);
+        meter.Follow(BuiltinValue);
+    }
+
+    /// <inheritdoc />
     public override string Repr() =>
         Dunder("__repr__") is { } repr
             ? Text(Invoke(repr, []), "__repr__")
