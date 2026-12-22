@@ -54,17 +54,7 @@ public sealed class ShellFileSystem : IPyFileSystem
     public bool IsDirectory(string path) => Stat(path)?.IsDirectory ?? false;
 
     /// <inheritdoc />
-    public byte[] Read(string path)
-    {
-        try
-        {
-            return Run(path, () => _fileSystem.ReadFileAsync(Resolve(path)));
-        }
-        catch (PyRaise)
-        {
-            throw NotFound(path);
-        }
-    }
+    public byte[] Read(string path) => Run(path, () => _fileSystem.ReadFileAsync(Resolve(path)));
 
     /// <inheritdoc />
     public void Write(string path, byte[] content) =>
@@ -77,14 +67,13 @@ public sealed class ShellFileSystem : IPyFileSystem
     /// <inheritdoc />
     public void Remove(string path)
     {
-        try
+        // The shell's filesystem removes either kind; unlink(2) is for everything but a directory.
+        if (TypeOf(path) == FileType.Directory)
         {
-            Run(path, () => _fileSystem.RemoveAsync(Resolve(path), recursive: false));
+            throw Raise(PyExceptionType.IsADirectoryError, 21, "Is a directory", path);
         }
-        catch (PyRaise)
-        {
-            throw NotFound(path);
-        }
+
+        Run(path, () => _fileSystem.RemoveAsync(Resolve(path), recursive: false));
     }
 
     /// <inheritdoc />
@@ -103,14 +92,13 @@ public sealed class ShellFileSystem : IPyFileSystem
     /// <inheritdoc />
     public void RemoveDirectory(string path)
     {
-        try
+        // A link to a directory is a link, as rmdir(2) has it.
+        if (TypeOf(path) != FileType.Directory)
         {
-            Run(path, () => _fileSystem.RemoveAsync(Resolve(path), recursive: false));
+            throw NotADirectory(path);
         }
-        catch (PyRaise)
-        {
-            throw NotFound(path);
-        }
+
+        Run(path, () => _fileSystem.RemoveAsync(Resolve(path), recursive: false));
     }
 
     /// <inheritdoc />
@@ -125,11 +113,20 @@ public sealed class ShellFileSystem : IPyFileSystem
     {
         try
         {
-            Run(from, () => _fileSystem.RenameAsync(Resolve(from), Resolve(to)));
+            var task = _fileSystem.RenameAsync(Resolve(from), Resolve(to));
+
+            if (!task.IsCompletedSuccessfully)
+            {
+                task.AsTask().GetAwaiter().GetResult();
+            }
         }
-        catch (PyRaise)
+        catch (ShellException e)
         {
-            throw NotFound(from);
+            // What is in the way is the destination; anything else is told of the source.
+            var blocked = (e as FileSystemException)?.FsKind is FileSystemErrorKind.DirectoryNotEmpty
+                or FileSystemErrorKind.IsADirectory or FileSystemErrorKind.NotADirectory;
+
+            throw Translate(e, blocked ? to : from);
         }
     }
 
@@ -165,6 +162,9 @@ public sealed class ShellFileSystem : IPyFileSystem
             return null;
         }
     }
+
+    /// <summary>What the last name of <paramref name="path"/> is, a link being a link.</summary>
+    private FileType TypeOf(string path) => Run(path, () => _fileSystem.StatLinkAsync(Resolve(path))).Type;
 
     private VPath Resolve(string path) => VPath.Resolve(_workingDirectory(), path);
 
