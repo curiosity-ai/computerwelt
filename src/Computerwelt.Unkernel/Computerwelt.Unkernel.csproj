@@ -16,6 +16,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Computerwelt.Containers" />
     <InternalsVisibleTo Include="Computerwelt.Unkernel.Tests" />
     <InternalsVisibleTo Include="Computerwelt.Unkernel.Benchmarks" />
   </ItemGroup>

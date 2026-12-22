@@ -39,7 +39,7 @@ public sealed class MistralVibe : AgentCli<MistralVibe>
     private protected override IEnumerable<string> DefaultHosts => ["api.mistral.ai", "console.mistral.ai"];
 
     /// <summary>A Mistral API key (<c>MISTRAL_API_KEY</c>).</summary>
-    public MistralVibe WithApiKey(string apiKey) => WithEnvironmentVariable("MISTRAL_API_KEY", apiKey);
+    public MistralVibe WithApiKey(string apiKey) => WithSecretEnvironmentVariable("MISTRAL_API_KEY", apiKey);
 
     /// <summary>The active model (<c>VIBE_ACTIVE_MODEL</c>).</summary>
     public MistralVibe WithModel(string model) => WithEnvironmentVariable("VIBE_ACTIVE_MODEL", model);

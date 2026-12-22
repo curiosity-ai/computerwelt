@@ -39,6 +39,7 @@ public abstract class AgentCli
     public const string InstallRoot = "/opt/computerwelt";
 
     private protected readonly Dictionary<string, string> Env = new(StringComparer.Ordinal);
+    private protected readonly HashSet<string> Secrets = new(StringComparer.Ordinal);
     private protected readonly Dictionary<string, string> Files = new(StringComparer.Ordinal);
     private protected readonly List<string> Hosts = [];
 
@@ -59,6 +60,9 @@ public abstract class AgentCli
 
     /// <summary>The environment variables it gets (and every other process of the environment).</summary>
     public IReadOnlyDictionary<string, string> EnvironmentVariables => Env;
+
+    /// <summary>Those of <see cref="EnvironmentVariables"/> whose values are secrets: the keys and tokens it was given.</summary>
+    public IReadOnlyCollection<string> SecretVariables => Secrets;
 
     /// <summary>Configuration files written into the container (absolute paths; <c>~</c> is the user's home).</summary>
     public IReadOnlyDictionary<string, string> ConfigurationFiles => Files;
@@ -108,7 +112,7 @@ public abstract class AgentCli<TSelf> : AgentCli where TSelf : AgentCli<TSelf>
     public TSelf WithVersion(string version)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(version);
-        if (!version.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '+' or '_'))
+        if (!char.IsAsciiLetterOrDigit(version[0]) || !version.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '+' or '_'))
             throw new ArgumentException($"'{version}' is not a version", nameof(version));
         Version = version;
         return Self;
@@ -119,6 +123,14 @@ public abstract class AgentCli<TSelf> : AgentCli where TSelf : AgentCli<TSelf>
     {
         ArgumentException.ThrowIfNullOrEmpty(name);
         Env[name] = value ?? throw new ArgumentNullException(nameof(value));
+        return Self;
+    }
+
+    /// <summary>The same for a secret, whose value a snapshot of the container leaves out (<see cref="ContainerBuilder.WithSecretEnvironmentVariable"/>).</summary>
+    public TSelf WithSecretEnvironmentVariable(string name, string value)
+    {
+        WithEnvironmentVariable(name, value);
+        Secrets.Add(name);
         return Self;
     }
 

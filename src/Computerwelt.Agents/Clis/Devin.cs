@@ -36,7 +36,7 @@ public sealed class Devin : AgentCli<Devin>
     public Devin WithPermissionMode(string mode) => WithEnvironmentVariable("DEVIN_PERMISSION_MODE", mode);
 
     /// <summary>A Windsurf API key, which <c>devin acp</c> reads (<c>WINDSURF_API_KEY</c>).</summary>
-    public Devin WithWindsurfApiKey(string apiKey) => WithEnvironmentVariable("WINDSURF_API_KEY", apiKey);
+    public Devin WithWindsurfApiKey(string apiKey) => WithSecretEnvironmentVariable("WINDSURF_API_KEY", apiKey);
 
     /// <inheritdoc />
     public override IReadOnlyList<string> PromptCommand(string prompt) => ["devin", "-p", prompt, "--permission-mode", "dangerous"];

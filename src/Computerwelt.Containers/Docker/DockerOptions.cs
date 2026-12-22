@@ -51,9 +51,19 @@ public sealed record DockerOptions
     /// <summary>The most output kept for <c>docker logs</c>, per stream and container. Default 1 MiB.</summary>
     public int MaxLogBytes { get; init; } = 1 << 20;
 
+    /// <summary>
+    /// The most exited containers whose record and output are kept, for <c>docker ps -a</c> and
+    /// <c>docker logs</c>; the oldest go first. Default 64.
+    /// </summary>
+    public int MaxExitedContainers { get; init; } = 64;
+
     /// <summary>Where the sandbox's host diagnostics go; default nowhere.</summary>
     public Action<string>? Log { get; init; }
 
-    /// <summary>Anything else for each container, applied after what the command sets.</summary>
+    /// <summary>
+    /// Anything else for each container, applied after what the command sets, so that it wins over
+    /// the script's options (<c>-e</c>, <c>-u</c>, <c>-w</c>). A network it gives is not given to a
+    /// container run with <c>--network none</c>.
+    /// </summary>
     public Action<ContainerBuilder>? ConfigureContainer { get; init; }
 }

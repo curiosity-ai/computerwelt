@@ -177,6 +177,18 @@ public class DockerCommandTests
     }
 
     [Fact]
+    public async Task Only_so_many_exited_containers_are_kept_and_no_running_one_is_dropped()
+    {
+        await using DockerHost host = new(new DockerOptions { MaxExitedContainers = 2 });
+        DockerContainer[] all = [.. Enumerable.Range(0, 5).Select(i => new DockerContainer($"{i}", $"c{i}", "alpine", ["true"], 1024))];
+        foreach (DockerContainer c in all) host.Add(c);
+        Assert.Equal(5, host.Containers.Count);
+        for (int i = 1; i < 5; i++) await host.StopAsync(all[i], 0);
+        // The oldest exited ones went; the first still runs.
+        Assert.Equal(["c0", "c3", "c4"], host.Containers.Select(c => c.Name));
+    }
+
+    [Fact]
     public async Task Pull_never_runs_only_stored_images()
     {
         (Bash bash, DockerHost host) = Shell(new DockerOptions { AllowedImages = ["*"], PullPolicy = PullPolicy.Never });

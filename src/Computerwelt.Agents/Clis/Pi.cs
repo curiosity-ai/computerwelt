@@ -41,7 +41,7 @@ public sealed class Pi : AgentCli<Pi>
     {
         (string variable, string host) = Providers.Of(provider);
         AllowUrlHost(host);
-        return WithEnvironmentVariable(variable, apiKey);
+        return WithSecretEnvironmentVariable(variable, apiKey);
     }
 
     /// <summary>The default provider and model (<c>defaultProvider</c>, <c>defaultModel</c> in <c>settings.json</c>).</summary>

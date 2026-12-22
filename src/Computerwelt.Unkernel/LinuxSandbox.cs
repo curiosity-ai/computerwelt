@@ -249,19 +249,44 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
         }
     }
 
-    /// <summary>Writes <paramref name="content"/> to <paramref name="guestPath"/>, creating its directory.</summary>
-    public async ValueTask WriteFileAsync(string guestPath, ReadOnlyMemory<byte> content, int mode = 0b110_100_100, CancellationToken cancellationToken = default)
+    // The file operations below run the guest's busybox. A container's (Computerwelt.Containers) are
+    // the same ones run by "enter", the argv prefix that puts a program in its namespaces and root:
+    // a path is then resolved there, links in it included, rather than in the machine's own root.
+    // The image need not have a shell: the prefix's child is given the guest's /bin as descriptor 9
+    // and runs busybox from it, which /proc/self/fd reaches from inside another root.
+    const string Entered = "/proc/self/fd/9/busybox";
+
+    /// <summary>The argv running <paramref name="script"/>, in which "@@" stands before each program's name.</summary>
+    static List<string> Script(IReadOnlyList<string>? enter, string script, params ReadOnlySpan<string> args) =>
+        enter is null
+            ? ["/bin/sh", "-c", script.Replace("@@", "", StringComparison.Ordinal), "sh", .. args]
+            : ["/bin/sh", "-c", "exec 9</bin && exec \"$@\"", "sh", .. enter, Entered, "sh", "-c", script.Replace("@@", Entered + " ", StringComparison.Ordinal), "sh", .. args];
+
+    ValueTask<ExecResult> RunScriptAsync(IReadOnlyList<string>? enter, string script, ReadOnlyMemory<byte> stdin, CancellationToken ct, params ReadOnlySpan<string> args)
     {
-        ExecResult r = await RunAsync("/bin/sh", ["-c", "mkdir -p \"$(dirname \"$1\")\" && cat > \"$1\" && chmod \"$2\" \"$1\"", "sh", guestPath, Convert.ToString(mode & 0xfff, 8)],
-            content, "/", cancellationToken).ConfigureAwait(false);
+        List<string> argv = Script(enter, script, args);
+        return RunAsync(argv[0], argv[1..], stdin, "/", ct);
+    }
+
+    /// <summary>Writes <paramref name="content"/> to <paramref name="guestPath"/>, creating its directory.</summary>
+    public ValueTask WriteFileAsync(string guestPath, ReadOnlyMemory<byte> content, int mode = 0b110_100_100, CancellationToken cancellationToken = default) =>
+        WriteFileInAsync(guestPath, content, mode, null, cancellationToken);
+
+    internal async ValueTask WriteFileInAsync(string guestPath, ReadOnlyMemory<byte> content, int mode, IReadOnlyList<string>? enter, CancellationToken cancellationToken)
+    {
+        ExecResult r = await RunScriptAsync(enter, "@@mkdir -p \"$(@@dirname \"$1\")\" && @@cat > \"$1\" && @@chmod \"$2\" \"$1\"", content, cancellationToken,
+            guestPath, Convert.ToString(mode & 0xfff, 8)).ConfigureAwait(false);
         if (r.ExitCode != 0) throw new IOException($"linux: writing {guestPath}: {r.Stderr.ToString().TrimEnd()}");
     }
 
     /// <summary>Reads <paramref name="guestPath"/>.</summary>
-    public async ValueTask<byte[]> ReadFileAsync(string guestPath, CancellationToken cancellationToken = default)
+    public ValueTask<byte[]> ReadFileAsync(string guestPath, CancellationToken cancellationToken = default) => ReadFileInAsync(guestPath, null, cancellationToken);
+
+    internal async ValueTask<byte[]> ReadFileInAsync(string guestPath, IReadOnlyList<string>? enter, CancellationToken cancellationToken)
     {
         Kernel k = await Ready(cancellationToken).ConfigureAwait(false);
-        GuestExecResult r = await k.ExecAsync("cat", ["--", guestPath], Options(default, "/") with { TruncateOutput = false, Timeout = null }, cancellationToken).ConfigureAwait(false);
+        List<string> argv = enter is null ? ["cat", "--", guestPath] : Script(enter, "exec @@cat -- \"$1\"", guestPath);
+        GuestExecResult r = await k.ExecAsync(argv[0], argv[1..], Options(default, "/") with { TruncateOutput = false, Timeout = null }, cancellationToken).ConfigureAwait(false);
         if (r.Status != 0) throw new IOException($"linux: reading {guestPath}: {r.Stderr.TrimEnd()}");
         return r.StdoutBytes;
     }
@@ -286,25 +311,28 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
     /// Computerwelt file system into the guest at <paramref name="to"/>.
     /// Symbolic links are copied as links; modes are kept.
     /// </summary>
-    public async ValueTask ImportAsync(IFileSystem fileSystem, VPath from, string to, CancellationToken cancellationToken = default)
+    public ValueTask ImportAsync(IFileSystem fileSystem, VPath from, string to, CancellationToken cancellationToken = default) =>
+        ImportInAsync(fileSystem, from, to, null, cancellationToken);
+
+    internal async ValueTask ImportInAsync(IFileSystem fileSystem, VPath from, string to, IReadOnlyList<string>? enter, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         FileMetadata m = await fileSystem.StatLinkAsync(from, cancellationToken).ConfigureAwait(false);
         switch (m.Type)
         {
             case FileType.File:
-                await WriteFileAsync(to, await fileSystem.ReadFileAsync(from, cancellationToken).ConfigureAwait(false), m.Mode, cancellationToken).ConfigureAwait(false);
+                await WriteFileInAsync(to, await fileSystem.ReadFileAsync(from, cancellationToken).ConfigureAwait(false), m.Mode, enter, cancellationToken).ConfigureAwait(false);
                 break;
             case FileType.Symlink:
             {
                 string target = await fileSystem.ReadSymlinkAsync(from, cancellationToken).ConfigureAwait(false);
-                await Check(RunAsync("/bin/sh", ["-c", "mkdir -p \"$(dirname \"$2\")\" && ln -sfn \"$1\" \"$2\"", "sh", target, to], default, "/", cancellationToken), to).ConfigureAwait(false);
+                await Check(RunScriptAsync(enter, "@@mkdir -p \"$(@@dirname \"$2\")\" && @@ln -sfn \"$1\" \"$2\"", default, cancellationToken, target, to), to).ConfigureAwait(false);
                 break;
             }
             case FileType.Directory:
-                await Check(RunAsync("mkdir", ["-p", "--", to], default, "/", cancellationToken), to).ConfigureAwait(false);
+                await Check(RunScriptAsync(enter, "@@mkdir -p -- \"$1\"", default, cancellationToken, to), to).ConfigureAwait(false);
                 foreach (DirectoryEntry e in await fileSystem.ReadDirectoryAsync(from, cancellationToken).ConfigureAwait(false))
-                    await ImportAsync(fileSystem, from.Join(e.Name), to.TrimEnd('/') + "/" + e.Name, cancellationToken).ConfigureAwait(false);
+                    await ImportInAsync(fileSystem, from.Join(e.Name), to.TrimEnd('/') + "/" + e.Name, enter, cancellationToken).ConfigureAwait(false);
                 break;
             default:
                 break; // a FIFO has no content to carry
@@ -316,21 +344,24 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
     /// guest into a Computerwelt file system at <paramref name="to"/>, under
     /// that file system's limits.
     /// </summary>
-    public async ValueTask ExportAsync(string from, IFileSystem fileSystem, VPath to, CancellationToken cancellationToken = default)
+    public ValueTask ExportAsync(string from, IFileSystem fileSystem, VPath to, CancellationToken cancellationToken = default) =>
+        ExportInAsync(from, fileSystem, to, null, cancellationToken);
+
+    internal async ValueTask ExportInAsync(string from, IFileSystem fileSystem, VPath to, IReadOnlyList<string>? enter, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fileSystem);
         // One listing, NUL-separated records of three fields: the type, the path relative to `from`
         // (./...), and the mode in octal or a link's target. Every name reaches here as an argument,
         // never through a line-splitting read: a name holding a newline cannot forge a record.
-        ExecResult list = await RunAsync("/bin/sh", ["-c", """
-            cd -- "$1" 2>/dev/null || { [ -e "$1" ] && printf 'f\0.\0%s\0' "$(stat -c %a -- "$1")"; exit; }
-            find . -mindepth 1 -exec sh -c '
+        ExecResult list = await RunScriptAsync(enter, """
+            cd -- "$1" 2>/dev/null || { [ -e "$1" ] && printf 'f\0.\0%s\0' "$(@@stat -c %a -- "$1")"; exit; }
+            @@find . -mindepth 1 -exec @@sh -c '
               for p; do
-                if [ -L "$p" ]; then printf "l\0%s\0" "$p"; readlink -- "$p"; printf "\0"
-                elif [ -d "$p" ]; then printf "d\0%s\0%s\0" "$p" "$(stat -c %a -- "$p")"
-                elif [ -f "$p" ]; then printf "f\0%s\0%s\0" "$p" "$(stat -c %a -- "$p")"; fi
+                if [ -L "$p" ]; then printf "l\0%s\0" "$p"; @@readlink -- "$p"; printf "\0"
+                elif [ -d "$p" ]; then printf "d\0%s\0%s\0" "$p" "$(@@stat -c %a -- "$p")"
+                elif [ -f "$p" ]; then printf "f\0%s\0%s\0" "$p" "$(@@stat -c %a -- "$p")"; fi
               done' sh {} +
-            """, "sh", from], default, "/", cancellationToken).ConfigureAwait(false);
+            """, default, cancellationToken, from).ConfigureAwait(false);
         if (list.ExitCode != 0 || list.StdoutTruncated) throw new IOException($"linux: listing {from}: {list.Stderr.ToString().TrimEnd()}");
         string[] fields = list.Stdout.ToString().Split('\0');
         // Split leaves one empty field after the last NUL.
@@ -341,7 +372,7 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
         }
         if (fields is ["f", ".", var onlyMode, ""])
         {
-            await fileSystem.WriteFileAsync(to, await ReadFileAsync(from, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+            await fileSystem.WriteFileAsync(to, await ReadFileInAsync(from, enter, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
             _ = onlyMode;
             return;
         }
@@ -379,7 +410,7 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
             // Permission bits only: the guest's set-user-ID, set-group-ID and sticky bits stay there.
             int mode = Convert.ToInt32(third, 8) & 0x1FF;
             if (kind == "d") await fileSystem.CreateDirectoryAsync(dst, true, cancellationToken).ConfigureAwait(false);
-            else await fileSystem.WriteFileAsync(dst, await ReadFileAsync(from.TrimEnd('/') + "/" + name, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+            else await fileSystem.WriteFileAsync(dst, await ReadFileInAsync(from.TrimEnd('/') + "/" + name, enter, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
             await fileSystem.ChangeModeAsync(dst, mode, cancellationToken).ConfigureAwait(false);
         }
         foreach ((string kind, string name, string third) in records)
