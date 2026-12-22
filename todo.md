@@ -1882,6 +1882,59 @@ preloaded `v8-names.mjs` that names V8's blocks by hash. First run (4 vCPU, shar
       small accessors would compile as the JIT's do. Then measure the tiered JIT's rejits again.
 - [ ] A compiled block's entry (above, and the ninth round's item).
 
+## The security review: limits a script could get round
+
+Each half of the sandbox was reviewed for ways past its limits, and what was found is fixed with
+a regression test that fails, crashes or never returns on the code before it, except where noted.
+
+### Shell  (`SandboxLimitTests`, `BudgetLifetimeTests`)
+
+`ExecutionLimits.MaxMemory` (256 MiB; Strict 64 MiB; Permissive 4 GiB; null is unlimited) bounds
+the shell's live state and builtins' work in progress; the virtual filesystem stays under
+`FsLimits`. It counts an estimate, so the process can peak at several times it. A new builtin that
+accumulates uses `OutputText`, `Budget.HoldMemory` or `CheckAllocation`; a long loop calls
+`Budget.Poll`; a regex takes `Budget.RegexTimeout`; anything that runs another command goes
+through `Interpreter.EnterNested`. `ParserTimeout` is enforced per parse. A run's budget ends with
+the run: what the host sets between runs is not charged to it.
+
+- Not shown failing before: the brace-product, repeated-`**` and glob-charging tests.
+- Left: a line of thousands of `exec` words takes seconds and ~390 MB before it is refused.
+- Known differences from bash: a circular nameref reads as unset instead of being an error;
+  `${@:n:m}` is off by one; `${x//*/z}` replaces twice; three-argument `[ a -a b ]` ignores its
+  right side; `printf '\xHH'` above 0x7f writes UTF-8 and `cat` is lossy on binary files.
+
+### Python  (`SandboxReviewTests`, `MemoryMeterTests`)
+
+Host recursion that follows a program's nesting is charged to the one `RecursionGuard`; no module
+keeps a depth of its own. Memory is measured by `PyObject.MeasureMemory`, by default over every
+field, with shared storage counted once; `MemoryMeterTests` fails for a type that is not accounted
+for. `MaxOutputCharacters` is enforced over stdout, stderr and displays. The deadline and
+cancellation are checked every 32 instructions and at every builtin, regexes are clamped to the
+time left, and gcd and division of enormous integers are refused. Nothing a program's `__str__`,
+`__repr__` or properties raise reaches the host, and completion runs none of them.
+`ZoneInfo('localtime')` is not a key.
+
+- Known limits: the estimate counts dicts, sets and instances at about half their real size and
+  does not see garbage, so a process can briefly exceed it several times over; one uninterruptible
+  .NET call can overrun a deadline by a second or two.
+- `'{:{}}'.format(a, b)` restarts automatic numbering in the nested field, unlike CPython.
+
+### File systems: limits on the routes around a write
+
+A review of the file systems found routes past `FsLimits` (`FileSystemLimitTests`, `TreeWalkTests`, `RealFileSystemTests`, `RealFileSystemReadLimitTests`, `FileSystemErrorTests`):
+- In memory: a file renamed onto itself left the quota; a rename, or a path through a link, passed `MaxDepth`; a directory moved into itself through a link was detached; directories (`MaxDirectories`, 10,000 as upstream) and links were not counted; a truncated file kept its memory; releasing a tree recursed.
+- Host files: every `RealFileSystem` over one directory shares a lock, so nothing changes between a path's check and its use; a link out of the root is not moved; `CopyAsync` refuses special files and is capped as it reads; errors never carry a host path; Windows device names and trailing dots or spaces are refused there.
+- Commands: `cp -r`, `chmod -R`, `grep -r` and `tree` followed links and charged nothing, so a few links outlasted the timeout.
+- Python: `os.remove`, `os.rmdir` and `os.rename` report the refusal, not a missing file.
+- Left: another host process, or a root nested in another, is not bound by the lock; a file grown in blocks holds up to twice its counted size; `Glob.cs`'s recursive walk has no stack probe; an in-memory rename still replaces an empty directory with a file and a file with a directory, which upstream refuses; the Windows name rules have not been run on Windows.
+
+### What it cost
+
+The shell corpus is about 5% slower (geometric mean of 96 cases, best of four alternating runs)
+and allocates 2% less; subshells, redirections and very small commands pay most, 15–30%, for the
+accounting around each command. Python's shared workloads are mostly within noise, up to about 10%
+where the interpreter loop dominates. Measured on a machine that was also doing other work.
+
 ## Known divergences
 
 | Fixture | Why |

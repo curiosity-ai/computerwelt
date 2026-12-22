@@ -50,6 +50,10 @@ Bashkit's value is its security posture. The port must preserve all of it:
    Depth is capped where paths are *created* (`FsLimits.MaxDepth`) as well as where they
    are *walked* (`ExecutionLimits.MaxDirectoryDepth`); the first is the containment, the
    second is the backstop for a host-supplied filesystem this sandbox did not build.
+   Depth is counted where an entry lands, not as its path is spelled, and directories and
+   links count against the limits as files do (`FsLimits.MaxDirectories`, `MaxFiles`).
+   Memory is a limit too (`ExecutionLimits.MaxMemory`, on both halves): an estimate, so the
+   process can peak above it, but one that ends the run.
 5. **Multi-tenant isolation.** Two `Bash` instances share no mutable state.
 6. **POSIX path semantics everywhere.** Virtual paths are POSIX even when the host is
    Windows. This is why `VPath` exists and why `System.IO.Path` must not be used for
@@ -68,13 +72,13 @@ namespace is its assembly name, so a file's namespace names the package it lands
 |---|---|---|
 | `parser/`                        | `Parsing/`                | Lexer, AST, recursive-descent parser, parse budget |
 | `interpreter/`                   | `Interpreter/`            | Evaluation, expansion, arithmetic, globbing, redirection, shell state |
-| `fs/`                            | `FileSystems/`            | `IFileSystem` + InMemory / Overlay / Mountable / ReadOnly / Real backends |
+| `fs/`                            | `FileSystems/`            | `IFileSystem` + InMemory / ReadOnly / Real backends (upstream's Overlay and Mountable are not ported) |
 | `builtins/`                      | `Builtins/`               | ~160 command implementations |
 | `limits.rs`                      | `Limits/`                 | Execution + session + memory budgets |
-| `analysis.rs`                    | `Analysis/`               | Static script analysis for permission prompts |
-| `snapshot/`                      | `Snapshot/`               | Serialize/restore shell + VFS state |
-| `network/`                       | `Network/`                | Allowlist, HTTP transport abstraction |
-| `tool.rs`, `tool_def.rs`         | `Tooling/`                | `BashTool` LLM tool contract |
+| `analysis.rs` | — | not ported yet: static script analysis for permission prompts |
+| `snapshot/` | — | not ported yet: serialize/restore shell + VFS state |
+| `network/` | — | not ported yet: the shell has no HTTP command and no network code |
+| `tool.rs`, `tool_def.rs` | — | not ported yet: the `BashTool` LLM tool contract |
 | `builtins/extension.rs`, `command_resolver` | `Extensibility/` | Host commands: `IShellExtension`, `ICommandResolver`, `DelegateBuiltin`, `CommandTable` |
 | `lib.rs`                         | `Bash.cs`, `BashBuilder.cs` | Public facade |
 
@@ -188,7 +192,7 @@ the speed and the snapshot-at-a-call-boundary feature both depend on it.
 | — | `Extensibility/` | host libraries: `PythonLibrary`, built per run, written in C# or in Python |
 | — | `PythonSession.cs`, `Modules/DisplayModule.cs` | notebook sessions: cells over one namespace, ordered MIME-bundle outputs, cancellation |
 | — | `Modules/Numpy/`, `Modules/Pandas/` | managed subsets of numpy and pandas, built on first import; host operators via `IPyOperand` |
-| `crates/monty-fs/` | `Computerwelt/PythonFileSystem` | `os`, `os.path` and `open` over this repo's `IFileSystem`, so both sandboxes share one VFS |
+| `crates/monty-fs/` | `Computerwelt/ShellFileSystem` | `os`, `os.path` and `open` over this repo's `IFileSystem`, so both sandboxes share one VFS |
 | `crates/monty-type-checking/` | — | out of scope: wraps `ty`, an external type checker |
 
 ### Naming
