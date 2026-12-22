@@ -16,6 +16,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <InternalsVisibleTo Include="Computerwelt.Containers" />
     <InternalsVisibleTo Include="Computerwelt.Unkernel.Tests" />
     <InternalsVisibleTo Include="Computerwelt.Unkernel.Benchmarks" />
   </ItemGroup>
@@ -27,7 +28,9 @@
       2. artifacts/kernel/unkernel.wasm, a fresh local build of build/build-kernel.sh;
       3. kernel/unkernel.wasm, the kernel committed to this repository (kernel/README.md says
          how it was built), checked against UnkernelSha256 so a replaced file is noticed.
-    A clean clone, and the release pipeline, embed the third. To ship a new kernel, run
+    A clean clone, and the release pipeline, embed the third. With UnkernelCommittedRequired=true
+    (the pipeline) the hash is checked whichever it is, so that a property, an environment variable of
+    that name or a file left in artifacts/ cannot put another kernel in a package. To ship a new kernel, run
     build/build-kernel.sh, copy artifacts/kernel/unkernel.wasm over kernel/unkernel.wasm and
     update UnkernelSha256 and kernel/README.md together.
   -->
@@ -47,10 +50,13 @@
     </PropertyGroup>
     <Error Condition="'$(UnkernelWasm)' != '' And !Exists('$(UnkernelWasm)')" Text="UnkernelWasm: $(UnkernelWasm) does not exist" />
     <Error Condition="'$(_UnkernelWasm)' == ''" Text="No kernel to embed: kernel/unkernel.wasm is missing (and no UnkernelWasm or artifacts/kernel/unkernel.wasm)" />
-    <GetFileHash Condition="'$(_UnkernelIsCommitted)' == 'true'" Files="$(UnkernelCommitted)" Algorithm="SHA256" HashEncoding="hex">
+    <PropertyGroup>
+      <_UnkernelCheck Condition="'$(_UnkernelIsCommitted)' == 'true' Or '$(UnkernelCommittedRequired)' == 'true'">true</_UnkernelCheck>
+    </PropertyGroup>
+    <GetFileHash Condition="'$(_UnkernelCheck)' == 'true'" Files="$(_UnkernelWasm)" Algorithm="SHA256" HashEncoding="hex">
       <Output TaskParameter="Hash" PropertyName="_UnkernelHash" />
     </GetFileHash>
-    <Error Condition="'$(_UnkernelIsCommitted)' == 'true' And '$(_UnkernelHash.ToLowerInvariant())' != '$(UnkernelSha256)'" Text="kernel/unkernel.wasm: SHA-256 $(_UnkernelHash), expected $(UnkernelSha256) (update UnkernelSha256 with the kernel)" />
+    <Error Condition="'$(_UnkernelCheck)' == 'true' And '$(_UnkernelHash.ToLowerInvariant())' != '$(UnkernelSha256)'" Text="$(_UnkernelWasm): SHA-256 $(_UnkernelHash), expected $(UnkernelSha256) (update UnkernelSha256 with the kernel)" />
     <Message Importance="high" Text="Computerwelt.Unkernel embeds $(_UnkernelWasm)" />
     <ItemGroup>
       <EmbeddedResource Include="$(_UnkernelWasm)" LogicalName="Computerwelt.Unkernel.unkernel.wasm" WithCulture="false" Type="Non-Resx" />

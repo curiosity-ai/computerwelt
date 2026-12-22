@@ -28,7 +28,7 @@ public sealed class Copilot : AgentCli<Copilot>
         ["api.githubcopilot.com", "*.githubcopilot.com", "api.github.com", "github.com", "copilot-proxy.githubusercontent.com"];
 
     /// <summary>A fine-grained GitHub token with the Copilot Requests permission (<c>COPILOT_GITHUB_TOKEN</c>).</summary>
-    public Copilot WithGitHubToken(string token) => WithEnvironmentVariable("COPILOT_GITHUB_TOKEN", token);
+    public Copilot WithGitHubToken(string token) => WithSecretEnvironmentVariable("COPILOT_GITHUB_TOKEN", token);
 
     /// <summary>The model (<c>COPILOT_MODEL</c>).</summary>
     public Copilot WithModel(string model) => WithEnvironmentVariable("COPILOT_MODEL", model);
@@ -49,7 +49,7 @@ public sealed class Copilot : AgentCli<Copilot>
         AllowUrlHost(baseUrl);
         WithEnvironmentVariable("COPILOT_PROVIDER_TYPE", type);
         WithEnvironmentVariable("COPILOT_PROVIDER_BASE_URL", baseUrl);
-        return WithEnvironmentVariable("COPILOT_PROVIDER_API_KEY", apiKey);
+        return WithSecretEnvironmentVariable("COPILOT_PROVIDER_API_KEY", apiKey);
     }
 
     /// <summary>Where it keeps its configuration and sessions (<c>COPILOT_HOME</c>; default <c>~/.copilot</c>).</summary>

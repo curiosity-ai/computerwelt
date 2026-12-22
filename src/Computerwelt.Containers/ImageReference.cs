@@ -12,7 +12,7 @@ public sealed record ImageReference
     /// <summary>Docker Hub's name, as references write it.</summary>
     public const string DockerHub = "docker.io";
 
-    /// <summary>The registry as written (<c>docker.io</c>, <c>ghcr.io</c>, <c>localhost:5000</c>).</summary>
+    /// <summary>The registry, its host in lower case (<c>docker.io</c>, <c>ghcr.io</c>, <c>localhost:5000</c>).</summary>
     public required string Registry { get; init; }
 
     /// <summary>The repository within the registry (<c>library/alpine</c>).</summary>
@@ -60,7 +60,7 @@ public sealed record ImageReference
             string head = s[..first];
             if (head.Contains('.', StringComparison.Ordinal) || head.Contains(':', StringComparison.Ordinal) || head == "localhost")
             {
-                registry = head;
+                registry = head.ToLowerInvariant(); // a host has no case
                 s = s[(first + 1)..];
             }
         }

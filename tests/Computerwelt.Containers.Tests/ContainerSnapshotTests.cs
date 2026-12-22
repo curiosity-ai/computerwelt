@@ -40,4 +40,11 @@ public sealed class ContainerSnapshotTests
         byte[] body = Encoding.UTF8.GetBytes("{not json");
         Assert.Throws<SnapshotException>(() => ContainerSnapshot.Decode(Header((uint)body.Length, body)));
     }
+
+    [Fact]
+    public void A_host_name_is_not_an_option()
+    {
+        Assert.Throws<ArgumentException>(() => Container.Create("alpine").WithHostname("-F"));
+        Container.Create("alpine").WithHostname("a-b.c");
+    }
 }

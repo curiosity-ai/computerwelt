@@ -45,6 +45,9 @@ sealed class FakeRegistry : HttpMessageHandler
     /// <summary>When set: the manifest served instead of the registry's own (a hostile registry's).</summary>
     public Func<FakeRegistry, byte[]>? ManifestFor { get; init; }
 
+    /// <summary>Manifests the registry holds beside its own, answered by digest.</summary>
+    public ConcurrentDictionary<string, byte[]> OtherManifests { get; } = new(StringComparer.Ordinal);
+
     /// <summary>This registry's own manifest.</summary>
     public byte[] OwnManifest => _blobs[ManifestDigest];
 
@@ -54,10 +57,14 @@ sealed class FakeRegistry : HttpMessageHandler
 
     int _issued;
 
-    public FakeRegistry()
+    /// <summary>A registry of one image: a layer that is not a tar and a small config, unless given.</summary>
+    public FakeRegistry(byte[]? layer = null, string? config = null) : this(layer ?? Encoding.UTF8.GetBytes("not really a tar " + Guid.NewGuid()),
+        Encoding.UTF8.GetBytes(config ?? """{"architecture":"arm64","os":"linux","config":{"Env":["A=1"]}}"""))
     {
-        byte[] layer = Encoding.UTF8.GetBytes("not really a tar " + Guid.NewGuid());
-        byte[] config = Encoding.UTF8.GetBytes("""{"architecture":"arm64","os":"linux","config":{"Env":["A=1"]}}""");
+    }
+
+    FakeRegistry(byte[] layer, byte[] config)
+    {
         LayerDigest = Add(layer);
         ConfigDigest = Add(config);
         var manifest = new JsonObject
@@ -70,7 +77,7 @@ sealed class FakeRegistry : HttpMessageHandler
         ManifestDigest = Add(Encoding.UTF8.GetBytes(manifest.ToJsonString()));
     }
 
-    string Add(byte[] bytes)
+    public string Add(byte[] bytes)
     {
         string d = "sha256:" + Convert.ToHexStringLower(SHA256.HashData(bytes));
         _blobs[d] = bytes;
@@ -122,6 +129,12 @@ sealed class FakeRegistry : HttpMessageHandler
         if (rest.StartsWith("manifests/", StringComparison.Ordinal))
         {
             string reference = rest["manifests/".Length..];
+            if (OtherManifests.TryGetValue(reference, out byte[]? other))
+            {
+                var answer = new ByteArrayContent(other);
+                answer.Headers.ContentType = new MediaTypeHeaderValue("application/vnd.oci.image.manifest.v1+json");
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = answer });
+            }
             if (reference != Tag && reference != ManifestDigest && ManifestFor is null) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
             var content = new ByteArrayContent(ManifestFor?.Invoke(this) ?? _blobs[ManifestDigest]);
             content.Headers.ContentType = new MediaTypeHeaderValue("application/vnd.oci.image.manifest.v1+json");
@@ -433,6 +446,144 @@ public sealed class RegistryTests : IDisposable
         using ImageStore store = Store(client);
         var e = await Assert.ThrowsAsync<ImagePullException>(() => store.PullAsync("big.test/a/b:1"));
         Assert.Contains("more bytes than", e.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task A_pull_by_digest_does_not_move_the_tag_it_was_written_with()
+    {
+        var registry = new FakeRegistry { Authority = "registry.test", Repository = "team/app" };
+        byte[] other = Encoding.UTF8.GetBytes(Encoding.UTF8.GetString(registry.OwnManifest) + "\n");
+        string otherDigest = "sha256:" + Convert.ToHexStringLower(SHA256.HashData(other));
+        registry.OtherManifests[otherDigest] = other;
+        using var client = new RegistryClient(new HttpClient(registry));
+        using ImageStore store = Store(client);
+
+        // name:tag@digest is the digest's image, whatever the tag: the registry was never asked about the tag.
+        Assert.Equal(otherDigest, (await store.PullAsync($"registry.test/team/app:1@{otherDigest}")).ManifestDigest);
+        Assert.Null(store.TryGet("registry.test/team/app:1"));
+        Assert.Equal(registry.ManifestDigest, (await store.PullAsync("registry.test/team/app:1")).ManifestDigest);
+        await store.PullAsync($"registry.test/team/app:1@{otherDigest}");
+        Assert.Equal(registry.ManifestDigest, store.TryGet("registry.test/team/app:1")?.ManifestDigest);
+        // And the image by digest is still found by it.
+        Assert.Equal(otherDigest, store.TryGet($"registry.test/team/app:1@{otherDigest}")?.ManifestDigest);
+    }
+
+    static Func<FakeRegistry, byte[]> Layers(Func<FakeRegistry, IEnumerable<(string Digest, long Size)>> layers) => r =>
+    {
+        JsonNode m = JsonNode.Parse(r.OwnManifest)!;
+        m["layers"] = new JsonArray([.. layers(r).Select(l => (JsonNode)new JsonObject { ["mediaType"] = "application/vnd.oci.image.layer.v1.tar", ["digest"] = l.Digest, ["size"] = l.Size })]);
+        return Encoding.UTF8.GetBytes(m.ToJsonString());
+    };
+
+    public static TheoryData<string, string> TooLarge => new()
+    {
+        { "many", "layers" },
+        { "sum", "bytes" },
+        { "one", "bytes" },
+        { "negative", "size" },
+    };
+
+    [Theory]
+    [MemberData(nameof(TooLarge))]
+    public async Task A_manifest_of_more_than_an_image_may_hold_is_refused_before_any_blob(string kind, string message)
+    {
+        static string Digest(int i) => "sha256:" + i.ToString("x64", System.Globalization.CultureInfo.InvariantCulture);
+        var registry = new FakeRegistry
+        {
+            Authority = "big.test",
+            Repository = "a/b",
+            ManifestFor = Layers(r => kind switch
+            {
+                "many" => Enumerable.Range(1, 129).Select(i => (Digest(i), 1L)),
+                "sum" => Enumerable.Range(1, 3).Select(i => (Digest(i), 400L)),
+                "one" => [(Digest(1), long.MaxValue), (Digest(2), long.MaxValue)],
+                _ => [(r.LayerDigest, -1L)],
+            }),
+        };
+        using var client = new RegistryClient(new HttpClient(registry));
+        using ImageStore store = new(Store(client).Directory, client) { RootFileSystemLimits = new() { MaxTotalBytes = 1000 } };
+        var e = await Assert.ThrowsAsync<ImagePullException>(() => store.PullAsync("big.test/a/b:1"));
+        Assert.Contains(message, e.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(registry.Requests, r => r.Uri.AbsolutePath.Contains("/blobs/", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task Layers_of_no_declared_size_are_bounded_together()
+    {
+        byte[] a = new byte[600], b = new byte[600];
+        b[0] = 1;
+        var registry = new FakeRegistry(a) { Authority = "big.test", Repository = "a/b", ManifestFor = Layers(r => [(r.LayerDigest, 0), (r.Add(b), 0)]) };
+        using var client = new RegistryClient(new HttpClient(registry));
+        using ImageStore store = new(Store(client).Directory, client) { RootFileSystemLimits = new() { MaxTotalBytes = 1000 } };
+        await Assert.ThrowsAsync<ImagePullException>(() => store.PullAsync("big.test/a/b:1"));
+        Assert.Empty(Directory.EnumerateFiles(store.Directory, "*.partial", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public void Registries_share_no_cookies()
+    {
+        // Clients of several tenants share one handler (WithCredentials): a cookie one's session got would go with another's request.
+        using SocketsHttpHandler handler = RegistryClient.CreateHttpHandler(new RegistryOptions());
+        Assert.False(handler.UseCookies);
+    }
+
+    /// <summary>A body without a length that goes on for <paramref name="length"/> bytes, counting what was taken.</summary>
+    sealed class LongBody(long length) : HttpContent
+    {
+        public long Read;
+        protected override bool TryComputeLength(out long l) { l = 0; return false; }
+        protected override Task<Stream> CreateContentReadStreamAsync() => Task.FromResult<Stream>(new Body(this));
+        protected override async Task SerializeToStreamAsync(Stream stream, TransportContext? context) => await new Body(this).CopyToAsync(stream);
+
+        sealed class Body(LongBody owner) : MemoryStream
+        {
+            long _left = owner.Length;
+            public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+            public override int Read(Span<byte> buffer)
+            {
+                int n = (int)Math.Min(buffer.Length, _left);
+                buffer[..n].Fill((byte)' ');
+                _left -= n;
+                owner.Read += n;
+                return n;
+            }
+            public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken ct = default) => new(Read(buffer.Span));
+            public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken ct) => Task.FromResult(Read(buffer.AsSpan(offset, count)));
+            public override async Task CopyToAsync(Stream destination, int bufferSize, CancellationToken ct)
+            {
+                byte[] b = new byte[1 << 16];
+                for (int n; (n = Read(b.AsSpan())) > 0;) await destination.WriteAsync(b.AsMemory(0, n), ct);
+            }
+        }
+
+        long Length => length;
+    }
+
+    sealed class Answering(Func<HttpRequestMessage, HttpResponseMessage> answer) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => Task.FromResult(answer(request));
+    }
+
+    [Theory]
+    [InlineData("manifest")]
+    [InlineData("token")]
+    [InlineData("error")]
+    public async Task An_answer_longer_than_its_limit_is_not_read_to_its_end(string which)
+    {
+        var body = new LongBody(64L << 20);
+        // The host's own HttpClient, whose buffer limit is its default (2 GiB).
+        using var client = new RegistryClient(new HttpClient(new Answering(request =>
+        {
+            if (which == "token" && request.RequestUri!.Host != "auth.test")
+            {
+                var challenge = new HttpResponseMessage(HttpStatusCode.Unauthorized);
+                challenge.Headers.WwwAuthenticate.Add(new AuthenticationHeaderValue("Bearer", "realm=\"https://auth.test/token\""));
+                return challenge;
+            }
+            return new HttpResponseMessage(which == "error" ? HttpStatusCode.NotFound : HttpStatusCode.OK) { Content = body };
+        })));
+        await Assert.ThrowsAsync<ImagePullException>(() => client.GetManifestAsync(ImageReference.Parse("registry.test/app:1"), "1"));
+        Assert.InRange(body.Read, 1, 8L << 20);
     }
 
     sealed class Router(params FakeRegistry[] registries) : HttpMessageHandler
