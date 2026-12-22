@@ -281,7 +281,8 @@ public class TerminalTests(TerminalSandbox fixture, ITestOutputHelper output) : 
         output.WriteLine($"keystroke echo (the pty's line discipline): median {times[times.Count / 2]:0.00} ms, p90 {times[times.Count * 9 / 10]:0.00} ms");
         // A line through the program: the echo, then cat's copy of it.
         await cat.WriteAsync("\n"u8.ToArray());
-        await ReadUntil(cat, "\r\n");
+        // The copy and not only the echo: left unread, it could land between the next line and its copy.
+        await ReadUntil(cat, new string('x', 60) + "\r\n");
         times.Clear();
         for (int i = 0; i < 40; i++)
         {

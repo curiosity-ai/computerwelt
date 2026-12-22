@@ -495,7 +495,11 @@ public class SnapshotPartsTests
         Assert.Equal(5, snapshot.ChunkSpan(2)[100]);
         Assert.Equal(0, snapshot.ChunkSpan(1)[100]);
         using var fork = snapshot.Region.CopyOnWrite();
-        string line = File.ReadLines("/proc/self/maps").First(l => l.Contains(Path.GetFullPath(dir)) && l.EndsWith(".snapshot (deleted)"));
+        // This snapshot's own mapping: other tests' snapshots, in this process too, are held as long as they like.
+        string at = snapshot.Region.Address.ToString("x") + "-";
+        string line = File.ReadLines("/proc/self/maps").First(l => l.StartsWith(at, StringComparison.Ordinal));
+        Assert.Contains(Path.GetFullPath(dir), line);
+        Assert.EndsWith(".snapshot (deleted)", line);
         return line[line.IndexOf('/')..^" (deleted)".Length];
     }
 
