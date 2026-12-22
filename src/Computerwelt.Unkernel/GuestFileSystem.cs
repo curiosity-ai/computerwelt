@@ -1063,15 +1063,24 @@ internal sealed class GuestFileServers(Kernel kernel)
     /// directory and mount namespace: the one process whose view a host root's own files are
     /// (GuestMountView). Any other is served by the guest as itself.
     /// </summary>
-    public async Task<bool> IsInitialRootAsync(uint pid, string name, CancellationToken ct)
+    public async Task<(bool InitialRoot, GuestUser User)> IsInitialRootAsync(uint pid, string name, CancellationToken ct)
     {
         CheckClaim(pid, name);
         GuestIdentity id = await IdentityOfAsync(pid, name, ct).ConfigureAwait(false);
-        if (id.Uid != 0) return false;
+        var user = new GuestUser(id.Uid, id.Gid);
+        if (id.Uid != 0) return (false, user);
         GuestFileSystem control = await ControlAsync(name, ct).ConfigureAwait(false);
         (int e1, ulong rdev, ulong rino, _) = await control.StatRawAsync("/proc/1/root", ct).ConfigureAwait(false);
         (int e2, _, ulong mnt, _) = await control.StatRawAsync("/proc/1/ns/mnt", ct).ConfigureAwait(false);
-        return e1 == 0 && e2 == 0 && (rdev, rino) == (id.RootDev, id.RootIno) && mnt == id.MountNs;
+        return (e1 == 0 && e2 == 0 && (rdev, rino) == (id.RootDev, id.RootIno) && mnt == id.MountNs, user);
+    }
+
+    /// <summary>The user guest process <paramref name="pid"/> runs as (<see cref="HostCommandContext.GetUserAsync"/>).</summary>
+    public async Task<GuestUser> UserOfAsync(uint pid, string name, CancellationToken ct)
+    {
+        CheckClaim(pid, name);
+        GuestIdentity id = await IdentityOfAsync(pid, name, ct).ConfigureAwait(false);
+        return new GuestUser(id.Uid, id.Gid);
     }
 
     /// <summary>The root control server, started once (and again when it is gone).</summary>

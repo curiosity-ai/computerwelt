@@ -58,7 +58,7 @@ public sealed class CommandSandbox : IAsyncLifetime
         .WithCommand("term", _ => ValueTask.FromResult(HostCommandResult.Killed("SIGTERM")))
         .WithCommand("whoami-host", async c =>
         {
-            string text = $"cwd={c.WorkingDirectory} uid={c.Uid} pid>0={c.Pid > 0} tty={c.StdinIsTerminal}{c.StdoutIsTerminal} X={(c.Environment.TryGetValue("X", out string? x) ? x : "-")}\n";
+            string text = $"cwd={c.WorkingDirectory} uid={(await c.GetUserAsync(c.CancellationToken)).Uid} pid>0={c.Pid > 0} tty={c.StdinIsTerminal}{c.StdoutIsTerminal} X={(c.Environment.TryGetValue("X", out string? x) ? x : "-")}\n";
             await c.Stdout.WriteAsync(Encoding.UTF8.GetBytes(text));
             return 0;
         })
@@ -399,6 +399,25 @@ public class CommandTests(CommandSandbox fixture, ITestOutputHelper output) : IC
         Assert.DoesNotContain("secret", said.Replace("/root/secret", "", StringComparison.Ordinal), StringComparison.Ordinal);
         // The claim is ignored: the command runs as the process that opened the connection, alice's.
         Assert.Contains("Permission denied", said, StringComparison.Ordinal);
+    }
+
+    /// <summary>
+    /// Who a command runs as is the guest kernel's word about the process that opened the connection,
+    /// not what its request says: a user who writes 0 there is not told to the handler as root.
+    /// </summary>
+    [Fact]
+    public async Task AForgedUid_IsNotTheUser()
+    {
+        await Sh("id alice >/dev/null 2>&1 || adduser -D -H -u 1000 alice; true");
+        var start = new byte[21]; // uid and gid (at 12 and 16) 0
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(start, 1);
+        start[20] = (byte)'/';
+        byte[] frames = [.. Kwtty.Frame(HostCommandTable.Arg, "whoami-host"u8), .. Kwtty.Frame(HostCommandTable.Start, start)];
+        ExecResult r = await Linux.ExecAsync("cat > /tmp/forged-uid; chmod 644 /tmp/forged-uid; su alice -c '(cat /tmp/forged-uid; sleep 2) | kwbox vsock connect 1020'", frames);
+        Assert.Contains("uid=1000 ", r.Stdout.ToString(), StringComparison.Ordinal);
+        // The same for a command run as meant to be.
+        Assert.Contains("uid=1000 ", await Sh("su alice -c whoami-host"), StringComparison.Ordinal);
+        Assert.Contains("uid=0 ", await Sh("whoami-host"), StringComparison.Ordinal);
     }
 
     [Fact]
