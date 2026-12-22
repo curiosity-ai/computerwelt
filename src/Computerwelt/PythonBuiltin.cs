@@ -78,6 +78,14 @@ public sealed class PythonBuiltin : IBuiltin
         // `sleep` is, so a program cannot hold the run past it.
         runner.SleepBudget = () => context.Budget.Limits.Timeout - context.Budget.Elapsed;
 
+        // What makes `python -c "2 + 3"` answer `5` rather than nothing, the way typing it at a
+        // prompt would. Only for `-c`: a script file or a heredoc is a program, not an
+        // expression typed at a prompt, and one ending in `open(p, 'w').write(text)` — which is
+        // what a patch script looks like — would otherwise emit a stray byte count into
+        // whatever reads its output. And only for a silent program: one that printed its own
+        // output is not second-guessed.
+        runner.EchoValue = scriptName == "<string>";
+
         // `sys.argv` is the invocation as written, so `python script.py --flag value` reads
         // its own options the way a script assumes it can.
         runner.Arguments.AddRange(argv);
@@ -100,7 +108,7 @@ public sealed class PythonBuiltin : IBuiltin
         {
             return new ExecResult
             {
-                Stdout = StreamData.FromText(Echoed(result, scriptName)),
+                Stdout = StreamData.FromText(result.Stdout),
                 Stderr = StreamData.FromText(result.Stderr),
 
                 // Zero unless the script called `sys.exit(n)`.
@@ -115,28 +123,6 @@ public sealed class PythonBuiltin : IBuiltin
             ExitCode = ExitCodes.Failure,
         };
     }
-
-    /// <summary>
-    /// Standard output, with the value of a bare trailing expression appended when the
-    /// program printed nothing itself.
-    /// </summary>
-    /// <remarks>
-    /// <para>
-    /// This is what makes <c>python -c "2 + 3"</c> answer <c>5</c> rather than nothing, the
-    /// way typing it at a prompt would. It applies only to a silent program: one that
-    /// printed its own output is not second-guessed.
-    /// </para>
-    /// <para>
-    /// And only to <c>-c</c>. A script file or a heredoc is a program, not an expression
-    /// typed at a prompt, and one ending in <c>open(p, 'w').write(text)</c> — which is what
-    /// a patch script looks like — would otherwise emit a stray byte count into whatever
-    /// reads its output.
-    /// </para>
-    /// </remarks>
-    private static string Echoed(RunResult result, string scriptName) =>
-        scriptName == "<string>" && result.Stdout.Length == 0 && result.Value is not PyNone
-            ? result.Value.Repr() + "\n"
-            : result.Stdout;
 
     /// <summary>
     /// Works out what to run, what to call it in a traceback, and what <c>sys.argv</c>
@@ -247,6 +233,16 @@ public sealed record PythonOptions
     public long? MaxMemory { get; init; } = PythonLimits.Default.MaxMemory;
 
     /// <summary>
+    /// The characters one invocation may print, standard output and standard error together.
+    /// Default 10 million, the Python default.
+    /// </summary>
+    /// <remarks>
+    /// Reaching it ends the program with a <c>MemoryError</c> it cannot catch. See
+    /// <see cref="PythonLimits.MaxOutputCharacters"/>.
+    /// </remarks>
+    public int MaxOutputCharacters { get; init; } = PythonLimits.Default.MaxOutputCharacters;
+
+    /// <summary>
     /// Extra libraries the host makes importable from Python.
     /// </summary>
     /// <remarks>
@@ -297,6 +293,7 @@ public sealed record PythonOptions
             MaxDirectoryDepth = MaxDirectoryDepth,
             MaxSleep = MaxSleep ?? PythonLimits.Default.MaxSleep,
             MaxMemory = MaxMemory,
+            MaxOutputCharacters = MaxOutputCharacters,
         })
         {
             FileSystem = fileSystem,

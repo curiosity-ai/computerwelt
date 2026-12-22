@@ -12,7 +12,12 @@ public sealed partial class PythonSession
     private static readonly Regex Trailing = new(@"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_0-9]*)*$", RegexOptions.Compiled | RegexOptions.CultureInvariant);
 
     /// <summary>The variables the cells have defined, for a variable inspector.</summary>
-    /// <remarks>Modules, and names the session itself defines (<c>Out</c>, <c>_</c>, <c>_1</c>), are left out, as an IPython inspector does.</remarks>
+    /// <remarks>
+    /// Modules, and names the session itself defines (<c>Out</c>, <c>_</c>, <c>_1</c>), are left out, as an IPython inspector does.
+    /// A summary is the value's <c>repr</c>, which may be code of the program's: it runs under one cell's limits, all the
+    /// summaries together, and a value whose <c>repr</c> fails or runs into them is shown by its type. What it prints or
+    /// displays is discarded.
+    /// </remarks>
     public IReadOnlyList<SessionVariable> Variables()
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
@@ -20,16 +25,28 @@ public sealed partial class PythonSession
         using var running = _machine.Enter();
         var variables = new List<SessionVariable>();
 
-        foreach (var (key, value) in _machine.Globals.Entries)
+        _machine.ResetForNextRun();
+        _machine.StartClock();
+        var hook = _machine.DisplayHook;
+        _machine.DisplayHook = null;
+
+        try
         {
-            var name = key.Display();
-
-            if (name.StartsWith('_') || name == "Out" || value is PyModuleObject)
+            // A copy: a `repr` may define a name.
+            foreach (var (key, value) in _machine.Globals.Entries.ToList())
             {
-                continue;
-            }
+                if (key is not PyStr { Value: var name } || name.StartsWith('_') || name == "Out" || value is PyModuleObject)
+                {
+                    continue;
+                }
 
-            variables.Add(new SessionVariable(name, value.TypeName, Summarise(value)));
+                variables.Add(new SessionVariable(name, value.TypeName, Summarise(value)));
+            }
+        }
+        finally
+        {
+            _machine.DisplayHook = hook;
+            _machine.ResetForNextRun();
         }
 
         variables.Sort(static (a, b) => string.CompareOrdinal(a.Name, b.Name));
@@ -40,7 +57,8 @@ public sealed partial class PythonSession
     /// <summary>Names that complete the text before <paramref name="cursor"/>.</summary>
     /// <remarks>
     /// <para>
-    /// Completion never calls anything the person wrote. A dotted name (<c>x.y.</c>) is resolved by attribute lookup;
+    /// Completion never runs anything the person wrote. A dotted name (<c>x.y.</c>) is resolved by reading what objects
+    /// and classes hold, so a property, a <c>__getattr__</c> or a <c>__dir__</c> is not called and completes nothing;
     /// a call in the chain (<c>Q().Start</c>) is followed only through host objects, whose declared types say what a
     /// call returns (<see cref="HostShape"/>) — so <c>Q().StartAt("_User").</c> completes the members of what
     /// <c>StartAt</c> is declared to return, and a Python function call (<c>f().</c>) completes nothing.
@@ -64,15 +82,26 @@ public sealed partial class PythonSession
 
         var start = cursor - prefix.Length;
 
-        using var running = _machine.Enter();
+        try
+        {
+            return _machine.Inert(() => Candidates(segments, prefix, start));
+        }
+        catch (Exception failure) when (failure is OperationCanceledException || PythonRunner.ResourceFailure(failure) is not null)
+        {
+            // The answer would have taken running the program's code, or something in it is broken.
+            return new Completions([], start);
+        }
+    }
 
+    private Completions Candidates(List<Segment> segments, string prefix, int start)
+    {
         IEnumerable<string> names;
 
         if (segments.Count == 0)
         {
             // A bare word: everything in scope.
-            names = _machine.Globals.Entries.Select(static e => e.Key.Display())
-                .Concat(_machine.Builtins.Entries.Select(static e => e.Key.Display()))
+            names = _machine.Globals.Entries.Concat(_machine.Builtins.Entries)
+                .Select(static e => (e.Key as PyStr)?.Value).OfType<string>()
                 .Concat(Keywords);
         }
         else
@@ -86,7 +115,7 @@ public sealed partial class PythonSession
 
             names = target is HostShape shape
                 ? shape.Names
-                : target is PyHostObject or IPyHasShape ? ((IPyHasShape)target).Shape.Names : Introspection.Dir(_machine, (PyObject)target).Items.Select(static n => n.Display());
+                : target is PyHostObject or IPyHasShape ? ((IPyHasShape)target).Shape.Names : Introspection.StaticDir(_machine, (PyObject)target).Items.Select(static n => n.Display());
         }
 
         var hidePrivate = !prefix.StartsWith('_');
@@ -251,12 +280,40 @@ public sealed partial class PythonSession
             {
                 HostShape shape => shape.Member(segments[i + 1].Name),
                 IPyHasShape host => host.Shape.Member(segments[i + 1].Name),
-                PyObject value => segments[i].Calls == 0 ? Attributes.TryGet(_machine, value, segments[i + 1].Name) : null,
+                PyObject value => segments[i].Calls == 0 ? StaticAttribute(value, segments[i + 1].Name) : null,
                 _ => null,
             };
         }
 
         return null;
+    }
+
+    // An attribute as far as it can be read without asking the program: a value stored on the object or in its class,
+    // never one a descriptor would compute.
+    private PyObject? StaticAttribute(PyObject value, string name)
+    {
+        var (held, type) = value switch
+        {
+            PyInstance instance => (instance.Fields.TryGetValue(name, out var field) ? field : null, instance.Class),
+            PyException { UserClass: { } owner } exception => (exception.Fields?.GetValueOrDefault(name), owner),
+            PyClass itself => (null, itself),
+            _ => (null, null),
+        };
+
+        if (type is null)
+        {
+            // Wrappers answer for what they wrap, which may be an object of the program's.
+            return value is PyClassMethod or PyStaticMethod or PyMethod or PySuper or PyProperty ? null : Attributes.TryGet(_machine, value, name);
+        }
+
+        return (held ?? type.Lookup(name)) switch
+        {
+            PyProperty => null,
+            PyInstance descriptor when held is null && descriptor.Class.Lookup("__get__") is not null => null,
+            PyClassMethod method => method.Function,
+            PyStaticMethod method => method.Function,
+            var plain => plain,
+        };
     }
 
     private static string Summarise(PyObject value)
@@ -267,9 +324,9 @@ public sealed partial class PythonSession
 
             return text.Length > 80 ? text[..77] + "..." : text;
         }
-        catch (PyRaise)
+        catch (Exception failure) when (failure is OperationCanceledException || PythonRunner.ResourceFailure(failure) is not null)
         {
-            // A repr that raises is shown as its type, not as a failed inspector.
+            // A repr that raises, or runs out of the inspector's budget, is shown as its type, not as a failed inspector.
             return $"<{value.TypeName}>";
         }
     }

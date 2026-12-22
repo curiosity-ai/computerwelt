@@ -261,6 +261,17 @@ public sealed class PyException : PyObject
         return builder.ToString();
     }
 
+    /// <summary>
+    /// The traceback of an error the machine itself ended the run with. It runs nothing of the
+    /// program's and checks no limit, since the limit it reports is already spent.
+    /// </summary>
+    internal string FormatLimitTraceback(string fileName)
+    {
+        var builder = new StringBuilder();
+        FormatOwnTraceback(fileName, builder);
+        return builder.ToString();
+    }
+
     /// <summary>This exception's own block of a traceback, without its causes.</summary>
     private void FormatOwnTraceback(string fileName, StringBuilder builder)
     {
@@ -279,7 +290,7 @@ public sealed class PyException : PyObject
 
         builder.Append(ExceptionType.Name);
 
-        var text = Display();
+        var text = PythonRunner.MessageOf(this);
 
         if (text.Length > 0)
         {

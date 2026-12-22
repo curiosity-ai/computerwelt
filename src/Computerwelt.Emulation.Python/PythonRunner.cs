@@ -121,6 +121,17 @@ public sealed class PythonRunner
     /// </remarks>
     public Func<TimeSpan>? SleepBudget { get; set; }
 
+    /// <summary>
+    /// Whether a program that printed nothing has the value of its trailing expression printed
+    /// for it, as an interpreter's prompt does. Default false.
+    /// </summary>
+    /// <remarks>
+    /// For a host answering <c>python -c "2 + 3"</c>. The value's <c>repr</c> may be the
+    /// program's own code, so it is taken inside the run and under its limits, where a host
+    /// calling <c>Repr()</c> on <see cref="RunResult.Value"/> afterwards would have neither.
+    /// </remarks>
+    public bool EchoValue { get; set; }
+
     /// <summary>Runs <paramref name="source"/> and reports what happened.</summary>
     /// <param name="source">The program.</param>
     /// <param name="fileName">What a traceback calls it.</param>
@@ -231,87 +242,97 @@ public sealed class PythonRunner
     }
 
     /// <summary>Compiles and runs the program, turning however it ended into a result.</summary>
-    internal static RunResult Execute(VirtualMachine machine, PyDict globals, string source, string fileName)
+    /// <remarks>
+    /// Everything that can call back into the program happens here, inside the run and under
+    /// its limits: an exception's message comes from its class's <c>__str__</c>, and an echoed
+    /// value's text from its <c>__repr__</c>. The one host exception that leaves is an
+    /// <see cref="OperationCanceledException"/>: the cancellation the caller asked for, or one
+    /// of the host's own functions'.
+    /// </remarks>
+    private RunResult Execute(VirtualMachine machine, PyDict globals, string source, string fileName)
     {
+        using var running = machine.Enter();
+
         try
         {
-            // The program's own source is parsed and compiled under the run's clock, as
-            // exec()'s is: a script of a million lines is work like any other.
-            Compilation.CodeObject code;
-
-            using (machine.Enter())
+            try
             {
+                // The program's own source is parsed and compiled under the run's clock, as
+                // exec()'s is: a script of a million lines is work like any other.
                 machine.StartClock();
-                code = Compiler.CompileModule(Parser.Parse(source), fileName);
+                var code = Compiler.CompileModule(Parser.Parse(source), fileName);
+                var value = machine.RunModule(code);
+
+                if (EchoValue && value is not PyNone && machine.StdoutLength == 0)
+                {
+                    machine.Write(value.Repr() + "\n");
+                }
+
+                return Result(succeeded: true) with { Value = value };
             }
+            catch (PythonSyntaxError error)
+            {
+                return Result(succeeded: false) with
+                {
+                    ExitCode = 1,
+                    SyntaxError = error,
+                    Traceback = $"  File \"{fileName}\", line {error.Line}\nSyntaxError: {error.Message}",
+                };
+            }
+            catch (PyRaise raise) when (raise.Exception.IsInstanceOf(PyExceptionType.SystemExit))
+            {
+                // `sys.exit()` and a bare `raise SystemExit` are how a script *asks* to stop, so
+                // they are an ordinary ending rather than a crash: no traceback, and the status
+                // the script named becomes the command's exit status.
+                var (code, message) = SystemExitStatus(raise.Exception);
 
-            var value = machine.RunModule(code);
+                if (message is not null)
+                {
+                    machine.WriteError(message + "\n");
+                }
 
-            return new RunResult
+                return Result(succeeded: true) with { ExitCode = code, Exception = raise.Exception };
+            }
+            catch (PyRaise raise)
             {
-                Succeeded = true,
-                Stdout = machine.Stdout,
-                Stderr = machine.Stderr,
-                Value = value,
-                Globals = globals,
-            };
-        }
-        catch (PythonSyntaxError error)
-        {
-            return new RunResult
-            {
-                Succeeded = false,
-                Stdout = machine.Stdout,
-                Stderr = machine.Stderr,
-                ExitCode = 1,
-                SyntaxError = error,
-                Traceback = $"  File \"{fileName}\", line {error.Line}\nSyntaxError: {error.Message}",
-                Globals = globals,
-            };
-        }
-        catch (PyRaise raise) when (raise.Exception.IsInstanceOf(PyExceptionType.SystemExit))
-        {
-            // `sys.exit()` and a bare `raise SystemExit` are how a script *asks* to stop, so
-            // they are an ordinary ending rather than a crash: no traceback, and the status
-            // the script named becomes the command's exit status.
-            var (code, message) = SystemExitStatus(raise.Exception);
-
-            return new RunResult
-            {
-                Succeeded = true,
-                Stdout = machine.Stdout,
-                Stderr = message is null ? machine.Stderr : machine.Stderr + message + "\n",
-                ExitCode = code,
-                Exception = raise.Exception,
-                Globals = globals,
-            };
-        }
-        catch (PyRaise raise)
-        {
-            return new RunResult
-            {
-                Succeeded = false,
-                Stdout = machine.Stdout,
-                Stderr = machine.Stderr,
-                ExitCode = 1,
-                Exception = raise.Exception,
-                Traceback = raise.Exception.FormatTraceback(fileName),
-                Globals = globals,
-            };
+                return Result(succeeded: false) with
+                {
+                    ExitCode = 1,
+                    Exception = raise.Exception,
+                    Traceback = FormatTraceback(machine, raise.Exception, fileName),
+                };
+            }
         }
         catch (Exception failure) when (ResourceFailure(failure) is { } exception)
         {
-            return new RunResult
+            return Result(succeeded: false) with
             {
-                Succeeded = false,
-                Stdout = machine.Stdout,
-                Stderr = machine.Stderr,
                 ExitCode = 1,
                 Exception = exception,
-                Traceback = exception.FormatTraceback(fileName),
-                Globals = globals,
+                Traceback = exception.FormatLimitTraceback(fileName),
             };
         }
+
+        RunResult Result(bool succeeded) => new()
+        {
+            Succeeded = succeeded,
+            Stdout = machine.Stdout,
+            Stderr = machine.Stderr,
+            Globals = globals,
+        };
+    }
+
+    /// <summary>
+    /// A traceback for the host, held to the output limit: the message in it is as long as the
+    /// program made it.
+    /// </summary>
+    internal static string FormatTraceback(VirtualMachine machine, PyException exception, string fileName)
+    {
+        var text = exception.FormatTraceback(fileName);
+
+        // Not added to what was printed: a program that filled its output and then failed
+        // should report the failure.
+        return text.Length <= machine.Limits.MaxOutputCharacters ? text : throw VirtualMachine.OutputLimit(machine.Limits);
     }
 
     /// <summary>
@@ -330,6 +351,7 @@ public sealed class PythonRunner
     internal static PyException? ResourceFailure(Exception failure) => failure switch
     {
         ResourceLimitExceededException limit => limit.Exception,
+        PyRaise raise => raise.Exception,
         InsufficientExecutionStackException => new PyException(
             PyExceptionType.RecursionError, "maximum recursion depth exceeded"),
         OutOfMemoryException => new PyException(PyExceptionType.MemoryError, "out of memory"),
@@ -388,8 +410,21 @@ public sealed class PythonRunner
             // Statuses are a byte on the way out of a process, and scripts do rely on
             // `sys.exit(256)` not reading as success, so the wrap is kept.
             PyInt status => ((int)(((status.Value % 256) + 256) % 256), null),
-            _ => (1, argument.Display()),
+            _ => (1, MessageOf(argument)),
         };
+    }
+
+    /// <summary>The text of an exception or its argument, or CPython's stand-in when its own <c>__str__</c> raises.</summary>
+    internal static string MessageOf(PyObject value)
+    {
+        try
+        {
+            return value.Display();
+        }
+        catch (PyRaise)
+        {
+            return "<exception str() failed>";
+        }
     }
 }
 
