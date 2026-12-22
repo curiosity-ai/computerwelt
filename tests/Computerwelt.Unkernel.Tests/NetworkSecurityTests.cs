@@ -247,6 +247,55 @@ public class TcpFlowControlTests
     }
 }
 
+/// <summary>Header lengths that do not fit their packet: the packet is dropped, and what follows still works.</summary>
+public class MalformedHeaderTests
+{
+    [Theory]
+    [InlineData(0)]
+    [InlineData(4)]    // 16 bytes: the TCP header would begin inside the IPv4 one
+    public async Task AnIpv4HeaderShorterThan20Bytes_IsDropped(byte ihl)
+    {
+        var rig = new StackRig();
+        byte[] syn = StackRig.Tcp(40100, StackRig.Remote, 5000, 1, 0, NetStack.Syn, 65535, default);
+        syn[14] = (byte)(0x40 | ihl);
+        rig.Send(syn);
+        await rig.Settle();
+        Assert.Equal(0, rig.Backend.ConnCount);
+        Assert.Equal(0, rig.Stack.Stats.Tx);
+        await rig.Open(40101, 1);
+        Assert.Equal(1, rig.Backend.ConnCount);
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(4)]    // 16 bytes: shorter than a TCP header
+    [InlineData(6)]    // 24 bytes: past the end of a 20-byte segment
+    public async Task ATcpDataOffsetOutsideTheSegment_IsDropped(byte words)
+    {
+        var rig = new StackRig();
+        byte[] syn = StackRig.Tcp(40110, StackRig.Remote, 5000, 1, 0, NetStack.Syn, 65535, default);
+        syn[34 + 12] = (byte)(words << 4);
+        rig.Send(syn);
+        await rig.Settle();
+        Assert.Equal(0, rig.Backend.ConnCount);
+        Assert.Equal(0, rig.Stack.Stats.Tx);
+        await rig.Open(40111, 1);
+        Assert.Equal(1, rig.Backend.ConnCount);
+    }
+
+    [Fact]
+    public async Task HeaderBytesAreNeverTakenAsPayload()
+    {
+        var rig = new StackRig();
+        uint s = await rig.Open(40120, 1);
+        byte[] data = StackRig.Tcp(40120, StackRig.Remote, 5000, 2, s + 1, NetStack.Ack, 65535, "x"u8);
+        data[34 + 12] = 4 << 4;
+        rig.Send(data);
+        await rig.Settle();
+        Assert.Equal(0, Assert.Single(rig.Backend.Conns).Written);
+    }
+}
+
 public class TcpConnectionCapTests
 {
     [Fact]

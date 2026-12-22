@@ -139,7 +139,7 @@ internal sealed class Bridge
         }
         catch (Exception exception)
         {
-            throw Errors.Translate(exception);
+            throw Errors.Translate(exception, Cut);
         }
     }
 
@@ -160,7 +160,7 @@ internal sealed class Bridge
         }
         catch (Exception exception)
         {
-            throw Errors.Translate(exception);
+            throw Errors.Translate(exception, Cut);
         }
     }
 
@@ -346,17 +346,71 @@ internal sealed class Bridge
     public PyObject Returned(System.Text.Json.JsonElement? element) =>
         Values.FromScript(element, Options.MaxTransferBytes);
 
+    /// <summary>
+    /// Evaluates a script's expression with one of the driver's evaluate calls. A string over
+    /// <see cref="PlaywrightOptions.MaxTransferBytes"/> is refused in the page, before it is sent
+    /// (<see cref="MeasuredScript"/>); everything else is checked as it is turned into a Python value.
+    /// </summary>
+    /// <param name="expression">The expression, as the script gave it.</param>
+    /// <param name="argument">Its argument, converted (<see cref="Values.ToScript(PyObject?, string)"/>).</param>
+    /// <param name="onTarget">Whether the driver passes an element, or a list of them, before the argument.</param>
+    /// <param name="evaluate">The driver's call, given the expression and argument to make it with.</param>
+    public PyObject Evaluate(
+        string expression, object? argument, bool onTarget,
+        Func<string, object, Task<System.Text.Json.JsonElement?>> evaluate) =>
+        Returned(Block(() => new MeasuredScript(expression, argument, Options.MaxTransferBytes, onTarget).RunAsync(evaluate)));
+
     /// <summary>Refuses text from the browser larger than <see cref="PlaywrightOptions.MaxTransferBytes"/>.</summary>
     public string Bounded(string text, string what)
     {
         if (text.Length > Options.MaxTransferBytes / 3 && Encoding.UTF8.GetByteCount(text) > Options.MaxTransferBytes)
         {
-            throw Errors.Fail(
-                $"{what} is over PlaywrightOptions.MaxTransferBytes ({Options.MaxTransferBytes} bytes).");
+            throw OverLimit(what);
         }
 
         return text;
     }
+
+    /// <summary>Refuses texts from the browser that are together larger than the cap.</summary>
+    public void Bounded(IEnumerable<string?> texts, string what)
+    {
+        var left = (long)Options.MaxTransferBytes;
+
+        foreach (var text in texts)
+        {
+            left -= Encoding.UTF8.GetByteCount(text ?? string.Empty);
+
+            if (left < 0)
+            {
+                throw OverLimit(what);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The message of a failed call, cut to fit the cap: it can quote the page, and what a page throws is
+    /// as long as the page likes. Cut rather than refused, so the failure stays the one it was.
+    /// </summary>
+    public string Cut(string message)
+    {
+        const string NOTE = "... (cut at PlaywrightOptions.MaxTransferBytes)";
+
+        // A character is at most three bytes of UTF-8, so this many always fit.
+        var keep = (Options.MaxTransferBytes / 3) - NOTE.Length;
+
+        if (message.Length <= Options.MaxTransferBytes / 3 || Encoding.UTF8.GetByteCount(message) <= Options.MaxTransferBytes)
+        {
+            return message;
+        }
+
+        keep = Math.Max(keep, 0);
+
+        return message[..(keep > 0 && char.IsHighSurrogate(message[keep - 1]) ? keep - 1 : keep)] + NOTE;
+    }
+
+    /// <summary>What text over the cap is refused with.</summary>
+    public PyRaise OverLimit(string what) => Errors.Fail(
+        $"{what} is over PlaywrightOptions.MaxTransferBytes ({Options.MaxTransferBytes} bytes).");
 
     /// <summary>
     /// Clamps a timeout a script asked for to the host's ceiling.

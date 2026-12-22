@@ -443,7 +443,7 @@ internal sealed class PyAssertions : PlaywrightObject
                     // Both mean the same thing to a test: the page never reached the state that
                     // was asserted. Upstream raises AssertionError for either, so a timed-out
                     // assertion is not something a test has to catch separately.
-                    throw new PyRaise(PyErrors.AssertionError(failure.Message.Trim()));
+                    throw new PyRaise(PyErrors.AssertionError(Bridge.Cut(failure.Message.Trim())));
                 }
             });
         });

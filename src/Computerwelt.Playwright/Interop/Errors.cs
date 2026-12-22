@@ -40,7 +40,9 @@ internal static class Errors
     /// A <see cref="PyRaise"/> passes straight through — it is already a Python error, and
     /// usually one this package raised on the way in, such as a refused navigation.
     /// </remarks>
-    public static Exception Translate(Exception exception) => exception switch
+    /// <param name="exception">What was thrown.</param>
+    /// <param name="cut">Holds the driver's message to a length (<see cref="Bridge.Cut"/>): it can quote the page.</param>
+    public static Exception Translate(Exception exception, Func<string, string> cut) => exception switch
     {
         PyRaise raise => raise,
 
@@ -51,9 +53,9 @@ internal static class Errors
         // A wait that ran out is the one failure scripts branch on, so it gets its own
         // class. The driver reports it as the framework's own timeout type; the wording
         // check covers the cases it reports through its own type instead.
-        System.TimeoutException timeout => Timeout(Clean(timeout.Message)),
-        PlaywrightException driver when IsTimeout(driver.Message) => Timeout(Clean(driver.Message)),
-        PlaywrightException driver => Fail(Clean(driver.Message)),
+        System.TimeoutException timeout => Timeout(cut(Clean(timeout.Message))),
+        PlaywrightException driver when IsTimeout(driver.Message) => Timeout(cut(Clean(driver.Message))),
+        PlaywrightException driver => Fail(cut(Clean(driver.Message))),
 
         // A session disposed under a running script, and a cap this package enforces: both
         // are conditions the script can see and neither is a bug in it. The disposed case is
@@ -70,7 +72,7 @@ internal static class Errors
         // rather than as a .NET type crossing a boundary that carries only Python values.
         // The type name is kept in the message, so a genuine host bug is still identifiable
         // in the traceback instead of being disguised as a browser failure.
-        _ => Fail($"{exception.GetType().Name}: {Clean(exception.Message)}"),
+        _ => Fail($"{exception.GetType().Name}: {cut(Clean(exception.Message))}"),
     };
 
     /// <summary>
