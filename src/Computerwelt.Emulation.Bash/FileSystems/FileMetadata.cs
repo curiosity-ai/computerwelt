@@ -69,9 +69,9 @@ public readonly record struct DirectoryEntry(string Name, FileType Type)
 }
 
 /// <summary>Space and inode consumption of a filesystem.</summary>
-/// <param name="TotalBytes">Bytes currently stored.</param>
-/// <param name="FileCount">Number of files.</param>
-/// <param name="DirectoryCount">Number of directories.</param>
+/// <param name="TotalBytes">Bytes currently stored, the targets of symbolic links included.</param>
+/// <param name="FileCount">Number of files, symbolic links included.</param>
+/// <param name="DirectoryCount">Number of directories, <c>/</c> included.</param>
 public readonly record struct FsUsage(long TotalBytes, int FileCount, int DirectoryCount);
 
 /// <summary>Caps a filesystem enforces on the data a script may create.</summary>
@@ -86,8 +86,11 @@ public sealed record FsLimits
     /// <summary>Maximum size of any one file. Default 50 MB.</summary>
     public long MaxFileBytes { get; init; } = 50_000_000;
 
-    /// <summary>Maximum number of files. Default 10,000.</summary>
+    /// <summary>Maximum number of files, symbolic links included. Default 10,000.</summary>
     public int MaxFiles { get; init; } = 10_000;
+
+    /// <summary>Maximum number of directories, <c>/</c> included. Default 10,000, as upstream's <c>max_dir_count</c>.</summary>
+    public int MaxDirectories { get; init; } = 10_000;
 
     /// <summary>Maximum directory nesting depth. Default 64.</summary>
     public int MaxDepth { get; init; } = 64;

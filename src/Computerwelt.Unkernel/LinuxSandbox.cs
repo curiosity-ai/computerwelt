@@ -883,7 +883,7 @@ public sealed class LinuxSandboxBuilder
             if (root is null && _hostRoot)
             {
                 long cap = (long)_memoryMiB << 19; // half the memory, as the initramfs root's tmpfs
-                root = new InMemoryFileSystem(new FsLimits { MaxTotalBytes = cap, MaxFileBytes = cap, MaxFiles = 1_000_000 });
+                root = new InMemoryFileSystem(new FsLimits { MaxTotalBytes = cap, MaxFileBytes = cap, MaxFiles = 1_000_000, MaxDirectories = 1_000_000 });
             }
         }
         else if (_hostRoot && root is null && !_restore.HasRootFileSystem && !SnapshotHasHostRoot(_restore))
