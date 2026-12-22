@@ -106,6 +106,9 @@ internal sealed class P9Backend(IFileSystem fs, Action<string> log)
         if (depth > l.MaxDepth) throw new P9Exception(P9.ENAMETOOLONG, $"{path}: deeper than the file system's {l.MaxDepth} levels");
     }
 
+    /// <summary>Where a write ends; an offset near long.MaxValue must not wrap the sum past the check.</summary>
+    static long End(long offset, int length) => offset > long.MaxValue - length ? long.MaxValue : offset + length;
+
     void CheckSize(long size)
     {
         if (size > fs.Limits.MaxFileBytes) throw new P9Exception(P9.EFBIG, $"a file past the file system's {fs.Limits.MaxFileBytes} bytes");
@@ -255,14 +258,14 @@ internal sealed class P9Backend(IFileSystem fs, Action<string> log)
         {
             FileMetadata m = await fs.StatAsync(f.Path).ConfigureAwait(false);
             if (f.Append) offset = m.Size;
-            CheckSize(offset + data.Length);
+            CheckSize(End(offset, data.Length));
             if (offset == m.Size)
             {
                 await fs.AppendFileAsync(f.Path, data).ConfigureAwait(false);
                 return data.Length;
             }
         }
-        CheckSize(offset + data.Length);
+        CheckSize(End(offset, data.Length));
         if (_ra is not null)
         {
             await _ra.WriteAtAsync(f.Path, offset, data).ConfigureAwait(false);

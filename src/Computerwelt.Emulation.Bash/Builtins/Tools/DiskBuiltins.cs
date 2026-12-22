@@ -200,6 +200,7 @@ public sealed class DuBuiltin : IBuiltin
         StringBuilder output,
         CancellationToken cancellationToken)
     {
+        HostStack.Ensure();
         context.Budget.ChargeWork(1);
         FileMetadata metadata;
 

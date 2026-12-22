@@ -434,6 +434,8 @@ public sealed class TreeBuiltin : IBuiltin
         (int Directories, int Files) counts,
         CancellationToken cancellationToken)
     {
+        HostStack.Ensure();
+        context.Budget.ThrowIfExpired();
         context.Budget.ChargeWork(1);
         var entries = (await context.FileSystem.ReadDirectoryAsync(path, cancellationToken))
             .Where(entry => showAll || !entry.Name.StartsWith('.'))
@@ -445,7 +447,7 @@ public sealed class TreeBuiltin : IBuiltin
             var entry = entries[i];
             var last = i == entries.Count - 1;
             var child = path.Join(entry.Name);
-            var isDirectory = (await context.FileSystem.StatAsync(child, cancellationToken)).IsDirectory;
+            var isDirectory = await CpBuiltin.IsDirectoryAsync(context, child, cancellationToken);
 
             if (directoriesOnly && !isDirectory)
             {
@@ -454,7 +456,8 @@ public sealed class TreeBuiltin : IBuiltin
 
             output.Append(prefix).Append(last ? "└── " : "├── ").Append(entry.Name).Append('\n');
 
-            if (isDirectory)
+            // A link to a directory is listed as one and not entered, as tree does without -l.
+            if (entry.IsDirectory)
             {
                 await WalkAsync(
                     context,
@@ -475,6 +478,9 @@ public sealed class TreeBuiltin : IBuiltin
         bool showAll,
         CancellationToken cancellationToken)
     {
+        HostStack.Ensure();
+        context.Budget.ThrowIfExpired();
+        context.Budget.ChargeWork(1);
         var directories = 0;
         var files = 0;
 
@@ -487,9 +493,15 @@ public sealed class TreeBuiltin : IBuiltin
 
             var child = path.Join(entry.Name);
 
-            if ((await context.FileSystem.StatAsync(child, cancellationToken)).IsDirectory)
+            if (await CpBuiltin.IsDirectoryAsync(context, child, cancellationToken))
             {
                 directories++;
+
+                if (!entry.IsDirectory)
+                {
+                    continue;
+                }
+
                 var nested = await CountAsync(context, child, showAll, cancellationToken);
                 directories += nested.Directories;
                 files += nested.Files;
