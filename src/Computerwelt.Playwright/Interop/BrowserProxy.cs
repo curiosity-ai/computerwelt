@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Collections.Concurrent;
 using System.Globalization;
 using System.Net;
@@ -34,10 +35,17 @@ namespace Computerwelt.Playwright.Interop;
 /// the ports the host granted (<see cref="PlaywrightSandboxOptions.AllowedTcpPorts"/>) are
 /// enforced here, on the connections the proxy opens on the browser's behalf.
 /// </para>
+/// <para>
+/// Each connection holds sockets of this process, so they are counted: per registration
+/// (<see cref="PlaywrightOptions.MaxConnectionsPerContext"/>), so one context cannot use up
+/// another's, and in all (<see cref="PlaywrightOptions.MaxConnections"/>). One nothing travels over
+/// is closed after <see cref="PlaywrightOptions.ConnectionIdleTimeout"/>.
+/// </para>
 /// </remarks>
 internal sealed class BrowserProxy : IAsyncDisposable
 {
     private const int MAX_HEAD_BYTES = 64 * 1024;
+    private const int COPY_BUFFER_BYTES = 80 * 1024;
 
     private static readonly TimeSpan HeadTimeout = TimeSpan.FromSeconds(30);
 
@@ -52,8 +60,12 @@ internal sealed class BrowserProxy : IAsyncDisposable
     private readonly Task _accepting;
     private readonly HashSet<int>? _allowedPorts;
 
-    private BrowserProxy(IReadOnlyCollection<int>? allowedPorts)
+    private readonly PlaywrightOptions _limits;
+    private int _connections;
+
+    private BrowserProxy(IReadOnlyCollection<int>? allowedPorts, PlaywrightOptions limits)
     {
+        _limits = limits;
         _allowedPorts = allowedPorts is null ? null : [.. allowedPorts];
         _listener.Start();
         Port = ((IPEndPoint)_listener.LocalEndpoint).Port;
@@ -68,7 +80,13 @@ internal sealed class BrowserProxy : IAsyncDisposable
 
     /// <summary>Starts a proxy on a free loopback port.</summary>
     /// <param name="allowedPorts">The only ports it may connect to on a page's behalf, or null for any.</param>
-    public static BrowserProxy Start(IReadOnlyCollection<int>? allowedPorts = null) => new(allowedPorts);
+    /// <param name="limits">
+    /// Where its caps come from (<see cref="PlaywrightOptions.MaxConnectionsPerContext"/>,
+    /// <see cref="PlaywrightOptions.MaxConnections"/>, <see cref="PlaywrightOptions.ConnectionIdleTimeout"/>),
+    /// or null for the defaults.
+    /// </param>
+    public static BrowserProxy Start(IReadOnlyCollection<int>? allowedPorts = null, PlaywrightOptions? limits = null) =>
+        new(allowedPorts, limits ?? new PlaywrightOptions());
 
     /// <summary>
     /// Credentials whose connections are decided by <paramref name="policy"/>, valid until the
@@ -100,6 +118,14 @@ internal sealed class BrowserProxy : IAsyncDisposable
                 return;
             }
 
+            // Counted before a byte is read: a connection that never signs in holds a socket too.
+            if (Interlocked.Increment(ref _connections) > _limits.MaxConnections)
+            {
+                Interlocked.Decrement(ref _connections);
+                client.Dispose();
+                continue;
+            }
+
             _ = Task.Run(() => ServeAsync(client));
         }
     }
@@ -122,6 +148,10 @@ internal sealed class BrowserProxy : IAsyncDisposable
             catch (Exception exception) when (exception is IOException or SocketException or OperationCanceledException or ObjectDisposedException)
             {
                 // The browser or the server hung up; there is nobody left to tell.
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _connections);
             }
         }
     }
@@ -163,14 +193,34 @@ internal sealed class BrowserProxy : IAsyncDisposable
         }
 
         var (method, target) = (requestLine[0], requestLine[1]);
+        var tunnel = string.Equals(method, "CONNECT", StringComparison.OrdinalIgnoreCase);
 
-        if (string.Equals(method, "CONNECT", StringComparison.OrdinalIgnoreCase))
+        if (!registration.TryEnter(_limits.MaxConnectionsPerContext))
         {
-            await TunnelAsync(browser, rest, target, registration.Policy).ConfigureAwait(false);
+            if (!tunnel)
+            {
+                throw new RefusedException();
+            }
+
+            await RespondAsync(browser, 503, "Service Unavailable",
+                $"this browser context already has {_limits.MaxConnectionsPerContext} connections open (MaxConnectionsPerContext)").ConfigureAwait(false);
+            return;
         }
-        else
+
+        try
         {
-            await ForwardAsync(browser, rest, method, target, requestLine[2], headers, registration.Policy).ConfigureAwait(false);
+            if (tunnel)
+            {
+                await TunnelAsync(browser, rest, target, registration.Policy).ConfigureAwait(false);
+            }
+            else
+            {
+                await ForwardAsync(browser, rest, method, target, requestLine[2], headers, registration.Policy).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            registration.Leave();
         }
     }
 
@@ -420,10 +470,11 @@ internal sealed class BrowserProxy : IAsyncDisposable
     {
         using var done = CancellationTokenSource.CreateLinkedTokenSource(_stopping.Token);
 
-        var up   = CopyAsync(browser, server, done.Token);
-        var down = CopyAsync(server, browser, done.Token);
+        var up   = CopyAsync(browser, server, done);
+        var down = CopyAsync(server, browser, done);
 
-        // Either side closing ends the exchange, and the other side is cut with it.
+        // Either side closing ends the exchange, and the other side is cut with it. So does neither
+        // side sending for the idle timeout, which cancels both.
         await Task.WhenAny(up, down).ConfigureAwait(false);
         await done.CancelAsync().ConfigureAwait(false);
 
@@ -436,14 +487,33 @@ internal sealed class BrowserProxy : IAsyncDisposable
         }
     }
 
-    private static async Task CopyAsync(NetworkStream from, NetworkStream to, CancellationToken cancellationToken)
+    private async Task CopyAsync(NetworkStream from, NetworkStream to, CancellationTokenSource done)
     {
+        var buffer = ArrayPool<byte>.Shared.Rent(COPY_BUFFER_BYTES);
+
         try
         {
-            await from.CopyToAsync(to, cancellationToken).ConfigureAwait(false);
+            while (true)
+            {
+                // Shared by both directions, so traffic one way keeps the connection open both ways. It
+                // runs across the write as well: a peer that stopped reading is idle too.
+                Touch(done);
+
+                var read = await from.ReadAsync(buffer, done.Token).ConfigureAwait(false);
+
+                if (read == 0)
+                {
+                    return;
+                }
+
+                Touch(done);
+                await to.WriteAsync(buffer.AsMemory(0, read), done.Token).ConfigureAwait(false);
+            }
         }
         finally
         {
+            ArrayPool<byte>.Shared.Return(buffer);
+
             try
             {
                 to.Socket.Shutdown(SocketShutdown.Send);
@@ -451,6 +521,15 @@ internal sealed class BrowserProxy : IAsyncDisposable
             catch (Exception exception) when (exception is SocketException or ObjectDisposedException)
             {
             }
+        }
+    }
+
+    // Starts the idle timeout again.
+    private void Touch(CancellationTokenSource done)
+    {
+        if (_limits.ConnectionIdleTimeout > 0)
+        {
+            done.CancelAfter((int)Math.Min(Math.Ceiling((double)_limits.ConnectionIdleTimeout), int.MaxValue));
         }
     }
 
@@ -531,6 +610,7 @@ internal sealed class BrowserProxy : IAsyncDisposable
     internal sealed class Registration : IDisposable
     {
         private readonly BrowserProxy _proxy;
+        private int _connections;
 
         internal Registration(BrowserProxy proxy, NavigationPolicy policy, string username, string password)
         {
@@ -554,6 +634,21 @@ internal sealed class BrowserProxy : IAsyncDisposable
             Username = Username,
             Password = Password,
         };
+
+        /// <summary>Counts one more connection of this context, unless it already has <paramref name="cap"/>.</summary>
+        internal bool TryEnter(int cap)
+        {
+            if (Interlocked.Increment(ref _connections) <= cap)
+            {
+                return true;
+            }
+
+            Leave();
+            return false;
+        }
+
+        /// <summary>A connection <see cref="TryEnter"/> counted is over.</summary>
+        internal void Leave() => Interlocked.Decrement(ref _connections);
 
         /// <summary>Withdraws the credentials; a connection still open keeps going, a new one is refused.</summary>
         public void Dispose() => _proxy._registrations.TryRemove(Username, out _);

@@ -159,7 +159,7 @@ public sealed class PlaywrightSession : IAsyncDisposable
         }
 
         // Started before the driver, because a ruleset confining TCP has to name its port.
-        var proxy = BrowserProxy.Start(options.Sandbox?.AllowedTcpPorts);
+        var proxy = BrowserProxy.Start(options.Sandbox?.AllowedTcpPorts, options);
 
         try
         {

@@ -120,6 +120,39 @@ public sealed record PlaywrightOptions
     /// <summary>How many pages one browser context may have open at a time.</summary>
     public int MaxPagesPerContext { get; init; } = 16;
 
+    /// <summary>
+    /// How many network connections one browser context may have open at a time; one past it is
+    /// refused, which the page sees as a network error.
+    /// </summary>
+    /// <remarks>
+    /// Every connection a page, a frame or a worker opens is one through the session's proxy, and
+    /// holds two sockets in the host's process. The cap is each context's own, so one that reaches it
+    /// takes nothing from another. It is well above what a browser opens by itself for one context;
+    /// WebSockets are what a page can add to that.
+    /// </remarks>
+    public int MaxConnectionsPerContext { get; init; } = 128;
+
+    /// <summary>
+    /// How many network connections every context of the session may have open together; one past it
+    /// is closed as it arrives.
+    /// </summary>
+    /// <remarks>
+    /// The default is <see cref="MaxContexts"/> times <see cref="MaxConnectionsPerContext"/>, both at
+    /// their defaults. A host raising either raises this with it: below their product, a few contexts
+    /// at their own caps can leave none for the others.
+    /// </remarks>
+    public int MaxConnections { get; init; } = 2048;
+
+    /// <summary>
+    /// Milliseconds a network connection may stay open without a byte in either direction before it is
+    /// closed, or 0 for no limit.
+    /// </summary>
+    /// <remarks>
+    /// Traffic one way keeps the connection open both ways. Ten minutes is far past the ping
+    /// interval of a WebSocket that has one, and past what most servers and routers allow one that has none.
+    /// </remarks>
+    public float ConnectionIdleTimeout { get; init; } = 600_000;
+
     /// <summary>The largest screenshot, PDF or response body that may cross into the sandbox.</summary>
     /// <remarks>
     /// The sandbox's filesystem has a quota of its own, but a body is materialised in memory
