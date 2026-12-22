@@ -93,7 +93,7 @@ namespace Wacs.Core
             internal uint BodyEnd { get; }
 
             /// <summary>Computerwelt: reads the locals and skips the instructions, which are decoded when used.</summary>
-            internal static CodeDesc ParseLazy(BinaryReader reader)
+            internal static CodeDesc ParseLazy(BinaryReader reader, ref long moduleLocals)
             {
                 uint size = reader.ReadLeb128_u32();
                 long start = reader.BaseStream.Position;
@@ -102,6 +102,7 @@ namespace Wacs.Core
                 foreach (var (n, _) in compressed) total += n;
                 if (total > BinaryModuleParser.MaximumFunctionLocals)
                     throw new FormatException($"Function locals count {total} exceeds maximum allowed {BinaryModuleParser.MaximumFunctionLocals}");
+                BinaryModuleParser.CountLocals(ref moduleLocals, total);
                 var locals = new ValType[total];
                 int i = 0;
                 foreach (var (n, type) in compressed)
@@ -136,7 +137,21 @@ namespace Wacs.Core
         private static Module.CodeDesc[] ParseCodeSection(BinaryReader reader, Module module) =>
             module.LazyWireBytes is null
                 ? reader.ParseVector(Module.CodeDesc.Parse)
-                : reader.ParseVector(Module.CodeDesc.ParseLazy);
+                : ParseLazyCode(reader);
+
+        private static Module.CodeDesc[] ParseLazyCode(BinaryReader reader)
+        {
+            long moduleLocals = 0;
+            return reader.ParseVector(r => Module.CodeDesc.ParseLazy(r, ref moduleLocals));
+        }
+
+        /// <summary>Computerwelt: adds a function's locals to its module's, bounded by <see cref="MaximumModuleLocals"/>.</summary>
+        internal static void CountLocals(ref long moduleLocals, long locals)
+        {
+            moduleLocals += locals;
+            if (moduleLocals > MaximumModuleLocals)
+                throw new FormatException($"the module's functions declare more than {MaximumModuleLocals} locals");
+        }
 
         /// <summary>
         /// @Spec 5.5.13. Code Section
@@ -146,6 +161,7 @@ namespace Wacs.Core
             if (module.Funcs.Count != module.Codes.Length)
                 throw new FormatException($"Module functions section count {module.Funcs.Count} must equal the code count {module.Codes.Length}");
             
+            long moduleLocals = 0;
             for (int i = 0, l = module.Codes.Length; i < l; ++i)
             {
                 if (module.Codes[i].LazyLocals is { } lazyLocals)
@@ -157,6 +173,7 @@ namespace Wacs.Core
                 var localsbody = module.Codes[i].Code;
                 if (localsbody.NumberOfLocals > MaximumFunctionLocals)
                     throw new FormatException($"Function[{i}] locals count {localsbody.NumberOfLocals} exceeds maximum allowed {MaximumFunctionLocals}");
+                CountLocals(ref moduleLocals, localsbody.NumberOfLocals);
                 
                 module.Funcs[i].Locals = localsbody.Locals;
                 module.Funcs[i].Body = localsbody.Body;

@@ -20,7 +20,7 @@ public class JitHostTests
     const int Marker = 0x100, At = 0x8000, Slot = 1;
 
     /// <summary>A kernel that never boots, whose "kernel module" only exports a function table, with the JIT host attached to it.</summary>
-    sealed class Host : IDisposable
+    internal sealed class Host : IDisposable
     {
         public readonly Kernel Kernel;
         public readonly GuestMemory Memory;

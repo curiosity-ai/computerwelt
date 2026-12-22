@@ -600,3 +600,92 @@ public class ReleasedTargetTests
         Assert.Contains("released function", e.ToString());
     }
 }
+
+/// <summary>
+/// What a module's own counts name is checked against the bytes it has before anything of that size is
+/// made: every element of a vector, string or segment takes a byte or more. Locals, which are written as
+/// (count, type) runs, are bounded in all as well as per function.
+/// </summary>
+public class ModuleSizeTests
+{
+    /// <summary>What parsing <paramref name="wasm"/> throws, and how much it allocated on the way.</summary>
+    static (Exception? Error, long Allocated) Parse(byte[] wasm, bool lazy = true)
+    {
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        Exception? error = Record.Exception(() => { BinaryModuleParser.ParseWasm(wasm, lazy); });
+        return (error, GC.GetAllocatedBytesForCurrentThread() - before);
+    }
+
+    // 4 Mi elements: enough to see the allocation, too few to trouble the host.
+    static readonly byte[] Many = [.. Uleb(4 << 20)];
+
+    public static TheoryData<string> Counts => ["types", "parameters", "imports", "functions", "exports", "name", "data", "locals", "br_table"];
+
+    static byte[] Claiming(string what) => what switch
+    {
+        "types" => Raw.Wasm(Raw.Sec(1, Many)),
+        "parameters" => Raw.Wasm(Raw.Sec(1, [1, 0x60, .. Many])),
+        "imports" => Raw.Wasm(Raw.Sec(2, Many)),
+        "functions" => Raw.Wasm(Raw.Sec(1, [1, 0x60, 0, 0]), Raw.Sec(3, Many)),
+        "exports" => Raw.Wasm(Raw.Sec(7, Many)),
+        "name" => Raw.Wasm(Raw.Sec(7, [1, .. Many, 0x61])),
+        "data" => Raw.Wasm(Raw.Sec(5, [1, 0, 1]), Raw.Sec(11, [1, 0x01, .. Many, 0x61])),
+        "locals" => Raw.Wasm(Raw.Sec(1, [1, 0x60, 0, 0]), Raw.Sec(3, [1, 0]), Raw.Code([.. Many])),
+        "br_table" => Raw.Wasm(Raw.Sec(1, [1, 0x60, 0, 0]), Raw.Sec(3, [1, 0]), Raw.Code([0x00, 0x41, 0x00, 0x0e, .. Many, 0x0b])),
+        _ => throw new ArgumentException(what),
+    };
+
+    [Theory]
+    [MemberData(nameof(Counts))]
+    public void ACountPastTheBytesLeft_IsAFormatError_BeforeItIsAllocated(string what)
+    {
+        (Exception? error, long allocated) = Parse(Claiming(what), lazy: what != "br_table");
+        Assert.IsType<FormatException>(error);
+        Assert.True(allocated < 1 << 20, $"{what}: {allocated} bytes allocated");
+    }
+
+    /// <summary><paramref name="functions"/> functions of <paramref name="locals"/> i64 locals each: a few bytes a function.</summary>
+    static byte[] WithLocals(int functions, int locals)
+    {
+        var body = new List<byte> { 0x01 };
+        body.AddRange(Uleb(locals));
+        body.AddRange([I64, 0x0b]);
+        return Raw.Wasm(
+            Raw.Sec(1, [1, 0x60, 0, 0]),
+            Raw.Sec(3, [.. Uleb(functions), .. new byte[functions]]),
+            Raw.Code([.. Enumerable.Repeat(body, functions)]));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void TheLocalsOfAModule_AreBoundedInAll(bool lazy)
+    {
+        int per = (int)BinaryModuleParser.MaximumFunctionLocals;
+        int most = (int)(BinaryModuleParser.MaximumModuleLocals / per);
+        Assert.Null(Parse(WithLocals(16, per), lazy).Error);
+        (Exception? error, _) = Parse(WithLocals(most + 1, per), lazy);
+        Assert.IsType<FormatException>(error);
+        Assert.Contains("locals", error!.Message);
+    }
+
+    [Fact]
+    public void TheKernels_AreFarBelowTheBoundOnLocals()
+    {
+        foreach (KernelModule m in new[] { KernelModules.Bundled, KernelModules.Bundled.Smp! })
+        {
+            long locals = m.Decode().Funcs.Sum(f => (long)f.Locals.Length);
+            Assert.True(locals * 8 < BinaryModuleParser.MaximumModuleLocals, $"{locals} locals");
+        }
+    }
+
+    /// <summary>A block's module is the guest's: one that cannot be decoded, or that asks for more memory than there is, is a refused compile.</summary>
+    [Fact]
+    public void ABlockOfImpossibleCounts_IsARefusedCompile()
+    {
+        using var h = new JitHostTests.Host();
+        Assert.Equal(-1, h.Compile(Claiming("types")));
+        Assert.Equal(-1, h.Compile(Claiming("data")));
+        Assert.Equal(2, h.Kernel.JitHost.Stats.Failed);
+    }
+}

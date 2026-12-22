@@ -424,8 +424,10 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
             Stats.Bytes += len;
             return Cost();
         }
-        catch (Exception e) when (e is not OutOfMemoryException)
+        catch (Exception e)
         {
+            // OutOfMemoryException too: what the module asks for is the guest's choice, and a compile
+            // refused leaves kwemu its interpreter, where one thrown on would end the kernel.
             Interlocked.Increment(ref Stats.Failed);
             Warn($"compile into slot {slot} failed: {e.Message}");
             return -1;
