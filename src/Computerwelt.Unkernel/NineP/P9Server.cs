@@ -184,16 +184,21 @@ internal sealed class P9Export(P9Server server, string name, P9Backend backend, 
 internal sealed class P9Server
 {
     readonly Action<string> _log;
+    readonly HostWork _work;
     readonly VsockListener _listener;
     readonly Dictionary<string, P9Export> _exports = new(StringComparer.Ordinal);
     readonly HashSet<P9Connection> _conns = [];
     readonly LinkedList<P9Connection> _unattached = new(); // under _conns, oldest first
     bool _closed;
 
-    /// <summary>Listens on port 564. Throws a <see cref="VsockException"/> EADDRINUSE if the port is taken.</summary>
-    public P9Server(VsockHost vsock, Action<string> log)
+    /// <summary>
+    /// Listens on port 564. Throws a <see cref="VsockException"/> EADDRINUSE if the port is taken.
+    /// Its connections, and so the exports' calls, are counted in <paramref name="work"/>.
+    /// </summary>
+    public P9Server(VsockHost vsock, Action<string> log, HostWork? work = null)
     {
         _log = log;
+        _work = work ?? new HostWork();
         _listener = vsock.Listen(P9.Port);
         _ = AcceptLoop();
     }
@@ -247,7 +252,8 @@ internal sealed class P9Server
                     c.Reset();
                 }
             }, TaskScheduler.Default);
-            _ = c.RunAsync().ContinueWith(_ =>
+            if (!_work.TryRun(c.RunAsync, out Task done)) c.Reset();
+            _ = done.ContinueWith(_ =>
             {
                 lock (_conns)
                 {
@@ -328,7 +334,12 @@ internal sealed class P9Server
         lock (_conns) _conns.Add(c);
         e.Opened(c, true);
         c.StartSweeper();
-        _ = c.RunAsync().ContinueWith(_ =>
+        if (!_work.TryRun(c.RunAsync, out Task done))
+        {
+            c.Reset();
+            throw new MountException("ECONNABORTED", "the kernel was disposed");
+        }
+        _ = done.ContinueWith(_ =>
         {
             lock (_conns) _conns.Remove(c);
         }, TaskScheduler.Default);

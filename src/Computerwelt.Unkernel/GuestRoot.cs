@@ -76,7 +76,7 @@ internal sealed partial class MountTable
             if (_mounts.ContainsKey("/")) throw new MountException("EBUSY", "root: the guest has a host root already");
             try
             {
-                _server ??= new P9Server(_kernel.Vsock, _kernel.Log);
+                _server ??= new P9Server(_kernel.Vsock, _kernel.Log, _kernel.HostWork);
             }
             catch (VsockException e)
             {

@@ -480,7 +480,10 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
     volatile bool _disposed;
     readonly Lock _life = new();
 
-    /// <summary>Stops the kernel. Disk writes not flushed by the guest are lost.</summary>
+    /// <summary>
+    /// Stops the kernel. Disk writes not flushed by the guest are lost. Host commands and calls to
+    /// a mounted file system may still run when this returns: <see cref="DisposeAsync"/> waits for them.
+    /// </summary>
     public void Dispose()
     {
         Kernel? k;
@@ -495,11 +498,14 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
         // a SemaphoreSlim whose wait handle was never asked for holds nothing to release.
     }
 
-    /// <inheritdoc/>
+    /// <summary>
+    /// Stops the kernel, and waits for the host commands and the calls to mounted file systems still
+    /// running for the guest, for 5 seconds at most (<see cref="Kernel.DisposeAsync"/>).
+    /// </summary>
     public ValueTask DisposeAsync()
     {
         Dispose();
-        return ValueTask.CompletedTask;
+        return _kernel is { } k ? k.DisposeAsync() : ValueTask.CompletedTask;
     }
 }
 

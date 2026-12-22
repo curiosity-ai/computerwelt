@@ -417,7 +417,8 @@ internal sealed class HostCommandTable
                 conn.Reset();
                 continue;
             }
-            _ = Task.Run(async () =>
+            // Counted (Kernel.DisposeAsync waits for it), and on the thread pool: this loop goes on.
+            bool counted = _kernel.HostWork.TryRun(() => Task.Run(async () =>
             {
                 try
                 {
@@ -432,7 +433,8 @@ internal sealed class HostCommandTable
                 {
                     Interlocked.Decrement(ref _serving);
                 }
-            });
+            }), out _);
+            if (!counted) conn.Reset();
         }
     }
 

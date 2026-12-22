@@ -67,7 +67,7 @@ internal sealed partial class MountTable
         if (saved.Mounts.Count == 0) return (keep, given);
         if (!_kernel.VsockDev.Enabled) throw new MountException("ENODEV", "host file systems in a snapshot need the vsock device");
         P9Server server;
-        lock (_gate) server = _server ??= new P9Server(_kernel.Vsock, _kernel.Log);
+        lock (_gate) server = _server ??= new P9Server(_kernel.Vsock, _kernel.Log, _kernel.HostWork);
         server.Next = Math.Max(server.Next, saved.Next);
         foreach (MountSnapshot m in saved.Mounts)
         {

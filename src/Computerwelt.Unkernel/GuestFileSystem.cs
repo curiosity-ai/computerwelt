@@ -1273,7 +1273,7 @@ internal sealed class GuestFileServers(Kernel kernel)
         {
             VsockConnection? conn = await listener.AcceptAsync().ConfigureAwait(false);
             if (conn is null) return;
-            _ = Task.Run(() => HandshakeAsync(conn));
+            if (!kernel.HostWork.TryRun(() => Task.Run(() => HandshakeAsync(conn)), out _)) conn.Reset();
         }
     }
 

@@ -66,7 +66,7 @@ public sealed class KernelStats
 /// <see cref="ExitResult"/> when the kernel halts, panics, traps, hits a host
 /// invariant or is stopped.
 /// </summary>
-public sealed partial class Kernel : IDisposable
+public sealed partial class Kernel : IDisposable, IAsyncDisposable
 {
     internal const int IrqConsole = 1;
     internal const int IrqNet = 2;
@@ -247,7 +247,8 @@ public sealed partial class Kernel : IDisposable
     /// Stops the kernel for good. The exit is recorded at once; the kernel
     /// itself ends at its next suspension point (an idle wait, a periodic
     /// yield or a task switch, at most about 20 ms of guest work away). The
-    /// guest is not told, so unflushed disk writes are lost.
+    /// guest is not told, so unflushed disk writes are lost. Host code running for the guest
+    /// may still run when this returns: <see cref="DisposeAsync"/> waits for it.
     /// </summary>
     public void Stop(string reason = "stopped by the host", int code = 0) =>
         Exit(new ExitResult(code, reason, ExitKind.Stopped));
@@ -714,7 +715,29 @@ public sealed partial class Kernel : IDisposable
         _ = Enodev;
     }
 
-    /// <summary>Stops the kernel if it still runs.</summary>
+    /// <summary>The host code running for the guest now (command handlers, mounts' file systems).</summary>
+    internal HostWork HostWork { get; } = new();
+
+    /// <summary>How long <see cref="DisposeAsync"/> waits for host code that still runs for the guest.</summary>
+    internal static readonly TimeSpan HostWorkLimit = TimeSpan.FromSeconds(5);
+
+    /// <summary>
+    /// Stops the kernel if it still runs, and waits for the host code running for its guest to end:
+    /// command handlers (whose cancellation token fires) and calls to a mounted file system. For 5
+    /// seconds at most: what has not ended by then is logged and left running. A handler that
+    /// disposes the kernel it runs for is not waited for.
+    /// </summary>
+    public async ValueTask DisposeAsync()
+    {
+        Dispose();
+        int left = await HostWork.CloseAsync(HostWorkLimit).ConfigureAwait(false);
+        if (left > 0) Log($"[host] disposed with {left} host command{(left == 1 ? "" : "s")} or mount request{(left == 1 ? "" : "s")} still running after {HostWorkLimit.TotalSeconds:0} s");
+    }
+
+    /// <summary>
+    /// Stops the kernel if it still runs. Host code running for its guest may still run when this
+    /// returns: <see cref="DisposeAsync"/> waits for it.
+    /// </summary>
     public void Dispose()
     {
         _disposed = true;
