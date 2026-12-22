@@ -27,7 +27,7 @@ environment with the same CLIs starts with no network at all.
 | `WithGrok` | `x.ai/cli/unified/latest` → `agent-host-VERSION-linux-aarch64` and its `.sha256` | `grok` | `XAI_API_KEY`, `GROK_HOME`; `model`, `[cli] auto_update = false` in `config.toml` |
 | `WithDevin` | `static.devin.ai/cli/current/manifest.json` (sha256 per platform) → a tarball | `devin` | `WINDSURF_API_KEY`, `DEVIN_MODEL`, `DEVIN_PERMISSION_MODE` |
 | `WithPi` | `pi.dev/api/installer/releases/VERSION/package-lock.json`: every package from the npm registry, checked against its integrity; Node.js from `nodejs.org/dist` against `SHASUMS256.txt` | `pi` (on Node 22) | a provider's key, `PI_CODING_AGENT_DIR`, `PI_OFFLINE`; `defaultProvider` / `defaultModel` in `settings.json`; version check off |
-| `WithMistralVibe` | PyPI `mistral-vibe`: pip resolves it in a container of the image's own Python (`--dry-run --report`), and the host downloads the wheels it chose (sha256) and unpacks them | `vibe`, `vibe-acp` | `MISTRAL_API_KEY`, `VIBE_HOME`, `VIBE_ACTIVE_MODEL`; update checks and telemetry off |
+| `WithMistralVibe` | PyPI `mistral-vibe`: pip resolves it in a container of the image's own Python (`--dry-run --report`), and the host downloads the wheels it chose (sha256, as PyPI's own JSON gives it to the host) and unpacks them | `vibe`, `vibe-acp` | `MISTRAL_API_KEY`, `VIBE_HOME`, `VIBE_ACTIVE_MODEL`; update checks and telemetry off |
 
 Every CLI also takes `WithVersion` (pin one instead of the latest), `WithEnvironmentVariable`,
 `WithConfigurationFile(path, content)` (`~/` is the container user's home) and
@@ -57,10 +57,13 @@ musl image by name rather than failing part-way.
 ```
 agents/
   meta/        version documents and manifests (a "latest" refetched, its last copy used offline)
-  downloads/   the publishers' files, by hash: every one verified while it is written
-  layers/      one tar.gz per CLI and version (and platform; Vibe adds the image's id)
+  downloads/   the publishers' files, by hash: every one verified while it is written, and again when it is used
+  layers/      one tar.gz per CLI and version (and platform; Vibe adds the image's digest)
 ```
 
-Nothing in it is trusted because it is there: a download is checked before it is kept, and
-a layer is built only from checked downloads. Delete any part of it and the next run rebuilds
+A download is checked against its publisher's hash before it is kept, and again each time a layer
+is built from it. A document is at most 32 MiB and a download 2 GiB. A finished layer is trusted
+because it is there, as are the version documents: nobody publishes a hash for either, so whoever can
+write to the folder decides what the containers run. A folder the cache creates is its owner's alone
+(mode 0700); one that exists keeps the mode it has. Delete any part of it and the next run rebuilds
 that part.

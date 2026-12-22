@@ -84,6 +84,78 @@ public sealed class PackageCacheTests : IDisposable
         Assert.Equal("1.2.3", await cache.GetTextAsync("https://example.com/latest", "t-latest.txt", immutable: false, default));
     }
 
+    /// <summary>A body of <paramref name="length"/> spaces without a declared length, counting what was taken of it.</summary>
+    sealed class LongBody(long length) : HttpContent
+    {
+        public long Taken;
+        protected override bool TryComputeLength(out long l) { l = 0; return false; }
+        protected override Task<Stream> CreateContentReadStreamAsync() => Task.FromResult<Stream>(new Body(this, length));
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context) => new Body(this, length).CopyToAsync(stream);
+
+        sealed class Body(LongBody owner, long left) : Stream
+        {
+            public override bool CanRead => true;
+            public override bool CanSeek => false;
+            public override bool CanWrite => false;
+            public override long Length => throw new NotSupportedException();
+            public override long Position { get => throw new NotSupportedException(); set => throw new NotSupportedException(); }
+            public override void Flush() { }
+            public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+            public override void SetLength(long value) => throw new NotSupportedException();
+            public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+            public override int Read(byte[] buffer, int offset, int count)
+            {
+                int n = (int)Math.Min(count, left);
+                buffer.AsSpan(offset, n).Fill((byte)' ');
+                left -= n;
+                owner.Taken += n;
+                return n;
+            }
+        }
+    }
+
+    [Fact]
+    public async Task A_version_document_larger_than_its_limit_is_refused_as_it_comes()
+    {
+        var body = new LongBody(200L << 20);
+        using var cache = new AgentPackageCache(_dir, new HttpClient(new Server(_ => new HttpResponseMessage(HttpStatusCode.OK) { Content = body })));
+        await Assert.ThrowsAsync<AgentInstallException>(() => cache.GetTextAsync("https://example.com/latest", "t.txt", immutable: false, default));
+        Assert.InRange(body.Taken, 1, 40L << 20);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task A_download_larger_than_its_limit_is_refused_as_it_comes(bool declared)
+    {
+        var body = new LongBody(1 << 20);
+        var server = new Server(_ =>
+        {
+            var r = new HttpResponseMessage(HttpStatusCode.OK) { Content = body };
+            if (declared) r.Content.Headers.ContentLength = 1 << 20;
+            return r;
+        });
+        using var cache = new AgentPackageCache(_dir, new HttpClient(server)) { MaxDownloadBytes = 256 << 10 };
+        var e = await Assert.ThrowsAsync<AgentInstallException>(() => cache.DownloadAsync("https://example.com/tool.tgz", ExpectedHash.Sha256(new string('0', 64)), default));
+        Assert.Contains("larger than", e.Message, StringComparison.Ordinal);
+        Assert.InRange(body.Taken, 0, 512 << 10);
+        Assert.Empty(Directory.GetFiles(_dir, "*", SearchOption.AllDirectories));
+    }
+
+    [Fact]
+    public async Task A_cached_download_that_changed_is_fetched_again_not_used()
+    {
+        var server = new Server(_ => Ok("payload"));
+        ExpectedHash hash = ExpectedHash.Sha256(Convert.ToHexString(SHA256.HashData("payload"u8)));
+        using var cache = new AgentPackageCache(_dir, new HttpClient(server));
+        string path = await cache.DownloadAsync("https://example.com/tool.tgz", hash, default);
+        await File.WriteAllTextAsync(path, "changed");
+        using (var offline = new AgentPackageCache(_dir, new HttpClient(server)) { Offline = true })
+            await Assert.ThrowsAsync<AgentInstallException>(() => offline.DownloadAsync("https://example.com/tool.tgz", hash, default));
+        Assert.Equal("payload", await File.ReadAllTextAsync(await cache.DownloadAsync("https://example.com/tool.tgz", hash, default)));
+        Assert.Equal(2, server.Requests);
+    }
+
     [Fact]
     public async Task A_layer_survives_the_round_trip_with_modes_and_links()
     {
@@ -104,6 +176,32 @@ public sealed class PackageCacheTests : IDisposable
 
 public class WheelTests
 {
+    [Fact]
+    public async Task A_member_that_claims_more_than_a_file_may_hold_is_refused_before_it_is_allocated()
+    {
+        var raw = new MemoryStream();
+        using (var w = new System.Formats.Tar.TarWriter(raw, System.Formats.Tar.TarEntryFormat.Ustar, leaveOpen: true))
+            w.WriteEntry(new System.Formats.Tar.UstarTarEntry(System.Formats.Tar.TarEntryType.RegularFile, "package/f"));
+        byte[] tar = raw.ToArray();
+        "77777777777"u8.CopyTo(tar.AsSpan(124)); // 8 GiB
+        tar.AsSpan(148, 8).Fill((byte)' ');
+        int sum = 0;
+        foreach (byte b in tar.AsSpan(0, 512)) sum += b;
+        Encoding.ASCII.GetBytes(Convert.ToString(sum, 8).PadLeft(6, '0') + "\0 ").CopyTo(tar, 148);
+        await Assert.ThrowsAsync<InvalidDataException>(() => PackageArchive.ExtractAsync(new MemoryStream(tar), PackageArchive.NewLayer(), p => "/" + p, default));
+
+        var zip = new MemoryStream();
+        using (var a = new System.IO.Compression.ZipArchive(zip, System.IO.Compression.ZipArchiveMode.Create, leaveOpen: true))
+        {
+            using var w = new StreamWriter(a.CreateEntry("pkg/f.py").Open());
+            w.Write("x = 1");
+        }
+        byte[] bytes = zip.ToArray();
+        int central = bytes.AsSpan().IndexOf("PK\u0001\u0002"u8);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(bytes.AsSpan(central + 24), 0xFFFF_FFF0);
+        await Assert.ThrowsAsync<InvalidDataException>(() => PackageArchive.ExtractWheelAsync(new MemoryStream(bytes), PackageArchive.NewLayer(), "/lib", default));
+    }
+
     [Fact]
     public async Task Unpacks_a_wheel_as_pip_target_does()
     {

@@ -140,9 +140,12 @@ public sealed class Pi : AgentCli<Pi>
             _ => "",
         };
         if (bin.Length == 0) throw new AgentInstallException($"pi {version}: the package names no bin");
+        // The publisher's words, about to be a line of a script on PATH: a file of the package, as one word.
         string cli = VPath.Parse($"{packageDir}/{bin}").Value;
+        if (!cli.StartsWith(packageDir + "/", StringComparison.Ordinal) || bin.Any(char.IsControl))
+            throw new AgentInstallException($"pi {version}: its bin '{bin}' is not a file of the package");
         await PackageArchive.WriteTextAsync(layer, "/usr/local/bin/pi",
-            $"#!/bin/sh\nexec {NodeJs.Executable} {cli} \"$@\"\n", 0b111_101_101, ct).ConfigureAwait(false);
+            $"#!/bin/sh\nexec {NodeJs.Executable} {Install.Shell(cli)} \"$@\"\n", 0b111_101_101, ct).ConfigureAwait(false);
     }
 
     /// <summary>Whether a lockfile's <c>os</c>/<c>cpu</c>/<c>libc</c> list admits <paramref name="value"/> (absent: all).</summary>

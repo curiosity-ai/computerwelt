@@ -13,7 +13,7 @@ internal static class Npm
     {
         bool exact = versionOrTag.Length > 0 && char.IsAsciiDigit(versionOrTag[0]);
         JsonNode doc = await cache.GetJsonAsync($"{Registry}/{package}/{versionOrTag}", $"npm-{package}-{versionOrTag}.json", immutable: exact, ct).ConfigureAwait(false);
-        string version = doc["version"]?.GetValue<string>() ?? throw new AgentInstallException($"npm {package}@{versionOrTag}: no version");
+        string version = Install.CleanVersion(doc["version"]?.GetValue<string>() ?? throw new AgentInstallException($"npm {package}@{versionOrTag}: no version"), $"npm {package}@{versionOrTag}");
         string tarball = doc["dist"]?["tarball"]?.GetValue<string>() ?? throw new AgentInstallException($"npm {package}@{version}: no tarball");
         string integrity = doc["dist"]?["integrity"]?.GetValue<string>() ?? throw new AgentInstallException($"npm {package}@{version}: no integrity");
         return (version, tarball, ExpectedHash.FromIntegrity(integrity));
@@ -58,10 +58,14 @@ internal static class Install
     {
         string v = text.Trim();
         if (v.StartsWith('v')) v = v[1..];
-        if (v.Length == 0 || v.Length > 64 || !v.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '+' or '_'))
+        // It names directories of the layer and files of the cache: "." and ".." are none.
+        if (v.Length == 0 || v.Length > 64 || !char.IsAsciiLetterOrDigit(v[0]) || !v.All(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '-' or '+' or '_'))
             throw new AgentInstallException($"{url}: '{(v.Length > 64 ? v[..64] : v)}' is not a version");
         return v;
     }
+
+    /// <summary>A string as one word of a shell script.</summary>
+    internal static string Shell(string s) => "'" + s.Replace("'", "'\\''", StringComparison.Ordinal) + "'";
 
     /// <summary>A string as a TOML basic string.</summary>
     internal static string Toml(string s) =>
