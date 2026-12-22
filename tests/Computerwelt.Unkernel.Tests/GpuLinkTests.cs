@@ -155,6 +155,8 @@ public class VtestStreamTests
         // The others' streams share what is left of the total.
         var links = new List<(Pipe Pipe, Task Serve)> { (first, served) };
         for (int n = per; n < all; n += per) links.Add(await Link(per));
+        for (int i = 0; i < 1000 && Volatile.Read(ref host.Stats.Clients) < all; i++) await Task.Delay(10);
+        Assert.Equal(all, host.Stats.Clients);
         links.Add(await Link(1));
         Assert.Equal((1u, VtestMux.Close, ""), await links[^1].Pipe.Next());
         Assert.Equal(all, host.Stats.Clients);
