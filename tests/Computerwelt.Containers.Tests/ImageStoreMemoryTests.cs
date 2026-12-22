@@ -38,15 +38,31 @@ public class ImageStoreMemoryTests
     static async Task<WeakReference<IFileSystem>> BuildAndDropAsync(ContainerImage image) =>
         new(await image.GetRootFileSystemAsync());
 
-    static bool Collected(WeakReference<IFileSystem> weak)
+    /// <summary>Whether the file system is freed: at once, or once the thread that built it lets go.</summary>
+    /// <remarks>
+    /// The caller may be running inside the return of the build that made it, whose frames still hold
+    /// it, so between two looks the thread is given up. One that the store keeps never goes.
+    /// </remarks>
+    static async Task<bool> CollectedAsync(WeakReference<IFileSystem> weak)
     {
-        for (int i = 0; i < 3; i++)
+        for (int i = 0; i < 50; i++)
         {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
+            Collect();
+            if (!IsAlive(weak)) return true;
+            await Task.Delay(20);
         }
-        return !weak.TryGetTarget(out _);
+        return false;
     }
+
+    static void Collect()
+    {
+        GC.Collect();
+        GC.WaitForPendingFinalizers();
+    }
+
+    // Out of line: what the look returns would otherwise be held by the frame that waits for it to go.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static bool IsAlive(WeakReference<IFileSystem> weak) => weak.TryGetTarget(out _);
 
     static ImageStore Store(int kept) => new(Directory.CreateTempSubdirectory("imagestore-memory-").FullName) { IdleImagesKept = kept };
 
@@ -60,7 +76,7 @@ public class ImageStoreMemoryTests
         await BuildAndDropAsync(b);
         await BuildAndDropAsync(c);
 
-        Assert.True(Collected(first), "an idle image past IdleImagesKept is still held");
+        Assert.True(await CollectedAsync(first), "an idle image past IdleImagesKept is still held");
     }
 
     [Fact]
@@ -70,7 +86,7 @@ public class ImageStoreMemoryTests
         ContainerImage a = Image(store, "a");
 
         WeakReference<IFileSystem> weak = await BuildAndDropAsync(a);
-        Assert.False(Collected(weak));
+        Assert.False(await CollectedAsync(weak));
         weak.TryGetTarget(out IFileSystem? kept);
         Assert.Same(kept, await a.GetRootFileSystemAsync());
     }
@@ -83,7 +99,7 @@ public class ImageStoreMemoryTests
         IFileSystem running = await a.GetRootFileSystemAsync();
 
         for (int i = 0; i < 4; i++) await BuildAndDropAsync(Image(store, "other" + i));
-        Collected(new WeakReference<IFileSystem>(running));
+        await CollectedAsync(new WeakReference<IFileSystem>(running));
 
         Assert.Same(running, await a.GetRootFileSystemAsync());
         Assert.Equal("a", Encoding.UTF8.GetString(await running.ReadFileAsync("/etc/name")));
@@ -96,7 +112,7 @@ public class ImageStoreMemoryTests
         ContainerImage a = Image(store, "a");
 
         WeakReference<IFileSystem> weak = await BuildAndDropAsync(a);
-        Assert.True(Collected(weak));
+        Assert.True(await CollectedAsync(weak));
 
         IFileSystem again = await a.GetRootFileSystemAsync();
         Assert.Equal("a", Encoding.UTF8.GetString(await again.ReadFileAsync("/etc/name")));
