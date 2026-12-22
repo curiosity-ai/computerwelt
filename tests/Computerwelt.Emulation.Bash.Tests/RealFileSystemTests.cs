@@ -154,6 +154,100 @@ public sealed class RealFileSystemTests : IDisposable
         Assert.False(File.Exists(Path.Combine(Root, "big")));
         Assert.False(Directory.Exists(Path.Combine(Root, "a", "b", "c")));
     }
+
+    [Fact]
+    public async Task A_host_link_out_of_the_root_cannot_be_moved()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return; // Making a link needs a privilege there.
+        }
+
+        var fs = Fs(RealFileSystemMode.ReadWrite);
+        File.CreateSymbolicLink(Path.Combine(Root, "abs"), Outside);
+        File.CreateSymbolicLink(Path.Combine(Root, "up"), "../outside");
+        await fs.CreateDirectoryAsync("/sub2", false);
+        await fs.CreateSymlinkAsync("abs/x", "/sub2/through"); // names nothing there
+        await fs.CreateSymlinkAsync("nested.txt", "/subdir/fine");
+
+        Assert.Equal(FileSystemErrorKind.PermissionDenied, await Fails(async () => await fs.RenameAsync("/abs", "/subdir/abs")));
+        Assert.Equal(FileSystemErrorKind.PermissionDenied, await Fails(async () => await fs.RenameAsync("/up", "/up2")));
+
+        // Harmless where it was made, and through the host's link where it would go.
+        Assert.Equal(FileSystemErrorKind.PermissionDenied, await Fails(async () => await fs.RenameAsync("/sub2/through", "/through")));
+
+        await fs.RenameAsync("/subdir/fine", "/subdir/moved");
+        Assert.Equal("nested.txt", await fs.ReadSymlinkAsync("/subdir/moved"));
+        await fs.RemoveAsync("/abs", false);
+        Assert.True(File.Exists(Path.Combine(Outside, "secret.txt")));
+    }
+
+    [Fact]
+    public async Task A_change_waits_for_an_operation_another_instance_has_begun()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            return; // Making a link needs a privilege there.
+        }
+
+        // The same directory by another name, as a second session might be given it.
+        var alias = Path.Combine(_top, "alias");
+        Directory.CreateSymbolicLink(alias, _top);
+        var reader = Fs();
+        var writer = new RealFileSystem(Path.Combine(alias, "root"), RealFileSystemMode.ReadWrite);
+
+        using var resolved = new ManualResetEventSlim();
+        using var carryOn = new ManualResetEventSlim();
+        reader.Resolved = () =>
+        {
+            resolved.Set();
+            carryOn.Wait(TimeSpan.FromSeconds(30));
+        };
+
+        var read = Task.Run(async () => await reader.ReadFileAsync("/subdir/nested.txt"));
+        Assert.True(resolved.Wait(TimeSpan.FromSeconds(30)));
+
+        // Between the check of a path and its use, nothing moves it.
+        var move = Task.Run(async () => await writer.RenameAsync("/subdir", "/gone"));
+        var first = await Task.WhenAny(move, Task.Delay(TimeSpan.FromMilliseconds(500)));
+        carryOn.Set();
+
+        Assert.NotSame(move, first);
+        Assert.Equal("nested content", Encoding.UTF8.GetString(await read));
+        await move;
+        Assert.True(Directory.Exists(Path.Combine(Root, "gone")));
+    }
+
+    [Theory]
+    [InlineData("NUL")]
+    [InlineData("con")]
+    [InlineData("Com1.txt")]
+    [InlineData("LPT9 .log")]
+    [InlineData("COM\u00b9")]
+    [InlineData("CONOUT$")]
+    [InlineData("name.")]
+    [InlineData("name ")]
+    [InlineData(".. ")]
+    [InlineData("...")]
+    public async Task A_name_windows_reads_as_another_is_refused_there(string name)
+    {
+        Assert.True(RealFileSystem.IsReinterpretedByWindows(name));
+
+        if (OperatingSystem.IsWindows())
+        {
+            var fs = Fs(RealFileSystemMode.ReadWrite);
+            Assert.Equal(FileSystemErrorKind.InvalidArgument, await Fails(async () => await fs.WriteFileAsync(VPath.Root.Join(name), new byte[1])));
+        }
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("com10")]
+    [InlineData("com")]
+    [InlineData(".bashrc")]
+    [InlineData("a.nul")]
+    [InlineData("console")]
+    public void An_ordinary_name_is_not(string name) => Assert.False(RealFileSystem.IsReinterpretedByWindows(name));
 }
 
 public sealed class ReadOnlyFileSystemTests

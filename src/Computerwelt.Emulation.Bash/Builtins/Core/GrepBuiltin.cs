@@ -90,7 +90,8 @@ public sealed class GrepBuiltin : IBuiltin
                 case "-E" or "--extended-regexp": options.Extended = true; break;
                 case "-F" or "--fixed-strings": options.Fixed = true; break;
                 case "-G" or "--basic-regexp": options.Extended = false; options.Fixed = false; break;
-                case "-r" or "-R" or "--recursive": options.Recursive = true; break;
+                case "-r" or "--recursive": options.Recursive = true; break;
+                case "-R" or "--dereference-recursive": options.Recursive = options.FollowLinks = true; break;
                 case "-o" or "--only-matching": options.OnlyMatching = true; break;
                 case "-q" or "--quiet" or "--silent": options.Quiet = true; break;
                 case "-s" or "--no-messages": options.NoMessages = true; break;
@@ -560,6 +561,9 @@ public sealed class GrepBuiltin : IBuiltin
         GrepOptions options,
         CancellationToken cancellationToken)
     {
+        context.Budget.ThrowIfExpired();
+        context.Budget.ChargeWork(1);
+
         FileMetadata metadata;
         try
         {
@@ -581,8 +585,15 @@ public sealed class GrepBuiltin : IBuiltin
             return;
         }
 
+        HostStack.Ensure();
+
         foreach (var entry in await context.FileSystem.ReadDirectoryAsync(path, cancellationToken))
         {
+            if (entry.Type == FileType.Symlink && !options.FollowLinks)
+            {
+                continue;
+            }
+
             if (entry.IsDirectory && !IncludedDirectory(entry.Name, options))
             {
                 continue;
@@ -629,6 +640,9 @@ public sealed class GrepBuiltin : IBuiltin
         public bool Extended;
         public bool Fixed;
         public bool Recursive;
+
+        /// <summary><c>-R</c>: links met on the way are followed, where <c>-r</c> passes them by.</summary>
+        public bool FollowLinks;
         public bool OnlyMatching;
         public bool Quiet;
         public bool NoMessages;

@@ -426,7 +426,14 @@ public sealed class CpBuiltin : IBuiltin
 
             try
             {
-                await CopyAsync(context, from, to, recursive, cancellationToken);
+                if (recursive && to.IsUnder(from) && await IsDirectoryAsync(context, from, cancellationToken))
+                {
+                    errors.Append("cp: cannot copy a directory, '").Append(source).Append("', into itself, '")
+                        .Append(to.ToString()).Append("'\n");
+                    continue;
+                }
+
+                await CopyAsync(context, from, to, recursive, errors, cancellationToken);
             }
             catch (FileSystemException e)
             {
@@ -438,9 +445,15 @@ public sealed class CpBuiltin : IBuiltin
         return errors.Length == 0 ? ExecResult.Success : ExecResult.Error(errors.ToString(), ExitCodes.Failure);
     }
 
-    private static async ValueTask CopyAsync(BuiltinContext context, VPath from, VPath to, bool recursive, CancellationToken cancellationToken)
+    private static async ValueTask CopyAsync(
+        BuiltinContext context, VPath from, VPath to, bool recursive, OutputText errors, CancellationToken cancellationToken)
     {
         var metadata = await context.FileSystem.StatAsync(from, cancellationToken);
+
+        // The clock is read for every entry, and not only as often as charged work reads it: a
+        // file system may take a while over one.
+        context.Budget.ThrowIfExpired();
+        context.Budget.ChargeWork(1 + metadata.Size / 1024);
 
         if (!metadata.IsDirectory)
         {
@@ -453,12 +466,60 @@ public sealed class CpBuiltin : IBuiltin
             throw new FileSystemException(FileSystemErrorKind.IsADirectory, $"{from}: Is a directory");
         }
 
+        HostStack.Ensure();
+
+        // Listed before the copy is made, which a link may have put inside what is copied.
+        var entries = await context.FileSystem.ReadDirectoryAsync(from, cancellationToken);
         await context.FileSystem.CreateDirectoryAsync(to, recursive: true, cancellationToken);
 
-        foreach (var entry in await context.FileSystem.ReadDirectoryAsync(from, cancellationToken))
+        foreach (var entry in entries)
         {
-            await CopyAsync(context, from.Join(entry.Name), to.Join(entry.Name), recursive: true, cancellationToken);
+            var source = from.Join(entry.Name);
+
+            try
+            {
+                // A link inside the tree is copied as a link, as cp -r does. Followed, a few links
+                // to one directory would multiply it at every level.
+                if (entry.Type == FileType.Symlink)
+                {
+                    await CopyLinkAsync(context, source, to.Join(entry.Name), cancellationToken);
+                }
+                else
+                {
+                    await CopyAsync(context, source, to.Join(entry.Name), recursive: true, errors, cancellationToken);
+                }
+            }
+            catch (FileSystemException e) when (e.FsKind != FileSystemErrorKind.QuotaExceeded)
+            {
+                // One entry that cannot be copied does not stop the rest; a full file system does.
+                errors.Append("cp: cannot copy '").Append(source.ToString()).Append("': ")
+                    .Append(MkdirBuiltin.Describe(e)).Append('\n');
+            }
         }
+    }
+
+    private static async ValueTask CopyLinkAsync(BuiltinContext context, VPath from, VPath to, CancellationToken cancellationToken)
+    {
+        context.Budget.ThrowIfExpired();
+        context.Budget.ChargeWork(1);
+        var target = await context.FileSystem.ReadSymlinkAsync(from, cancellationToken);
+
+        try
+        {
+            if ((await context.FileSystem.StatLinkAsync(to, cancellationToken)).IsDirectory)
+            {
+                throw new FileSystemException(
+                    FileSystemErrorKind.IsADirectory, $"cannot overwrite directory '{to}' with non-directory");
+            }
+
+            await context.FileSystem.RemoveAsync(to, recursive: false, cancellationToken);
+        }
+        catch (FileSystemException e) when (e.FsKind == FileSystemErrorKind.NotFound)
+        {
+            // Nothing there to replace.
+        }
+
+        await context.FileSystem.CreateSymlinkAsync(target, to, cancellationToken);
     }
 
     internal static async ValueTask<bool> IsDirectoryAsync(BuiltinContext context, VPath path, CancellationToken cancellationToken)

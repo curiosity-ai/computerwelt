@@ -222,6 +222,7 @@ public sealed class LsBuiltin : IBuiltin
         }
 
         state.AnyEmitted = true;
+        HostStack.Ensure();
 
         var entries = (await context.FileSystem.ReadDirectoryAsync(path, cancellationToken)).ToList();
 

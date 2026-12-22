@@ -8,6 +8,8 @@ namespace Computerwelt.Emulation.Bash.Tests;
 /// The limits hold whichever way a script goes: every case here once ended the process, ran past
 /// the timeout, allocated gigabytes, or threw out of <see cref="Bash.ExecAsync(string, CancellationToken)"/>.
 /// </summary>
+/// <remarks>Many of these keep a core or the memory busy, so they run after the rest, not beside them.</remarks>
+[Collection(nameof(SandboxLimitTests))]
 public sealed class SandboxLimitTests
 {
     private const long Memory = 32 * 1024 * 1024;
@@ -501,3 +503,7 @@ public sealed class SandboxLimitTests
         public ValueTask SetModifiedTimeAsync(VPath path, DateTimeOffset time, CancellationToken cancellationToken = default) => default;
     }
 }
+
+/// <summary>Runs <see cref="SandboxLimitTests"/> alone.</summary>
+[CollectionDefinition(nameof(SandboxLimitTests), DisableParallelization = true)]
+public sealed class SandboxLimitCollection;

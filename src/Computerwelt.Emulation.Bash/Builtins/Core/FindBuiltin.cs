@@ -88,6 +88,7 @@ public sealed class FindBuiltin : IBuiltin
         OutputText output,
         CancellationToken cancellationToken)
     {
+        HostStack.Ensure();
         context.Budget.ChargeWork(1);
 
         FileMetadata metadata;

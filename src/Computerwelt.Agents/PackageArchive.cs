@@ -46,6 +46,7 @@ internal static class PackageArchive
         MaxTotalBytes = 16L << 30,
         MaxFileBytes = int.MaxValue - 64,
         MaxFiles = 4_000_000,
+        MaxDirectories = 4_000_000,
         MaxDepth = 256,
     };
 

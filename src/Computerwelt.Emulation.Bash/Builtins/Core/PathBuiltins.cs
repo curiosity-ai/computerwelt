@@ -256,6 +256,9 @@ public sealed class ChmodBuiltin : IBuiltin
     private static async ValueTask ApplyAsync(
         BuiltinContext context, VPath path, string label, string modeSpec, bool recursive, OutputText errors, CancellationToken cancellationToken)
     {
+        context.Budget.ThrowIfExpired();
+        context.Budget.ChargeWork(1);
+
         FileMetadata metadata;
         try
         {
@@ -280,8 +283,16 @@ public sealed class ChmodBuiltin : IBuiltin
             return;
         }
 
+        HostStack.Ensure();
+
         foreach (var entry in await context.FileSystem.ReadDirectoryAsync(path, cancellationToken))
         {
+            // As chmod -R: a link met in the tree is left alone, and so is what it names.
+            if (entry.Type == FileType.Symlink)
+            {
+                continue;
+            }
+
             await ApplyAsync(context, path.Join(entry.Name), label + "/" + entry.Name, modeSpec, recursive: true, errors, cancellationToken);
         }
     }

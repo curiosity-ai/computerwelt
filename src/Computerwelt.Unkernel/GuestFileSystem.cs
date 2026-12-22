@@ -93,6 +93,7 @@ internal sealed class GuestFileSystem : IRandomAccessFileSystem, IAsyncDisposabl
         MaxTotalBytes = long.MaxValue,
         MaxFileBytes = Array.MaxLength,
         MaxFiles = int.MaxValue,
+        MaxDirectories = int.MaxValue,
         MaxDepth = 1024,
     };
 
