@@ -150,7 +150,11 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
 
     public JitStats Stats { get; } = new() { Enabled = enabled };
 
-    /// <summary>kw_host_jit_compile flags bit 0: f(x, 0, irqp, jl) returns 0 at once.</summary>
+    /// <summary>
+    /// kw_host_jit_compile flags bit 0: compile f now, not at its first call. The JS host does it with
+    /// a call, f(x, 0, irqp, jl), which kwemu's blocks return from at once; here it is never called to be
+    /// compiled, because the bytes are guest-writable and nothing makes another f return.
+    /// </summary>
     const int CompileWarm = 1;
 
     /// <summary>
@@ -166,9 +170,6 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
     static long Pending(long x, long cpu, long irqp, long jl) => jl << 8;
 
     static readonly Func<long, long, long, long, long> s_pending = Pending;
-
-    /// <summary>The warm call (cpu == 0): returns at once, having had RyuJIT compile f and its clusters.</summary>
-    static readonly Action<Delegate> s_warm = static d => ((Func<long, long, long, long, long>)d)(0, 0, 0, 0);
 
     WasmRuntime? _runtime;
     /// <summary>kw_debug_stats and kw_debug_cpu_of_jit_buf, exported by a -Dkwemu-stats kernel only.</summary>
@@ -387,7 +388,7 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
             // interpreter than run in this engine's: a synchronous compile
             // that bails out is refused, a background one keeps the stand-in.
             bool queued = !seen && (flags & CompileWarm) != 0 && s_background &&
-                engine.CompileInBackground(f, s_pending, s_warm, bulk: restoring, completed: ok =>
+                engine.CompileInBackground(f, s_pending, bulk: restoring, completed: ok =>
                 {
                     long ticks = Stopwatch.GetTimestamp() - t2;
                     Interlocked.Add(ref Stats.BackgroundTicks, ticks);

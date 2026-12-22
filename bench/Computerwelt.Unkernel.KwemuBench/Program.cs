@@ -71,7 +71,6 @@ sealed class Harness
 
     static long Pending(long x, long cpu, long irqp, long jl) => jl << 8;
     static readonly Func<long, long, long, long, long> s_pending = Pending;
-    static readonly Action<Delegate> s_warm = static d => ((Func<long, long, long, long, long>)d)(0, 0, 0, 0);
 
     public Harness(byte[] wasm, bool jit, bool background, bool fma)
     {
@@ -143,7 +142,7 @@ sealed class Harness
             FuncAddr f = instance.Exports.First(e => e.Name == "f").Value is ExternalValue.Function fn ? fn.Address : default;
             WasmEngine engine = WasmEngine.Get(_runtime);
             engine.Attach(instance, bytes, Floor ? new WasmSharedCode { MinimumMemoryBytes = (long)_memory.ByteLength } : null);
-            bool queued = _background && engine.CompileInBackground(f, s_pending, s_warm);
+            bool queued = _background && engine.CompileInBackground(f, s_pending);
             if (!queued && !engine.CompileNow(f)) return -1;
             List<Value> elements = _table!.Elements;
             _saved.TryAdd(slot, elements[slot]);

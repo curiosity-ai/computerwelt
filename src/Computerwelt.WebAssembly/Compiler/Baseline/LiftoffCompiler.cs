@@ -107,8 +107,6 @@ internal sealed partial class LiftoffCompiler
     readonly MethodInfo _method;
     /// <summary>The function's own method (a region's method is not: LiftoffCompiler.Outlining.cs).</summary>
     readonly MethodInfo _rootMethod;
-    /// <summary>The region methods of this function that are DynamicMethods (<see cref="BuildRegionWarmer"/>).</summary>
-    readonly List<DynamicMethod> _regionMethods;
     readonly ILGenerator _il;
     readonly LiftoffAssembler _asm;
     readonly List<object> _constants;
@@ -223,7 +221,6 @@ internal sealed partial class LiftoffCompiler
         _parameterCount = sig.MethodParameterTypes.Length;
         _asm = new LiftoffAssembler(_il) { LoadNaN = EmitLoadOpaqueConstant };
         _rootMethod = _method;
-        _regionMethods = [];
     }
 
     /// <summary>Loads a float constant RyuJIT must not see (LiftoffAssembler.IsOpaqueConstant) from the constants.</summary>
@@ -295,9 +292,8 @@ internal sealed partial class LiftoffCompiler
         {
             code.Method = compiler._method;
         }
-        code.RegionWarmer = BuildRegionWarmer(compiler._regionMethods, code.FunctionIndex);
         code.InlinedCalls = compiler._inlinedCalls;
-        code.TierUpMethods = tierUp ? [.. compiler._dynamicMethods] : null;
+        code.DynamicMethods = [.. compiler._dynamicMethods];
         code.DirectCallees = [.. compiler._directCallees];
         code.FeedbackSites = compiler._collectFeedback ? [.. compiler._feedbackSites] : null;
         if (compiler._collectFeedback)

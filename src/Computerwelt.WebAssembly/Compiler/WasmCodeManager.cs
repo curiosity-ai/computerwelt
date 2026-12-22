@@ -402,9 +402,6 @@ public sealed class WasmCode : ICompiledFunctionCode
     /// </summary>
     public Baseline.WasmFunctionFeedback? Feedback;
 
-    /// <summary>Has RyuJIT compile the function's region methods (DynamicMethods) now; null once done, or if it has none.</summary>
-    internal Action? RegionWarmer;
-
     /// <summary>
     /// The tiering budget (V8: the tiering budget of the instance's
     /// function, decremented by Liftoff code at returns and loop back edges):
@@ -503,8 +500,25 @@ public sealed class WasmCode : ICompiledFunctionCode
     /// <summary>The inlining decisions of a tier-up queued for the background (made when it was triggered).</summary>
     internal Baseline.WasmInliningTree? TierUpPlan;
 
-    /// <summary>The DynamicMethods of the last tier-up compile (RyuJIT compiles them before the code is installed).</summary>
-    internal DynamicMethod[]? TierUpMethods;
+    /// <summary>
+    /// The DynamicMethods of the last compile (the function's and its regions'), for a background
+    /// compile to have RyuJIT compile them before the code is installed (<see cref="Prepare"/>);
+    /// null once done.
+    /// </summary>
+    internal DynamicMethod[]? DynamicMethods;
+
+    /// <summary>
+    /// Has RyuJIT compile the last compile's methods now, on this thread. None of them is called:
+    /// a compiled function is the module's code, which may be anyone's, may never return, and
+    /// must not run on a thread every engine of the process shares.
+    /// </summary>
+    void Prepare()
+    {
+        DynamicMethod[]? methods = DynamicMethods;
+        DynamicMethods = null;
+        if (methods is null) return;
+        foreach (DynamicMethod m in methods) WasmBackgroundCompiler.Prepare(m);
+    }
 
     /// <summary>A tier-up is queued or compiling in the background.</summary>
     bool _tierUpQueued;
@@ -555,10 +569,7 @@ public sealed class WasmCode : ICompiledFunctionCode
                 if (!Released)
                 {
                     compiled = CompileTierUp();
-                    if (compiled is not null && TierUpMethods is { } methods)
-                    {
-                        foreach (DynamicMethod m in methods) WasmBackgroundCompiler.Prepare(m);
-                    }
+                    if (compiled is not null) Prepare();
                 }
             }
             finally
@@ -567,7 +578,7 @@ public sealed class WasmCode : ICompiledFunctionCode
                 lock (this)
                 {
                     TierUpPlan = null;
-                    TierUpMethods = null;
+                    DynamicMethods = null;
                     _tierUpQueued = false;
                     if (!Released) InstallTierUp(compiled);
                 }
@@ -596,7 +607,7 @@ public sealed class WasmCode : ICompiledFunctionCode
         SetEntry(compiled);
     }
 
-    internal void Compile() => Compile(null);
+    internal void Compile() => Compile(prepare: false);
 
     bool HasInlineableFeedback()
     {
@@ -661,11 +672,11 @@ public sealed class WasmCode : ICompiledFunctionCode
     }
 
     /// <summary>
-    /// Compiles the function (once); <paramref name="warm"/>, if given, is
-    /// called with the compiled entry before it is installed (to have RyuJIT
-    /// compile it on this thread rather than at the first call).
+    /// Compiles the function (once); with <paramref name="prepare"/>, RyuJIT
+    /// compiles its methods before it is installed, on this thread rather than
+    /// at the first call (without running any of it: <see cref="Prepare"/>).
     /// </summary>
-    internal void Compile(Action<Delegate>? warm)
+    internal void Compile(bool prepare)
     {
         lock (this)
         {
@@ -695,20 +706,18 @@ public sealed class WasmCode : ICompiledFunctionCode
                 SetEntry(Signature.CreateValueStub(this));
                 return;
             }
-            if (warm is not null)
+            if (prepare)
             {
                 try
                 {
-                    warm(compiled);
-                    Action? regions = RegionWarmer;
-                    RegionWarmer = null;
-                    regions?.Invoke();
+                    Prepare();
                 }
                 catch (Exception e) when (e is not OutOfMemoryException)
                 {
-                    // Warming is only a call made early: the code is installed all the same.
+                    // Only compiled early: the code is installed all the same.
                 }
             }
+            DynamicMethods = null;
             State = WasmCodeState.Compiled;
             SetEntry(compiled);
             function.Compiled = this;

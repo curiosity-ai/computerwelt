@@ -185,28 +185,36 @@ public sealed class WasmEngine
     /// background thread, if it is still waiting for its first call. Until its
     /// code is installed, calls to it run <paramref name="placeholder"/> (a
     /// delegate of the function's signature type, which the caller knows to be
-    /// a correct stand-in). <paramref name="warm"/> is called on the background
-    /// thread with the compiled entry before it is installed, and
-    /// <paramref name="completed"/> once the compile ended (true: compiled, or released first).
+    /// a correct stand-in). RyuJIT compiles it on the background thread too, before
+    /// it is installed; none of the function runs there. <paramref name="completed"/> is
+    /// called once the compile ended (true: compiled, or no longer wanted: released, or
+    /// its memory given up by an owner that is done with it).
     /// False: nothing was queued (the function is not lazy, or the placeholder
     /// does not fit it).
     /// </summary>
-    public bool CompileInBackground(FuncAddr address, Delegate placeholder, Action<Delegate>? warm = null, Action<bool>? completed = null, bool bulk = false)
+    public bool CompileInBackground(FuncAddr address, Delegate placeholder, Action<bool>? completed = null, bool bulk = false)
     {
         WasmCode? code = FindCode(address);
         if (code is not { State: WasmCodeState.Lazy, Instance: not null } || !code.SetPlaceholder(placeholder)) return false;
         (bulk ? WasmBackgroundCompiler.Restores : WasmBackgroundCompiler.Blocks).Enqueue(() =>
         {
             bool ok = false;
+            // The instance's memory stays mapped while it is compiled for, and one already
+            // unmapped (a kernel that exited) has no use for the code.
+            MemoryInstance[] memories = code.Instance.Memories;
+            MappedMemory? mapping = memories.Length > 0 ? memories[0].Mapping : null;
+            bool held = false;
             try
             {
+                held = mapping is null || mapping.AddUser();
                 // A function released before its turn (kwemu freed the block)
                 // is not a failed compile: nothing will call it.
-                if (!code.Released) code.Compile(warm);
-                ok = code.Released || code.State == WasmCodeState.Compiled;
+                if (held && !code.Released) code.Compile(prepare: true);
+                ok = !held || code.Released || code.State == WasmCodeState.Compiled;
             }
             finally
             {
+                if (held) mapping?.RemoveUser();
                 completed?.Invoke(ok);
             }
         });
