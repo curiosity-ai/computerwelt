@@ -455,8 +455,8 @@ public sealed partial class Kernel : IDisposable
         var missing = new List<string>();
         IAddress?[] imports = _imports.Resolve(runtime, module, memAddr, missing);
         if (missing.Count > 0 && _opts.LogMissingImports) Log("[host] warning: unresolved imports: " + string.Join(", ", missing));
-        ModuleInstance instance = runtime.InstantiateModule(module, imports,
-            new RuntimeOptions { SkipModuleValidation = _opts.SkipValidation });
+        if (!_opts.SkipValidation) kmod.Validate(runtime.GetExecContext().Attributes);
+        ModuleInstance instance = runtime.InstantiateModule(module, imports, new RuntimeOptions { SkipModuleValidation = true });
         InstantiateOnlyTime = started.Elapsed - DecodeTime;
         _cpu0.Instance = instance;
         AttachCpu(_cpu0, kmod, memAddr);

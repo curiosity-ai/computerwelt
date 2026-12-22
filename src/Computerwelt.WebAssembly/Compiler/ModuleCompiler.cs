@@ -81,6 +81,11 @@ internal sealed class WasmModuleCompiler
     public static void Attach(WasmEngine engine, ModuleInstance module, byte[] wireBytes, WasmSharedCode? sharedCode = null)
     {
         if (!IsEnabled(engine)) return;
+        // The compiler decodes function bodies from these bytes, and what it emits is only as valid
+        // as they are: they must be the ones the module was decoded, and validated, from. (A module
+        // decoded eagerly does not keep its bytes, so that one is taken at the caller's word.)
+        if (module.Repr.LazyWireBytes is { } decoded && !ReferenceEquals(decoded, wireBytes) && !decoded.AsSpan().SequenceEqual(wireBytes))
+            throw new ArgumentException("the bytes are not the ones the instance's module was decoded from", nameof(wireBytes));
         if (sharedCode is { MinimumMemoryBytes: > 0 } floor && module.MemAddrs.Count > 0 &&
             (long)engine.Store[module.MemAddrs[(Wacs.Core.Types.MemIdx)0]].ByteLength < floor.MinimumMemoryBytes)
         {

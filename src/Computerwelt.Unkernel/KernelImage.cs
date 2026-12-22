@@ -78,7 +78,7 @@ public static class KernelImage
         // The training's kernels share one module of their own: its shared code
         // starts empty (no image), and collects what every kernel compiled.
         var clock = Stopwatch.StartNew();
-        var trainingModule = KernelModule.FromBytes(module.WireBytes);
+        var trainingModule = module.Fresh();
         trainingModule.UseSharedCode(new WasmSharedCode { TieredJit = true, FixedMemory0 = true });
         int cpus = trainingModule.IsSmp ? 2 : 1;
         foreach (bool jit in (bool[])[true, false])
@@ -101,7 +101,7 @@ public static class KernelImage
         // The image: the same functions, compiled into a persisted assembly. The
         // instance is made but never run; the compiler reads its module and types.
         clock.Restart();
-        var imageModule = KernelModule.FromBytes(module.WireBytes);
+        var imageModule = module.Fresh();
         WasmSharedCode builder = WasmCodeImage.CreateBuilder(AssemblyNameFor(module), fixedMemory0: true);
         imageModule.UseSharedCode(builder);
         using (var kernel = new Kernel(new KernelOptions { Module = imageModule, Jit = false }))

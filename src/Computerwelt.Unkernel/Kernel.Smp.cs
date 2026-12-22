@@ -382,6 +382,7 @@ public sealed partial class Kernel
             });
         }
         IAddress?[] resolved = imports.Resolve(cpu.Runtime, module, mem, []);
+        // CPU 0's instance is of the same module, validated (or not) for it.
         cpu.Instance = cpu.Runtime.InstantiateModule(module, resolved, new RuntimeOptions { SkipModuleValidation = true });
         foreach (ExportInstance e in cpu.Instance.Exports)
         {

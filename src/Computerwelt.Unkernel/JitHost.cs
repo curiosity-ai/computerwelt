@@ -205,8 +205,16 @@ internal sealed class JitHost(Kernel kernel, bool enabled)
         {
             if (e.Name == "__indirect_function_table" && e.Value is ExternalValue.Table t)
             {
+                // A block is installed as a function reference: in a table of anything else it
+                // would be a value of the wrong type to all that reads it.
+                TableInstance table = runtime.RuntimeStore[t.Address];
+                if (table.Type.ElementType != ValType.FuncRef)
+                {
+                    Warn($"the kernel's function table holds {table.Type.ElementType}, not funcref");
+                    continue;
+                }
                 _tableAddr = t.Address;
-                _table = runtime.RuntimeStore[t.Address];
+                _table = table;
             }
             else if (e.Name == "kw_debug_stats" && e.Value is ExternalValue.Function ds) _debugStats = ds.Address;
             else if (e.Name == "kw_debug_cpu_of_jit_buf" && e.Value is ExternalValue.Function cb) _cpuOfBuf = cb.Address;

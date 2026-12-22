@@ -30,7 +30,7 @@ public class JitHostTests
         public readonly MemAddr Address;
         readonly HostImports _imports = new();
 
-        public Host()
+        public Host(byte elementType = 0x70)
         {
             Kernel = new Kernel(new KernelOptions { Log = _ => { } });
             var memory = new MemoryInstance(new MemoryType(new Limits(AddrType.I64, 16, 16)), Mapping);
@@ -39,12 +39,13 @@ public class JitHostTests
             Address = Runtime.AddMemory(memory);
             // (table (export "__indirect_function_table") 2 funcref): both slots a stub.
             var stub = new List<byte> { 0x00, 0x42, 0x07, 0x0b };
+            List<byte> elements = elementType == 0x70 ? Raw.Sec(9, [1, 0x00, 0x41, 0x00, 0x0b, 0x02, 0x00, 0x00]) : [];
             byte[] module = Raw.Wasm(
                 Raw.Sec(1, [1, 0x60, 0x04, I64, I64, I64, I64, 0x01, I64]),
                 Raw.Sec(3, [1, 0x00]),
-                Raw.Sec(4, [1, 0x70, 0x00, 0x02]),
+                Raw.Sec(4, [1, elementType, 0x00, 0x02]),
                 Raw.Sec(7, Raw.Vec(Raw.Export("__indirect_function_table", 1, 0))),
-                Raw.Sec(9, [1, 0x00, 0x41, 0x00, 0x0b, 0x02, 0x00, 0x00]),
+                elements,
                 Raw.Code(stub));
             ModuleInstance instance = Runtime.InstantiateModule(BinaryModuleParser.ParseWasm(module, lazyFunctionBodies: false), [], new RuntimeOptions());
             var table = (ExternalValue.Table)instance.Exports.Single().Value;
@@ -110,6 +111,16 @@ public class JitHostTests
         Assert.Equal(42, result);
         Assert.Equal(1u, h.Memory.U32(Marker));
         Assert.Equal(0, after - before);
+    }
+
+    /// <summary>Blocks are installed as function references: a table of anything else is not taken for the kernel's.</summary>
+    [Fact]
+    public void ATableOfAnotherType_IsNotUsed()
+    {
+        using var h = new Host(elementType: 0x6f);
+        Value before = h.Table.Elements[Slot] = new Value(ValType.ExternRef, 7);
+        Assert.Equal(-1, h.Compile(Counting()));
+        Assert.Equal(before, h.Table.Elements[Slot]);
     }
 
     /// <summary>A block still queued when its kernel exits is dropped: its memory is unmapped, and nothing will call it.</summary>
