@@ -293,6 +293,29 @@ public class SnapshotTests(SnapshotMachine machine, ITestOutputHelper output) : 
         }
     }
 
+    /// <summary>
+    /// Machines of one snapshot start with one random state between them: the kernel reseeds when it
+    /// resumes (random-let-arch-wasm-reseed-when-it-resumes-a-snapshot.patch), so what each then reads is its own.
+    /// </summary>
+    [Fact]
+    public async Task MachinesOfOneSnapshot_HaveRandomNumbersOfTheirOwn()
+    {
+        const string script = "head -c 32 /dev/urandom | od -An -v -tx1 | tr -d ' \\n'; echo; cat /proc/sys/kernel/random/uuid";
+        await Sh(machine.Linux, script); // the saved state is one that was read from
+        KernelSnapshot snap = await Snap();
+        var seen = new List<string>();
+        for (int i = 0; i < 2; i++)
+        {
+            await using LinuxSandbox m = Builder().FromSnapshot(snap).Build();
+            seen.AddRange((await Sh(m, script)).Split('\n', StringSplitOptions.RemoveEmptyEntries));
+        }
+        seen.AddRange((await Sh(machine.Linux, script)).Split('\n', StringSplitOptions.RemoveEmptyEntries));
+        output.WriteLine(string.Join("\n", seen));
+        Assert.Equal(6, seen.Count);
+        Assert.All(seen.Where((_, i) => i % 2 == 0), hex => Assert.Matches("^[0-9a-f]{64}$", hex));
+        Assert.Equal(seen.Count, seen.Distinct().Count());
+    }
+
     static byte[] Read(IBlockDevice d, long offset, int n)
     {
         byte[] b = new byte[n];

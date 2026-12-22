@@ -174,6 +174,11 @@ internal sealed class VsockDevice(Kernel k, bool enabled)
         {
             long buf = Ptr(a[0]);
             int max = a[1].Data.Int32;
+            if (max < 0)
+            {
+                r[0] = new Value(-VsockProtocol.Einval);
+                return;
+            }
             byte[]? pkt;
             lock (_queue)
             {

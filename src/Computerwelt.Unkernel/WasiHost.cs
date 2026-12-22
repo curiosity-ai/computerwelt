@@ -122,15 +122,24 @@ internal sealed class WasiHost
         const string W = "wasi_snapshot_preview1";
         imports.Add(W, "args_sizes_get", (a, r) =>
         {
-            M.SetU32(a[0].Data.Int32, (uint)_args.Length);
-            int size = 0;
-            foreach (byte[] arg in _args) size += arg.Length;
-            M.SetU32((uint)a[1].Data.Int32, (uint)size);
+            uint count = (uint)a[0].Data.Int32, bytes = (uint)a[1].Data.Int32;
+            if (!InMemory(count, 4) || !InMemory(bytes, 4))
+            {
+                r[0] = new Value(ErrFault);
+                return;
+            }
+            M.SetU32(count, (uint)_args.Length);
+            M.SetU32(bytes, (uint)_args.Sum(arg => arg.Length));
             r[0] = new Value(Success);
         });
         imports.Add(W, "args_get", (a, r) =>
         {
             uint argv = (uint)a[0].Data.Int32, buf = (uint)a[1].Data.Int32;
+            if (!InMemory(argv, 4L * _args.Length) || !InMemory(buf, _args.Sum(arg => (long)arg.Length)))
+            {
+                r[0] = new Value(ErrFault);
+                return;
+            }
             for (int i = 0; i < _args.Length; i++)
             {
                 M.SetU32(argv + 4 * i, buf);
@@ -178,6 +187,11 @@ internal sealed class WasiHost
                 return;
             }
             uint buf = (uint)a[1].Data.Int32;
+            if (!InMemory(buf, 64))
+            {
+                r[0] = new Value(ErrFault);
+                return;
+            }
             M.Span(buf, 64).Clear();
             M.Span(buf + 16, 1)[0] = f switch { FileFd => FiletypeRegularFile, DirFd => FiletypeDirectory, _ => FiletypeCharacterDevice };
             M.SetU64(buf + 24, 1);
@@ -192,6 +206,11 @@ internal sealed class WasiHost
                 return;
             }
             uint buf = (uint)a[1].Data.Int32;
+            if (!InMemory(buf, 8))
+            {
+                r[0] = new Value(ErrFault);
+                return;
+            }
             M.SetU32(buf, 0);
             M.SetU32(buf + 4, (uint)dir.Name.Length);
             r[0] = new Value(Success);

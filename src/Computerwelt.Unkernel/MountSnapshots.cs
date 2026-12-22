@@ -171,6 +171,7 @@ internal sealed partial class MountTable
                         dir = [];
                         foreach (JsonNode? x in d) dir.Add(new DirectoryEntry((string)x!["name"]!, TypeOf((string)x["type"]!)));
                     }
+                    if (!P9.IsWalked((string)f["path"]!)) throw new FormatException($"a fid at {f["path"]!.ToJsonString()}, not a path from the root");
                     fids.Add(new P9FidSnapshot((uint)f["fid"]!, (string)f["path"]!, TypeOf((string)f["type"]!), open is not null,
                         open is not null && (bool)open["read"]!, open is not null && (bool)open["write"]!, open is not null && (bool)open["append"]!,
                         f["orphan"] is not null && (bool)f["orphan"]!, f["gone"] is not null && (bool)f["gone"]!, dir));
