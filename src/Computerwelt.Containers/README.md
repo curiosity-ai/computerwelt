@@ -35,6 +35,7 @@ image says so (`ImagePullException`); there is no emulation of other architectur
 | `WithRegistryCredentials(f)`, `WithRegistryClient(client)` | this pull's own credentials or client instead of the store's (a cached image is then re-resolved at the registry first: see below) |
 | `WithCachedImageVerification(bool)` | override that: `false` trusts the cache, `true` verifies even with the store's client |
 | `WithEnvironmentVariable`, `WithWorkingDirectory`, `WithUser`, `WithHostname` | override the image's config |
+| `WithSecretEnvironmentVariable` | the same for a key: a snapshot names it without its value |
 | `WithVolume(path, fs, readOnly)` | any `IFileSystem` at a path in the container; writes reach it |
 | `WithLayer(fs)` | an `IFileSystem` stacked read-only over the image (how `Computerwelt.Agents` installs) |
 | `WithNetwork(options)` | none by default; with one, only the hosts it allows (`NetworkOptions`), optionally through an HTTP proxy |
@@ -44,10 +45,10 @@ image says so (`ImagePullException`); there is no emulation of other architectur
 | `WithLog`, `ConfigureSandbox` | where host diagnostics go (default standard error); anything else for the `LinuxSandboxBuilder` underneath |
 | `ExecAsync(script)`, `RunAsync(argv)`, `RunDefaultAsync()` | `/bin/sh -c`, an argv, or the image's `Entrypoint` + `Cmd` |
 | `SpawnAsync`, `OpenTerminalAsync` | a streaming process, a pty |
-| `CopyToAsync`, `CopyFromAsync`, `WriteFileAsync`, `ReadFileAsync` | files in and out of the container's root |
+| `CopyToAsync`, `CopyFromAsync`, `WriteFileAsync`, `ReadFileAsync` | files in and out of the container's root, inside which links are followed |
 | `CreateSystemMonitor()` | a `SystemMonitor` of the container: its file systems as it sees them (`/`, its volumes), its processes (its pid namespace, its numbering); CPU, memory, disk and network bytes and the emulator are the machine's, which is the container's alone |
 | `SignalAllAsync(signal)` | a signal to every process in the container, from inside its pid namespace (`docker stop`) |
-| `SnapshotAsync()`, `FromSnapshot(snapshot)`, `ContainerSnapshot.Encode/Decode` | save the container (its machine: the writable layer and running processes) and resume it any number of times, given the same image, layers and volume paths |
+| `SnapshotAsync()`, `FromSnapshot(snapshot)`, `ContainerSnapshot.Encode/Decode` | save the container (its machine: the writable layer and running processes) and resume it any number of times, given the same image, layers and volume paths. **An encoded snapshot is a secret**: it holds the machine's memory, and the container's environment variables in the clear, except the values of secret ones (`SecretVariables`), which `FromSnapshot` must be given again. A program that ran with a secret still has it in memory; a key added by the network (`HttpInterceptionOptions`) never enters the machine |
 
 ## Registries
 
@@ -103,6 +104,16 @@ with the store's client, and with `PullPolicy.Never` answers `No such image`. A 
 sessions run private images gives the store's `RegistryClient` the credentials (a store per tenant
 where they differ). `TryGet` and `List` are the host's own view of the cache, and show everything.
 
+### What a pull and a build may cost
+
+A manifest is at most 4 MiB and 128 layers, and its layers together at most
+`ImageStore.RootFileSystemLimits.MaxTotalBytes` (16 GiB), checked before any blob is fetched and again
+as they come. Building the image counts every entry and every unpacked byte of all its layers, those
+skipped, replaced or removed included, against the same limits. A build that no caller waits for any
+more is cancelled.
+
+A cache folder the store creates is its owner's alone (mode 0700); one that exists keeps the mode it has.
+
 ## `docker` in the shell
 
 `BashBuilder.WithDocker(host)` adds a `docker` command to a `Bash`. It runs over a `DockerHost`
@@ -115,6 +126,7 @@ await using var docker = new DockerHost(new DockerOptions
     MaxContainers = 2,                             // machines at once; more is exit 125
     MemoryMiB = 1024,                              // per container; -m may lower it
     Network = null,                                // none; NetworkOptions to allow hosts (--network none narrows)
+    MaxExitedContainers = 64,                      // records (and logs) kept; the oldest go first
 });
 var bash = Bash.CreateBuilder().WithDocker(docker).Build();
 await bash.ExecAsync("""
@@ -159,11 +171,17 @@ What stays the host's:
     and the other namespace options, `--add-host`/`--dns`, and `-H`/`--host` (there is no socket);
   - the commands `build`, `push`, `login`, `network`, `volume`, and `rmi`/`tag`/`load`/`save`
     (the image cache is the host's).
+- **`ConfigureContainer` has the last word.** It is applied after the script's options, so a user, a
+  variable or a working directory it sets wins over `-u`, `-e` and `-w`. A network it gives is not given
+  to a container run with `--network none`.
+- **Volumes are counted.** A run takes at most 32. The anonymous ones (`-v /path`) of a container share
+  the limits of one in-memory file system (100 MB).
 - **Limits raise.**
   - A foreground container lives within what is left of the shell's timeout. When that runs
     out, it raises the shell's own timeout, as any command does. Its output counts against the
     shell's output limit.
-  - A detached container lives up to `MaxLifetime`; it is then killed, with a note in its logs.
+  - A detached container lives up to `MaxLifetime`; it is then killed, with a note in its logs. Until
+    `docker run -d` returns, the shell's timeout bounds it too.
     It is also stopped when the host is disposed.
 - **One session per host.** The first shell file system that runs `docker` binds the host, and
   any other session is refused, so tenants never see or stop each other's containers.

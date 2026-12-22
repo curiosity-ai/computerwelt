@@ -31,7 +31,9 @@ environment with the same CLIs starts with no network at all.
 
 Every CLI also takes `WithVersion` (pin one instead of the latest), `WithEnvironmentVariable`,
 `WithConfigurationFile(path, content)` (`~/` is the container user's home) and
-`WithAllowedHosts`. `PromptCommand(prompt)` is the non-interactive form that each CLI documents,
+`WithAllowedHosts`. The keys and tokens given to them are secret variables
+(`WithSecretEnvironmentVariable` for another one): a snapshot of the container leaves their values out.
+`PromptCommand(prompt)` is the non-interactive form that each CLI documents,
 with its own approval prompts turned off, because the container is the boundary.
 
 Musl images (Alpine) get the musl builds where a publisher has them. Pi needs glibc (Node has
