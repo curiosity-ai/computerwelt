@@ -144,6 +144,7 @@ internal static class Ufuncs
 
             for (var k = 0; k < n; k++)
             {
+                VirtualMachine.Tick();
                 joined[k] = new PyStr(((PyStr)x.GetBoxed(ox[k])).Value + ((PyStr)y.GetBoxed(oy[k])).Value);
             }
 
@@ -162,6 +163,7 @@ internal static class Ufuncs
 
             for (var k = 0; k < n; k++)
             {
+                VirtualMachine.Tick();
                 values[k] = name switch
                 {
                     "maximum" or "fmax" => Max(x.GetBoxed(ox[k]), y.GetBoxed(oy[k])),
@@ -296,6 +298,7 @@ internal static class Ufuncs
 
             for (var k = 0; k < n; k++)
             {
+                VirtualMachine.Tick();
                 result[k] = Operators.Compare(op, x.GetBoxed(ox[k]), y.GetBoxed(oy[k])).IsTruthy();
             }
 
@@ -562,6 +565,7 @@ internal static class Ufuncs
 
             for (var k = 0; k < n; k++)
             {
+                VirtualMachine.Tick();
                 values[k] = name switch
                 {
                     "negative" => Operators.Unary("-", source[k]),

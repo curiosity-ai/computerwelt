@@ -40,10 +40,18 @@ internal static class NumpyModule
 
     /// <summary>
     /// Turns a host exception that slipped through into a Python one, so no .NET exception
-    /// ever reaches a sandboxed program from inside numpy.
+    /// ever reaches a sandboxed program from inside numpy. The host running out of memory is
+    /// left alone: it ends the run (<see cref="HostErrors"/>) rather than being the program's to catch.
     /// </summary>
+    /// <remarks>
+    /// Each body is one level of the shared recursion budget, since an object array can hold
+    /// an object array that holds another.
+    /// </remarks>
     internal static T Guard<T>(string name, Func<T> body)
     {
+        using var level = RecursionGuard.Descend();
+        VirtualMachine.Running?.CheckClock();
+
         try
         {
             return body();
@@ -52,13 +60,14 @@ internal static class NumpyModule
         {
             throw;
         }
+        catch (InvalidOperationException error) when (HostErrors.Carried(error) is { } carried)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(carried);
+            throw;
+        }
         catch (OverflowException)
         {
             throw new PyRaise(new PyException(PyExceptionType.OverflowError, $"{name}(): value out of range"));
-        }
-        catch (OutOfMemoryException)
-        {
-            throw new PyRaise(new PyException(PyExceptionType.MemoryError, $"{name}(): out of memory"));
         }
         catch (Exception error) when (error is IndexOutOfRangeException or ArgumentException or InvalidCastException
             or InvalidOperationException or DivideByZeroException or NullReferenceException or KeyNotFoundException)

@@ -289,7 +289,7 @@ public sealed class PyFraction : PyObject, IPyNumber, IPyHostTyped
             throw new PyRaise(PyErrors.ZeroDivisionError($"Fraction({PyInt.Decimal(numerator)}, 0)"));
         }
 
-        var divisor = BigInteger.GreatestCommonDivisor(numerator, denominator);
+        var divisor = BigMath.Gcd(numerator, denominator);
 
         if (denominator.Sign < 0)
         {
@@ -527,6 +527,9 @@ public sealed class PyFraction : PyObject, IPyNumber, IPyHostTyped
             }
 
             var power = (int)BigInteger.Clamp(BigInteger.Abs(exponent), 0, int.MaxValue);
+            // Refused before it is built, as int's own ** is.
+            VirtualMachine.CheckAllocation(
+                (long)Math.Min(Math.Max(a.Item1.GetBitLength(), a.Item2.GetBitLength()) * (double)power / 8 * 64, long.MaxValue));
             var numerator = BigInteger.Pow(a.Item1, power);
             var denominator = BigInteger.Pow(a.Item2, power);
 

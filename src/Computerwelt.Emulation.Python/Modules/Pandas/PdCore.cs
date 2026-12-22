@@ -100,16 +100,30 @@ internal static class Pd
 
     /// <summary>
     /// Runs a builtin body, translating any .NET exception into a Python one so nothing from
-    /// the host escapes into the program. A <see cref="PyRaise"/> passes through untouched.
+    /// the host escapes into the program. A <see cref="PyRaise"/> passes through untouched, and
+    /// so does the host running out of memory, which ends the run (<see cref="HostErrors"/>).
     /// </summary>
+    /// <remarks>
+    /// Each body is one level of the shared recursion budget. A Series can hold a Series that
+    /// holds a Series, and every operation on the outer one — its repr, its arithmetic, its
+    /// reductions — comes back through here once per layer.
+    /// </remarks>
     public static T Guard<T>(Func<T> body)
     {
+        using var level = RecursionGuard.Descend();
+        VirtualMachine.Running?.CheckClock();
+
         try
         {
             return body();
         }
         catch (PyRaise)
         {
+            throw;
+        }
+        catch (InvalidOperationException error) when (HostErrors.Carried(error) is { } carried)
+        {
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Throw(carried);
             throw;
         }
         catch (InvalidCastException error)
@@ -131,10 +145,6 @@ internal static class Pd
         catch (KeyNotFoundException)
         {
             throw new PyRaise(PyErrors.KeyError(PyNone.Instance));
-        }
-        catch (OutOfMemoryException)
-        {
-            throw new PyRaise(new PyException(PyExceptionType.MemoryError, string.Empty));
         }
         catch (Exception error) when (error is ArgumentException or InvalidOperationException or NullReferenceException or DivideByZeroException or NotSupportedException)
         {
@@ -211,6 +221,8 @@ internal static class Pd
     /// <summary>Compares two values for sorting: missing values are handled by the caller.</summary>
     public static int Order(PyObject left, PyObject right)
     {
+        VirtualMachine.Tick();
+
         if (left is PyInt a && right is PyInt b)
         {
             return a.Value.CompareTo(b.Value);

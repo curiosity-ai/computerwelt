@@ -960,8 +960,15 @@ internal sealed partial class PdFrame
         }
 
         var labels = Columns.Take(positions);
-        var data = positions.Select(x => PdColumn.Floats([.. positions.Select(y => measure(Column(x), Column(y)))])).ToList();
+        var data = positions.Select(x => PdColumn.Floats([.. positions.Select(y => Measure(x, y))])).ToList();
         return new PdFrame(labels, data, labels);
+
+        double Measure(int x, int y)
+        {
+            // The square of the columns times the rows: a small table is minutes of this.
+            VirtualMachine.Running?.CheckClock();
+            return measure(Column(x), Column(y));
+        }
     }
 
     private PdFrame Replace(PdArgs arguments)

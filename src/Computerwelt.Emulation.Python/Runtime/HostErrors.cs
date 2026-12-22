@@ -72,6 +72,20 @@ internal static class HostErrors
     };
 
     /// <summary>
+    /// What a <c>Sort</c> of the host's was carrying out of a comparison, or null when
+    /// <paramref name="failure"/> is that sort's own.
+    /// </summary>
+    /// <remarks>
+    /// <c>List.Sort</c> and <c>Array.Sort</c> wrap whatever their comparison throws. A comparison
+    /// that calls <c>__lt__</c> throws the program's own errors — and the limits and the
+    /// cancellation, which wrapped would be translated into something the program can catch.
+    /// </remarks>
+    public static Exception? Carried(InvalidOperationException failure) =>
+        failure.InnerException is PyRaise or OperationCanceledException or ResourceLimitExceededException or OutOfMemoryException
+            ? failure.InnerException
+            : null;
+
+    /// <summary>
     /// A .NET message without the parameter name .NET appends, which names a C# argument
     /// the program never saw.
     /// </summary>

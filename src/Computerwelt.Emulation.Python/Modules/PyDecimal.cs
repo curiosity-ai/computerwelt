@@ -306,7 +306,7 @@ public sealed class PyDecimal : PyObject, IPyNumber, IPyHostTyped
         }
 
         var denominator = Pow10(-Exponent);
-        var divisor = BigInteger.GreatestCommonDivisor(signed, denominator);
+        var divisor = BigMath.Gcd(signed, denominator);
         return (signed / divisor, denominator / divisor);
     }
 

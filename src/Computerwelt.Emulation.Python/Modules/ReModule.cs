@@ -412,9 +412,13 @@ public static class ReModule
     /// <summary>A compiled pattern.</summary>
     public sealed class PyPattern : PyObject
     {
-        private readonly Regex _regex;
+        private readonly BoundedRegex _regex;
+        private BoundedRegex? _whole;
         private readonly Dictionary<string, int> _names = new(StringComparer.Ordinal);
         private readonly int _count;
+
+        /// <summary>How deep a pattern's groups may nest.</summary>
+        private const int MaxGroupDepth = 1000;
 
         /// <summary>Compiles <paramref name="pattern"/>.</summary>
         public PyPattern(string pattern, RegexOptions options, int raw = 0)
@@ -433,7 +437,7 @@ public static class ReModule
 
             try
             {
-                _regex = new Regex(Translate(pattern, _names, out _count), options, MatchTimeout);
+                _regex = new BoundedRegex(Translate(pattern, _names, out _count), options, MatchTimeout);
             }
             catch (ArgumentException e)
             {
@@ -456,7 +460,7 @@ public static class ReModule
         /// what the program wrote. A caller that needs the text a user typed wants
         /// <see cref="Source"/> instead.
         /// </remarks>
-        public Regex Compiled => _regex;
+        public Regex Compiled => _regex.Full;
 
         /// <summary>The named groups, mapped to their numbers.</summary>
         public IReadOnlyDictionary<string, int> Names => _names;
@@ -565,9 +569,12 @@ public static class ReModule
         /// <summary>Matches at the start (for <c>match</c>) or anywhere (for <c>search</c>).</summary>
         public PyObject MatchAt(string subject, bool anchored)
         {
-            var match = anchored
-                ? _regex.Match(subject) is { Success: true, Index: 0 } atStart ? atStart : Match.Empty
-                : _regex.Match(subject);
+            var match = _regex.Match(subject);
+
+            if (anchored && match.Index != 0)
+            {
+                match = Match.Empty;
+            }
 
             return match.Success ? new PyMatch(match, subject, this) : PyNone.Instance;
         }
@@ -580,11 +587,11 @@ public static class ReModule
         /// </remarks>
         public PyObject FullMatch(string subject)
         {
-            var anchored = new Regex(
+            _whole ??= new BoundedRegex(
                 @"\A(?:" + Translate(Source, new Dictionary<string, int>(StringComparer.Ordinal), out _) + @")\z",
-                _regex.Options,
+                _regex.Full.Options,
                 MatchTimeout);
-            var match = anchored.Match(subject);
+            var match = _whole.Match(subject);
 
             return match.Success ? new PyMatch(match, subject, this) : PyNone.Instance;
         }
@@ -596,10 +603,11 @@ public static class ReModule
         public PyObject FindAll(string subject)
         {
             var results = new List<PyObject>();
+            var groups = _regex.Full.GetGroupNumbers().Where(static n => n > 0).ToList();
 
-            foreach (Match match in _regex.Matches(subject))
+            foreach (var match in _regex.Matches(subject))
             {
-                var groups = _regex.GetGroupNumbers().Where(static n => n > 0).ToList();
+                VirtualMachine.Tick();
 
                 results.Add(groups.Count switch
                 {
@@ -622,19 +630,78 @@ public static class ReModule
         /// all, so the subject comes back whole.
         /// </remarks>
         public PyObject Split(string subject, int maxsplit) =>
-            maxsplit < 0
-                ? new PyList([new PyStr(subject)])
-                : new PyList([.. _regex
-                    .Split(subject, maxsplit == 0 ? int.MaxValue : maxsplit + 1)
-                    .Select(static piece => (PyObject)new PyStr(piece))]);
+            new PyList([.. Pieces(subject, maxsplit).Select(static piece => (PyObject)new PyStr(piece))]);
+
+        /// <summary>
+        /// What <see cref="Regex.Split(string)"/> returns — the text between the matches, with
+        /// the groups each captured — found one match at a time so the clock is checked between.
+        /// </summary>
+        private IEnumerable<string> Pieces(string subject, int maxsplit)
+        {
+            var from = 0;
+
+            if (maxsplit >= 0)
+            {
+                var splits = 0;
+
+                foreach (var match in _regex.Matches(subject))
+                {
+                    VirtualMachine.Tick();
+                    yield return subject[from..match.Index];
+                    from = match.Index + match.Length;
+
+                    for (var i = 1; i < match.Groups.Count; i++)
+                    {
+                        if (match.Groups[i].Success)
+                        {
+                            yield return match.Groups[i].Value;
+                        }
+                    }
+
+                    if (++splits == maxsplit)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            yield return subject[from..];
+        }
 
         /// <summary>Replaces matches. A count of 0 means "all", as in Python.</summary>
         /// <remarks>
         /// A count of zero means "every match"; a negative one means none at all, which
         /// .NET spells as zero rather than as -1.
         /// </remarks>
-        public string Substitute(string replacement, string subject, int count) =>
-            _regex.Replace(subject, TranslateReplacement(replacement, _names), count == 0 ? -1 : Math.Max(0, count));
+        public string Substitute(string replacement, string subject, int count)
+        {
+            if (count < 0)
+            {
+                return subject;
+            }
+
+            var translated = TranslateReplacement(replacement, _names);
+            var builder = new StringBuilder();
+            var from = 0;
+            var replaced = 0;
+
+            foreach (var match in _regex.Matches(subject))
+            {
+                VirtualMachine.Tick();
+                builder.Append(subject, from, match.Index - from).Append(match.Result(translated));
+                from = match.Index + match.Length;
+
+                // A replacement as long as the program likes, as many times as there are matches.
+                VirtualMachine.CheckAllocation(2L * builder.Length);
+
+                if (++replaced == count)
+                {
+                    break;
+                }
+            }
+
+            return replaced == 0 ? subject : builder.Append(subject, from, subject.Length - from).ToString();
+        }
 
         /// <summary>
         /// Translates the Python-only constructs .NET spells differently, and gives every
@@ -650,10 +717,12 @@ public static class ReModule
             var builder = new StringBuilder(pattern.Length);
             var group = 0;
             var inClass = false;
+            var depth = 0;
             count = 0;
 
             for (var i = 0; i < pattern.Length; i++)
             {
+                VirtualMachine.Tick();
                 var c = pattern[i];
 
                 if (c == '\\' && i + 1 < pattern.Length)
@@ -680,8 +749,17 @@ public static class ReModule
 
                 if (c != '(')
                 {
+                    depth -= c == ')' ? 1 : 0;
                     builder.Append(c);
                     continue;
+                }
+
+                // CPython's parser recurses into each group and gives up the same way. Here it
+                // is time: .NET compiles nested alternations in the square of their depth, and
+                // nothing can interrupt it.
+                if (++depth > MaxGroupDepth)
+                {
+                    throw new PyRaise(PyErrors.Create("RecursionError", "maximum recursion depth exceeded"));
                 }
 
                 // `(?P<name>` names a group, `(?P=name)` back-references one, and every

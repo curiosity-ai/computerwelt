@@ -80,6 +80,8 @@ internal sealed class PdWindow : PyObject
 
         for (var i = 0; i < values.Length; i++)
         {
+            // Each step walks a window that may be the whole column.
+            VirtualMachine.Running?.CheckClock();
             int start, end;
 
             if (_expanding)
@@ -332,12 +334,12 @@ internal sealed class PdWindow : PyObject
 
         if (naOption is "top" or "bottom")
         {
-            var missing = Enumerable.Range(0, column.Length).Where(column.IsMissing).ToList();
-            var offset = naOption == "top" ? missing.Count : 0;
+            var offset = naOption == "top" ? column.Length - valid.Count : 0;
+            var seen = 0;
 
             for (var k = 0; k < ranks.Length; k++)
             {
-                ranks[k] = double.IsNaN(ranks[k]) ? (naOption == "top" ? missing.IndexOf(k) + 1 : valid.Count + missing.IndexOf(k) + 1) : ranks[k] + offset;
+                ranks[k] = double.IsNaN(ranks[k]) ? (naOption == "top" ? 0 : valid.Count) + ++seen : ranks[k] + offset;
             }
         }
 

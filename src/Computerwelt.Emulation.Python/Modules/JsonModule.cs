@@ -575,20 +575,9 @@ public static class JsonModule
     /// <summary>Serializes one value tree.</summary>
     private sealed class Encoder(VirtualMachine machine, StringBuilder builder, EncoderOptions options)
     {
-        private readonly int _maxDepth = machine.RecursionLimit;
-
-        // How many `default` calls enclose the value being written. They nest without
-        // indenting, so `depth` cannot count them — and a `default` that keeps returning a
-        // fresh object would otherwise never run out of stack to be refused.
-        private int _fallbacks;
-
         public void Write(PyObject value, int depth, List<PyObject> stack)
         {
-            if (depth + _fallbacks > _maxDepth)
-            {
-                throw new PyRaise(new PyException(PyExceptionType.RecursionError,
-                    "maximum recursion depth exceeded while encoding a JSON object"));
-            }
+            VirtualMachine.Tick();
 
             switch (value)
             {
@@ -630,6 +619,10 @@ public static class JsonModule
             }
         }
 
+        /// <summary>One level of nesting, charged to the call depth every recursion shares.</summary>
+        private static RecursionGuard.Level Descend() =>
+            RecursionGuard.Descend("maximum recursion depth exceeded while encoding a JSON object");
+
         /// <summary>Hands a value of no JSON type to <c>default</c>, and writes what it returns.</summary>
         private void WriteFallback(PyObject value, int depth, List<PyObject> stack)
         {
@@ -639,8 +632,10 @@ public static class JsonModule
                     $"Object of type {value.TypeName} is not JSON serializable"));
             }
 
+            // A `default` that keeps returning a fresh object nests without indenting, and one
+            // that calls `dumps` itself starts another encoder: the shared level counts both.
+            using var level = Descend();
             Enter(value, stack);
-            _fallbacks++;
 
             try
             {
@@ -648,7 +643,6 @@ public static class JsonModule
             }
             finally
             {
-                _fallbacks--;
                 Leave(stack);
             }
         }
@@ -661,6 +655,7 @@ public static class JsonModule
                 return;
             }
 
+            using var level = Descend();
             Enter(owner, stack);
 
             try
@@ -708,6 +703,7 @@ public static class JsonModule
                 Sort(entries);
             }
 
+            using var level = Descend();
             Enter(dict, stack);
 
             try
@@ -976,8 +972,6 @@ public static class JsonModule
             ("-Infinity", 5),
         ];
 
-        private int _depth;
-
         public int Position { get; private set; }
 
         private bool AtEnd => Position >= text.Length;
@@ -1046,20 +1040,16 @@ public static class JsonModule
             };
         }
 
-        /// <summary>Counts one more level of nesting, refusing one the stack cannot hold.</summary>
-        private void Descend(string kind)
-        {
-            if (++_depth > machine.RecursionLimit)
-            {
-                throw new PyRaise(new PyException(
-                    PyExceptionType.RecursionError,
-                    $"maximum recursion depth exceeded while decoding a JSON {kind} from a unicode string"));
-            }
-        }
+        /// <summary>
+        /// One more level of nesting, refusing one the stack cannot hold. Charged to the shared
+        /// call depth: a hook may decode a document of its own, whose hook decodes another.
+        /// </summary>
+        private static RecursionGuard.Level Descend(string kind) =>
+            RecursionGuard.Descend($"maximum recursion depth exceeded while decoding a JSON {kind} from a unicode string");
 
         private PyObject ReadObject()
         {
-            Descend("object");
+            using var level = Descend("object");
             Position++;
             SkipWhitespace();
 
@@ -1124,8 +1114,6 @@ public static class JsonModule
         /// <summary>Builds the value an object decodes to, once all its pairs are read.</summary>
         private PyObject Finish(List<KeyValuePair<PyObject, PyObject>> pairs)
         {
-            _depth--;
-
             // The pairs hook outranks the object hook, and sees the pairs in source order
             // with duplicates intact — the reason it exists.
             if (options.PairsHook is { } pairsHook)
@@ -1145,7 +1133,7 @@ public static class JsonModule
 
         private PyObject ReadArray()
         {
-            Descend("array");
+            using var level = Descend("array");
             Position++;
             SkipWhitespace();
 
@@ -1154,7 +1142,6 @@ public static class JsonModule
             if (!AtEnd && Current == ']')
             {
                 Position++;
-                _depth--;
                 return new PyList(items);
             }
 
@@ -1173,7 +1160,6 @@ public static class JsonModule
 
                 if (next == ']')
                 {
-                    _depth--;
                     return new PyList(items);
                 }
 

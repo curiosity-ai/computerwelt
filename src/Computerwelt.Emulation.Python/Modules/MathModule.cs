@@ -366,7 +366,7 @@ public static class MathModule
 
             foreach (var argument in arguments)
             {
-                result = BigInteger.GreatestCommonDivisor(result, BigInteger.Abs(RequireInt(argument)));
+                result = BigMath.Gcd(result, BigInteger.Abs(RequireInt(argument)));
             }
 
             return PyInt.From(result);
@@ -386,7 +386,7 @@ public static class MathModule
                 }
 
                 VirtualMachine.Tick();
-                result = result / BigInteger.GreatestCommonDivisor(result, value) * value;
+                result = result / BigMath.Gcd(result, value) * value;
                 VirtualMachine.CheckAllocation(result.GetByteCount());
             }
 
