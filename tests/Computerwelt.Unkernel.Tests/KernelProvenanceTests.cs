@@ -2,7 +2,12 @@ using System.Diagnostics;
 
 namespace Computerwelt.Unkernel.Tests;
 
+/// <summary>Tests that start builds, run after the parallel ones: a guest booting beside them can miss its drivers' deadlines.</summary>
+[CollectionDefinition("Builds", DisableParallelization = true)]
+public sealed class BuildsCollection;
+
 /// <summary>What the build embeds: with UnkernelCommittedRequired, as the release pipeline sets it, only the kernel this repository pins.</summary>
+[Collection("Builds")]
 public sealed class KernelProvenanceTests
 {
     static string Root
@@ -18,7 +23,7 @@ public sealed class KernelProvenanceTests
     static async Task<(int Code, string Output)> ResolveAsync(params string[] properties)
     {
         var start = new ProcessStartInfo("dotnet") { RedirectStandardOutput = true, RedirectStandardError = true, WorkingDirectory = Root };
-        foreach (string a in (string[])["msbuild", "src/Computerwelt.Unkernel/Computerwelt.Unkernel.csproj", "-t:ResolveUnkernelWasm", "-nologo", .. properties.Select(p => "-p:" + p)])
+        foreach (string a in (string[])["msbuild", "src/Computerwelt.Unkernel/Computerwelt.Unkernel.csproj", "-t:ResolveUnkernelWasm", "-nologo", "-nodeReuse:false", .. properties.Select(p => "-p:" + p)])
             start.ArgumentList.Add(a);
         using Process p = Process.Start(start)!;
         Task<string> output = p.StandardOutput.ReadToEndAsync(), error = p.StandardError.ReadToEndAsync();
