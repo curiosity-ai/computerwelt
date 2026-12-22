@@ -1408,7 +1408,7 @@ is noise around what the JIT allocates, below). Left, and why:
 - [x] Two defects the installs found elsewhere: `InMemoryFileSystem` resolved a relative
       link part-way through a path against the whole path's parent (a stack overflow on
       Debian's `/lib -> usr/lib`); `TarReader` overflows on GNU base-256 owner ids, which npm
-      tarballs carry (`TarHeaderStream` rewrites them).
+      tarballs carry (.NET 11's `TarReader` reads them).
 - [x] A disposed kernel was never collected: the module's process-wide JIT code cache kept
       the compiling instance's own call sites, whose inline caches reach its code, engine,
       host functions and kernel, guest memory included. Every machine a process ran stayed
@@ -1485,8 +1485,8 @@ is noise around what the JIT allocates, below). Left, and why:
 - [ ] Only `linux/arm64` images: there is no emulation of another architecture.
 - [ ] `DockerOptions` has no per-host registry credentials: a `DockerHost` pulls with its
       store's client, so tenants with different credentials need a store (or client) each.
-- [ ] `ImageStoreMemoryTests.AFreedImage_IsBuiltAgainFromItsLayers` depends on a GC collecting
-      a weakly held root and fails now and then.
+- [ ] `ImageContentOnDiskTests.A_built_image_holds_its_tree_in_memory_not_its_bytes` fails now and
+      then on a loaded machine.
 
 ### Hardening  (`RegistryTests`, `ImageStoreMemoryTests`, `BootedContainerTests`, `DockerCommandTests`, `InstallerTests`)
 
