@@ -49,7 +49,7 @@ public class LayerArchiveTests
             using ImageContentFile contents = ImageContentFile.Create(dir, maxLength: 3 * 1024);
             var fs = new InMemoryFileSystem();
             string big = new('x', 1024);
-            var e = await Assert.ThrowsAsync<IOException>(() => LayerArchive.ApplyAsync(Layer([.. Enumerable.Repeat(("f", (string?)big), 8)]), fs, contents, CancellationToken.None));
+            var e = await Assert.ThrowsAsync<IOException>(() => LayerArchive.ApplyAsync(Layer([.. Enumerable.Repeat(("f", (string?)big), 8)]), fs, contents, null, CancellationToken.None));
             Assert.Contains("more than", e.Message, StringComparison.Ordinal);
             Assert.True(contents.Length <= 3 * 1024, contents.Length.ToString());
         }
@@ -95,6 +95,45 @@ public class LayerArchiveTests
     }
 
     [Fact]
+    public async Task A_whiteout_of_no_name_removes_nothing()
+    {
+        var fs = new InMemoryFileSystem();
+        await LayerArchive.ApplyAsync(Layer(("a/", null), ("a/x", "x"), ("b", "b")), fs);
+        // ".wh." names nothing, ".wh.." the directory it is in and ".wh..." the one above.
+        LayerApplyResult r = await LayerArchive.ApplyAsync(Layer(("a/.wh.", ""), ("a/.wh..", ""), ("a/.wh...", ""), (".wh...", "")), fs);
+        Assert.Equal(4, r.Skipped);
+        Assert.Equal(0, r.Whiteouts);
+        Assert.Equal("x", await Read(fs, "/a/x"));
+        Assert.Equal("b", await Read(fs, "/b"));
+    }
+
+    [Fact]
+    public async Task A_file_whose_size_is_in_a_pax_record_keeps_its_bytes()
+    {
+        // The header's own size field says 0, as for a file too large for it; the record says 1024.
+        byte[] data = new byte[1024];
+        new Random(1).NextBytes(data);
+        data[108] = data[116] = 0x80; // where a header would have an owner id in base 256
+        var raw = new MemoryStream();
+        using (var w = new TarWriter(raw, TarEntryFormat.Ustar, leaveOpen: true))
+        {
+            w.WriteEntry(new UstarTarEntry(TarEntryType.RegularFile, "x") { DataStream = new MemoryStream("13 size=1024\n"u8.ToArray()) });
+            w.WriteEntry(new UstarTarEntry(TarEntryType.RegularFile, "f"));
+        }
+        byte[] tar = raw.ToArray();
+        tar[156] = (byte)'x';
+        tar.AsSpan(148, 8).Fill((byte)' ');
+        int sum = 0;
+        foreach (byte b in tar.AsSpan(0, 512)) sum += b;
+        Encoding.ASCII.GetBytes(Convert.ToString(sum, 8).PadLeft(6, '0') + "\0 ").CopyTo(tar, 148);
+        byte[] whole = [.. tar[..1536], .. data, .. new byte[1024]];
+
+        var fs = new InMemoryFileSystem();
+        await LayerArchive.ApplyAsync(new MemoryStream(whole), fs);
+        Assert.Equal(data, await fs.ReadFileAsync(VPath.Parse("/f")));
+    }
+
+    [Fact]
     public async Task Reads_owner_ids_in_base_256()
     {
         // GNU tar writes ids that do not fit in octal in base 256; npm tarballs carry them.
@@ -112,8 +151,7 @@ public class LayerArchiveTests
         foreach (byte b in tar.AsSpan(0, 512)) sum += b;
         Encoding.ASCII.GetBytes(Convert.ToString(sum, 8).PadLeft(6, '0') + "\0 ").CopyTo(tar, 148);
 
-        // Whether TarReader alone accepts such a header depends on the runtime (.NET 11's does, earlier ones overflowed),
-        // so what is pinned is ours: the layer applies, through TarHeaderStream, on any of them.
+        // TarReader reads such a header from .NET 11 on (earlier ones overflowed), the only runtime this package has.
         var fs = new InMemoryFileSystem();
         await LayerArchive.ApplyAsync(new MemoryStream(tar), fs);
         Assert.Equal("hi", await Read(fs, "/f"));

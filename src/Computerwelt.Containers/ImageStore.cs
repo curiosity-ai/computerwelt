@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Computerwelt.Emulation.Bash;
@@ -86,7 +85,7 @@ public sealed class ImageStore : IDisposable
 {
     readonly RegistryClient _client;
     readonly bool _ownsClient;
-    readonly ConcurrentDictionary<string, Lazy<Task<IFileSystem>>> _building = new(StringComparer.Ordinal);
+    readonly Dictionary<string, Build> _building = new(StringComparer.Ordinal);
     readonly Dictionary<string, WeakReference<IFileSystem>> _built = new(StringComparer.Ordinal);
     readonly LinkedList<(string Key, IFileSystem Root)> _idle = new();
     readonly object _rootsLock = new();
@@ -98,10 +97,21 @@ public sealed class ImageStore : IDisposable
     public ImageStore(string? directory = null, RegistryClient? client = null)
     {
         Directory = Path.GetFullPath(directory ?? DefaultDirectory);
-        System.IO.Directory.CreateDirectory(Directory);
+        CreatePrivateDirectory(Directory);
         RemoveStaleContentFiles();
         _ownsClient = client is null;
         _client = client ?? new RegistryClient();
+    }
+
+    /// <summary>
+    /// Creates <paramref name="path"/> for its owner alone, and with it all that is put under it:
+    /// images pulled with credentials are not for the machine's other users. One that exists is
+    /// left as whoever made it wants it (a cache several users share).
+    /// </summary>
+    internal static void CreatePrivateDirectory(string path)
+    {
+        if (OperatingSystem.IsWindows()) System.IO.Directory.CreateDirectory(path);
+        else System.IO.Directory.CreateDirectory(path, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
     }
 
     /// <summary>
@@ -154,14 +164,23 @@ public sealed class ImageStore : IDisposable
     /// <summary>Where the files holding built images' contents are made (they have no name once open, see <see cref="ImageContentFile"/>).</summary>
     public string RootsDirectory => Path.Combine(Directory, "roots");
 
-    /// <summary>The limits of the in-memory file system an image's files are built into.</summary>
-    public FsLimits RootFileSystemLimits { get; init; } = new()
+    /// <summary>
+    /// The limits of the in-memory file system an image's files are built into. They bound the image
+    /// too: what its manifest may declare and a pull download, and, over all its layers together, the
+    /// entries read and the bytes unpacked, those a later layer replaces or removes included.
+    /// </summary>
+    public FsLimits RootFileSystemLimits { get; init; } = DefaultRootLimits;
+
+    internal static readonly FsLimits DefaultRootLimits = new()
     {
         MaxTotalBytes = 16L << 30,
         MaxFileBytes = int.MaxValue - 64,
         MaxFiles = 4_000_000,
         MaxDepth = 256,
     };
+
+    /// <summary>What a layer is read from when an image is built, for tests; <see cref="OpenBlob"/> when null.</summary>
+    internal Func<string, Stream>? OpenLayer { get; init; }
 
     /// <summary>The file a blob is kept in (whether or not it is there).</summary>
     public string BlobPath(string digest)
@@ -341,21 +360,23 @@ public sealed class ImageStore : IDisposable
     {
         string key = image.ConfigDigest + "|" + string.Join(',', image.Layers.Select(l => l.Digest));
 
-        // Built and still alive: a container runs it, or it is among the idle ones kept.
+        Build build;
         lock (_rootsLock)
         {
+            // Built and still alive: a container runs it, or it is among the idle ones kept.
             if (_built.TryGetValue(key, out WeakReference<IFileSystem>? weak) && weak.TryGetTarget(out IFileSystem? alive))
             {
                 Touch(key, alive);
                 return alive;
             }
+            // One build per image at a time; a second container of it waits for the first's.
+            if (!_building.TryGetValue(key, out Build? running) || running.Root.IsCompleted) _building[key] = running = new Build(t => BuildRootAsync(image, t));
+            build = running;
+            build.Waiters++;
         }
-
-        // One build per image at a time; a second container of it waits for the first's.
-        Lazy<Task<IFileSystem>> lazy = _building.GetOrAdd(key, _ => new Lazy<Task<IFileSystem>>(() => BuildRootAsync(image)));
         try
         {
-            IFileSystem root = await lazy.Value.WaitAsync(ct).ConfigureAwait(false);
+            IFileSystem root = await build.Root.WaitAsync(ct).ConfigureAwait(false);
             lock (_rootsLock)
             {
                 _built[key] = new WeakReference<IFileSystem>(root);
@@ -366,8 +387,41 @@ public sealed class ImageStore : IDisposable
         }
         finally
         {
-            // Built (or failed): the next caller finds it in _built, or builds again.
-            if (lazy.IsValueCreated && lazy.Value.IsCompleted) _building.TryRemove(new(key, lazy));
+            // The last to leave takes the build with it: finished, the next caller finds the image in
+            // _built or builds again; unfinished, nobody wants it any more.
+            lock (_rootsLock)
+            {
+                if (--build.Waiters == 0)
+                {
+                    if (_building.TryGetValue(key, out Build? current) && current == build) _building.Remove(key);
+                    build.Abandon();
+                }
+            }
+        }
+    }
+
+    /// <summary>One image being built, for as long as someone waits for it.</summary>
+    sealed class Build
+    {
+        readonly CancellationTokenSource _abandoned = new();
+
+        public Build(Func<CancellationToken, Task<IFileSystem>> build)
+        {
+            CancellationToken ct = _abandoned.Token;
+            // On a thread of its own: the caller's cancellation has to be able to leave it behind.
+            Root = Task.Run(() => build(ct), CancellationToken.None);
+        }
+
+        public Task<IFileSystem> Root { get; }
+
+        /// <summary>The callers waiting for it, counted under the store's lock.</summary>
+        public int Waiters;
+
+        /// <summary>Stops the build when it still runs; a failure nobody waits for any more is nobody's.</summary>
+        public void Abandon()
+        {
+            if (!Root.IsCompleted) _ = _abandoned.CancelAsync();
+            _ = Root.ContinueWith(t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
         }
     }
 
@@ -392,17 +446,18 @@ public sealed class ImageStore : IDisposable
         foreach (string dead in _built.Where(e => !e.Value.TryGetTarget(out _)).Select(e => e.Key).ToList()) _built.Remove(dead);
     }
 
-    async Task<IFileSystem> BuildRootAsync(ContainerImage image)
+    async Task<IFileSystem> BuildRootAsync(ContainerImage image, CancellationToken ct)
     {
         var fs = new InMemoryFileSystem(RootFileSystemLimits);
+        ArchiveBudget budget = ArchiveBudget.For(RootFileSystemLimits);
         ImageContentFile? contents = KeepImageFilesInMemory ? null : ImageContentFile.Create(RootsDirectory, RootFileSystemLimits.MaxTotalBytes);
         try
         {
-            await fs.ChangeModeAsync(VPath.Root, 0b111_101_101).ConfigureAwait(false);
+            await fs.ChangeModeAsync(VPath.Root, 0b111_101_101, ct).ConfigureAwait(false);
             foreach (ImageLayer layer in image.Layers)
             {
-                await using Stream s = OpenBlob(layer.Digest);
-                await LayerArchive.ApplyAsync(s, fs, contents, CancellationToken.None).ConfigureAwait(false);
+                await using Stream s = OpenLayer?.Invoke(layer.Digest) ?? OpenBlob(layer.Digest);
+                await LayerArchive.ApplyAsync(s, fs, contents, budget, ct).ConfigureAwait(false);
             }
             contents?.Seal();
         }

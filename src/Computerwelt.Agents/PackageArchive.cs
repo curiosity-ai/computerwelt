@@ -60,7 +60,7 @@ internal static class PackageArchive
     internal static async Task<int> ExtractAsync(Stream archive, IFileSystem fs, Func<string, string?> map, CancellationToken ct)
     {
         await using Stream tar = await LayerArchive.DecompressAsync(archive, ct).ConfigureAwait(false);
-        await using var reader = new TarReader(new TarHeaderStream(tar), leaveOpen: true);
+        await using var reader = new TarReader(tar, leaveOpen: true);
         int placed = 0;
         // Links this archive made: nothing is placed below one (the layer would follow it, and a
         // link to /usr/local/bin would put the archive's files outside where it was mapped to).

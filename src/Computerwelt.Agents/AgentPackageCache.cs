@@ -39,7 +39,7 @@ public sealed class AgentPackageCache : IDisposable
     public AgentPackageCache(string? directory = null, HttpClient? http = null)
     {
         Directory = Path.GetFullPath(directory ?? DefaultDirectory);
-        System.IO.Directory.CreateDirectory(Directory);
+        ImageStore.CreatePrivateDirectory(Directory);
         _ownsHttp = http is null;
         _http = http ?? new HttpClient { Timeout = TimeSpan.FromMinutes(30) };
         if (_ownsHttp) _http.DefaultRequestHeaders.UserAgent.ParseAdd("computerwelt-agents/1.0");
