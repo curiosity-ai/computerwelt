@@ -1488,6 +1488,29 @@ is noise around what the JIT allocates, below). Left, and why:
 - [ ] `ImageStoreMemoryTests.AFreedImage_IsBuiltAgainFromItsLayers` depends on a GC collecting
       a weakly held root and fails now and then.
 
+### Hardening  (`RegistryTests`, `ImageStoreMemoryTests`, `BootedContainerTests`, `DockerCommandTests`, `InstallerTests`)
+
+- Registry: allowlist patterns are matched as normalised references; a digest pull never moves a
+  tag; a script's docker sees no image pulled with credentials; no cookies; manifests hold at most
+  128 layers, and sizes are checked before a blob is fetched.
+- Building an image counts every entry and byte, skipped ones included (`ArchiveBudget`), and is
+  cancelled when nobody waits. `TarHeaderStream` is gone: .NET 11's `TarReader` reads those headers.
+- docker: `run -d` is bound by the shell's timeout and `MaxLifetime` from the start and always gives
+  its machine back; `ConfigureContainer` is applied last (`--network none` still wins); at most 32
+  volumes, anonymous ones under one limit; `MaxExitedContainers` (64).
+- Containers: `--` before every command given to nsenter; copies, reads and writes run in the
+  container's root; no volume through a symbolic link; passwd and group at most 1 MiB.
+- Secrets: `WithSecretEnvironmentVariable`; a snapshot's header names them without values and a
+  restore must be given them. A snapshot stays a secret: guest memory may hold them.
+- Agents: publisher documents and downloads are bounded, cached downloads re-hashed on use, and
+  Vibe's wheels checked against PyPI's own JSON rather than the resolver container's report.
+- `UnkernelCommittedRequired=true` (the pipeline) checks the kernel's hash whatever its source.
+- [ ] Every process in an agent's container can read every key it was given: the documented design,
+      unless the network adds the key (`HttpInterceptionOptions`).
+- [ ] Finished layers and version documents in the agent cache are trusted because they are there.
+- [ ] `--` before the prompt for Codex, Claude Code and OpenCode: unverified, so not passed.
+- [ ] SDK version pinning, NuGet lock files, and a publishing job separate from the build.
+
 ### Compiling C# in a container  (`bench/Computerwelt.Unkernel.DotnetBuild/`)
 
 `mcr.microsoft.com/dotnet/sdk:11.0` (Ubuntu 26.04, SDK 11.0.101) runs unmodified: `dotnet new

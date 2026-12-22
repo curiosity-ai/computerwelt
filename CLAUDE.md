@@ -162,7 +162,7 @@ the specification for the first, and each CLI's own installer script for the sec
 | Part | Purpose |
 |---|---|
 | `Containers/ImageReference`, `RegistryClient` | an image name, and the distribution API: auth from the challenge, `linux/arm64` picked from an index, every blob checked against its digest |
-| `Containers/ImageStore`, `LayerArchive`, `TarHeaderStream` | the content-addressed cache; the layers flattened (whiteouts, opaque directories) into one read-only `IFileSystem` |
+| `Containers/ImageStore`, `LayerArchive`, `ArchiveBudget` | the content-addressed cache; the layers flattened (whiteouts, opaque directories) into one read-only `IFileSystem` |
 | `Containers/Container`, `ContainerBuilder` | `docker run`: the image as a 9p lower under an overlayfs, a tmpfs upper, pid/mount/uts/ipc namespaces, `nsenter` + `chroot` per exec; volumes are `IFileSystem`s |
 | `Containers/Docker/` | the `docker` command for a `Bash` (`WithDocker`): `DockerHost` holds one session's containers under `DockerOptions` (image allowlist, machines at once, memory, network); a volume is a `SubtreeFileSystem`, a directory of the shell's own files |
 | `Agents/AgentPackageCache`, `PackageArchive` | the publishers' files fetched once, verified while written, and the layers built from them |
