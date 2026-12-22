@@ -578,12 +578,32 @@ public sealed class ArithmeticEvaluator
 
         if (token.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
         {
-            return Convert.ToInt64(token[2..], 16);
+            // `0x` alone is 0, and a value wider than 64 bits wraps, both as bash has it.
+            long result = 0;
+
+            foreach (var c in token.AsSpan(2))
+            {
+                if (!char.IsAsciiHexDigit(c))
+                {
+                    throw new ShellArithmeticException($"{token}: value too great for base (error token is \"{token}\")");
+                }
+
+                result = unchecked((result << 4) | (uint)HexValue(c));
+            }
+
+            return result;
         }
 
         if (token.Length > 1 && token[0] == '0' && token.All(static c => c is >= '0' and <= '7'))
         {
-            return Convert.ToInt64(token[1..], 8);
+            long result = 0;
+
+            foreach (var c in token)
+            {
+                result = unchecked((result << 3) | (uint)(c - '0'));
+            }
+
+            return result;
         }
 
         if (long.TryParse(token, NumberStyles.Integer, CultureInfo.InvariantCulture, out var value))
@@ -591,8 +611,17 @@ public sealed class ArithmeticEvaluator
             return value;
         }
 
+        if (token.Length > 0 && token.All(char.IsAsciiDigit))
+        {
+            // Too large for 64 bits: it wraps, which is also what lets the smallest number be
+            // written as `-9223372036854775808`.
+            return ParseInBase("10", token);
+        }
+
         throw new ShellArithmeticException($"{token}: value too great for base");
     }
+
+    private static int HexValue(char c) => char.IsAsciiDigit(c) ? c - '0' : (c | 0x20) - 'a' + 10;
 
     private static long ParseInBase(string baseText, string digits)
     {
@@ -692,7 +721,8 @@ public sealed class ArithmeticEvaluator
             return;
         }
 
-        var variable = _state.GetOrCreate(name);
+        _state.Budget?.NoteAllocation(ShellVariable.ElementOverhead);
+        var variable = _state.GetOrCreateForAssignment(name);
         if (variable.IsAssociative)
         {
             variable.SetAssociative(subscript, text);
@@ -703,10 +733,22 @@ public sealed class ArithmeticEvaluator
     }
 
     private static long Divide(long left, long right) =>
-        right == 0 ? throw new ShellArithmeticException("division by 0") : left / right;
+        right switch
+        {
+            0 => throw new ShellArithmeticException("division by 0"),
+
+            // The one quotient that does not fit: the CPU traps on it, and bash wraps.
+            -1 => unchecked(-left),
+            _ => left / right,
+        };
 
     private static long Modulo(long left, long right) =>
-        right == 0 ? throw new ShellArithmeticException("division by 0") : left % right;
+        right switch
+        {
+            0 => throw new ShellArithmeticException("division by 0"),
+            -1 => 0,
+            _ => left % right,
+        };
 
     private static long Power(long baseValue, long exponent)
     {

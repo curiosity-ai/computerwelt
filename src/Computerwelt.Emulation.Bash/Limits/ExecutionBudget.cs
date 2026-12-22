@@ -9,13 +9,16 @@ namespace Computerwelt.Emulation.Bash;
 /// <see cref="LimitExceededException"/> at the moment of exhaustion rather than returning
 /// a status, because a script that has blown its budget has no valid continuation.
 /// </remarks>
-public sealed class ExecutionBudget
+public sealed partial class ExecutionBudget
 {
     private readonly long _deadlineTicks;
     private int _commands;
     private int _totalLoopIterations;
     private long _workUnits;
+    private long _polled;
+    private CancellationToken _innerCancellation;
     private long _parserFuel;
+    private long _parserDeadlineTicks = long.MaxValue;
 
     /// <summary>Creates a budget for <paramref name="limits"/>.</summary>
     public ExecutionBudget(ExecutionLimits limits, CancellationToken cancellationToken = default)
@@ -23,7 +26,7 @@ public sealed class ExecutionBudget
         Limits = limits;
         CancellationToken = cancellationToken;
         StartedAt = TimeProvider.System.GetTimestamp();
-        _deadlineTicks = StartedAt + (long)(limits.Timeout.TotalSeconds * TimeProvider.System.TimestampFrequency);
+        _deadlineTicks = Deadline(StartedAt, limits.Timeout);
     }
 
     /// <summary>The limits this budget enforces.</summary>
@@ -97,6 +100,52 @@ public sealed class ExecutionBudget
         }
     }
 
+    /// <summary>
+    /// Reports steps of a loop that is not charged as work, so that the clock and the host's
+    /// cancellation are read every 64 Ki of them.
+    /// </summary>
+    /// <remarks>
+    /// For work that is ordinary for its input — a sort's comparisons, a pattern's steps — and
+    /// so has no business spending the script's work units, but that the input can make long.
+    /// </remarks>
+    public void Poll(long steps = 1)
+    {
+        long before = _polled;
+        _polled = unchecked(_polled + steps);
+
+        if ((before ^ _polled) >> 16 != 0)
+        {
+            ThrowIfExpired();
+        }
+    }
+
+    /// <summary>
+    /// The longest one regular-expression match may run: a second, or what is left of the run.
+    /// </summary>
+    public TimeSpan RegexTimeout
+    {
+        get
+        {
+            ThrowIfExpired();
+            var left = TimeProvider.System.GetElapsedTime(TimeProvider.System.GetTimestamp(), _deadlineTicks);
+            return left < MinRegexTimeout ? MinRegexTimeout : left > MaxRegexTimeout ? MaxRegexTimeout : left;
+        }
+    }
+
+    private static readonly TimeSpan MinRegexTimeout = TimeSpan.FromMilliseconds(10);
+    private static readonly TimeSpan MaxRegexTimeout = TimeSpan.FromSeconds(1);
+
+    /// <summary>
+    /// Has the clock's checks also end the work when <paramref name="cancellation"/> does, for a
+    /// command with a time limit of its own; the returned scope ends that.
+    /// </summary>
+    internal CancellationScope EnterCancellation(CancellationToken cancellation)
+    {
+        var scope = new CancellationScope(this, _innerCancellation);
+        _innerCancellation = cancellation;
+        return scope;
+    }
+
     /// <summary>The parser fuel charged so far.</summary>
     /// <remarks>
     /// Read so that a re-execution which reuses an already-parsed body can charge what
@@ -113,6 +162,53 @@ public sealed class ExecutionBudget
         {
             throw new LimitExceededException("max_parser_fuel", Limits.MaxParserFuel);
         }
+
+        if ((_parserFuel & 0xFF) == 0)
+        {
+            ThrowIfParsingExpired();
+
+            // More at once is a parse charged again rather than made again.
+            if (units == 1)
+            {
+                // The tree lives as long as what runs it: as long as the scope around the parse.
+                HoldMemory(256 * ParsedBytesPerFuel);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Starts the clock of one parse, which <see cref="ExecutionLimits.ParserTimeout"/> bounds;
+    /// the returned scope puts back the one around it.
+    /// </summary>
+    internal ParsingScope EnterParsing()
+    {
+        var scope = new ParsingScope(this, _parserDeadlineTicks);
+        _parserDeadlineTicks = Math.Min(_parserDeadlineTicks, Deadline(TimeProvider.System.GetTimestamp(), Limits.ParserTimeout));
+        return scope;
+    }
+
+    // What a token or a production leaves in the tree, about.
+    private const int ParsedBytesPerFuel = 32;
+
+    private void ThrowIfParsingExpired()
+    {
+        // As the interpreter reports a cancellation it notices between commands.
+        CancellationToken.ThrowIfCancellationRequested();
+        ThrowIfExpired();
+
+        if (TimeProvider.System.GetTimestamp() > _parserDeadlineTicks)
+        {
+            throw new ShellException(
+                ShellErrorKind.Timeout,
+                $"parsing timed out after {Limits.ParserTimeout.TotalSeconds:0.###}s");
+        }
+    }
+
+    // A timeout too long to express as a timestamp is no timeout.
+    private static long Deadline(long from, TimeSpan timeout)
+    {
+        var ticks = timeout.TotalSeconds * TimeProvider.System.TimestampFrequency;
+        return ticks >= long.MaxValue - from ? long.MaxValue : from + (long)ticks;
     }
 
     /// <summary>Enters a shell function frame; the returned scope restores the depth.</summary>
@@ -147,12 +243,28 @@ public sealed class ExecutionBudget
             throw new ShellException(ShellErrorKind.Cancelled, "execution cancelled");
         }
 
+        _innerCancellation.ThrowIfCancellationRequested();
+
         if (TimeProvider.System.GetTimestamp() > _deadlineTicks)
         {
             throw new ShellException(
                 ShellErrorKind.Timeout,
                 $"execution timed out after {Limits.Timeout.TotalSeconds:0.###}s");
         }
+    }
+
+    /// <summary>Puts back the cancellation that applied before when disposed.</summary>
+    internal readonly struct CancellationScope(ExecutionBudget budget, CancellationToken previous) : IDisposable
+    {
+        /// <summary>Ends the scope.</summary>
+        public void Dispose() => budget._innerCancellation = previous;
+    }
+
+    /// <summary>Puts back the clock of the parse around this one when disposed.</summary>
+    internal readonly struct ParsingScope(ExecutionBudget budget, long previous) : IDisposable
+    {
+        /// <summary>Ends the parse.</summary>
+        public void Dispose() => budget._parserDeadlineTicks = previous;
     }
 
     /// <summary>Restores a depth counter when disposed.</summary>

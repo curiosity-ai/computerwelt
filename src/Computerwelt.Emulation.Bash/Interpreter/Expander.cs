@@ -78,7 +78,7 @@ public sealed class Expander
         }
 
         var fields = await ExpandToFieldsAsync(word, splitting: true, cancellationToken);
-        return await GlobFieldsAsync(fields, cancellationToken);
+        return NoteAllocation(await GlobFieldsAsync(fields, cancellationToken));
     }
 
     /// <summary>
@@ -90,7 +90,30 @@ public sealed class Expander
         var fields = await ExpandToFieldsAsync(word, splitting: false, cancellationToken);
         // A list expansion in a single-field context joins with a space: `x=${arr[@]}` is
         // `1 2 3`, not `123`. Only `"$*"` uses IFS, and it has already joined itself.
-        return fields.Count == 0 ? string.Empty : Unescape(string.Join(' ', fields));
+        var value = fields.Count switch
+        {
+            0 => string.Empty,
+            1 => Unescape(fields[0]),
+            _ => Unescape(string.Join(' ', fields)),
+        };
+
+        _budget.NoteAllocation(ExecutionBudget.SizeOf(value));
+        return value;
+    }
+
+    // What an expansion returns goes into a variable or a command's arguments, which are where
+    // it is measured.
+    private List<string> NoteAllocation(List<string> values)
+    {
+        long bytes = 0;
+
+        foreach (var value in values)
+        {
+            bytes += ExecutionBudget.SizeOf(value);
+        }
+
+        _budget.NoteAllocation(bytes);
+        return values;
     }
 
     /// <summary>
@@ -99,11 +122,17 @@ public sealed class Expander
     /// </summary>
     public async ValueTask<string> ExpandToPatternAsync(Word word, CancellationToken cancellationToken = default)
     {
+        using var memory = _budget.EnterMemory();
         var builder = new StringBuilder();
 
         foreach (var part in word.Parts)
         {
             var values = await ExpandPartAsync(part, splitting: false, cancellationToken);
+
+            foreach (var value in values)
+            {
+                _budget.HoldMemory(2L * value.Length);
+            }
 
             // A quoted part contributes literal text, so its metacharacters must be
             // escaped or `case $x in "*") ` would match everything.
@@ -127,6 +156,9 @@ public sealed class Expander
     public async ValueTask<List<string>> ExpandAllAsync(IReadOnlyList<Word> words, CancellationToken cancellationToken = default)
     {
         var result = new List<string>(words.Count);
+        using var memory = _budget.EnterMemory();
+        _budget.AddRoot(result);
+
         foreach (var word in words)
         {
             // The inert case is appended directly rather than through a one-element list
@@ -156,6 +188,8 @@ public sealed class Expander
         if (braceExpanded is not null)
         {
             var expanded = new List<string>();
+            using var braces = _budget.EnterMemory();
+            _budget.AddRoot(expanded);
 
             foreach (var text in braceExpanded)
             {
@@ -166,15 +200,17 @@ public sealed class Expander
                     continue;
                 }
 
-                expanded.AddRange(await ExpandToFieldsAsync(WordParser.Parse(text), splitting, cancellationToken));
+                expanded.AddRange(NoteAllocation(await ExpandToFieldsAsync(WordParser.Parse(text), splitting, cancellationToken)));
             }
 
             return expanded;
         }
 
+        using var memory = _budget.EnterMemory();
+
         // Fields accumulate as a list of (text, camePartlyFromQuotes) so that splitting can
         // tell `$x` from `"$x"` at the level of individual characters.
-        var fields = new List<FieldBuilder> { new() };
+        var fields = new List<FieldBuilder> { new(_budget) };
 
         foreach (var part in word.Parts)
         {
@@ -198,7 +234,7 @@ public sealed class Expander
             {
                 if (i > 0)
                 {
-                    fields.Add(new FieldBuilder());
+                    fields.Add(new FieldBuilder(_budget));
                 }
 
                 if (shouldSplit)
@@ -451,7 +487,7 @@ public sealed class Expander
         {
             if (i > 0)
             {
-                fields.Add(new FieldBuilder());
+                fields.Add(new FieldBuilder(_budget));
             }
 
             if (parameter.Quoted || !splitting)
@@ -494,7 +530,7 @@ public sealed class Expander
     private IReadOnlyList<string> Slice(IReadOnlyList<string> values, string spec)
     {
         var (offsetText, lengthText) = SplitSubstringSpec(spec);
-        var offset = (int)ArithmeticEvaluator.Evaluate(_state, offsetText);
+        var offset = Clamp(ArithmeticEvaluator.Evaluate(_state, offsetText));
 
         if (offset < 0)
         {
@@ -511,7 +547,7 @@ public sealed class Expander
             return [.. values.Skip(offset)];
         }
 
-        var length = (int)ArithmeticEvaluator.Evaluate(_state, lengthText);
+        var length = Clamp(ArithmeticEvaluator.Evaluate(_state, lengthText));
 
         if (length < 0)
         {
@@ -787,7 +823,7 @@ public sealed class Expander
                 // `${m[k]:=v}` assigns the element, not the array.
                 if (parameter.Index is { } subscript)
                 {
-                    var array = _state.GetOrCreate(parameter.Name);
+                    var array = _state.GetOrCreateForAssignment(parameter.Name);
                     var key = ResolveSubscript(array, subscript);
 
                     if (array.IsAssociative)
@@ -835,14 +871,14 @@ public sealed class Expander
             case ParameterOp.RemoveSmallestPrefix or ParameterOp.RemoveLargestPrefix:
             {
                 var pattern = argument is null ? string.Empty : await ExpandToPatternAsync(argument, cancellationToken);
-                var length = PatternMatcher.MatchPrefix(value, pattern, op == ParameterOp.RemoveLargestPrefix, extGlob: _state.Options.ExtGlob);
+                var length = PatternMatcher.MatchPrefix(value, pattern, op == ParameterOp.RemoveLargestPrefix, _budget, caseInsensitive: false, _state.Options.ExtGlob);
                 return length > 0 ? value[length..] : value;
             }
 
             case ParameterOp.RemoveSmallestSuffix or ParameterOp.RemoveLargestSuffix:
             {
                 var pattern = argument is null ? string.Empty : await ExpandToPatternAsync(argument, cancellationToken);
-                var start = PatternMatcher.MatchSuffix(value, pattern, op == ParameterOp.RemoveLargestSuffix, extGlob: _state.Options.ExtGlob);
+                var start = PatternMatcher.MatchSuffix(value, pattern, op == ParameterOp.RemoveLargestSuffix, _budget, caseInsensitive: false, _state.Options.ExtGlob);
                 return start >= 0 && start < value.Length ? value[..start] : value;
             }
 
@@ -893,29 +929,31 @@ public sealed class Expander
         {
             case ParameterOp.ReplacePrefix:
             {
-                var length = PatternMatcher.MatchPrefix(value, pattern, longest: true, extGlob: _state.Options.ExtGlob);
+                var length = PatternMatcher.MatchPrefix(value, pattern, longest: true, _budget, caseInsensitive: false, _state.Options.ExtGlob);
                 return length >= 0 ? replacement + value[length..] : value;
             }
 
             case ParameterOp.ReplaceSuffix:
             {
-                var start = PatternMatcher.MatchSuffix(value, pattern, longest: true, extGlob: _state.Options.ExtGlob);
+                var start = PatternMatcher.MatchSuffix(value, pattern, longest: true, _budget, caseInsensitive: false, _state.Options.ExtGlob);
                 return start >= 0 ? value[..start] + replacement : value;
             }
         }
 
         var builder = new StringBuilder();
         var position = 0;
+        var search = new PatternSearch(value, pattern, _budget, caseInsensitive: false, _state.Options.ExtGlob);
+        using var memory = _budget.EnterMemory();
 
         while (position <= value.Length)
         {
-            var match = PatternMatcher.FindSubstring(value, pattern, position, extGlob: _state.Options.ExtGlob);
-            if (match is not { } found)
+            if (search.Find(position) is not { } found)
             {
                 break;
             }
 
             _budget.ChargeWork(1 + found.Start - position + replacement.Length);
+            _budget.HoldMemory(2L * (found.Start - position + replacement.Length));
             builder.Append(value, position, found.Start - position);
             builder.Append(replacement);
 
@@ -945,7 +983,7 @@ public sealed class Expander
     private string Substring(string value, string spec)
     {
         var parts = SplitSubstringSpec(spec);
-        var offset = (int)ArithmeticEvaluator.Evaluate(_state, parts.Offset);
+        var offset = Clamp(ArithmeticEvaluator.Evaluate(_state, parts.Offset));
 
         if (offset < 0)
         {
@@ -962,7 +1000,7 @@ public sealed class Expander
             return value[offset..];
         }
 
-        var length = (int)ArithmeticEvaluator.Evaluate(_state, parts.Length);
+        var length = Clamp(ArithmeticEvaluator.Evaluate(_state, parts.Length));
 
         // A negative length names an offset from the end rather than a count.
         if (length < 0)
@@ -971,8 +1009,14 @@ public sealed class Expander
             return end <= offset ? string.Empty : value[offset..end];
         }
 
-        return value[offset..Math.Min(value.Length, offset + length)];
+        return length >= value.Length - offset ? value[offset..] : value.Substring(offset, length);
     }
+
+    /// <summary>
+    /// An offset or length as an <c>int</c>. A larger one means the same as the largest: past the
+    /// end. Truncating it to 32 bits would make it mean somewhere in the middle.
+    /// </summary>
+    private static int Clamp(long value) => (int)Math.Clamp(value, -int.MaxValue, int.MaxValue);
 
     private static (string Offset, string? Length) SplitSubstringSpec(string spec)
     {
@@ -1002,9 +1046,25 @@ public sealed class Expander
         var builder = new StringBuilder(value.Length);
         var done = false;
 
+        // A pattern is asked once about each character the value has, however often it has it.
+        var answers = new Dictionary<char, bool>();
+
+        bool Matches(char c)
+        {
+            if (!answers.TryGetValue(c, out var matches))
+            {
+                matches = PatternMatcher.IsMatch(c.ToString(), pattern, _budget, caseInsensitive: false, _state.Options.ExtGlob);
+                answers[c] = matches;
+            }
+
+            return matches;
+        }
+
         foreach (var c in value)
         {
-            if (!done && PatternMatcher.IsMatch(c.ToString(), pattern, extGlob: _state.Options.ExtGlob))
+            _budget.Poll();
+
+            if (!done && Matches(c))
             {
                 builder.Append(toUpper ? char.ToUpperInvariant(c) : char.ToLowerInvariant(c));
                 if (!all)
@@ -1096,9 +1156,11 @@ public sealed class Expander
                 position++;
             }
 
+            _budget.Poll(position - start + 1);
+
             if (!first)
             {
-                fields.Add(new FieldBuilder());
+                fields.Add(new FieldBuilder(_budget));
             }
 
             fields[^1].Append(text[start..position], quoted: false);
@@ -1208,7 +1270,18 @@ public sealed class Expander
     /// </remarks>
     private sealed class FieldBuilder
     {
+        // What an empty field costs: a script can make one per character of a value.
+        private const int Overhead = 128;
+
         private readonly StringBuilder _text = new();
+        private readonly ExecutionBudget _budget;
+
+        // Held until the expansion that made the field ends.
+        public FieldBuilder(ExecutionBudget budget)
+        {
+            _budget = budget;
+            budget.HoldMemory(Overhead);
+        }
 
         public bool HasQuotedContent { get; private set; }
 
@@ -1222,6 +1295,8 @@ public sealed class Expander
 
         public void Append(string value, bool quoted)
         {
+            _budget.HoldMemory(2L * value.Length);
+
             if (!quoted)
             {
                 _text.Append(value);

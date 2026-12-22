@@ -29,9 +29,15 @@ public sealed class Redirection
     private bool _stderrToStdout;
     private bool _stdoutToStderr;
 
-    private Redirection(IFileSystem fileSystem) => FileSystem = fileSystem;
+    private Redirection(IFileSystem fileSystem, ExecutionBudget budget)
+    {
+        FileSystem = fileSystem;
+        Budget = budget;
+    }
 
     private IFileSystem FileSystem { get; }
+
+    private ExecutionBudget Budget { get; }
 
     /// <summary>Standard input for the command after input redirections are resolved.</summary>
     public StreamData? Stdin { get; private set; }
@@ -55,7 +61,7 @@ public sealed class Redirection
         StreamData? stdin,
         CancellationToken cancellationToken)
     {
-        var redirection = new Redirection(interpreter.FileSystem) { Stdin = stdin };
+        var redirection = new Redirection(interpreter.FileSystem, interpreter.Budget) { Stdin = stdin };
 
         // A descriptor that duplicates stdout only needs a buffer of its own when this same
         // list goes on to re-point stdout; otherwise it still is stdout.
@@ -347,6 +353,7 @@ public sealed class Redirection
         // before any file redirection can claim it.
         if (_stdoutEscape is not null)
         {
+            Budget.NoteAllocation(2L * stdout.Length);
             _stdoutEscape.Append(stdout.ToString());
             stdout = StreamData.Empty;
         }

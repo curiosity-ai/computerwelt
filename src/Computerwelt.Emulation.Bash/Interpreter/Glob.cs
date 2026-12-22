@@ -56,6 +56,8 @@ public static class Glob
 
             foreach (var (path, display) in frontier)
             {
+                budget.ChargeWork(1);
+
                 if (!PatternMatcher.HasMetacharacters(segment, state.Options.ExtGlob))
                 {
                     var literal = Unescape(segment);
@@ -139,13 +141,25 @@ public static class Glob
                 continue;
             }
 
-            if (!PatternMatcher.IsMatch(entry.Name, segment, state.Options.NoCaseGlob, state.Options.ExtGlob))
+            if (!PatternMatcher.IsMatch(entry.Name, segment, budget, state.Options.NoCaseGlob, state.Options.ExtGlob))
             {
                 continue;
             }
 
-            output.Add((path.Join(entry.Name), Combine(display, entry.Name, absoluteRoot: false)));
+            Collect(output, path.Join(entry.Name), Combine(display, entry.Name, absoluteRoot: false), budget);
         }
+    }
+
+    // The cap applies as paths are found: `**/**/**` finds each one once per way to reach it, and
+    // the last segment's own count comes after all of them are in memory.
+    private static void Collect(List<(VPath Path, string Display)> output, VPath path, string display, ExecutionBudget budget)
+    {
+        if (output.Count >= budget.Limits.MaxGlobMatches)
+        {
+            throw new LimitExceededException("max_glob_matches", budget.Limits.MaxGlobMatches);
+        }
+
+        output.Add((path, display));
     }
 
     /// <summary>Collects this directory and every descendant, for <c>**</c>.</summary>
@@ -157,7 +171,10 @@ public static class Glob
         ExecutionBudget budget,
         CancellationToken cancellationToken)
     {
-        output.Add((path, display));
+        // Directories nest as deep as the filesystem allows, which a host's own may leave open.
+        HostStack.Ensure(budget.Limits.MaxNestingDepth);
+        budget.ChargeWork(1);
+        Collect(output, path, display, budget);
 
         IReadOnlyList<DirectoryEntry> entries;
         try
@@ -187,7 +204,7 @@ public static class Glob
             }
             else
             {
-                output.Add((child, childDisplay));
+                Collect(output, child, childDisplay, budget);
             }
         }
     }

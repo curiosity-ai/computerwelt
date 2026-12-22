@@ -14,8 +14,6 @@ namespace Computerwelt.Emulation.Bash.Interpreter;
 /// </remarks>
 public static class ConditionalEvaluator
 {
-    private static readonly TimeSpan RegexTimeout = TimeSpan.FromSeconds(1);
-
     /// <summary>Evaluates <paramref name="expression"/> and returns whether it is true.</summary>
     public static async ValueTask<bool> EvaluateAsync(
         Interpreter interpreter,
@@ -29,13 +27,31 @@ public static class ConditionalEvaluator
             case ConditionalExpression.Not not:
                 return !await EvaluateAsync(interpreter, not.Operand, cancellationToken);
 
-            case ConditionalExpression.And and:
-                return await EvaluateAsync(interpreter, and.Left, cancellationToken)
-                    && await EvaluateAsync(interpreter, and.Right, cancellationToken);
+            case ConditionalExpression.And or ConditionalExpression.Or:
+            {
+                // `a && b && …` nests on the left as deep as it is long, so it is not recursed into.
+                var chain = new Stack<ConditionalExpression>();
+                var first = expression;
 
-            case ConditionalExpression.Or or:
-                return await EvaluateAsync(interpreter, or.Left, cancellationToken)
-                    || await EvaluateAsync(interpreter, or.Right, cancellationToken);
+                while (first is ConditionalExpression.And or ConditionalExpression.Or)
+                {
+                    chain.Push(first);
+                    first = first is ConditionalExpression.And and ? and.Left : ((ConditionalExpression.Or)first).Left;
+                }
+
+                var result = await EvaluateAsync(interpreter, first, cancellationToken);
+
+                while (chain.TryPop(out var next))
+                {
+                    interpreter.Budget.Poll(1);
+
+                    result = next is ConditionalExpression.And both
+                        ? result && await EvaluateAsync(interpreter, both.Right, cancellationToken)
+                        : result || await EvaluateAsync(interpreter, ((ConditionalExpression.Or)next).Right, cancellationToken);
+                }
+
+                return result;
+            }
 
             case ConditionalExpression.Value value:
                 return (await interpreter.Expander.ExpandToStringAsync(value.Operand, cancellationToken)).Length > 0;
@@ -117,6 +133,7 @@ public static class ConditionalEvaluator
                 var matched = PatternMatcher.IsMatch(
                     left,
                     pattern,
+                    interpreter.Budget,
                     interpreter.State.Options.NoCaseMatch,
                     interpreter.State.Options.ExtGlob);
 
@@ -126,7 +143,7 @@ public static class ConditionalEvaluator
             case "=~":
             {
                 var pattern = await interpreter.Expander.ExpandToPatternAsync(binary.Right, cancellationToken);
-                return MatchRegex(interpreter.State, left, UnescapePattern(pattern));
+                return MatchRegex(interpreter.State, interpreter.Budget, left, UnescapePattern(pattern));
             }
         }
 
@@ -176,12 +193,12 @@ public static class ConditionalEvaluator
         return false;
     }
 
-    private static bool MatchRegex(ShellState state, string subject, string pattern)
+    private static bool MatchRegex(ShellState state, ExecutionBudget budget, string subject, string pattern)
     {
         try
         {
             var options = state.Options.NoCaseMatch ? RegexOptions.IgnoreCase : RegexOptions.None;
-            var match = Regex.Match(subject, pattern, options, RegexTimeout);
+            var match = Regex.Match(subject, pattern, options, budget.RegexTimeout);
 
             // `BASH_REMATCH[0]` is the whole match and the rest are the capture groups.
             var rematch = state.GetOrCreate("BASH_REMATCH");
@@ -203,7 +220,9 @@ public static class ConditionalEvaluator
         }
         catch (RegexMatchTimeoutException)
         {
-            return false;
+            // Not "no match": the question went unanswered, and a script must not take the
+            // branch for one answer or the other.
+            throw new CommandFailureException("[[: regular expression took too long to match", ExitCodes.Usage);
         }
     }
 
@@ -228,7 +247,14 @@ public static class ConditionalEvaluator
             return value;
         }
 
-        return ArithmeticEvaluator.Evaluate(state, text);
+        try
+        {
+            return ArithmeticEvaluator.Evaluate(state, text);
+        }
+        catch (ShellArithmeticException e)
+        {
+            throw new CommandFailureException($"[[: {e.Message}");
+        }
     }
 
     private static async ValueTask<FileMetadata?> TryStatAsync(

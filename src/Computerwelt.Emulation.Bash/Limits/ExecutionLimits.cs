@@ -44,7 +44,10 @@ public sealed record ExecutionLimits
     /// </remarks>
     public TimeSpan MaxSleep { get; init; } = TimeSpan.FromHours(1);
 
-    /// <summary>Wall-clock budget for parsing alone. Default 5s.</summary>
+    /// <summary>
+    /// Wall-clock budget for each parse: the script's, and those of the fragments it evaluates.
+    /// Default 5s.
+    /// </summary>
     public TimeSpan ParserTimeout { get; init; } = TimeSpan.FromSeconds(5);
 
     /// <summary>Maximum script size in bytes. Default 10 MB.</summary>
@@ -56,6 +59,26 @@ public sealed record ExecutionLimits
     /// every other limit does, with an error naming it.
     /// </summary>
     public long MaxVariableBytes { get; init; } = 64_000_000;
+
+    /// <summary>
+    /// The memory the script may hold, in bytes, or <see langword="null"/> for no limit.
+    /// Default 256 MiB.
+    /// </summary>
+    /// <remarks>
+    /// <para>
+    /// Covers what the shell keeps for the script: its variables and arguments, output waiting
+    /// to go somewhere, and what a command builds while it runs (a sort's lines, an
+    /// <c>awk</c> array, <c>sed</c>'s hold space). It is measured, approximately, at the size
+    /// things take in this process, and what a variable's <c>unset</c> or a command's end
+    /// releases is available again. An operation that sizes a large result up front
+    /// (<c>printf '%1000000000s'</c>) is refused before it allocates. Files in the virtual
+    /// filesystem are not counted: they are under <see cref="FsLimits"/>.
+    /// </para>
+    /// <para>
+    /// Reaching it ends the run with an error naming the limit, as every other limit does.
+    /// </para>
+    /// </remarks>
+    public long? MaxMemory { get; init; } = 256L * 1024 * 1024;
 
     /// <summary>Maximum bytes retained on stdout or stderr. Default 10 MB.</summary>
     public long MaxOutputBytes { get; init; } = 10_000_000;
@@ -82,6 +105,7 @@ public sealed record ExecutionLimits
         Timeout = TimeSpan.FromMinutes(10),
         ParserTimeout = TimeSpan.FromSeconds(60),
         MaxOutputBytes = 100_000_000,
+        MaxMemory = 4L * 1024 * 1024 * 1024,
         MaxWorkUnits = 10_000_000_000,
     };
 
@@ -96,6 +120,7 @@ public sealed record ExecutionLimits
         ParserTimeout = TimeSpan.FromSeconds(1),
         MaxInputBytes = 100_000,
         MaxOutputBytes = 1_000_000,
+        MaxMemory = 64L * 1024 * 1024,
         MaxWorkUnits = 1_000_000,
     };
 }

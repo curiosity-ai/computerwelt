@@ -47,6 +47,7 @@ public sealed class Parser
     public static Script Parse(string script, ExecutionBudget? budget = null)
     {
         script ??= string.Empty;
+        using var parsing = budget?.EnterParsing();
         var lexer = new Lexer(script, budget);
         var tokens = lexer.Tokenize();
         return new Parser(script, tokens, lexer.HereDocumentBodies, budget).ParseScript();
