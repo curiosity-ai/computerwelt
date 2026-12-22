@@ -35,9 +35,15 @@ public enum RealFileSystemMode
 /// host, because other host programs read the stored text
 /// with the host's own resolution — a link made here must not point out of the root for them
 /// either. A write, append or copy whose last name is a link is refused, whether the link
-/// points out of the root or inside it (upstream issue #1575). That also closes the window between this filesystem's check of a last name and
-/// the host's use of it: the only links that can appear there point below their own
-/// directory.
+/// points out of the root or inside it (upstream issue #1575). A link is moved only where it could
+/// have been made: one the host left here that points out of the root stays where it is, or is removed.
+/// </para>
+/// <para>
+/// Checking a path and using it are two steps. So that nothing changes between them, every
+/// instance over one host directory shares a lock (<see cref="HostRootLock"/>): a change holds
+/// it alone, for the whole operation. Other programs on the host are not bound by it. One that
+/// can write to the directory while a script uses it can swap a checked name for a link, so
+/// give a script a directory that nothing less trusted than the host itself writes to.
 /// </para>
 /// <para>
 /// Limits. A host directory has no virtual quota to account against, so — as upstream —
@@ -60,10 +66,13 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
         MaxTotalBytes = long.MaxValue,
         MaxFileBytes = long.MaxValue,
         MaxFiles = int.MaxValue,
+        MaxDirectories = int.MaxValue,
         MaxDepth = 4096,
     };
 
     private static long _tempSequence;
+
+    private readonly ReaderWriterLockSlim _lock;
 
     /// <summary>
     /// Roots a filesystem at the host directory <paramref name="root"/>, which must exist.
@@ -80,9 +89,13 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
         }
 
         Root = full;
+        _lock = HostRootLock.For(full);
         Mode = mode;
         Limits = limits ?? Unlimited;
     }
+
+    /// <summary>Called once a path has been resolved and before the host is asked to use it: how a test holds an operation there.</summary>
+    internal Action? Resolved { get; set; }
 
     /// <summary>The host directory this filesystem is rooted at.</summary>
     public string Root { get; }
@@ -119,7 +132,7 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
     public ValueTask WriteFileAsync(VPath path, ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return Run(path, () =>
+        return Change(path, () =>
         {
             CheckWritable(path);
             CheckFileSize(content.Length);
@@ -137,7 +150,7 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
     public ValueTask AppendFileAsync(VPath path, ReadOnlyMemory<byte> content, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return Run(path, () =>
+        return Change(path, () =>
         {
             CheckWritable(path);
             var host = ResolveForWrite(path, out var kind);
@@ -150,6 +163,11 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
             {
                 EnsureRegular(path, host);
             }
+            else
+            {
+                // Before the open, which makes the file.
+                CheckFileSize(content.Length);
+            }
 
             using var stream = new FileStream(host, FileMode.Append, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete);
             CheckFileSize(stream.Length + content.Length);
@@ -161,7 +179,7 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
     public ValueTask CreateDirectoryAsync(VPath path, bool recursive, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return Run(path, () =>
+        return Change(path, () =>
         {
             CheckWritable(path);
             var abs = Absolute(path);
@@ -210,7 +228,7 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
     public ValueTask RemoveAsync(VPath path, bool recursive, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return Run(path, () =>
+        return Change(path, () =>
         {
             CheckWritable(path);
             if (Absolute(path).IsRoot)
@@ -284,6 +302,7 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
     public ValueTask<bool> ExistsAsync(VPath path, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        _lock.EnterReadLock();
         try
         {
             Resolve(Absolute(path), followLeaf: true, out var kind);
@@ -301,13 +320,17 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
         {
             return ValueTask.FromResult(false);
         }
+        finally
+        {
+            _lock.ExitReadLock();
+        }
     }
 
     /// <inheritdoc />
     public ValueTask RenameAsync(VPath from, VPath to, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return Run(from, () =>
+        return Change(from, () =>
         {
             CheckWritable(from);
             var fromAbs = Absolute(from);
@@ -317,17 +340,37 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
                 throw FsErrors.PermissionDenied(fromAbs.IsRoot ? from : to);
             }
 
-            var src = ResolveExisting(fromAbs, followLeaf: false, out var srcKind);
-            if (srcKind == Kind.Directory && toAbs.IsUnder(fromAbs))
+            var src = Resolve(fromAbs, followLeaf: false, out var srcKind, out var srcDepth);
+            if (srcKind == Kind.Missing)
+            {
+                throw FsErrors.NotFound(from);
+            }
+
+            var dst = Resolve(toAbs, followLeaf: false, out var dstKind, out var dstDepth);
+            if (string.Equals(src, dst, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            // Asked of the host paths, which no link is left in, rather than of the ones given.
+            if (srcKind == Kind.Directory
+                && dst.StartsWith(src + System.IO.Path.DirectorySeparatorChar, StringComparison.Ordinal))
             {
                 throw FsErrors.InvalidArgument(to, "Invalid argument");
             }
 
-            CheckDepth(toAbs);
-            var dst = ResolveForCreate(toAbs, followLeaf: false, out var dstKind);
-            if (string.Equals(src, dst, StringComparison.Ordinal))
+            CheckDepth(toAbs, Math.Max(toAbs.Segments.Length, dstDepth));
+            if (srcKind == Kind.Directory && dstDepth > srcDepth)
             {
-                return;
+                CheckMovedDepth(toAbs, src, dstDepth);
+            }
+
+            if (srcKind == Kind.Symlink)
+            {
+                // Moved, a link must be one that could have been made where it goes: the host may
+                // have left links here that point out of the root, and moving one would put it
+                // where another program, or an operation already past its checks, follows it.
+                CheckLinkTarget(to, new FileInfo(src).LinkTarget ?? string.Empty, dst);
             }
 
             if (srcKind == Kind.Directory)
@@ -363,7 +406,7 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
     public ValueTask CopyAsync(VPath from, VPath to, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return Run(from, () =>
+        return Change(from, () =>
         {
             CheckWritable(to);
             var src = ResolveExisting(from, followLeaf: true, out var srcKind);
@@ -372,7 +415,6 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
                 throw FsErrors.IsADirectory(from);
             }
 
-            CheckFileSize(new FileInfo(src).Length);
             var dst = ResolveForWrite(to, out var dstKind);
             if (dstKind == Kind.Directory)
             {
@@ -382,7 +424,7 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
             var temp = TemporarySibling(dst);
             try
             {
-                File.Copy(src, temp, overwrite: true);
+                CopyCapped(from, src, temp, cancellationToken);
                 File.Move(temp, dst, overwrite: true);
             }
             catch
@@ -398,28 +440,11 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
     {
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentNullException.ThrowIfNull(target);
-        return Run(link, () =>
+        return Change(link, () =>
         {
             CheckWritable(link);
 
-            // THREAT[TM-ESC-003] upstream: the host resolves a stored target with its own rules
-            // whenever another program follows the link, so only a target that stays below the
-            // link's own directory is safe to store: no absolute target, no `..`.
-            if (target.Length == 0 || target[0] == '/' || target.Contains('\0', StringComparison.Ordinal)
-                || (OperatingSystem.IsWindows() && (target.Contains('\\', StringComparison.Ordinal) || target.Contains(':', StringComparison.Ordinal))))
-            {
-                throw new FileSystemException(FileSystemErrorKind.PermissionDenied,
-                    $"{link}: symlink with absolute or drive-relative target not allowed in RealFs (sandbox security)");
-            }
-
-            foreach (var part in target.Split('/'))
-            {
-                if (part == "..")
-                {
-                    throw new FileSystemException(FileSystemErrorKind.PermissionDenied,
-                        $"{link}: symlink target with parent components not allowed in RealFs (sandbox security)");
-                }
-            }
+            CheckLinkText(link, target);
 
             var host = ResolveForCreate(link, followLeaf: false, out var kind);
             if (kind != Kind.Missing)
@@ -427,32 +452,62 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
                 throw FsErrors.AlreadyExists(link);
             }
 
-            // A target through a link that exists on the host (one this filesystem did not make)
-            // would be resolved by the host's other programs through that link: refused.
-            var walk = System.IO.Path.GetDirectoryName(host) ?? Root;
-            foreach (var part in target.Split('/', StringSplitOptions.RemoveEmptyEntries))
-            {
-                if (part == ".")
-                {
-                    continue;
-                }
-
-                walk = System.IO.Path.Join(walk, part);
-                var partKind = LStat(walk);
-                if (partKind == Kind.Symlink)
-                {
-                    throw new FileSystemException(FileSystemErrorKind.PermissionDenied,
-                        $"{link}: symlink target escapes realfs root (sandbox security)");
-                }
-
-                if (partKind != Kind.Directory)
-                {
-                    break;
-                }
-            }
-
+            CheckLinkTarget(link, target, host);
             File.CreateSymbolicLink(host, target);
         });
+    }
+
+    /// <summary>Refuses a target whose text alone leads out of the link's own directory.</summary>
+    private static void CheckLinkText(VPath link, string target)
+    {
+        // THREAT[TM-ESC-003] upstream: the host resolves a stored target with its own rules
+        // whenever another program follows the link, so only a target that stays below the
+        // link's own directory is safe to store: no absolute target, no `..`.
+        if (target.Length == 0 || target[0] == '/' || target.Contains('\0', StringComparison.Ordinal)
+            || (OperatingSystem.IsWindows() && (target.Contains('\\', StringComparison.Ordinal) || target.Contains(':', StringComparison.Ordinal))))
+        {
+            throw new FileSystemException(FileSystemErrorKind.PermissionDenied,
+                $"{link}: symlink with absolute or drive-relative target not allowed in RealFs (sandbox security)");
+        }
+
+        foreach (var part in target.Split('/'))
+        {
+            if (part == "..")
+            {
+                throw new FileSystemException(FileSystemErrorKind.PermissionDenied,
+                    $"{link}: symlink target with parent components not allowed in RealFs (sandbox security)");
+            }
+        }
+    }
+
+    /// <summary>Refuses a target that a link at <paramref name="host"/> must not hold: by its text, or for a link it runs through.</summary>
+    private void CheckLinkTarget(VPath link, string target, string host)
+    {
+        CheckLinkText(link, target);
+
+        // A target through a link that exists on the host (one this filesystem did not make)
+        // would be resolved by the host's other programs through that link: refused.
+        var walk = System.IO.Path.GetDirectoryName(host) ?? Root;
+        foreach (var part in target.Split('/', StringSplitOptions.RemoveEmptyEntries))
+        {
+            if (part == ".")
+            {
+                continue;
+            }
+
+            walk = System.IO.Path.Join(walk, part);
+            var partKind = LStat(walk);
+            if (partKind == Kind.Symlink)
+            {
+                throw new FileSystemException(FileSystemErrorKind.PermissionDenied,
+                    $"{link}: symlink target escapes realfs root (sandbox security)");
+            }
+
+            if (partKind != Kind.Directory)
+            {
+                break;
+            }
+        }
     }
 
     /// <inheritdoc />
@@ -471,6 +526,9 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
         });
     }
 
+    /// <summary>The permission bits alone: what a copy takes from its source.</summary>
+    const int PermissionMask = 0x1FF;
+
     /// <summary>The mode bits a script may set on a host file: permissions and the sticky bit, never set-user-ID or set-group-ID.</summary>
     const int HostModeMask = 0x3FF;
 
@@ -478,7 +536,7 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
     public ValueTask ChangeModeAsync(VPath path, int mode, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return Run(path, () =>
+        return Change(path, () =>
         {
             CheckWritable(path);
             var host = ResolveExisting(path, followLeaf: true, out _);
@@ -495,7 +553,7 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
     public ValueTask SetModifiedTimeAsync(VPath path, DateTimeOffset time, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return Run(path, () =>
+        return Change(path, () =>
         {
             CheckWritable(path);
             var host = ResolveExisting(path, followLeaf: true, out var kind);
@@ -527,7 +585,7 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
     {
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentOutOfRangeException.ThrowIfNegative(offset);
-        return Run(path, () =>
+        return Change(path, () =>
         {
             CheckWritable(path);
 
@@ -543,7 +601,7 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
     {
         cancellationToken.ThrowIfCancellationRequested();
         ArgumentOutOfRangeException.ThrowIfNegative(length);
-        return Run(path, () =>
+        return Change(path, () =>
         {
             CheckWritable(path);
             CheckFileSize(length);
@@ -626,6 +684,44 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
     }
 
     /// <summary>
+    /// Copies a host file with its permissions and time, held to what <see cref="ReadCapped"/>
+    /// holds a read to: a regular file, no larger than the limit however it is reported.
+    /// </summary>
+    private void CopyCapped(VPath path, string source, string destination, CancellationToken cancellationToken)
+    {
+        EnsureRegular(path, source);
+
+        using (var from = File.OpenHandle(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))
+        {
+            CheckFileSize(RandomAccess.GetLength(from));
+
+            using var to = File.OpenHandle(destination, FileMode.CreateNew, FileAccess.Write, FileShare.None);
+            var buffer = new byte[64 * 1024];
+            long offset = 0;
+
+            while (true)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                var read = RandomAccess.Read(from, buffer, offset);
+                if (read == 0)
+                {
+                    break;
+                }
+
+                CheckFileSize(offset + read);
+                RandomAccess.Write(to, buffer.AsSpan(0, read), offset);
+                offset += read;
+            }
+        }
+
+        File.SetLastWriteTimeUtc(destination, File.GetLastWriteTimeUtc(source));
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(destination, File.GetUnixFileMode(source) & (UnixFileMode)PermissionMask);
+        }
+    }
+
+    /// <summary>
     /// Refuses a host path that is not a regular file — a FIFO, a socket, a device.
     /// </summary>
     /// <remarks>
@@ -681,10 +777,12 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
     private string ResolveForCreate(VPath path, bool followLeaf, out Kind kind)
     {
         var abs = Absolute(path);
-        var host = Resolve(abs, followLeaf, out kind);
+        var host = Resolve(abs, followLeaf, out kind, out var depth);
         if (kind == Kind.Missing)
         {
-            CheckDepth(abs);
+            // Both as it was written and where it lands: a link on the way hides the levels
+            // behind it.
+            CheckDepth(abs, Math.Max(abs.Segments.Length, depth));
         }
 
         return host;
@@ -712,7 +810,10 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
     /// real directory under the root, links on the way (and the last one, with
     /// <paramref name="followLeaf"/>) resolved here against the root.
     /// </summary>
-    private string Resolve(VPath path, bool followLeaf, out Kind kind)
+    private string Resolve(VPath path, bool followLeaf, out Kind kind) => Resolve(path, followLeaf, out kind, out _);
+
+    /// <summary>As <see cref="Resolve(VPath, bool, out Kind)"/>, and how many names below the root the result lies.</summary>
+    private string Resolve(VPath path, bool followLeaf, out Kind kind, out int depth)
     {
         var pending = new List<string>(path.Segments);
         pending.Reverse(); // a stack: the next name is last
@@ -791,6 +892,8 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
             kind = candidateKind;
         }
 
+        depth = resolved.Count;
+        Resolved?.Invoke();
         return host;
     }
 
@@ -812,7 +915,8 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
     private void CheckName(VPath path, string name)
     {
         if (name.Contains('\0', StringComparison.Ordinal)
-            || (OperatingSystem.IsWindows() && (name.Contains('\\', StringComparison.Ordinal) || name.Contains(':', StringComparison.Ordinal))))
+            || (OperatingSystem.IsWindows() && (name.Contains('\\', StringComparison.Ordinal) || name.Contains(':', StringComparison.Ordinal)
+                || IsReinterpretedByWindows(name))))
         {
             throw FsErrors.InvalidArgument(path, "Invalid argument");
         }
@@ -823,11 +927,50 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
         }
     }
 
-    private void CheckDepth(VPath abs)
+    /// <summary>
+    /// Whether Windows reads <paramref name="name"/> as something other than a file of that name: a device
+    /// (<c>NUL</c>, <c>com1.txt</c>), or a name whose trailing dots and spaces it drops.
+    /// </summary>
+    internal static bool IsReinterpretedByWindows(string name)
     {
-        if (abs.Segments.Length > Limits.MaxDepth)
+        if (name.EndsWith('.') || name.EndsWith(' '))
+        {
+            return true;
+        }
+
+        // A device is one whatever extension follows it.
+        var dot = name.IndexOf('.', StringComparison.Ordinal);
+        var stem = (dot < 0 ? name : name[..dot]).TrimEnd(' ').ToUpperInvariant();
+
+        return stem is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$"
+            || (stem.Length == 4
+                && (stem.StartsWith("COM", StringComparison.Ordinal) || stem.StartsWith("LPT", StringComparison.Ordinal))
+                && stem[3] is (>= '0' and <= '9') or '\u00b9' or '\u00b2' or '\u00b3');
+    }
+
+
+    private void CheckDepth(VPath abs, long depth)
+    {
+        if (depth > Limits.MaxDepth)
         {
             throw FsErrors.InvalidArgument(abs, "Directory nesting too deep");
+        }
+    }
+
+    /// <summary>Refuses moving the directory <paramref name="source"/> to <paramref name="depth"/> when anything in it would pass the limit.</summary>
+    private void CheckMovedDepth(VPath to, string source, int depth)
+    {
+        var pending = new Stack<(string Path, long Depth)>([(source, depth)]);
+        while (pending.TryPop(out var next))
+        {
+            foreach (var info in new DirectoryInfo(next.Path).EnumerateFileSystemInfos())
+            {
+                CheckDepth(to, next.Depth + 1);
+                if (KindOf(info) == Kind.Directory)
+                {
+                    pending.Push((info.FullName, next.Depth + 1));
+                }
+            }
         }
     }
 
@@ -893,7 +1036,7 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
         var temp = TemporarySibling(host);
         try
         {
-            using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
+            using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
                 stream.Write(content);
                 stream.Flush(flushToDisk: true);
@@ -934,8 +1077,10 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
         }
     }
 
-    private static ValueTask Run(VPath path, Action body)
+    /// <summary>Runs a change, alone among the operations on this root.</summary>
+    private ValueTask Change(VPath path, Action body)
     {
+        _lock.EnterWriteLock();
         try
         {
             body();
@@ -945,10 +1090,16 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
         {
             return ValueTask.FromException(translated);
         }
+        finally
+        {
+            _lock.ExitWriteLock();
+        }
     }
 
-    private static ValueTask<T> Run<T>(VPath path, Func<T> body)
+    /// <summary>Runs a read, with nothing on this root changing meanwhile.</summary>
+    private ValueTask<T> Run<T>(VPath path, Func<T> body)
     {
+        _lock.EnterReadLock();
         try
         {
             return ValueTask.FromResult(body());
@@ -957,9 +1108,17 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
         {
             return ValueTask.FromException<T>(translated);
         }
+        finally
+        {
+            _lock.ExitReadLock();
+        }
     }
 
     /// <summary>A host failure as the filesystem error a script (or a 9p client) understands.</summary>
+    /// <remarks>
+    /// Never in the host's own words: .NET's messages name the file by its host path, which is
+    /// not a script's to know.
+    /// </remarks>
     private static FileSystemException? Translate(VPath path, Exception e) => e switch
     {
         FileSystemException fs => fs,
@@ -972,12 +1131,16 @@ public sealed class RealFileSystem : IRandomAccessFileSystem
             17 => FsErrors.AlreadyExists(path),
             20 => FsErrors.NotADirectory(path),
             21 => FsErrors.IsADirectory(path),
-            28 or 122 => FsErrors.QuotaExceeded(io.Message),
+            27 => FsErrors.QuotaExceeded("file too large for the host"),
+            28 or 122 => FsErrors.QuotaExceeded("the host's disk or quota is full"),
             30 => FsErrors.ReadOnly(path),
             39 => FsErrors.DirectoryNotEmpty(path),
             40 => FsErrors.TooManySymlinks(path),
-            _ => new FileSystemException(FileSystemErrorKind.InvalidArgument, $"{path}: {io.Message}"),
+            _ => new FileSystemException(FileSystemErrorKind.InvalidArgument, $"{path}: Input/output error"),
         },
+
+        // What .NET refuses before asking the host: a length or a time it cannot express.
+        ArgumentException or NotSupportedException => FsErrors.InvalidArgument(path, "Invalid argument"),
         _ => null,
     };
 }
