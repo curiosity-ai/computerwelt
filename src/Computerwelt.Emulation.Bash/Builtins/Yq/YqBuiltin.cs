@@ -88,6 +88,7 @@ public sealed class YqBuiltin : IBuiltin
 
             try
             {
+                using var running = JqBudget.Enter(context.Budget);
                 inputs.AddRange(json ? JsonReader.ParseAll(text) : YamlReader.ParseAll(text));
             }
             catch (YamlException exception)
@@ -121,7 +122,8 @@ public sealed class YqBuiltin : IBuiltin
 
     private static ExecResult Run(BuiltinContext context, YqOptions options, JqNode filter, List<JsonValue> inputs)
     {
-        var stdout = new StringBuilder();
+        using var running = JqBudget.Enter(context.Budget);
+        var stdout = new OutputText(context.Budget);
         using IEnumerator<JsonValue> cursor = inputs.GetEnumerator();
 
         var runtime = new JqRuntime(BuildEnvironment(context), context.Budget)
@@ -132,6 +134,9 @@ public sealed class YqBuiltin : IBuiltin
 
         var evaluator = new JqEvaluator(runtime);
         var outputs = new List<JsonValue>();
+        context.Budget.AddRoot(evaluator.Memory);
+        using var held = evaluator.Memory.Hold();
+        held.Items = outputs;
 
         while (cursor.MoveNext())
         {
@@ -139,7 +144,7 @@ public sealed class YqBuiltin : IBuiltin
 
             try
             {
-                outputs.AddRange(evaluator.Eval(filter, cursor.Current, JqScope.Empty));
+                outputs.AddRange(evaluator.Memory.Collect(evaluator.Eval(filter, cursor.Current, JqScope.Empty)));
             }
             catch (JqException exception)
             {
@@ -168,7 +173,7 @@ public sealed class YqBuiltin : IBuiltin
         };
     }
 
-    private static void Emit(StringBuilder stdout, JsonValue value, YqOptions options)
+    private static void Emit(OutputText stdout, JsonValue value, YqOptions options)
     {
         if (options.Raw && value is JsonString text)
         {
@@ -184,10 +189,13 @@ public sealed class YqBuiltin : IBuiltin
 
         var format = options.Indent <= 0
             ? JsonFormat.Compact with { SortKeys = true }
-            : new JsonFormat(new string(' ', options.Indent), SortKeys: true);
+            : new JsonFormat(new string(' ', Math.Min(options.Indent, MaxIndent)), SortKeys: true);
 
         stdout.Append(JsonWriter.Write(value, format)).Append('\n');
     }
+
+    // Wider than any indentation is for: a wider one is only a way to ask for memory.
+    private const int MaxIndent = 1000;
 
     private static JsonObject BuildEnvironment(BuiltinContext context)
     {

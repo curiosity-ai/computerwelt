@@ -49,10 +49,10 @@ public sealed class ClaudeCode : AgentCli<ClaudeCode>
     }
 
     /// <summary>An Anthropic API key (<c>ANTHROPIC_API_KEY</c>).</summary>
-    public ClaudeCode WithApiKey(string apiKey) => WithEnvironmentVariable("ANTHROPIC_API_KEY", apiKey);
+    public ClaudeCode WithApiKey(string apiKey) => WithSecretEnvironmentVariable("ANTHROPIC_API_KEY", apiKey);
 
     /// <summary>A bearer token for a gateway (<c>ANTHROPIC_AUTH_TOKEN</c>).</summary>
-    public ClaudeCode WithAuthToken(string token) => WithEnvironmentVariable("ANTHROPIC_AUTH_TOKEN", token);
+    public ClaudeCode WithAuthToken(string token) => WithSecretEnvironmentVariable("ANTHROPIC_AUTH_TOKEN", token);
 
     /// <summary>Another API endpoint, a gateway or proxy (<c>ANTHROPIC_BASE_URL</c>); its host is allowed.</summary>
     public ClaudeCode WithBaseUrl(string url)

@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 
 namespace Computerwelt.Emulation.Bash.Parsing;
@@ -322,7 +323,8 @@ public sealed class Lexer
         var length = _position - start;
 
         // A run of digits immediately before a redirection operator names a descriptor.
-        if (text.Length > 0 && text.All(char.IsAsciiDigit) && Current is '<' or '>')
+        // One too large to be a descriptor is an ordinary word, as in bash.
+        if (Current is '<' or '>' && int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out _))
         {
             return new Token(TokenKind.IoNumber, text, start, length);
         }

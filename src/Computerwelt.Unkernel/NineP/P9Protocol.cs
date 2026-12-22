@@ -112,6 +112,19 @@ internal static class P9
         return i <= 0 ? "/" : path[..i];
     }
 
+    /// <summary>
+    /// Whether <paramref name="path"/> is one a walk makes: "/", or names from it, none of them empty,
+    /// "." or "..". A path from a snapshot file has to be checked; a walk never makes another.
+    /// </summary>
+    public static bool IsWalked(string path)
+    {
+        if (path == "/") return true;
+        if (!path.StartsWith('/')) return false;
+        foreach (Range name in path.AsSpan(1).Split('/'))
+            if (path.AsSpan(1)[name] is "" or "." or "..") return false;
+        return true;
+    }
+
     /// <summary><paramref name="path"/> is <paramref name="prefix"/> or inside it.</summary>
     public static bool Under(string path, string prefix) =>
         prefix == "/" || path == prefix || (path.StartsWith(prefix, StringComparison.Ordinal) && path.Length > prefix.Length && path[prefix.Length] == '/');

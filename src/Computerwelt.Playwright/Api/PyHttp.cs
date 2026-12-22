@@ -14,36 +14,35 @@ internal sealed class PyResponse : PlaywrightObject
 
     public override string TypeName => "Response";
 
-    public override string Repr() => $"<Response status={_response.Status} url={_response.Url}>";
+    public override string Repr() => $"<Response status={_response.Status} url={Bridge.Bounded(_response.Url, "Response.url")}>";
 
     public override PyObject? GetAttribute(string name) => name switch
     {
         // Properties upstream, so values here.
-        "url" => new PyStr(_response.Url),
+        "url" => Held(name, _response.Url),
         "ok" => PyBool.Of(_response.Ok),
         "status" => PyInt.From(_response.Status),
-        "status_text" => new PyStr(_response.StatusText),
-        "headers" => Values.FromMapping(_response.Headers),
+        "status_text" => Held(name, _response.StatusText),
+        "headers" => Held(name, _response.Headers),
         "from_service_worker" => PyBool.Of(_response.FromServiceWorker),
         "request" => new PyRequest(Bridge, _response.Request),
 
         "text" => Method("text", arguments =>
         {
             arguments.Done(0);
-            return new PyStr(Bridge.Bounded(Bridge.Block(() => _response.TextAsync()), "the response body"));
+            return new PyStr(Bridge.Bounded(
+                Fetch(() => _response.TextAsync(), _ => Bridge.OverLimit("the response body")), "the response body"));
         }),
 
         "body" => Method("body", arguments =>
         {
             arguments.Done(0);
 
-            var bytes = Bridge.Block(() => _response.BodyAsync());
+            var bytes = Fetch(() => _response.BodyAsync(), BodyOverLimit);
 
             if (bytes.Length > Bridge.Options.MaxTransferBytes)
             {
-                throw Errors.Fail(
-                    $"the response body is {bytes.Length} bytes, over "
-                    + $"PlaywrightOptions.MaxTransferBytes ({Bridge.Options.MaxTransferBytes}).");
+                throw BodyOverLimit(bytes.Length);
             }
 
             return new PyBytes(bytes);
@@ -55,7 +54,8 @@ internal sealed class PyResponse : PlaywrightObject
 
             // Decoded here rather than by the driver, so a body that is not JSON raises the
             // error a script catches with `except JSONDecodeError` and not a driver failure.
-            var text = Bridge.Block(() => _response.TextAsync());
+            var text = Fetch(
+                () => _response.TextAsync(), _ => Values.TextOverLimit(arguments.Name, Bridge.Options.MaxTransferBytes));
             return Values.FromJsonText(text, arguments.Name, Bridge.Options.MaxTransferBytes);
         }),
 
@@ -68,7 +68,7 @@ internal sealed class PyResponse : PlaywrightObject
         "all_headers" => Method("all_headers", arguments =>
         {
             arguments.Done(0);
-            return Values.FromMapping(Bridge.Block(() => _response.AllHeadersAsync()));
+            return Held(name, Bridge.Block(() => _response.AllHeadersAsync()));
         }),
 
         "header_value" => Method("header_value", arguments =>
@@ -76,7 +76,7 @@ internal sealed class PyResponse : PlaywrightObject
             var header = arguments.String(0, "name");
             arguments.Done(1);
 
-            return Values.FromOptional(Bridge.Block(() => _response.HeaderValueAsync(header)));
+            return Held(name, Bridge.Block(() => _response.HeaderValueAsync(header)));
         }),
 
         "header_values" => Method("header_values", arguments =>
@@ -84,7 +84,7 @@ internal sealed class PyResponse : PlaywrightObject
             var header = arguments.String(0, "name");
             arguments.Done(1);
 
-            return Values.FromStrings(Bridge.Block(() => _response.HeaderValuesAsync(header)));
+            return Held(name, Bridge.Block(() => _response.HeaderValuesAsync(header)));
         }),
 
         "http_version" => Method("http_version", arguments =>
@@ -98,6 +98,19 @@ internal sealed class PyResponse : PlaywrightObject
 
         _ => null,
     };
+
+    // The body, asked for only once what is known of its size does not already rule it out.
+    private T Fetch<T>(Func<Task<T>> fetch, Func<long?, PyRaise> refusal) => Bridge.Block(async () =>
+    {
+        var (over, bytes) = await ResponseSize.OverAsync(_response, Bridge.Options.MaxTransferBytes).ConfigureAwait(false);
+
+        return over ? throw refusal(bytes) : await fetch().ConfigureAwait(false);
+    });
+
+    private PyRaise BodyOverLimit(long? bytes) => Errors.Fail(
+        bytes is null
+            ? $"the response body is over PlaywrightOptions.MaxTransferBytes ({Bridge.Options.MaxTransferBytes})."
+            : $"the response body is {bytes} bytes, over PlaywrightOptions.MaxTransferBytes ({Bridge.Options.MaxTransferBytes}).");
 }
 
 /// <summary>A <c>Request</c>: one thing the page asked for.</summary>
@@ -109,19 +122,19 @@ internal sealed class PyRequest : PlaywrightObject
 
     public override string TypeName => "Request";
 
-    public override string Repr() => $"<Request {_request.Method} {_request.Url}>";
+    public override string Repr() => $"<Request {Bridge.Bounded(_request.Method, "Request.method")} {Bridge.Bounded(_request.Url, "Request.url")}>";
 
     public override PyObject? GetAttribute(string name) => name switch
     {
-        "url" => new PyStr(_request.Url),
-        "method" => new PyStr(_request.Method),
+        "url" => Held(name, _request.Url),
+        "method" => Held(name, _request.Method),
         "resource_type" => new PyStr(_request.ResourceType),
-        "headers" => Values.FromMapping(_request.Headers),
-        "post_data" => Values.FromOptional(_request.PostData),
+        "headers" => Held(name, _request.Headers),
+        "post_data" => Held(name, _request.PostData),
         "failure" => Values.FromOptional(_request.Failure),
 
         "post_data_buffer" => _request.PostDataBuffer is { } buffer
-            ? new PyBytes(buffer)
+            ? Held(name, buffer)
             : PyNone.Instance,
 
         "post_data_json" => _request.PostData is { } body
@@ -157,7 +170,7 @@ internal sealed class PyRequest : PlaywrightObject
         "all_headers" => Method("all_headers", arguments =>
         {
             arguments.Done(0);
-            return Values.FromMapping(Bridge.Block(() => _request.AllHeadersAsync()));
+            return Held(name, Bridge.Block(() => _request.AllHeadersAsync()));
         }),
 
         "header_value" => Method("header_value", arguments =>
@@ -165,7 +178,7 @@ internal sealed class PyRequest : PlaywrightObject
             var header = arguments.String(0, "name");
             arguments.Done(1);
 
-            return Values.FromOptional(Bridge.Block(() => _request.HeaderValueAsync(header)));
+            return Held(name, Bridge.Block(() => _request.HeaderValueAsync(header)));
         }),
 
         "frame" or "service_worker" or "timing" or "sizes" => throw new PyRaise(PyErrors.AttributeError(
@@ -184,21 +197,21 @@ internal sealed class PyConsoleMessage : PlaywrightObject
 
     public override string TypeName => "ConsoleMessage";
 
-    public override string Repr() => $"<ConsoleMessage {_message.Type}: {_message.Text}>";
+    public override string Repr() => $"<ConsoleMessage {_message.Type}: {Display()}>";
 
     /// <inheritdoc />
     /// <remarks>
     /// Upstream's <c>__str__</c> is the message text, and scripts print these in loops, so
     /// the same shorthand is worth keeping.
     /// </remarks>
-    public override string Display() => _message.Text;
+    public override string Display() => Bridge.Bounded(_message.Text, "ConsoleMessage.text");
 
     public override PyObject? GetAttribute(string name) => name switch
     {
         "type" => new PyStr(_message.Type),
-        "text" => new PyStr(_message.Text),
+        "text" => Held(name, _message.Text),
         "timestamp" => new PyFloat(_message.Timestamp),
-        "location" => new PyStr(_message.Location),
+        "location" => Held(name, _message.Location),
 
         "args" or "page" or "worker" => throw new PyRaise(PyErrors.AttributeError(
             TypeName, $"{name}: not modelled in this port; the message's text and type are")),

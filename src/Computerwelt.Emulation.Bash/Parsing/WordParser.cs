@@ -94,11 +94,16 @@ public static class WordParser
                 // `<(cmd)` and `>(cmd)` are word content the lexer kept together.
                 case '<' or '>' when i + 1 < raw.Length && raw[i + 1] == '(':
                 {
-                    var end = MatchParenthesis(raw, i + 1);
+                    var end = FindBalanced(raw, i + 1, '(', ')');
 
                     if (end < 0)
                     {
-                        break;
+                        // Nothing closes it, so it is text. The character must still be taken:
+                        // a loop that leaves the position where it was never ends.
+                        literal.Append(c);
+                        i++;
+                        atStart = false;
+                        continue;
                     }
 
                     FlushLiteral(quoted: false);
@@ -780,7 +785,7 @@ public static class WordParser
                         break;
                     }
 
-                    builder.Append(char.ConvertFromUtf32(Convert.ToInt32(digits, 16)));
+                    builder.Append(CodePoint(digits));
                     i += digits.Length;
                     break;
                 }
@@ -812,34 +817,14 @@ public static class WordParser
 
         return text[start..end];
     }
-    /// <summary>Finds the <c>)</c> that closes the group opening at <paramref name="open"/>.</summary>
-    private static int MatchParenthesis(string text, int open)
+    /// <summary>
+    /// The text of a <c>\u</c>/<c>\U</c> code point, or U+FFFD for a number that is not one.
+    /// </summary>
+    internal static string CodePoint(string hexDigits)
     {
-        var depth = 0;
-
-        for (var i = open; i < text.Length; i++)
-        {
-            switch (text[i])
-            {
-                case '(':
-                    depth++;
-                    break;
-
-                case ')':
-                    depth--;
-
-                    if (depth == 0)
-                    {
-                        return i;
-                    }
-
-                    break;
-            }
-        }
-
-        return -1;
+        var value = Convert.ToUInt32(hexDigits, 16);
+        return Rune.IsValid(value) ? new Rune(value).ToString() : "\uFFFD";
     }
-
 
     /// <summary>Formats an integer the way the shell does, with no locale influence.</summary>
     internal static string FormatNumber(long value) => value.ToString(CultureInfo.InvariantCulture);

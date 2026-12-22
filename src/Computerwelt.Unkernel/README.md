@@ -535,8 +535,10 @@ The authority stays the host's: the guest runs only names the host registered (a
 the guest makes itself, `kwbox cmd sync evil`, or `kwbox cmd run evil` reaches the host
 and is answered "the host does not provide this command", exit 127), a handler is code
 the host wrote, and nothing in the guest can add one. Everything the guest sends (name,
-arguments, cwd, pid, uid) is a claim any guest process can make by connecting to port
-1020, so treat it as input, never as identity. A low-level `WithCommand` handler runs
+arguments, environment, cwd) is a claim any guest process can make by connecting to port
+1020, so treat it as input, never as identity. The pid and, on demand, the user
+(`HostCommandContext.GetUserAsync`) are the guest kernel's word about the process that opened
+the connection; the uid and gid the request carries are not given to a handler. A low-level `WithCommand` handler runs
 under no limit of the sandbox's: it is host code and enforces what it needs.
 
 Commands are host state, as upstream: a snapshot keeps the guest's links but not the

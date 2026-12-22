@@ -106,6 +106,7 @@ internal static class PdOps
                 continue;
             }
 
+            VirtualMachine.Tick();
             raw[i] = Operators.Binary(op, x, y);
         }
 
@@ -317,6 +318,7 @@ internal static class PdOps
                 throw Pd.TypeError($"'{op}' not supported between instances of '{x.TypeName}' and '{y.TypeName}'");
             }
 
+            VirtualMachine.Tick();
             result[i] = Operators.Compare(op, x, y).IsTruthy();
         }
 

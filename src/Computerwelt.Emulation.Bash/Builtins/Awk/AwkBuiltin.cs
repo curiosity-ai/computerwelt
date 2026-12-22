@@ -273,7 +273,7 @@ public sealed class AwkBuiltin : IBuiltin
 
         if (files.Count == 0)
         {
-            sources.Add(new AwkInterpreter.AwkSource(string.Empty, AwkInterpreter.SplitLines(context.StdinText)));
+            sources.Add(new AwkInterpreter.AwkSource(string.Empty, AwkInterpreter.SplitLines(context.Budget, context.StdinText)));
             return (sources, null);
         }
 
@@ -281,7 +281,7 @@ public sealed class AwkBuiltin : IBuiltin
         {
             if (file == "-")
             {
-                sources.Add(new AwkInterpreter.AwkSource("-", AwkInterpreter.SplitLines(context.StdinText)));
+                sources.Add(new AwkInterpreter.AwkSource("-", AwkInterpreter.SplitLines(context.Budget, context.StdinText)));
                 continue;
             }
 
@@ -298,7 +298,7 @@ public sealed class AwkBuiltin : IBuiltin
 
             var text = Encoding.UTF8.GetString(bytes);
             context.Budget.ChargeWork(text.Length);
-            sources.Add(new AwkInterpreter.AwkSource(file, AwkInterpreter.SplitLines(text)));
+            sources.Add(new AwkInterpreter.AwkSource(file, AwkInterpreter.SplitLines(context.Budget, text)));
         }
 
         return (sources, null);

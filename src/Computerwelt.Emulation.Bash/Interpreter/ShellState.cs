@@ -19,7 +19,7 @@ namespace Computerwelt.Emulation.Bash.Interpreter;
 /// be observed by the parent.
 /// </para>
 /// </remarks>
-public sealed class ShellState
+public sealed class ShellState : IMemoryRoot
 {
     private readonly List<Scope> _scopes = [new Scope()];
 
@@ -28,6 +28,11 @@ public sealed class ShellState
     /// a counter shared by the process would show one tenant how busy the others are.
     /// </summary>
     internal int ProcessSubstitutions;
+
+    /// <summary>
+    /// The budget of the execution using this state, for code that has only the state at hand.
+    /// </summary>
+    internal ExecutionBudget? Budget { get; set; }
 
     /// <summary>Creates a state with only the global scope.</summary>
     public ShellState()
@@ -151,22 +156,69 @@ public sealed class ShellState
         }
     }
 
+    /// <summary>
+    /// How many namerefs one name may pass through, as upstream's <c>resolve_nameref</c> has it.
+    /// </summary>
+    private const int MaxNameRefHops = 10;
+
+    /// <summary>
+    /// Follows namerefs from <paramref name="name"/> to the name every read, write and unset of
+    /// it means. The one place a nameref is followed.
+    /// </summary>
+    /// <remarks>
+    /// A target may carry a subscript (<c>typeset -n ref='a[2]'</c>); what comes back is the
+    /// array's name. A chain that comes round again resolves to the name it started from, and
+    /// <paramref name="circular"/> says so: following it would never end.
+    /// </remarks>
+    private string ResolveNameRef(string name, out bool circular)
+    {
+        circular = false;
+        var current = name;
+        List<string>? visited = null;
+
+        for (var hop = 0; hop < MaxNameRefHops; hop++)
+        {
+            if (LookupRaw(current) is not { } variable || !variable.Attributes.HasFlag(VariableAttributes.NameRef))
+            {
+                return current;
+            }
+
+            var target = variable.Value;
+            var bracket = target.IndexOf('[', StringComparison.Ordinal);
+            target = bracket > 0 ? target[..bracket] : target;
+
+            (visited ??= []).Add(current);
+
+            if (visited.Contains(target))
+            {
+                circular = true;
+                return name;
+            }
+
+            current = target;
+        }
+
+        return current;
+    }
+
     /// <summary>Looks up a variable, searching from the innermost scope outwards.</summary>
+    /// <remarks>
+    /// A nameref forwards every read and write to the variable it names. One that leads back to
+    /// itself names nothing: what is found is an ordinary variable of that name in an outer
+    /// scope (<c>local -n q=$1</c> called with <c>q</c>), or nothing.
+    /// </remarks>
     public ShellVariable? Lookup(string name)
+    {
+        var resolved = ResolveNameRef(name, out var circular);
+        return circular ? LookupBehindNameRefs(name) : LookupRaw(resolved);
+    }
+
+    private ShellVariable? LookupBehindNameRefs(string name)
     {
         for (var i = _scopes.Count - 1; i >= 0; i--)
         {
-            if (_scopes[i].TryGet(name, out var variable))
+            if (_scopes[i].TryGet(name, out var variable) && !variable.Attributes.HasFlag(VariableAttributes.NameRef))
             {
-                // A nameref forwards every read and write to the variable it names, and
-                // that name may carry a subscript: `typeset -n ref='a[2]'`.
-                if (variable.Attributes.HasFlag(VariableAttributes.NameRef) && variable.Value != name)
-                {
-                    var target = variable.Value;
-                    var bracket = target.IndexOf('[', StringComparison.Ordinal);
-                    return Lookup(bracket > 0 ? target[..bracket] : target);
-                }
-
                 return variable;
             }
         }
@@ -183,27 +235,7 @@ public sealed class ShellState
     /// <see cref="Lookup"/>. What comes back is an unshared copy where sharing was in
     /// force, and the variable itself as it stands where it was not.
     /// </remarks>
-    public ShellVariable? LookupForWrite(string name)
-    {
-        for (var i = _scopes.Count - 1; i >= 0; i--)
-        {
-            if (!_scopes[i].TryGet(name, out var found))
-            {
-                continue;
-            }
-
-            if (found.Attributes.HasFlag(VariableAttributes.NameRef) && found.Value != name)
-            {
-                var target = found.Value;
-                var bracket = target.IndexOf('[', StringComparison.Ordinal);
-                return LookupForWrite(bracket > 0 ? target[..bracket] : target);
-            }
-
-            return found;
-        }
-
-        return null;
-    }
+    public ShellVariable? LookupForWrite(string name) => Lookup(name);
 
     /// <summary>Looks a variable up for writing without following a nameref.</summary>
     public ShellVariable? LookupRawForWrite(string name)
@@ -284,6 +316,7 @@ public sealed class ShellState
     /// </summary>
     public void Set(string name, string value)
     {
+        Budget?.NoteAllocation(ExecutionBudget.SizeOf(value));
         var target = FindDefiningScope(name) ?? _scopes[0];
 
         if (target.TryGet(name, out var existing))
@@ -305,6 +338,16 @@ public sealed class ShellState
 
         target.Define(name, variable);
     }
+
+    /// <summary>
+    /// True when <paramref name="name"/> may not be declared local: this scope has made it
+    /// readonly, or the script has at its top level, which a function may not hide.
+    /// </summary>
+    public bool IsReadOnlyToLocal(string name) =>
+        FindDefiningScope(name) is { } scope
+        && (ReferenceEquals(scope, _scopes[^1]) || ReferenceEquals(scope, _scopes[0]))
+        && scope.TryGet(name, out var variable)
+        && variable.IsReadOnly;
 
     /// <summary>Assigns a variable, creating it in the innermost scope (<c>local</c>).</summary>
     public ShellVariable SetLocal(string name, string? value)
@@ -334,9 +377,30 @@ public sealed class ShellState
             return existing;
         }
 
+        // A nameref whose target does not exist yet creates the target; a circular one has no
+        // target, and becomes the ordinary variable the write asked for.
+        var target = ResolveNameRef(name, out _);
+        target = target.Length > 0 ? target : name;
+
         var variable = new ShellVariable();
-        (FindDefiningScope(name) ?? _scopes[0]).Define(name, variable);
+        (FindDefiningScope(target) ?? _scopes[0]).Define(target, variable);
         return variable;
+    }
+
+    /// <summary>
+    /// Gets or creates a variable to assign to, or fails as an assignment to a readonly one does.
+    /// </summary>
+    /// <remarks>
+    /// For everything that writes through the variable itself rather than <see cref="Set"/>:
+    /// array elements, whole arrays, <c>mapfile</c>, <c>read -a</c>.
+    /// </remarks>
+    public ShellVariable GetOrCreateForAssignment(string name)
+    {
+        var variable = GetOrCreate(name);
+
+        return variable.IsReadOnly
+            ? throw new ShellException(ShellErrorKind.PermissionDenied, $"{name}: readonly variable")
+            : variable;
     }
 
     /// <summary>Removes a variable from whichever scope defines it.</summary>
@@ -346,12 +410,7 @@ public sealed class ShellState
     /// </remarks>
     public bool Unset(string name)
     {
-        if (LookupRaw(name) is { } reference
-            && reference.Attributes.HasFlag(VariableAttributes.NameRef)
-            && reference.Value != name)
-        {
-            return Unset(reference.Value);
-        }
+        name = ResolveNameRef(name, out _);
 
         for (var i = _scopes.Count - 1; i >= 0; i--)
         {
@@ -453,8 +512,11 @@ public sealed class ShellState
 
         if (name.Length > 0 && name.All(char.IsAsciiDigit))
         {
-            var index = int.Parse(name, CultureInfo.InvariantCulture);
-            return index >= 1 && index <= Positional.Count ? Positional[index - 1] : null;
+            // `${99999999999}` is a parameter nobody set, not a number that is too large.
+            return int.TryParse(name, NumberStyles.None, CultureInfo.InvariantCulture, out var index)
+                && index >= 1 && index <= Positional.Count
+                    ? Positional[index - 1]
+                    : null;
         }
 
         return null;
@@ -512,6 +574,55 @@ public sealed class ShellState
         }
 
         return null;
+    }
+
+    /// <summary>What a function is counted at: its source, and what parsing makes of it.</summary>
+    internal static long SizeOf(Parsing.FunctionDef function) =>
+        256 + ((2L + ParsedBytesPerCharacter) * (function.Source?.Length ?? 0));
+
+    private const int ParsedBytesPerCharacter = 64;
+
+    void IMemoryRoot.Measure(ExecutionBudget.MemoryMeasure measure)
+    {
+        foreach (var scope in _scopes)
+        {
+            scope.Measure(measure);
+        }
+
+        measure.AddList(Positional);
+
+        foreach (var function in Functions.Values)
+        {
+            if (measure.Visit(function))
+            {
+                measure.Add(SizeOf(function));
+            }
+        }
+
+        foreach (var trap in Traps.Values)
+        {
+            measure.Add(trap);
+        }
+
+        foreach (var (name, alias) in Aliases)
+        {
+            measure.Add(name);
+            measure.Add(alias);
+        }
+
+        foreach (var buffered in InputDescriptors.Values)
+        {
+            measure.Add(buffered);
+        }
+
+        foreach (var buffer in DescriptorBuffers.Values)
+        {
+            // A fork writes to its parent's.
+            if (measure.Visit(buffer))
+            {
+                measure.Add(2L * buffer.Length);
+            }
+        }
     }
 
     /// <summary>
@@ -592,6 +703,18 @@ public sealed class ShellState
         }
 
         private Scope(Scope inherited) => _inherited = inherited;
+
+        /// <summary>
+        /// Counts what this scope holds itself; what it borrows is its owner's to count.
+        /// </summary>
+        public void Measure(ExecutionBudget.MemoryMeasure measure)
+        {
+            foreach (var (name, variable) in _own)
+            {
+                measure.Add(name);
+                variable.Measure(measure);
+            }
+        }
 
         /// <summary>Hands a fork a scope that borrows from this one.</summary>
         public Scope Share() => new(this);

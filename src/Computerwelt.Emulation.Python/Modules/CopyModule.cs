@@ -39,7 +39,7 @@ public static class CopyModule
         {
             Arity.Between("deepcopy", arguments, 1, 2);
             var memo = new Dictionary<PyObject, PyObject>(ReferenceEqualityComparer.Instance);
-            return Deep(machine, arguments[0], memo, 0);
+            return Deep(machine, arguments[0], memo);
         });
 
         module.Add("replace", (arguments, keywords) =>
@@ -122,13 +122,9 @@ public static class CopyModule
         }
     }
 
-    private static PyObject Deep(VirtualMachine machine, PyObject value, Dictionary<PyObject, PyObject> memo, int depth)
+    private static PyObject Deep(VirtualMachine machine, PyObject value, Dictionary<PyObject, PyObject> memo)
     {
-        if (depth > machine.RecursionLimit)
-        {
-            throw new PyRaise(new PyException(
-                PyExceptionType.RecursionError, "maximum recursion depth exceeded while copying an object"));
-        }
+        VirtualMachine.Tick();
 
         if (Immutable(value) && value is not PyTuple)
         {
@@ -140,6 +136,8 @@ public static class CopyModule
             return done;
         }
 
+        using var level = RecursionGuard.Descend("maximum recursion depth exceeded while copying an object");
+
         switch (value)
         {
             case PyList list:
@@ -149,7 +147,7 @@ public static class CopyModule
 
                 foreach (var item in list.Items.ToList())
                 {
-                    copy.Items.Add(Deep(machine, item, memo, depth + 1));
+                    copy.Items.Add(Deep(machine, item, memo));
                 }
 
                 return copy;
@@ -157,14 +155,14 @@ public static class CopyModule
 
             case PyNamedTuple named:
             {
-                var copy = new PyNamedTuple(named.Type, [.. named.Items.Select(item => Deep(machine, item, memo, depth + 1))]);
+                var copy = new PyNamedTuple(named.Type, [.. named.Items.Select(item => Deep(machine, item, memo))]);
                 memo[value] = copy;
                 return copy;
             }
 
             case PyTuple tuple:
             {
-                var items = tuple.Items.Select(item => Deep(machine, item, memo, depth + 1)).ToList();
+                var items = tuple.Items.Select(item => Deep(machine, item, memo)).ToList();
 
                 // A tuple of immutable things is itself returned, as CPython returns it.
                 var copy = items.Zip(tuple.Items).All(pair => ReferenceEquals(pair.First, pair.Second)) ? tuple : new PyTuple(items);
@@ -179,7 +177,7 @@ public static class CopyModule
 
                 foreach (var (key, item) in dict.Entries.ToList())
                 {
-                    copy.Set(Deep(machine, key, memo, depth + 1), Deep(machine, item, memo, depth + 1));
+                    copy.Set(Deep(machine, key, memo), Deep(machine, item, memo));
                 }
 
                 // `Copy` kept the old values; the loop above rewrote every one that was there.
@@ -188,14 +186,14 @@ public static class CopyModule
 
             case PySet set:
             {
-                var copy = new PySet(set.Items.Select(item => Deep(machine, item, memo, depth + 1)).ToList());
+                var copy = new PySet(set.Items.Select(item => Deep(machine, item, memo)).ToList());
                 memo[value] = copy;
                 return copy;
             }
 
             case PyDeque deque:
             {
-                var copy = new PyDeque(deque.Items.Select(item => Deep(machine, item, memo, depth + 1)).ToList(), deque.MaxLength);
+                var copy = new PyDeque(deque.Items.Select(item => Deep(machine, item, memo)).ToList(), deque.MaxLength);
                 memo[value] = copy;
                 return copy;
             }
@@ -214,7 +212,7 @@ public static class CopyModule
 
                 foreach (var (key, field) in instance.Fields.Entries.ToList())
                 {
-                    clone.Fields.Set(key, Deep(machine, field, memo, depth + 1));
+                    clone.Fields.Set(key, Deep(machine, field, memo));
                 }
 
                 return clone;

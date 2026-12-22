@@ -42,6 +42,8 @@ internal static class JqAssignment
         JqScope scope)
     {
         var result = input;
+        using var memory = evaluator.Runtime.Budget.EnterMemory();
+        using var held = evaluator.Memory.Hold();
 
         foreach (var path in Paths(evaluator, target, input, scope))
         {
@@ -53,6 +55,7 @@ internal static class JqAssignment
             };
 
             result = JqValues.SetPath(result, path, 0, replacement);
+            held.Value = result;
         }
 
         return result;
@@ -66,6 +69,8 @@ internal static class JqAssignment
         JqScope scope)
     {
         var result = input;
+        using var memory = evaluator.Runtime.Budget.EnterMemory();
+        using var held = evaluator.Memory.Hold();
 
         // Paths are re-read against the evolving result, because an update that deletes an
         // element shifts every later index.
@@ -79,6 +84,7 @@ internal static class JqAssignment
             result = replacement.Count == 0
                 ? JqValues.DeletePath(result, path, 0)
                 : JqValues.SetPath(result, path, 0, replacement[0]);
+            held.Value = result;
         }
 
         return result;
@@ -88,8 +94,17 @@ internal static class JqAssignment
         JqEvaluator evaluator,
         JqNode target,
         JsonValue input,
-        JqScope scope) =>
-        JqPaths.Evaluate(evaluator, target, new JqPath([], input), input, scope)
-            .Select(static step => step.Path)
-            .ToList();
+        JqScope scope)
+    {
+        var paths = new List<IReadOnlyList<JsonValue>>();
+
+        foreach (var step in JqPaths.Evaluate(evaluator, target, new JqPath([], input), input, scope))
+        {
+            // Held by the caller's scope, for as long as it goes through them.
+            evaluator.Runtime.Budget.HoldMemory(96 + (8L * step.Path.Count));
+            paths.Add(step.Path);
+        }
+
+        return paths;
+    }
 }

@@ -18,7 +18,7 @@ internal static class JqFormats
     {
         "text" => JqValues.ToText(value),
         "json" => JsonWriter.Write(value, JsonFormat.Compact),
-        "base64" => Convert.ToBase64String(Encoding.UTF8.GetBytes(JqValues.ToText(value))),
+        "base64" => Encode(JqValues.ToText(value)),
         "base64d" => Decode(JqValues.ToText(value)),
         "uri" => Uri(JqValues.ToText(value)),
         "csv" => Separated(value, ",", Csv),
@@ -27,6 +27,12 @@ internal static class JqFormats
         "sh" => Shell(value),
         _ => throw new JqException($"{name} is not a valid format"),
     };
+
+    private static string Encode(string text)
+    {
+        JqBudget.Check(4L * text.Length);
+        return Convert.ToBase64String(Encoding.UTF8.GetBytes(text));
+    }
 
     private static string Decode(string text)
     {
@@ -47,6 +53,7 @@ internal static class JqFormats
         foreach (var b in Encoding.UTF8.GetBytes(text))
         {
             var c = (char)b;
+            CheckNowAndThen(builder);
 
             if (char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.' or '~')
             {
@@ -66,6 +73,8 @@ internal static class JqFormats
 
         foreach (var c in text)
         {
+            CheckNowAndThen(builder);
+
             builder.Append(c switch
             {
                 '<' => "&lt;",
@@ -87,7 +96,31 @@ internal static class JqFormats
             throw new JqException($"{JqEvaluator.Describe(value)} cannot be csv-formatted, only an array can be");
         }
 
-        return string.Join(separator, array.Items.Select(cell));
+        return Joined(separator, array, cell);
+    }
+
+    // One string many times over makes a row far longer than the array is large.
+    private static string Joined(string separator, JsonArray array, Func<JsonValue, string> cell)
+    {
+        var builder = new StringBuilder();
+
+        for (var i = 0; i < array.Items.Count; i++)
+        {
+            JqBudget.Step();
+            builder.Append(i == 0 ? string.Empty : separator).Append(cell(array.Items[i]));
+            JqBudget.Check(builder);
+        }
+
+        return builder.ToString();
+    }
+
+    // Called for every character; the longest that is written for one is six.
+    private static void CheckNowAndThen(StringBuilder builder)
+    {
+        if ((builder.Length & 4095) < 8)
+        {
+            JqBudget.Check(builder);
+        }
     }
 
     private static string Csv(JsonValue value) => value switch
@@ -116,7 +149,7 @@ internal static class JqFormats
     {
         if (value is JsonArray array)
         {
-            return string.Join(" ", array.Items.Select(Quote));
+            return Joined(" ", array, Quote);
         }
 
         return Quote(value);

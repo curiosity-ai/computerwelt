@@ -295,7 +295,7 @@ internal sealed partial class MountTable
             if (_mounts.ContainsKey(p)) throw new MountException("EBUSY", $"{p}: already mounted by this host");
             try
             {
-                _server ??= new P9Server(_kernel.Vsock, _kernel.Log);
+                _server ??= new P9Server(_kernel.Vsock, _kernel.Log, _kernel.HostWork);
             }
             catch (VsockException e)
             {

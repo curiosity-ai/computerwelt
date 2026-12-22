@@ -67,8 +67,8 @@ public sealed class CommBuiltin : IBuiltin
         }
 
         var files = await context.ReadOperandsAsync(operands, cancellationToken);
-        var left = Lines(files[0].Content);
-        var right = Lines(files[1].Content);
+        var left = Lines(context.Budget, files[0].Content);
+        var right = Lines(context.Budget, files[1].Content);
 
         // A column's indentation is the number of un-suppressed columns before it.
         var indents = new string[3];
@@ -78,7 +78,7 @@ public sealed class CommBuiltin : IBuiltin
             indents[column] = new string('\t', Enumerable.Range(0, column).Count(c => !suppressed[c]));
         }
 
-        var output = new StringBuilder();
+        var output = new OutputText(context.Budget);
         int i = 0, j = 0;
 
         while (i < left.Count || j < right.Count)
@@ -113,13 +113,14 @@ public sealed class CommBuiltin : IBuiltin
         return text;
     }
 
-    private static List<string> Lines(string content)
+    private static List<string> Lines(ExecutionBudget budget, string content)
     {
         if (content.Length == 0)
         {
             return [];
         }
 
+        budget.HoldMemory(TextHelpers.SizeOfLines(content));
         var trimmed = content.EndsWith('\n') ? content[..^1] : content;
         return [.. trimmed.Split('\n')];
     }

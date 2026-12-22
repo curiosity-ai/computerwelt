@@ -107,11 +107,12 @@ public sealed class NumfmtBuiltin : IBuiltin
             operands.Add(argument);
         }
 
+        context.Budget.HoldMemory(TextHelpers.SizeOfLines(context.StdinText));
         var inputs = operands.Count > 0
             ? operands
             : [.. context.StdinText.Split('\n', StringSplitOptions.RemoveEmptyEntries)];
 
-        var output = new StringBuilder();
+        var output = new OutputText(context.Budget);
 
         foreach (var input in inputs)
         {
@@ -128,6 +129,7 @@ public sealed class NumfmtBuiltin : IBuiltin
             }
 
             var text = Render(number, to) + suffix;
+            context.Budget.CheckAllocation(2L * Math.Abs((long)padding));
             output.Append(padding > 0 ? text.PadLeft(padding) : padding < 0 ? text.PadRight(-padding) : text)
                 .Append('\n');
         }

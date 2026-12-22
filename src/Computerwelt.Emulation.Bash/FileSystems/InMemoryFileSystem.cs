@@ -32,21 +32,23 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
     {
         Limits = limits ?? FsLimits.Default;
         _time = timeProvider ?? TimeProvider.System;
-        _root = new DirectoryNode(_time.GetUtcNow());
+        _root = new DirectoryNode(_time.GetUtcNow(), parent: null);
 
         // Every sandbox has somewhere to put a temporary file. A shell without one turns the
         // most ordinary line a script can contain — a redirect into /tmp — into "No such file
         // or directory", and nothing in the sandbox explains why. 1777 is what /tmp carries on
         // a real system: writable by anyone, with the sticky bit.
-        CreateDirectoryCore(TempDirectory, recursive: true);
-        lock (_gate)
-        {
-            ResolveExisting(TempDirectory).Mode = (0b111_111_111 | StickyBit) & 0xFFF;
-        }
+        // Made here rather than through a create, so that no limit a host chose refuses it.
+        _root.Children[TempDirectory.FileName] =
+            new DirectoryNode(_time.GetUtcNow(), _root) { Mode = (0b111_111_111 | StickyBit) & 0xFFF };
+        _directoryCount++;
     }
 
     /// <summary>Where <c>TMPDIR</c> points, and the one directory a fresh filesystem has.</summary>
     public static readonly VPath TempDirectory = VPath.Parse("/tmp");
+
+    /// <summary>The longest target a link may hold: Linux's <c>PATH_MAX</c>.</summary>
+    private const int MaxLinkTargetBytes = 4096;
 
     /// <summary>The sticky bit, as `ls` reports it on /tmp.</summary>
     private const int StickyBit = 1 << 9;
@@ -63,6 +65,36 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
         lock (_gate)
         {
             return new FsUsage(_totalBytes, _fileCount, _directoryCount);
+        }
+    }
+
+    /// <summary>The bytes of memory the files' contents hold, room to grow included: what the quota is meant to bound.</summary>
+    internal long RetainedBytes
+    {
+        get
+        {
+            lock (_gate)
+            {
+                long total = 0;
+                var pending = new Stack<DirectoryNode>([_root]);
+
+                while (pending.TryPop(out var directory))
+                {
+                    foreach (var child in directory.Children.Values)
+                    {
+                        if (child is DirectoryNode below)
+                        {
+                            pending.Push(below);
+                        }
+                        else if (child is FileNode file)
+                        {
+                            total += file.Capacity;
+                        }
+                    }
+                }
+
+                return total;
+            }
         }
     }
 
@@ -253,26 +285,45 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
                 throw FsErrors.NotFound(from);
             }
 
+            var (toParent, toName) = ResolveParent(to);
+
             // Moving a directory into itself would detach the subtree from the root and
-            // leak it, so reject it the way rename(2) does with EINVAL.
-            if (node is DirectoryNode && to.IsUnder(from))
+            // leak it, so reject it the way rename(2) does with EINVAL. Asked of the nodes and
+            // not of the paths, which a link along the way makes look unrelated.
+            if (node is DirectoryNode moved && moved.Contains(toParent))
             {
                 throw FsErrors.InvalidArgument(to, "Invalid argument");
             }
 
-            var (toParent, toName) = ResolveParent(to);
-            if (toParent.Children.TryGetValue(toName, out var existing))
-            {
-                if (existing is DirectoryNode { Children.Count: > 0 })
-                {
-                    throw FsErrors.DirectoryNotEmpty(to);
-                }
+            toParent.Children.TryGetValue(toName, out var existing);
 
+            // One file by two names (`mv f f`, or by way of a linked directory): nothing to do,
+            // as rename(2) does nothing. Replacing it would release what is still stored.
+            if (ReferenceEquals(existing, node))
+            {
+                return ValueTask.CompletedTask;
+            }
+
+            if (existing is DirectoryNode { Children.Count: > 0 })
+            {
+                throw FsErrors.DirectoryNotEmpty(to);
+            }
+
+            EnsureNameLength(toName);
+            EnsureDepth(to);
+            EnsureMovedDepth(to, node, fromParent, toParent);
+
+            if (existing is not null)
+            {
                 ReleaseAccounting(existing);
             }
 
             fromParent.Children.Remove(fromName);
             toParent.Children[toName] = node;
+            if (node is DirectoryNode directory)
+            {
+                directory.Parent = toParent;
+            }
 
             var now = _time.GetUtcNow();
             fromParent.Touch(now);
@@ -320,7 +371,20 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
 
             EnsureNameLength(name);
             EnsureDepth(link);
-            parent.Children[name] = new SymlinkNode(target, _time.GetUtcNow());
+            EnsureDepth(link, parent);
+
+            // A link is a file whose content is its target, as upstream counts it: otherwise a
+            // script could store any amount in links alone.
+            var node = new SymlinkNode(target, _time.GetUtcNow());
+            if (node.Size > MaxLinkTargetBytes)
+            {
+                throw FsErrors.InvalidArgument(link, "File name too long");
+            }
+
+            EnsureCapacity(node.Size, node.Size, newFile: true);
+            parent.Children[name] = node;
+            _totalBytes += node.Size;
+            _fileCount++;
             parent.Touch(_time.GetUtcNow());
         }
 
@@ -396,7 +460,9 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
         lock (_gate)
         {
             var file = ResolveFile(path);
-            var end = offset + data.Length;
+
+            // An offset near long.MaxValue must not wrap the sum past the check.
+            var end = offset > long.MaxValue - data.Length ? long.MaxValue : offset + data.Length;
             var length = Math.Max(file.Length, end);
             if (length > Limits.MaxFileBytes || length > Array.MaxLength)
             {
@@ -459,8 +525,9 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
             }
 
             var segments = path.Segments;
-            var current = path.IsAbsolute ? _root : _root;
+            var current = _root;
             var now = _time.GetUtcNow();
+            var depth = -1;
 
             for (var i = 0; i < segments.Length; i++)
             {
@@ -490,12 +557,20 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
                     throw FsErrors.NotFound(path);
                 }
 
-                if (i + 1 > Limits.MaxDepth)
+                // Everything past the first missing name is missing too, so where that one
+                // really lands, below any link on the way, is all that has to be looked up.
+                depth = depth < 0 ? current.Depth : depth + 1;
+                if (i + 1 > Limits.MaxDepth || depth + 1 > Limits.MaxDepth)
                 {
                     throw FsErrors.InvalidArgument(path, "Directory nesting too deep");
                 }
 
-                var created = new DirectoryNode(now);
+                if (_directoryCount + 1 > Limits.MaxDirectories)
+                {
+                    throw FsErrors.QuotaExceeded($"more than {Limits.MaxDirectories} directories");
+                }
+
+                var created = new DirectoryNode(now, current);
                 current.Children[name] = created;
                 current.Touch(now);
                 _directoryCount++;
@@ -530,9 +605,15 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
             }
 
             var file = (FileNode)existing;
+            var length = append ? (long)file.Length + content.Length : content.Length;
+            delta = length - file.Length;
+
+            // Checked before the bytes are put together, so what is refused is never allocated.
+            EnsureCapacity(length, delta, newFile: false);
+
             if (append)
             {
-                final = new byte[file.Length + content.Length];
+                final = new byte[length];
                 file.Content.CopyTo(final);
                 content.CopyTo(final, file.Length);
             }
@@ -540,9 +621,6 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
             {
                 final = content;
             }
-
-            delta = final.Length - file.Length;
-            EnsureCapacity(final.Length, delta, newFile: false);
 
             file.Replace(final);
             file.ModifiedAt = _time.GetUtcNow();
@@ -555,6 +633,7 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
             return;
         }
 
+        EnsureDepth(path, parent);
         final = content;
         EnsureCapacity(final.Length, final.Length, newFile: true);
 
@@ -593,6 +672,7 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
             return;
         }
 
+        EnsureDepth(path, parent);
         EnsureCapacity(content.Length, content.Length, newFile: true);
 
         var now = _time.GetUtcNow();
@@ -604,9 +684,9 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
 
     private void EnsureCapacity(long fileSize, long delta, bool newFile)
     {
-        if (fileSize > Limits.MaxFileBytes)
+        if (fileSize > Limits.MaxFileBytes || fileSize > Array.MaxLength)
         {
-            throw FsErrors.QuotaExceeded($"file exceeds {Limits.MaxFileBytes} bytes");
+            throw FsErrors.QuotaExceeded($"file exceeds {Math.Min(Limits.MaxFileBytes, Array.MaxLength)} bytes");
         }
 
         if (_totalBytes + delta > Limits.MaxTotalBytes)
@@ -646,23 +726,71 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
         }
     }
 
+    /// <summary>
+    /// Refuses a new entry of <paramref name="parent"/> that would lie deeper than the filesystem
+    /// allows, however short the path that reached it: a link on the way hides the levels
+    /// behind it from <see cref="EnsureDepth(VPath)"/>.
+    /// </summary>
+    private void EnsureDepth(VPath path, DirectoryNode parent)
+    {
+        if (parent.Depth + 1 > Limits.MaxDepth)
+        {
+            throw FsErrors.InvalidArgument(path, "Directory nesting too deep");
+        }
+    }
+
+    /// <summary>Refuses a move that would take <paramref name="node"/>, or anything below it, past the depth limit.</summary>
+    private void EnsureMovedDepth(VPath to, Node node, DirectoryNode fromParent, DirectoryNode toParent)
+    {
+        var depth = toParent.Depth;
+
+        // A tree that goes no deeper than it was is within the limit already: only one that
+        // does is walked.
+        if (depth <= fromParent.Depth)
+        {
+            return;
+        }
+
+        var pending = new Stack<(Node Node, long Depth)>([(node, depth + 1L)]);
+        while (pending.TryPop(out var next))
+        {
+            if (next.Depth > Limits.MaxDepth)
+            {
+                throw FsErrors.InvalidArgument(to, "Directory nesting too deep");
+            }
+
+            if (next.Node is DirectoryNode directory)
+            {
+                foreach (var child in directory.Children.Values)
+                {
+                    pending.Push((child, next.Depth + 1));
+                }
+            }
+        }
+    }
+
+    /// <summary>
+    /// Gives back what <paramref name="node"/> and everything below it was counted for. A loop,
+    /// not a recursion: a tree's depth is a script's to choose within the limit a host set.
+    /// </summary>
     private void ReleaseAccounting(Node node)
     {
-        switch (node)
+        var pending = new Stack<Node>([node]);
+        while (pending.TryPop(out var next))
         {
-            case FileNode file:
-                _totalBytes -= file.Length;
-                _fileCount--;
-                break;
-
-            case DirectoryNode dir:
+            if (next is DirectoryNode directory)
+            {
                 _directoryCount--;
-                foreach (var child in dir.Children.Values)
+                foreach (var child in directory.Children.Values)
                 {
-                    ReleaseAccounting(child);
+                    pending.Push(child);
                 }
-
-                break;
+            }
+            else
+            {
+                _totalBytes -= next.Size;
+                _fileCount--;
+            }
         }
     }
 
@@ -846,6 +974,9 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
 
         public int Length { get; private set; }
 
+        /// <summary>The bytes held in the tree for this file, <see cref="Length"/> and the room past it.</summary>
+        public int Capacity => _data.Length;
+
         public ReadOnlySpan<byte> Content => Data.AsSpan(0, Length);
 
         public override FileType Type => FileType.File;
@@ -910,14 +1041,49 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
                 // Bytes past the end may hold what a shrink left there.
                 data.AsSpan(Length, length - Length).Clear();
             }
+            else if (length < Length && length < data.Length / 2)
+            {
+                // The quota is given back for what was cut, so the memory has to be too.
+                _data = data.AsSpan(0, length).ToArray();
+            }
 
             Length = length;
         }
     }
 
-    private sealed class DirectoryNode(DateTimeOffset now) : Node(now)
+    private sealed class DirectoryNode(DateTimeOffset now, DirectoryNode? parent) : Node(now)
     {
-        public DirectoryNode(DateTimeOffset now, int mode) : this(now) => Mode = mode;
+        /// <summary>The directory holding this one; null for the root.</summary>
+        public DirectoryNode? Parent { get; set; } = parent;
+
+        /// <summary>How many directories lie above this one: 0 for the root.</summary>
+        public int Depth
+        {
+            get
+            {
+                var depth = 0;
+                for (var above = Parent; above is not null; above = above.Parent)
+                {
+                    depth++;
+                }
+
+                return depth;
+            }
+        }
+
+        /// <summary>Whether <paramref name="other"/> is this directory or lies below it.</summary>
+        public bool Contains(DirectoryNode other)
+        {
+            for (var at = other; at is not null; at = at.Parent)
+            {
+                if (ReferenceEquals(at, this))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
 
         public Dictionary<string, Node> Children { get; } = new(StringComparer.Ordinal);
 
@@ -934,6 +1100,6 @@ public sealed class InMemoryFileSystem : IRandomAccessFileSystem
 
         public override FileType Type => FileType.Symlink;
 
-        public override long Size => Target.Length;
+        public override long Size { get; } = System.Text.Encoding.UTF8.GetByteCount(target);
     }
 }

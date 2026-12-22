@@ -13,9 +13,14 @@ public sealed record DockerOptions
     public ImageStore? ImageStore { get; init; }
 
     /// <summary>
-    /// The images a script may run or pull, as patterns matched against the reference as typed and
-    /// in its short and canonical forms (<c>python:3.14-slim</c>, <c>docker.io/library/python:3.14-slim</c>);
-    /// <c>*</c> matches any run of characters. Empty by default: no image at all, until the host names some.
+    /// The images a script may run or pull, as patterns read the way a reference is
+    /// (<c>[registry/]repository[:tag][@digest]</c>), with <c>*</c> for any run of characters within
+    /// one of those parts. A pattern without a registry names Docker Hub's images
+    /// (<c>python:3.*</c>, <c>acme/*</c>); another registry's need its host in the pattern
+    /// (<c>ghcr.io/acme/*</c>, <c>*.example.com/app:*</c>). Without a tag it is <c>latest</c>, or any
+    /// tag when the name ends in <c>*</c>. A reference by digest takes a pattern that names the
+    /// digest or allows every tag. <c>*</c> alone allows any image of any registry. Empty by
+    /// default: no image at all, until the host names some.
     /// </summary>
     public IReadOnlyList<string> AllowedImages { get; init; } = [];
 
@@ -46,9 +51,19 @@ public sealed record DockerOptions
     /// <summary>The most output kept for <c>docker logs</c>, per stream and container. Default 1 MiB.</summary>
     public int MaxLogBytes { get; init; } = 1 << 20;
 
+    /// <summary>
+    /// The most exited containers whose record and output are kept, for <c>docker ps -a</c> and
+    /// <c>docker logs</c>; the oldest go first. Default 64.
+    /// </summary>
+    public int MaxExitedContainers { get; init; } = 64;
+
     /// <summary>Where the sandbox's host diagnostics go; default nowhere.</summary>
     public Action<string>? Log { get; init; }
 
-    /// <summary>Anything else for each container, applied after what the command sets.</summary>
+    /// <summary>
+    /// Anything else for each container, applied after what the command sets, so that it wins over
+    /// the script's options (<c>-e</c>, <c>-u</c>, <c>-w</c>). A network it gives is not given to a
+    /// container run with <c>--network none</c>.
+    /// </summary>
     public Action<ContainerBuilder>? ConfigureContainer { get; init; }
 }

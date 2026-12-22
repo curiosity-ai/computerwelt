@@ -322,6 +322,7 @@ internal sealed class PyBrowserContext : PlaywrightObject
             var cookies = Bridge.Block(() => urls is null
                 ? _context.CookiesAsync()
                 : _context.CookiesAsync(urls));
+            Bridge.Bounded(cookies.SelectMany(static c => new[] { c.Name, c.Value, c.Domain, c.Path }), arguments.Name);
             return new PyList([.. cookies.Select(FromCookie)]);
         }),
 

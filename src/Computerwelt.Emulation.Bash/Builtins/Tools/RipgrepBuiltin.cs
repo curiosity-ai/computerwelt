@@ -14,7 +14,7 @@ namespace Computerwelt.Emulation.Bash.Builtins;
 /// </remarks>
 public sealed class RipgrepBuiltin : IBuiltin
 {
-    private static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(1);
 
     /// <inheritdoc />
     public string Name => "rg";
@@ -151,12 +151,13 @@ public sealed class RipgrepBuiltin : IBuiltin
         }
 
         var files = await context.ReadOperandsAsync(operands, cancellationToken);
-        var output = new StringBuilder();
+        var output = new OutputText(context.Budget);
         var showNames = files.Count > 1;
         var matched = false;
 
         foreach (var (name, content) in files)
         {
+            context.Budget.CheckAllocation(TextHelpers.SizeOfLines(content));
             var lines = content.Length == 0
                 ? []
                 : (content.EndsWith('\n') ? content[..^1] : content).Split('\n');
@@ -166,6 +167,9 @@ public sealed class RipgrepBuiltin : IBuiltin
             for (var i = 0; i < lines.Length; i++)
             {
                 context.Budget.ChargeWork(1);
+
+                // A line may take as long as a match may, and there may be any number of lines.
+                context.Budget.ThrowIfExpired();
 
                 if (regex.IsMatch(lines[i]) == invert)
                 {

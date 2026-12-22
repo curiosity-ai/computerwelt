@@ -31,8 +31,8 @@ public sealed class Codex : AgentCli<Codex>
     /// <summary>An OpenAI API key (<c>OPENAI_API_KEY</c>, and <c>CODEX_API_KEY</c>, which <c>codex exec</c> reads).</summary>
     public Codex WithApiKey(string apiKey)
     {
-        WithEnvironmentVariable("CODEX_API_KEY", apiKey);
-        return WithEnvironmentVariable("OPENAI_API_KEY", apiKey);
+        WithSecretEnvironmentVariable("CODEX_API_KEY", apiKey);
+        return WithSecretEnvironmentVariable("OPENAI_API_KEY", apiKey);
     }
 
     /// <summary>Another OpenAI-compatible endpoint (<c>OPENAI_BASE_URL</c>); its host is allowed.</summary>

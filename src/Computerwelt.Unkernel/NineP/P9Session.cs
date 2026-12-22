@@ -90,7 +90,7 @@ internal sealed class P9Session(P9Export exp, int msize)
         if (saved.Count > P9.MaxFids) throw new MountException("EINVAL", $"{Export.Name}: the snapshot has {saved.Count} fids (at most {P9.MaxFids})");
         foreach (P9FidSnapshot s in saved)
         {
-            if (!s.Path.StartsWith('/')) throw new MountException("EINVAL", $"{Export.Name}: the snapshot has a fid at a relative path");
+            if (!P9.IsWalked(s.Path)) throw new MountException("EINVAL", $"{Export.Name}: the snapshot has a fid at a path that is not one from the root");
             var f = new Fid(s.Path, s.Type) { PathGone = s.Gone, Dir = s.Dir is null ? null : [.. s.Dir] };
             _fids[s.Fid] = f;
             if (!f.PathGone)

@@ -1,5 +1,3 @@
-using System.Text;
-
 namespace Computerwelt.Emulation.Bash.Builtins.Jq;
 
 /// <summary>
@@ -22,7 +20,7 @@ internal sealed record JqRuntime(JsonObject Environment, ExecutionBudget Budget)
     public long Now { get; init; }
 
     /// <summary>Diagnostics written by <c>debug</c> and <c>stderr</c>.</summary>
-    public StringBuilder Stderr { get; } = new();
+    public OutputText Stderr { get; } = new(Budget);
 }
 
 /// <summary>
@@ -45,6 +43,9 @@ internal sealed record JqRuntime(JsonObject Environment, ExecutionBudget Budget)
 internal sealed class JqEvaluator(JqRuntime runtime)
 {
     private readonly JqRuntime _runtime = runtime;
+
+    /// <summary>What the filter's running parts hold; a root of the budget's.</summary>
+    public JqMemory Memory { get; } = new();
 
     /// <summary>The runtime this evaluator was created for.</summary>
     public JqRuntime Runtime => _runtime;
@@ -71,7 +72,7 @@ internal sealed class JqEvaluator(JqRuntime runtime)
                 return Recurse(input);
 
             case JqPipe pipe:
-                return Eval(pipe.Left, input, scope).SelectMany(value => Eval(pipe.Right, value, scope));
+                return EvalPipe(pipe, input, scope);
 
             case JqComma comma:
                 return Eval(comma.Left, input, scope).Concat(Eval(comma.Right, input, scope));
@@ -103,7 +104,7 @@ internal sealed class JqEvaluator(JqRuntime runtime)
                 return EvalInterpolation(interpolation, input, scope);
 
             case JqArrayCons array:
-                return [new JsonArray(array.Body is null ? [] : Eval(array.Body, input, scope).ToList())];
+                return [JqBudget.Note(new JsonArray(array.Body is null ? [] : Memory.Collect(Eval(array.Body, input, scope))))];
 
             case JqObjectCons json:
                 return EvalObject(json.Entries, 0, new JsonObject(), input, scope);
@@ -112,7 +113,7 @@ internal sealed class JqEvaluator(JqRuntime runtime)
                 return [EvalVariable(variable.Name, scope)];
 
             case JqFormat format:
-                return [new JsonString(JqFormats.Apply(format.Name, input))];
+                return [JqBudget.Note(new JsonString(JqFormats.Apply(format.Name, input)))];
 
             case JqFuncDef definition:
                 return EvalFuncDef(definition, input, scope);
@@ -140,6 +141,21 @@ internal sealed class JqEvaluator(JqRuntime runtime)
 
             default:
                 throw new JqException("jq: error: unsupported filter");
+        }
+    }
+
+    private IEnumerable<JsonValue> EvalPipe(JqPipe node, JsonValue input, JqScope scope)
+    {
+        using var held = Memory.Hold();
+
+        foreach (var value in Eval(node.Left, input, scope))
+        {
+            held.Value = value;
+
+            foreach (var result in Eval(node.Right, value, scope))
+            {
+                yield return result;
+            }
         }
     }
 
@@ -194,6 +210,7 @@ internal sealed class JqEvaluator(JqRuntime runtime)
             {
                 foreach (var item in array.Items)
                 {
+                    JqBudget.Step();
                     yield return item;
                 }
 
@@ -319,11 +336,15 @@ internal sealed class JqEvaluator(JqRuntime runtime)
             }
         }
 
+        using var held = Memory.Hold();
+
         foreach (var right in Eval(node.Right, input, scope))
         {
+            held.Value = right;
+
             foreach (var left in Eval(node.Left, input, scope))
             {
-                yield return JqValues.Binary(node.Operator, left, right);
+                yield return JqBudget.Note(JqValues.Binary(node.Operator, left, right));
             }
         }
     }
@@ -438,10 +459,14 @@ internal sealed class JqEvaluator(JqRuntime runtime)
         }
 
         var part = (JqNode)node.Parts[index];
+        using var held = Memory.Hold();
+        held.Text = prefix;
 
         foreach (var value in Eval(part, input, scope))
         {
             var rendered = node.Format is null ? JqValues.ToText(value) : JqFormats.Apply(node.Format, value);
+
+            JqBudget.NoteBytes(2L * ((long)prefix.Length + rendered.Length));
 
             foreach (var result in Interpolate(node, index + 1, prefix + rendered, input, scope))
             {
@@ -463,6 +488,8 @@ internal sealed class JqEvaluator(JqRuntime runtime)
             yield break;
         }
 
+        using var held = Memory.Hold();
+
         foreach (var key in Eval(entries[index].Key, input, scope))
         {
             if (key is not JsonString name)
@@ -474,6 +501,7 @@ internal sealed class JqEvaluator(JqRuntime runtime)
             {
                 var next = new JsonObject(accumulated);
                 next.Set(name.Value, value);
+                held.Value = JqBudget.Note(next);
 
                 foreach (var result in EvalObject(entries, index + 1, next, input, scope))
                 {
@@ -587,20 +615,40 @@ internal sealed class JqEvaluator(JqRuntime runtime)
             return Eval(closure.Body, input, scope);
         }
 
-        var name = closure.Parameters[index][1..];
+        return BindValueParameter(closure, arguments, index, scope, input, callerScope);
+    }
 
-        return Eval(arguments[index], input, callerScope).SelectMany(value =>
+    private IEnumerable<JsonValue> BindValueParameter(
+        JqClosure closure,
+        IReadOnlyList<JqNode> arguments,
+        int index,
+        JqScope scope,
+        JsonValue input,
+        JqScope callerScope)
+    {
+        var name = closure.Parameters[index][1..];
+        using var held = Memory.Hold();
+
+        foreach (var value in Eval(arguments[index], input, callerScope))
         {
+            held.Value = value;
             var bound = scope.WithVariable(name, value);
             bound = bound.WithFunction(name, 0, new JqClosure([], new JqLiteral(value)) { Scope = bound });
-            return BindValueParameters(closure, arguments, index + 1, bound, input, callerScope);
-        });
+
+            foreach (var result in BindValueParameters(closure, arguments, index + 1, bound, input, callerScope))
+            {
+                yield return result;
+            }
+        }
     }
 
     private IEnumerable<JsonValue> EvalBind(JqBind node, JsonValue input, JqScope scope)
     {
+        using var held = Memory.Hold();
+
         foreach (var value in Eval(node.Source, input, scope))
         {
+            held.Value = value;
             var bound = BindPattern(node.Patterns, value, scope);
 
             foreach (var result in Eval(node.Body, input, bound))
@@ -665,9 +713,12 @@ internal sealed class JqEvaluator(JqRuntime runtime)
 
     private IEnumerable<JsonValue> EvalReduce(JqReduce node, JsonValue input, JqScope scope)
     {
+        using var held = Memory.Hold();
+
         foreach (var seed in Eval(node.Init, input, scope))
         {
             var accumulator = seed;
+            held.Value = seed;
 
             foreach (var item in Eval(node.Source, input, scope))
             {
@@ -682,6 +733,7 @@ internal sealed class JqEvaluator(JqRuntime runtime)
                 }
 
                 accumulator = next ?? JsonNull.Instance;
+                held.Value = accumulator;
             }
 
             yield return accumulator;
@@ -690,9 +742,12 @@ internal sealed class JqEvaluator(JqRuntime runtime)
 
     private IEnumerable<JsonValue> EvalForeach(JqForeach node, JsonValue input, JqScope scope)
     {
+        using var held = Memory.Hold();
+
         foreach (var seed in Eval(node.Init, input, scope))
         {
             var accumulator = seed;
+            held.Value = seed;
 
             foreach (var item in Eval(node.Source, input, scope))
             {
@@ -701,6 +756,7 @@ internal sealed class JqEvaluator(JqRuntime runtime)
                 foreach (var stepped in Eval(node.Update, accumulator, bound))
                 {
                     accumulator = stepped;
+                    held.Value = stepped;
 
                     if (node.Extract is null)
                     {
@@ -782,6 +838,8 @@ internal sealed class JqEvaluator(JqRuntime runtime)
     /// <summary>The input and, depth-first, everything reachable inside it.</summary>
     public static IEnumerable<JsonValue> Recurse(JsonValue value)
     {
+        HostStack.Ensure();
+        JqBudget.Step();
         yield return value;
 
         switch (value)
@@ -817,7 +875,7 @@ internal sealed class JqEvaluator(JqRuntime runtime)
     /// <summary>Renders a value for an error message, as jq does: type then value.</summary>
     public static string Describe(JsonValue value)
     {
-        var text = value.ToString();
+        var text = JsonWriter.Preview(value, 11);
         return $"{value.TypeName} ({(text.Length > 11 ? text[..10] + "..." : text)})";
     }
 }

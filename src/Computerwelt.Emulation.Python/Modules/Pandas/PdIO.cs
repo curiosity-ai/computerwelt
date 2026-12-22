@@ -812,7 +812,26 @@ internal static class PdIO
 
         public string Array(IEnumerable<string> items) => "[" + string.Join(",", items) + "]";
 
-        public string Value(PyObject value) => value switch
+        public string Value(PyObject value)
+        {
+            // Only what nests is charged; a table is mostly leaves.
+            if (value is PyList or PyTuple or PyDict)
+            {
+                using var level = RecursionGuard.Descend();
+                return Nested(value);
+            }
+
+            return Leaf(value);
+        }
+
+        private string Nested(PyObject value) => value switch
+        {
+            PyList list => Array(list.Items.Select(Value)),
+            PyTuple tuple => Array(tuple.Items.Select(Value)),
+            _ => ObjectRaw(((PyDict)value).Entries.Select(e => (Pd.Text(e.Key), Value(e.Value)))),
+        };
+
+        private string Leaf(PyObject value) => value switch
         {
             PyNone or PdNaT or PdNA => "null",
             PyFloat number when !double.IsFinite(number.Value) => "null",
@@ -821,9 +840,6 @@ internal static class PdIO
             PyFloat number => Number(number.Value),
             PyStr text => String(text.Value),
             PdTimestamp moment => iso ? String(moment.Text(false).Replace(' ', 'T') + (moment.Parts.Microsecond == 0 ? ".000" : string.Empty)) : ((moment.Nanoseconds / 1_000_000L).ToString(CultureInfo.InvariantCulture)),
-            PyList list => Array(list.Items.Select(Value)),
-            PyTuple tuple => Array(tuple.Items.Select(Value)),
-            PyDict dict => ObjectRaw(dict.Entries.Select(e => (Pd.Text(e.Key), Value(e.Value)))),
             _ => String(value.Display()),
         };
 

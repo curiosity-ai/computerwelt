@@ -54,7 +54,7 @@ public sealed class FileBuiltin : IBuiltin
             return ExecResult.Usage(Name, "missing operand");
         }
 
-        var output = new StringBuilder();
+        var output = new OutputText(context.Budget);
 
         foreach (var operand in operands)
         {
@@ -188,12 +188,12 @@ public sealed class StringsBuiltin : IBuiltin
             operands.Add(argument);
         }
 
-        var output = new StringBuilder();
+        var output = new OutputText(context.Budget);
 
         foreach (var (_, content) in await context.ReadOperandsAsync(operands, cancellationToken))
         {
             context.Budget.ChargeWork(content.Length);
-            var run = new StringBuilder();
+            var run = new OutputText(context.Budget);
 
             foreach (var c in content)
             {
@@ -212,7 +212,7 @@ public sealed class StringsBuiltin : IBuiltin
         return ExecResult.Ok(output.ToString());
     }
 
-    private static void Flush(StringBuilder output, StringBuilder run, int minimum)
+    private static void Flush(OutputText output, OutputText run, int minimum)
     {
         if (run.Length >= minimum)
         {
@@ -288,6 +288,7 @@ public sealed class ColumnBuiltin : IBuiltin
         var content = string.Concat((await context.ReadOperandsAsync(operands, cancellationToken))
             .Select(static file => file.Content));
 
+        context.Budget.HoldMemory(TextHelpers.SizeOfLines(content));
         var lines = content.Length == 0
             ? []
             : (content.EndsWith('\n') ? content[..^1] : content).Split('\n');
@@ -298,11 +299,14 @@ public sealed class ColumnBuiltin : IBuiltin
         }
 
         context.Budget.ChargeWork(lines.Length);
-        return ExecResult.Ok(table ? Table(lines, separator) : Fill(lines));
+        return ExecResult.Ok(table ? Table(context.Budget, lines, separator) : Fill(lines));
     }
 
-    private static string Table(string[] lines, string? separator)
+    private static string Table(ExecutionBudget budget, string[] lines, string? separator)
     {
+        // A line of separators is a cell per character.
+        budget.HoldMemory(lines.Sum(static line => 20L * line.Length));
+
         var rows = lines
             .Select(line => separator is null
                 ? line.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries)
@@ -324,14 +328,19 @@ public sealed class ColumnBuiltin : IBuiltin
             }
         }
 
-        var output = new StringBuilder();
+        var output = new OutputText(budget);
 
         foreach (var row in rows)
         {
             for (var i = 0; i < row.Length; i++)
             {
                 // The last column is not padded, so lines have no trailing blanks.
-                output.Append(i == row.Length - 1 ? row[i] : row[i].PadRight(widths[i] + 2));
+                output.Append(row[i]);
+
+                if (i < row.Length - 1)
+                {
+                    output.Append(' ', widths[i] + 2 - row[i].Length);
+                }
             }
 
             output.Append('\n');
@@ -409,7 +418,7 @@ public sealed class TreeBuiltin : IBuiltin
             return ExecResult.Error($"{root} [error opening dir]\n\n0 directories, 0 files\n", ExitCodes.Failure);
         }
 
-        var output = new StringBuilder().Append(root).Append('\n');
+        var output = new OutputText(context.Budget).Append(root).Append('\n');
         var counts = (Directories: 0, Files: 0);
         await WalkAsync(context, path, string.Empty, showAll, directoriesOnly, output, counts, cancellationToken);
 
@@ -430,10 +439,12 @@ public sealed class TreeBuiltin : IBuiltin
         string prefix,
         bool showAll,
         bool directoriesOnly,
-        StringBuilder output,
+        OutputText output,
         (int Directories, int Files) counts,
         CancellationToken cancellationToken)
     {
+        HostStack.Ensure();
+        context.Budget.ThrowIfExpired();
         context.Budget.ChargeWork(1);
         var entries = (await context.FileSystem.ReadDirectoryAsync(path, cancellationToken))
             .Where(entry => showAll || !entry.Name.StartsWith('.'))
@@ -445,7 +456,7 @@ public sealed class TreeBuiltin : IBuiltin
             var entry = entries[i];
             var last = i == entries.Count - 1;
             var child = path.Join(entry.Name);
-            var isDirectory = (await context.FileSystem.StatAsync(child, cancellationToken)).IsDirectory;
+            var isDirectory = await CpBuiltin.IsDirectoryAsync(context, child, cancellationToken);
 
             if (directoriesOnly && !isDirectory)
             {
@@ -454,7 +465,8 @@ public sealed class TreeBuiltin : IBuiltin
 
             output.Append(prefix).Append(last ? "└── " : "├── ").Append(entry.Name).Append('\n');
 
-            if (isDirectory)
+            // A link to a directory is listed as one and not entered, as tree does without -l.
+            if (entry.IsDirectory)
             {
                 await WalkAsync(
                     context,
@@ -475,6 +487,9 @@ public sealed class TreeBuiltin : IBuiltin
         bool showAll,
         CancellationToken cancellationToken)
     {
+        HostStack.Ensure();
+        context.Budget.ThrowIfExpired();
+        context.Budget.ChargeWork(1);
         var directories = 0;
         var files = 0;
 
@@ -487,9 +502,15 @@ public sealed class TreeBuiltin : IBuiltin
 
             var child = path.Join(entry.Name);
 
-            if ((await context.FileSystem.StatAsync(child, cancellationToken)).IsDirectory)
+            if (await CpBuiltin.IsDirectoryAsync(context, child, cancellationToken))
             {
                 directories++;
+
+                if (!entry.IsDirectory)
+                {
+                    continue;
+                }
+
                 var nested = await CountAsync(context, child, showAll, cancellationToken);
                 directories += nested.Directories;
                 files += nested.Files;
@@ -535,7 +556,7 @@ public sealed class PagerBuiltin : IBuiltin
             return ExecResult.Ok(context.StdinText);
         }
 
-        var output = new StringBuilder();
+        var output = new OutputText(context.Budget);
 
         foreach (var operand in operands)
         {

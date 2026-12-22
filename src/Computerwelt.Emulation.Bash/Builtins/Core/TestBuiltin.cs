@@ -24,7 +24,8 @@ public sealed class TestBuiltin : IBuiltin
     /// <inheritdoc />
     public async ValueTask<ExecResult> ExecuteAsync(BuiltinContext context, CancellationToken cancellationToken = default)
     {
-        var arguments = context.Arguments;
+        // Slices of one array: a long list of `-a`s would otherwise copy its rest at every one.
+        ArraySegment<string> arguments = context.Arguments.ToArray();
 
         // `[` requires a closing `]`, which is otherwise just another argument.
         if (Name == "[")
@@ -34,7 +35,7 @@ public sealed class TestBuiltin : IBuiltin
                 return ExecResult.Usage("[", "missing `]'");
             }
 
-            arguments = [.. arguments.Take(arguments.Count - 1)];
+            arguments = arguments[..^1];
         }
 
         try
@@ -48,7 +49,47 @@ public sealed class TestBuiltin : IBuiltin
         }
     }
 
-    private static async ValueTask<bool> EvaluateAsync(BuiltinContext context, IReadOnlyList<string> arguments, CancellationToken cancellationToken)
+    private static async ValueTask<bool> EvaluateAsync(BuiltinContext context, ArraySegment<string> arguments, CancellationToken cancellationToken)
+    {
+        // Looked for again only while there may be one: each search reads the whole rest.
+        var mayHaveOr = true;
+
+        while (true)
+        {
+            if (await EvaluateByCountAsync(context, arguments, cancellationToken) is { } simple)
+            {
+                return simple;
+            }
+
+            // Longer expressions are joined by -a / -o, which bind less tightly than the
+            // primaries; -o less tightly than -a.
+            var or = mayHaveOr ? arguments.AsSpan().IndexOf("-o") : -1;
+            mayHaveOr = or >= 0;
+            var split = or >= 0 ? or : arguments.AsSpan().IndexOf("-a");
+
+            if (split < 0)
+            {
+                return arguments[0].Length > 0;
+            }
+
+            context.Budget.Poll(split + 1);
+
+            // The left side holds nothing that binds as loosely, so this goes two calls deep at
+            // most; the right side is the next turn of the loop.
+            if (await EvaluateAsync(context, arguments[..split], cancellationToken) == (or >= 0))
+            {
+                return or >= 0;
+            }
+
+            arguments = arguments[(split + 1)..];
+        }
+    }
+
+    /// <summary>
+    /// Applies the POSIX rule for the number of operands, or returns null when there are too many
+    /// for one.
+    /// </summary>
+    private static async ValueTask<bool?> EvaluateByCountAsync(BuiltinContext context, ArraySegment<string> arguments, CancellationToken cancellationToken)
     {
         switch (arguments.Count)
         {
@@ -75,12 +116,12 @@ public sealed class TestBuiltin : IBuiltin
 
                 if (arguments[0] == "!")
                 {
-                    return !await EvaluateAsync(context, [arguments[1], arguments[2]], cancellationToken);
+                    return !await EvaluateAsync(context, arguments[1..], cancellationToken);
                 }
 
                 if (arguments[0] == "(" && arguments[2] == ")")
                 {
-                    return await EvaluateAsync(context, [arguments[1]], cancellationToken);
+                    return await EvaluateAsync(context, arguments[1..2], cancellationToken);
                 }
 
                 return arguments[0].Length > 0;
@@ -88,42 +129,13 @@ public sealed class TestBuiltin : IBuiltin
             case 4:
                 if (arguments[0] == "!")
                 {
-                    return !await EvaluateAsync(context, [.. arguments.Skip(1)], cancellationToken);
+                    return !await EvaluateAsync(context, arguments[1..], cancellationToken);
                 }
 
                 break;
         }
 
-        // Longer expressions are joined by -a / -o, which bind less tightly than the
-        // primaries and are left-associative.
-        return await EvaluateListAsync(context, arguments, cancellationToken);
-    }
-
-    private static async ValueTask<bool> EvaluateListAsync(BuiltinContext context, IReadOnlyList<string> arguments, CancellationToken cancellationToken)
-    {
-        for (var i = 0; i < arguments.Count; i++)
-        {
-            if (arguments[i] != "-o")
-            {
-                continue;
-            }
-
-            return await EvaluateAsync(context, [.. arguments.Take(i)], cancellationToken)
-                || await EvaluateAsync(context, [.. arguments.Skip(i + 1)], cancellationToken);
-        }
-
-        for (var i = 0; i < arguments.Count; i++)
-        {
-            if (arguments[i] != "-a")
-            {
-                continue;
-            }
-
-            return await EvaluateAsync(context, [.. arguments.Take(i)], cancellationToken)
-                && await EvaluateAsync(context, [.. arguments.Skip(i + 1)], cancellationToken);
-        }
-
-        return arguments.Count > 0 && arguments[0].Length > 0;
+        return null;
     }
 
     private static async ValueTask<bool> EvaluateUnaryAsync(BuiltinContext context, string op, string operand, CancellationToken cancellationToken)

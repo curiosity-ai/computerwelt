@@ -31,6 +31,20 @@ public static partial class ZoneinfoModule
     [GeneratedRegex(@"\A[A-Za-z0-9_+\-]+(?:/[A-Za-z0-9_+\-.]+)*\z")]
     private static partial Regex KeyPattern();
 
+    /// <summary>
+    /// Whether <paramref name="key"/> is a file of the host's zone directory that depends on the
+    /// host: the link to its own zone, or the rules an administrator chose as the default.
+    /// </summary>
+    private static bool IsHostZone(string key)
+    {
+        // Judged by the last part, since the directory repeats itself (`posix/`, `right/`), and
+        // without case, since some hosts look a zone up that way.
+        var name = key[(key.LastIndexOf('/') + 1)..];
+
+        return name.StartsWith("local", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("posixrules", StringComparison.OrdinalIgnoreCase);
+    }
+
     /// <summary>Builds the module, with a cache of its own for this run.</summary>
     public static PyModuleObject Create()
     {
@@ -50,6 +64,13 @@ public static partial class ZoneinfoModule
 
             try
             {
+                // Keys that name no zone but whatever this host is set to. What they answer is
+                // the host's configuration, so here they are zones that do not exist.
+                if (IsHostZone(key))
+                {
+                    throw new TimeZoneNotFoundException();
+                }
+
                 zone = TimeZoneInfo.FindSystemTimeZoneById(key);
             }
             catch (Exception error) when (error is TimeZoneNotFoundException or InvalidTimeZoneException or ArgumentException or System.Security.SecurityException or IOException)
@@ -107,7 +128,7 @@ public static partial class ZoneinfoModule
         module.Add("TZPATH", new PyTuple([]));
         module.Add("available_timezones", new PyBuiltinFunction("available_timezones", _ =>
             new PySet(TimeZoneInfo.GetSystemTimeZones()
-                .Where(static zone => zone.HasIanaId && KeyPattern().IsMatch(zone.Id))
+                .Where(static zone => zone.HasIanaId && !IsHostZone(zone.Id) && KeyPattern().IsMatch(zone.Id))
                 .Select(static zone => (PyObject)new PyStr(zone.Id)))));
 
         return module;

@@ -69,7 +69,7 @@ public sealed class EchoBuiltin : IBuiltin
     private static string ExpandEscapes(string text, out bool suppressNewline)
     {
         suppressNewline = false;
-        var builder = new StringBuilder(text.Length);
+        var builder = new StringBuilder();
 
         for (var i = 0; i < text.Length; i++)
         {

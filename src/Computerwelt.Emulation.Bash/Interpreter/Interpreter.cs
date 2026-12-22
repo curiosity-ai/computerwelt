@@ -22,8 +22,15 @@ namespace Computerwelt.Emulation.Bash.Interpreter;
 public sealed class Interpreter
 {
     private readonly CommandTable _commands;
-    private readonly StringBuilder _stderr = new();
+    private OutputBuffer _stderr;
     private int _loopDepth;
+
+    /// <summary>
+    /// True while what a node returns can only end up in the output of this run, so that no more
+    /// of it need be kept than the run keeps. A pipe or a redirection around the node, which
+    /// could count or store all of it, turns this off.
+    /// </summary>
+    private bool _outputIsFinal;
 
     /// <summary>Creates an interpreter over the given state, filesystem and command table.</summary>
     public Interpreter(
@@ -36,6 +43,8 @@ public sealed class Interpreter
         FileSystem = fileSystem;
         Budget = budget;
         _commands = commands;
+        _stderr = new OutputBuffer(budget, bounded: true);
+        state.Budget = budget;
         Expander = new Expander(state, fileSystem, budget, RunSubstitutionAsync);
     }
 
@@ -79,8 +88,12 @@ public sealed class Interpreter
     /// <summary>Runs a whole script and returns its combined result.</summary>
     public async ValueTask<ExecResult> RunAsync(Script script, StreamData? stdin = null, CancellationToken cancellationToken = default)
     {
-        var stdout = new StringBuilder();
+        using var memory = Budget.EnterMemory();
+        Budget.AddRoot(State);
+
+        var stdout = new OutputBuffer(Budget, bounded: true);
         var result = ExecResult.Success;
+        _outputIsFinal = true;
         _standardInput ??= stdin is { } data ? new InputStream(data.ToString()) : null;
 
         foreach (var command in script.Commands)
@@ -92,7 +105,7 @@ public sealed class Interpreter
 
             result = await ExecuteAsync(command, stdin, cancellationToken);
             result = await ApplyErrTrapAsync(result, cancellationToken);
-            stdout.Append(result.Stdout.ToString());
+            stdout.Append(result.Stdout);
             AppendStderr(result.Stderr);
             State.LastExitCode = result.ExitCode;
 
@@ -113,10 +126,10 @@ public sealed class Interpreter
         return Finish(stdout, result.ExitCode);
     }
 
-    private ExecResult Finish(StringBuilder stdout, int exitCode)
+    private ExecResult Finish(in OutputBuffer stdout, int exitCode)
     {
-        var output = Truncate(stdout.ToString(), out var stdoutTruncated);
-        var errors = Truncate(_stderr.ToString(), out var stderrTruncated);
+        var output = Truncate(stdout.ToStream(), out var stdoutTruncated);
+        var errors = Truncate(_stderr.ToStream(), out var stderrTruncated);
 
         return new ExecResult
         {
@@ -128,19 +141,28 @@ public sealed class Interpreter
         };
     }
 
-    private StreamData Truncate(string text, out bool truncated)
+    private StreamData Truncate(StreamData data, out bool truncated)
     {
-        var data = StreamData.FromText(text);
         truncated = data.Length > Budget.Limits.MaxOutputBytes;
         return truncated ? data.Truncate((int)Budget.Limits.MaxOutputBytes) : data;
     }
 
-    private void AppendStderr(StreamData data)
+    private void AppendStderr(StreamData data) => _stderr.Append(data);
+
+    /// <summary>
+    /// Says whether output is on its way to the end of the run alone, and puts back what was so
+    /// before when disposed.
+    /// </summary>
+    private FinalOutputScope EnterOutput(bool final)
     {
-        if (!data.IsEmpty)
-        {
-            _stderr.Append(data.ToString());
-        }
+        var scope = new FinalOutputScope(this, _outputIsFinal);
+        _outputIsFinal &= final;
+        return scope;
+    }
+
+    private readonly struct FinalOutputScope(Interpreter interpreter, bool previous) : IDisposable
+    {
+        public void Dispose() => interpreter._outputIsFinal = previous;
     }
 
     /// <summary>Executes one node.</summary>
@@ -160,6 +182,8 @@ public sealed class Interpreter
         if (stdin is { } piped && SharesInput(node))
         {
             var savedInput = _standardInput;
+            using var memory = Budget.EnterMemory();
+            Budget.HoldMemory(2L * piped.Length);
             _standardInput = new InputStream(piped.ToString());
 
             try
@@ -180,31 +204,65 @@ public sealed class Interpreter
         node is WhileCommand or UntilCommand or ForCommand or ArithmeticForCommand
             or SelectCommand or CaseCommand or IfCommand or CompoundCommand or BraceGroup or Subshell;
 
+    /// <remarks>
+    /// Every kind of node expands words, and an expansion can fail, so what a failure does to
+    /// the script is decided here once rather than by each kind.
+    /// </remarks>
     private async ValueTask<ExecResult> DispatchNodeAsync(Node node, StreamData? stdin, CancellationToken cancellationToken)
     {
-        return node switch
+        try
         {
-            SimpleCommand simple => await ExecuteSimpleAsync(simple, stdin, cancellationToken),
-            Pipeline pipeline => await ExecutePipelineAsync(pipeline, stdin, cancellationToken),
-            CommandList list => await ExecuteListAsync(list, stdin, cancellationToken),
-            CompoundCommand compound => await ExecuteCompoundAsync(compound, stdin, cancellationToken),
-            IfCommand ifCommand => await ExecuteIfAsync(ifCommand, stdin, cancellationToken),
-            WhileCommand whileCommand => await ExecuteWhileAsync(whileCommand, stdin, negate: false, cancellationToken),
-            UntilCommand untilCommand => await ExecuteWhileAsync(
-                new WhileCommand(untilCommand.Condition, untilCommand.Body), stdin, negate: true, cancellationToken),
-            ForCommand forCommand => await ExecuteForAsync(forCommand, stdin, cancellationToken),
-            SelectCommand selectCommand => await ExecuteSelectAsync(selectCommand, cancellationToken),
-            CoprocessCommand coprocess => await ExecuteCoprocessAsync(coprocess, cancellationToken),
-            ArithmeticForCommand arithFor => await ExecuteArithmeticForAsync(arithFor, stdin, cancellationToken),
-            CaseCommand caseCommand => await ExecuteCaseAsync(caseCommand, stdin, cancellationToken),
-            Subshell subshell => await ExecuteSubshellAsync(subshell, stdin, cancellationToken),
-            BraceGroup group => await ExecuteAsync(group.Body, stdin, cancellationToken),
-            ArithmeticCommand arithmetic => await ExecuteArithmeticAsync(arithmetic, cancellationToken),
-            ConditionalCommand conditional => await ExecuteConditionalAsync(conditional, cancellationToken),
-            TimedCommand timed => await ExecuteTimedAsync(timed, stdin, cancellationToken),
-            FunctionDef definition => DefineFunction(definition),
-            _ => ExecResult.Success,
-        };
+            return node switch
+            {
+                SimpleCommand simple => await ExecuteSimpleAsync(simple, stdin, cancellationToken),
+                Pipeline pipeline => await ExecutePipelineAsync(pipeline, stdin, cancellationToken),
+                CommandList list => await ExecuteListAsync(list, stdin, cancellationToken),
+                CompoundCommand compound => await ExecuteCompoundAsync(compound, stdin, cancellationToken),
+                IfCommand ifCommand => await ExecuteIfAsync(ifCommand, stdin, cancellationToken),
+                WhileCommand whileCommand => await ExecuteWhileAsync(whileCommand, stdin, negate: false, cancellationToken),
+                UntilCommand untilCommand => await ExecuteWhileAsync(
+                    new WhileCommand(untilCommand.Condition, untilCommand.Body), stdin, negate: true, cancellationToken),
+                ForCommand forCommand => await ExecuteForAsync(forCommand, stdin, cancellationToken),
+                SelectCommand selectCommand => await ExecuteSelectAsync(selectCommand, cancellationToken),
+                CoprocessCommand coprocess => await ExecuteCoprocessAsync(coprocess, cancellationToken),
+                ArithmeticForCommand arithFor => await ExecuteArithmeticForAsync(arithFor, stdin, cancellationToken),
+                CaseCommand caseCommand => await ExecuteCaseAsync(caseCommand, stdin, cancellationToken),
+                Subshell subshell => await ExecuteSubshellAsync(subshell, stdin, cancellationToken),
+                BraceGroup group => await ExecuteAsync(group.Body, stdin, cancellationToken),
+                ArithmeticCommand arithmetic => await ExecuteArithmeticAsync(arithmetic, cancellationToken),
+                ConditionalCommand conditional => await ExecuteConditionalAsync(conditional, cancellationToken),
+                TimedCommand timed => await ExecuteTimedAsync(timed, stdin, cancellationToken),
+                FunctionDef definition => DefineFunction(definition),
+                _ => ExecResult.Success,
+            };
+        }
+        catch (GlobFailureException e)
+        {
+            // A `failglob` miss fails only the command that used the pattern.
+            return ExecResult.Error($"bash: {e.Message}\n", ExitCodes.Failure);
+        }
+        catch (CommandFailureException e)
+        {
+            return ExecResult.Error($"bash: {e.Message}\n", e.ExitCode);
+        }
+        catch (ShellException e) when (e.Kind is ShellErrorKind.FileSystem)
+        {
+            // The file behind a process substitution could not be made: the command that asked
+            // for it fails, as one whose redirection cannot be opened does.
+            return ExecResult.Error($"bash: {e.Message}\n", ExitCodes.Failure);
+        }
+        catch (ShellException e) when (e.Kind is ShellErrorKind.Internal or ShellErrorKind.PermissionDenied)
+        {
+            // An expansion error — `${x:?}` or `set -u` on an unset name — ends a
+            // non-interactive shell rather than the command. A subshell catches the exit
+            // and contains it, which is what bash does too.
+            return new ExecResult
+            {
+                Stderr = StreamData.FromText($"bash: {e.Message}\n"),
+                ExitCode = ExitCodes.Failure,
+                ControlFlow = ControlFlow.Exit(ExitCodes.Failure),
+            };
+        }
     }
 
     /// <summary>
@@ -260,6 +318,7 @@ public sealed class Interpreter
 
     private ExecResult DefineFunction(FunctionDef definition)
     {
+        Budget.NoteAllocation(ShellState.SizeOf(definition));
         State.Functions[definition.Name] = definition;
         return ExecResult.Success;
     }
@@ -273,11 +332,18 @@ public sealed class Interpreter
             var value = await Expander.EvaluateArithmeticAsync(command.Expression, cancellationToken);
             return ExecResult.FromExitCode(value != 0 ? 0 : 1);
         }
-        catch (ShellArithmeticException e)
+        catch (ShellException e) when (IsAssignmentOrArithmeticError(e))
         {
             return ExecResult.Error($"bash: {e.Message}\n", ExitCodes.Failure);
         }
     }
+
+    /// <summary>
+    /// True for the errors that fail an arithmetic command and leave the script running: bad
+    /// arithmetic, and assigning to a readonly variable.
+    /// </summary>
+    private static bool IsAssignmentOrArithmeticError(ShellException e) =>
+        e is ShellArithmeticException || e.Kind == ShellErrorKind.PermissionDenied;
 
     /// <summary>Runs a <c>time</c>-prefixed pipeline and reports how long it took.</summary>
     /// <remarks>
@@ -333,17 +399,38 @@ public sealed class Interpreter
             leftmost = inner.Left;
         }
 
-        var result = await ExecuteAsync(leftmost, stdin, cancellationToken);
+        // Each step hands on its status and its flow; its output goes straight to the list's.
+        using var memory = Budget.EnterMemory();
+        var stdout = new OutputBuffer(Budget, _outputIsFinal);
+        var stderr = new OutputBuffer(Budget, _outputIsFinal);
+
+        var result = Collect(await ExecuteAsync(leftmost, stdin, cancellationToken));
 
         for (var i = spine.Count - 1; i >= 0; i--)
         {
             Budget.ThrowIfExpired();
-            result = await ContinueListAsync(spine[i], result, cancellationToken);
+            result = Collect(await ContinueListAsync(spine[i], result, cancellationToken));
         }
 
-        return result;
+        return result with { Stdout = stdout.ToStream(), Stderr = stderr.ToStream() };
+
+        ExecResult Collect(ExecResult step)
+        {
+            if (step.Stdout.IsEmpty && step.Stderr.IsEmpty)
+            {
+                return step;
+            }
+
+            stdout.Append(step.Stdout);
+            stderr.Append(step.Stderr);
+            return step with { Stdout = StreamData.Empty, Stderr = StreamData.Empty };
+        }
     }
 
+    /// <summary>
+    /// Runs the right side of a list when its left side's result says to. Whatever the left side
+    /// printed has been collected already, so what comes back carries only what this step adds.
+    /// </summary>
     private async ValueTask<ExecResult> ContinueListAsync(CommandList list, ExecResult left, CancellationToken cancellationToken)
     {
         if (list.Operator == ListOperator.Sequence)
@@ -404,21 +491,27 @@ public sealed class Interpreter
     private async ValueTask<ExecResult> ExecutePipelineAsync(Pipeline pipeline, StreamData? stdin, CancellationToken cancellationToken)
     {
         var current = stdin;
-        var stderr = new StringBuilder();
+        using var memory = Budget.EnterMemory();
+        var stderr = new OutputBuffer(Budget, _outputIsFinal);
+        long held = 0;
         var statuses = new List<int>(pipeline.Stages.Count);
         ExecResult result = ExecResult.Success;
 
         for (var i = 0; i < pipeline.Stages.Count; i++)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            result = await ExecuteAsync(pipeline.Stages[i], current, cancellationToken);
-            statuses.Add(result.ExitCode);
-
             var last = i == pipeline.Stages.Count - 1;
+
+            using (EnterOutput(final: last))
+            {
+                result = await ExecuteAsync(pipeline.Stages[i], current, cancellationToken);
+            }
+
+            statuses.Add(result.ExitCode);
 
             if (last)
             {
-                stderr.Append(result.Stderr.ToString());
+                stderr.Append(result.Stderr);
                 break;
             }
 
@@ -430,9 +523,13 @@ public sealed class Interpreter
             }
             else
             {
-                stderr.Append(result.Stderr.ToString());
+                stderr.Append(result.Stderr);
                 current = result.Stdout;
             }
+
+            Budget.ReleaseMemory(held);
+            held = current.Value.Length;
+            Budget.HoldMemory(held);
 
             if (!result.ControlFlow.IsNone)
             {
@@ -457,7 +554,7 @@ public sealed class Interpreter
 
         return result with
         {
-            Stderr = StreamData.FromText(stderr.ToString()),
+            Stderr = stderr.ToStream(),
             ExitCode = exitCode,
             // `! cmd` is an explicit test of failure, so it must not trip errexit.
             ErrExitSuppressed = pipeline.Negated,
@@ -475,9 +572,12 @@ public sealed class Interpreter
         // A redirection on a compound command scopes one input stream to its whole body,
         // which is what lets a `while read` loop advance through the file.
         var saved = _standardInput;
+        using var memory = Budget.EnterMemory();
+        using var output = EnterOutput(final: compound.Redirects.Count == 0);
 
         if (compound.Redirects.Any(static r => r.Kind is RedirectKind.Input or RedirectKind.HereDocument or RedirectKind.HereString))
         {
+            Budget.HoldMemory(2L * (redirection.Stdin?.Length ?? 0));
             _standardInput = new InputStream(redirection.Stdin?.ToString() ?? string.Empty);
         }
 
@@ -550,8 +650,9 @@ public sealed class Interpreter
 
     private async ValueTask<ExecResult> ExecuteWhileAsync(WhileCommand command, StreamData? stdin, bool negate, CancellationToken cancellationToken)
     {
-        var stdout = new StringBuilder();
-        var stderr = new StringBuilder();
+        using var memory = Budget.EnterMemory();
+        var stdout = new OutputBuffer(Budget, _outputIsFinal);
+        var stderr = new OutputBuffer(Budget, _outputIsFinal);
         var exitCode = 0;
         var iteration = 0;
 
@@ -564,8 +665,8 @@ public sealed class Interpreter
                 cancellationToken.ThrowIfCancellationRequested();
 
                 var condition = await ExecuteAsync(command.Condition, stdin, cancellationToken);
-                stdout.Append(condition.Stdout.ToString());
-                stderr.Append(condition.Stderr.ToString());
+                stdout.Append(condition.Stdout);
+                stderr.Append(condition.Stderr);
                 State.LastExitCode = condition.ExitCode;
                 stdin = null;
 
@@ -576,8 +677,8 @@ public sealed class Interpreter
                 }
 
                 var body = await ExecuteAsync(command.Body, null, cancellationToken);
-                stdout.Append(body.Stdout.ToString());
-                stderr.Append(body.Stderr.ToString());
+                stdout.Append(body.Stdout);
+                stderr.Append(body.Stderr);
                 exitCode = body.ExitCode;
                 State.LastExitCode = exitCode;
 
@@ -606,8 +707,10 @@ public sealed class Interpreter
             ? [.. State.Positional]
             : await Expander.ExpandAllAsync(command.Items, cancellationToken);
 
-        var stdout = new StringBuilder();
-        var stderr = new StringBuilder();
+        using var memory = Budget.EnterMemory();
+        Budget.AddRoot(items);
+        var stdout = new OutputBuffer(Budget, _outputIsFinal);
+        var stderr = new OutputBuffer(Budget, _outputIsFinal);
         var exitCode = 0;
         var iteration = 0;
 
@@ -619,12 +722,23 @@ public sealed class Interpreter
                 Budget.ChargeLoopIteration(++iteration);
                 cancellationToken.ThrowIfCancellationRequested();
 
-                State.Set(command.Variable, item);
+                try
+                {
+                    State.Set(command.Variable, item);
+                }
+                catch (ShellException e) when (e.Kind == ShellErrorKind.PermissionDenied)
+                {
+                    // A readonly loop variable fails the loop, not the shell.
+                    stderr.Append($"bash: {e.Message}\n");
+                    exitCode = ExitCodes.Failure;
+                    break;
+                }
+
                 var body = await ExecuteAsync(command.Body, stdin, cancellationToken);
                 stdin = null;
 
-                stdout.Append(body.Stdout.ToString());
-                stderr.Append(body.Stderr.ToString());
+                stdout.Append(body.Stdout);
+                stderr.Append(body.Stderr);
                 exitCode = body.ExitCode;
                 State.LastExitCode = exitCode;
 
@@ -661,8 +775,10 @@ public sealed class Interpreter
             ? [.. State.Positional]
             : await Expander.ExpandAllAsync(command.Items, cancellationToken);
 
-        var stdout = new StringBuilder();
-        var stderr = new StringBuilder();
+        using var memory = Budget.EnterMemory();
+        Budget.AddRoot(items);
+        var stdout = new OutputBuffer(Budget, _outputIsFinal);
+        var stderr = new OutputBuffer(Budget, _outputIsFinal);
         var exitCode = 0;
         var iteration = 0;
         var prompt = State.Get("PS3") ?? "#? ";
@@ -677,7 +793,7 @@ public sealed class Interpreter
 
                 for (var i = 0; i < items.Count; i++)
                 {
-                    stderr.Append((i + 1).ToString(CultureInfo.InvariantCulture)).Append(") ").Append(items[i]).Append('\n');
+                    stderr.Append($"{(i + 1).ToString(CultureInfo.InvariantCulture)}) {items[i]}\n");
                 }
 
                 stderr.Append(prompt);
@@ -685,7 +801,7 @@ public sealed class Interpreter
                 if (_standardInput?.ReadLine('\n') is not { } reply)
                 {
                     // End of input ends the menu, and bash closes it with a newline.
-                    stdout.Append('\n');
+                    stdout.Append("\n");
                     exitCode = ExitCodes.Failure;
                     break;
                 }
@@ -702,8 +818,8 @@ public sealed class Interpreter
                 State.Set(command.Variable, chosen);
 
                 var body = await ExecuteAsync(command.Body, null, cancellationToken);
-                stdout.Append(body.Stdout.ToString());
-                stderr.Append(body.Stderr.ToString());
+                stdout.Append(body.Stdout);
+                stderr.Append(body.Stderr);
                 exitCode = body.ExitCode;
                 State.LastExitCode = exitCode;
 
@@ -728,19 +844,20 @@ public sealed class Interpreter
 
     private async ValueTask<ExecResult> ExecuteArithmeticForAsync(ArithmeticForCommand command, StreamData? stdin, CancellationToken cancellationToken)
     {
-        var stdout = new StringBuilder();
-        var stderr = new StringBuilder();
+        using var memory = Budget.EnterMemory();
+        var stdout = new OutputBuffer(Budget, _outputIsFinal);
+        var stderr = new OutputBuffer(Budget, _outputIsFinal);
         var exitCode = 0;
         var iteration = 0;
-
-        if (command.Init.Length > 0)
-        {
-            await Expander.EvaluateArithmeticAsync(command.Init, cancellationToken);
-        }
 
         _loopDepth++;
         try
         {
+            if (command.Init.Length > 0)
+            {
+                await Expander.EvaluateArithmeticAsync(command.Init, cancellationToken);
+            }
+
             while (true)
             {
                 Budget.ChargeLoopIteration(++iteration);
@@ -756,8 +873,8 @@ public sealed class Interpreter
                 var body = await ExecuteAsync(command.Body, stdin, cancellationToken);
                 stdin = null;
 
-                stdout.Append(body.Stdout.ToString());
-                stderr.Append(body.Stderr.ToString());
+                stdout.Append(body.Stdout);
+                stderr.Append(body.Stderr);
                 exitCode = body.ExitCode;
                 State.LastExitCode = exitCode;
 
@@ -776,6 +893,12 @@ public sealed class Interpreter
                     await Expander.EvaluateArithmeticAsync(command.Update, cancellationToken);
                 }
             }
+        }
+        catch (ShellException e) when (IsAssignmentOrArithmeticError(e))
+        {
+            // Nothing in the body reaches here: its own errors are its own nodes' to report.
+            stderr.Append($"bash: ((: {e.Message}\n");
+            exitCode = ExitCodes.Failure;
         }
         finally
         {
@@ -828,11 +951,11 @@ public sealed class Interpreter
         }
     }
 
-    private static ExecResult BuildLoopResult(StringBuilder stdout, StringBuilder stderr, int exitCode, ControlFlow flow) =>
+    private static ExecResult BuildLoopResult(in OutputBuffer stdout, in OutputBuffer stderr, int exitCode, ControlFlow flow) =>
         new()
         {
-            Stdout = StreamData.FromText(stdout.ToString()),
-            Stderr = StreamData.FromText(stderr.ToString()),
+            Stdout = stdout.ToStream(),
+            Stderr = stderr.ToStream(),
             ExitCode = exitCode,
             ControlFlow = flow,
         };
@@ -840,8 +963,9 @@ public sealed class Interpreter
     private async ValueTask<ExecResult> ExecuteCaseAsync(CaseCommand command, StreamData? stdin, CancellationToken cancellationToken)
     {
         var subject = await Expander.ExpandToStringAsync(command.Subject, cancellationToken);
-        var stdout = new StringBuilder();
-        var stderr = new StringBuilder();
+        using var memory = Budget.EnterMemory();
+        var stdout = new OutputBuffer(Budget, _outputIsFinal);
+        var stderr = new OutputBuffer(Budget, _outputIsFinal);
         var result = ExecResult.Success;
         var index = 0;
 
@@ -866,8 +990,8 @@ public sealed class Interpreter
                 {
                     result = await ExecuteAsync(item.Body, stdin, cancellationToken);
                     stdin = null;
-                    stdout.Append(result.Stdout.ToString());
-                    stderr.Append(result.Stderr.ToString());
+                    stdout.Append(result.Stdout);
+                    stderr.Append(result.Stderr);
                     State.LastExitCode = result.ExitCode;
 
                     // `break`, `continue` and `return` inside a branch abandon the whole
@@ -898,10 +1022,10 @@ public sealed class Interpreter
 
         return Build(stdout, stderr, stdout.Length > 0 || stderr.Length > 0 ? result.ExitCode : 0, ControlFlow.None);
 
-        static ExecResult Build(StringBuilder stdout, StringBuilder stderr, int exitCode, ControlFlow flow) => new()
+        static ExecResult Build(in OutputBuffer stdout, in OutputBuffer stderr, int exitCode, ControlFlow flow) => new()
         {
-            Stdout = StreamData.FromText(stdout.ToString()),
-            Stderr = StreamData.FromText(stderr.ToString()),
+            Stdout = stdout.ToStream(),
+            Stderr = stderr.ToStream(),
             ExitCode = exitCode,
             ControlFlow = flow,
         };
@@ -912,7 +1036,7 @@ public sealed class Interpreter
         foreach (var pattern in item.Patterns)
         {
             var text = await Expander.ExpandToPatternAsync(pattern, cancellationToken);
-            if (PatternMatcher.IsMatch(subject, text, State.Options.NoCaseMatch, State.Options.ExtGlob))
+            if (PatternMatcher.IsMatch(subject, text, Budget, State.Options.NoCaseMatch, State.Options.ExtGlob))
             {
                 return true;
             }
@@ -927,7 +1051,15 @@ public sealed class Interpreter
         // changes are discarded when it finishes. The filesystem is deliberately shared:
         // a subshell writing a file is visible outside, exactly as with a real fork.
         var fork = State.Fork();
-        var nested = new Interpreter(fork, FileSystem, Budget, _commands) { _standardInput = _standardInput };
+        using var memory = Budget.EnterMemory();
+        Budget.AddRoot(fork);
+
+        var nested = new Interpreter(fork, FileSystem, Budget, _commands)
+        {
+            _standardInput = _standardInput,
+            _outputIsFinal = _outputIsFinal,
+        };
+
         var result = await nested.ExecuteAsync(subshell.Body, stdin, cancellationToken);
 
         // The subshell exits when its body ends, so its own EXIT trap fires here — the
@@ -962,6 +1094,9 @@ public sealed class Interpreter
     private async ValueTask<ExecResult> ExecuteCoprocessAsync(CoprocessCommand command, CancellationToken cancellationToken)
     {
         var fork = State.Fork();
+        using var memory = Budget.EnterMemory();
+        Budget.AddRoot(fork);
+
         var nested = new Interpreter(fork, FileSystem, Budget, _commands);
         var result = await nested.ExecuteAsync(command.Body, null, cancellationToken);
 
@@ -973,6 +1108,7 @@ public sealed class Interpreter
             read--;
         }
 
+        Budget.NoteAllocation(2L * result.Stdout.Length);
         State.InputDescriptors[read] = result.Stdout.ToString();
         State.GetOrCreate(command.Name).SetArray(
         [
@@ -1003,31 +1139,6 @@ public sealed class Interpreter
         word.Parts.Count > 0 && word.Parts.All(static part => part is WordPart.Literal { Quoted: false });
 
     private async ValueTask<ExecResult> ExecuteSimpleAsync(SimpleCommand command, StreamData? stdin, CancellationToken cancellationToken)
-    {
-        try
-        {
-            return await ExecuteSimpleCoreAsync(command, stdin, cancellationToken);
-        }
-        catch (GlobFailureException e)
-        {
-            // A `failglob` miss fails only the command that used the pattern.
-            return ExecResult.Error($"bash: {e.Message}\n", ExitCodes.Failure);
-        }
-        catch (ShellException e) when (e.Kind is ShellErrorKind.Internal or ShellErrorKind.PermissionDenied)
-        {
-            // An expansion error — `${x:?}` or `set -u` on an unset name — ends a
-            // non-interactive shell rather than the command. A subshell catches the exit
-            // and contains it, which is what bash does too.
-            return new ExecResult
-            {
-                Stderr = StreamData.FromText($"bash: {e.Message}\n"),
-                ExitCode = ExitCodes.Failure,
-                ControlFlow = ControlFlow.Exit(ExitCodes.Failure),
-            };
-        }
-    }
-
-    private async ValueTask<ExecResult> ExecuteSimpleCoreAsync(SimpleCommand command, StreamData? stdin, CancellationToken cancellationToken)
     {
         if (command.Line > 0)
         {
@@ -1062,6 +1173,10 @@ public sealed class Interpreter
 
         _lastSubstitutionStatus = null;
         var words = await Expander.ExpandAllAsync(command.Words, cancellationToken);
+
+        using var memory = Budget.EnterMemory();
+        Budget.AddRoot(words);
+        using var output = EnterOutput(final: command.Redirects.Count == 0);
 
         if (words.Count == 0)
         {
@@ -1136,7 +1251,7 @@ public sealed class Interpreter
 
         if (State.Options.XTrace)
         {
-            _stderr.Append("+ ").Append(string.Join(' ', words)).Append('\n');
+            _stderr.Append($"+ {string.Join(' ', words)}\n");
         }
 
         ExecResult result;
@@ -1181,7 +1296,19 @@ public sealed class Interpreter
 
         foreach (var (path, script) in pending)
         {
-            var content = await FileSystem.ReadFileAsync(path, cancellationToken);
+            byte[] content;
+
+            try
+            {
+                content = await FileSystem.ReadFileAsync(path, cancellationToken);
+            }
+            catch (FileSystemException)
+            {
+                // The command removed the file it was given, or replaced it with something
+                // that cannot be read: its reader sees end of input, as it would of a pipe.
+                content = [];
+            }
+
             var run = await RunFragmentAsync(script, StreamData.FromBytes(content), cancellationToken);
             stdout = StreamData.Concat(stdout, run.Stdout);
             stderr = StreamData.Concat(stderr, run.Stderr);
@@ -1242,6 +1369,10 @@ public sealed class Interpreter
 
         var savedPositional = State.Positional;
         var savedAssignments = await ApplyTemporaryAssignmentsAsync(assignments, cancellationToken);
+
+        // The caller's arguments are out of the state's sight until the function returns.
+        using var memory = Budget.EnterMemory();
+        Budget.AddRoot(savedPositional);
 
         State.Positional = arguments;
         State.CallStack.Add(function.Name);
@@ -1334,12 +1465,7 @@ public sealed class Interpreter
     /// <summary>Applies one assignment to the shell state.</summary>
     public async ValueTask ApplyAssignmentAsync(Assignment assignment, CancellationToken cancellationToken)
     {
-        var variable = State.GetOrCreate(assignment.Name);
-
-        if (variable.IsReadOnly)
-        {
-            throw new ShellException(ShellErrorKind.PermissionDenied, $"{assignment.Name}: readonly variable");
-        }
+        var variable = State.GetOrCreateForAssignment(assignment.Name);
 
         switch (assignment.Value)
         {
@@ -1362,6 +1488,8 @@ public sealed class Interpreter
                             variable.SetIndexed(ArithmeticEvaluator.Evaluate(State, elementKey), elementValue);
                         }
 
+                        Budget.NoteAllocation(ShellVariable.ElementOverhead);
+
                         continue;
                     }
 
@@ -1370,6 +1498,8 @@ public sealed class Interpreter
 
                 if (values.Count > 0 || array.Elements.Count == 0)
                 {
+                    Budget.NoteAllocation(values.Count * ShellVariable.ElementOverhead);
+
                     if (assignment.Append)
                     {
                         variable.AppendArray(values);
@@ -1391,9 +1521,16 @@ public sealed class Interpreter
                     throw new LimitExceededException("max_variable_bytes", Budget.Limits.MaxVariableBytes);
                 }
 
+                // `x+=y` builds the whole value again beside the old one.
+                if (assignment.Append)
+                {
+                    Budget.NoteAllocation(ExecutionBudget.SizeOf(variable.Value));
+                }
 
                 if (assignment.Index is { } rawIndex)
                 {
+                    Budget.NoteAllocation(ShellVariable.ElementOverhead);
+
                     // An assignment's subscript gets the full expansion, including command
                     // substitution: `m["$(f)"]=v` keys on what `f` printed.
                     var index = await Expander.ExpandToStringAsync(
@@ -1507,8 +1644,8 @@ public sealed class Interpreter
 
     private async ValueTask<ExecResult> RunSubstitutionAsync(WordPart part, CancellationToken cancellationToken)
     {
-        Budget.ThrowIfExpired();
-        using var nesting = Budget.EnterNesting();
+        using var nesting = EnterNested();
+        using var memory = Budget.EnterMemory();
 
         Script parsed;
 
@@ -1591,7 +1728,7 @@ public sealed class Interpreter
                     var resolvedContext =
                         new BuiltinContext(name, arguments, State, FileSystem, Budget, stdin, Hooks) { Input = input };
 
-                    return await resolved.ExecuteAsync(resolvedContext, cancellationToken);
+                    return await RunBuiltinAsync(resolved, resolvedContext, cancellationToken);
                 }
 
                 return ExecResult.Error($"bash: {name}: command not found\n", ExitCodes.NotFound);
@@ -1671,7 +1808,8 @@ public sealed class Interpreter
         Builtins.ChildShell request,
         CancellationToken cancellationToken)
     {
-        using var nesting = Budget.EnterNesting();
+        using var nesting = EnterNested();
+        using var memory = Budget.EnterMemory();
 
         var child = new ShellState
         {
@@ -1709,15 +1847,32 @@ public sealed class Interpreter
             return ExecResult.Success;
         }
 
+        Budget.AddRoot(child);
         var nested = new Interpreter(child, FileSystem, Budget, _commands);
         var result = await nested.RunAsync(parsed, request.Stdin, cancellationToken);
         return result with { ControlFlow = ControlFlow.None };
     }
 
+    /// <summary>
+    /// The one way into a command run by another: a substitution, <c>eval</c>, <c>bash -c</c>,
+    /// and what a builtin runs (<c>command</c>, <c>timeout</c>, <c>xargs</c>, <c>find -exec</c>).
+    /// </summary>
+    /// <remarks>
+    /// Each is a recursion through the host's stack that no syntax bounds: a command line of
+    /// thousands of <c>command</c> words is one simple command to the parser.
+    /// </remarks>
+    private ExecutionBudget.DepthScope EnterNested()
+    {
+        Budget.ThrowIfExpired();
+        HostStack.Ensure(Budget.Limits.MaxNestingDepth);
+        return Budget.EnterNesting();
+    }
+
     /// <summary>Parses and runs a script fragment in this shell, sharing all of its state.</summary>
     public async ValueTask<ExecResult> RunFragmentAsync(string script, StreamData? stdin, CancellationToken cancellationToken)
     {
-        using var nesting = Budget.EnterNesting();
+        using var nesting = EnterNested();
+        using var memory = Budget.EnterMemory();
         Script parsed;
 
         try
@@ -1750,6 +1905,7 @@ public sealed class Interpreter
             return ExecResult.Error($"bash: {(words.Count > 0 ? words[0] : string.Empty)}: command not found\n", ExitCodes.NotFound);
         }
 
+        using var nesting = EnterNested();
         Budget.ChargeCommand();
         var context = new BuiltinContext(words[0], [.. words.Skip(1)], State, FileSystem, Budget, stdin, Hooks);
         return await RunBuiltinAsync(builtin, context, cancellationToken);
@@ -1764,6 +1920,9 @@ public sealed class Interpreter
     /// </summary>
     private static async ValueTask<ExecResult> RunBuiltinAsync(IBuiltin builtin, BuiltinContext context, CancellationToken cancellationToken)
     {
+        // What the builtin holds while it works is given back when it ends.
+        using var memory = context.Budget.EnterMemory();
+
         try
         {
             return await builtin.ExecuteAsync(context, cancellationToken);
@@ -1771,6 +1930,17 @@ public sealed class Interpreter
         catch (FileSystemException e)
         {
             return ExecResult.Error($"{context.Name}: {e.Message}\n", ExitCodes.Failure);
+        }
+        catch (ShellException e) when (e.Kind == ShellErrorKind.PermissionDenied)
+        {
+            // An assignment to a readonly variable fails the builtin that made it.
+            return ExecResult.Error($"bash: {e.Message}\n", ExitCodes.Failure);
+        }
+        catch (System.Text.RegularExpressions.RegexMatchTimeoutException)
+        {
+            // An error, never "no match": the answer is not known.
+            context.Budget.ThrowIfExpired();
+            return ExecResult.Error($"{context.Name}: regular expression took too long to match\n", ExitCodes.Usage);
         }
         catch (Exception e) when (e is not ShellException and not OperationCanceledException and not OutOfMemoryException and not InsufficientExecutionStackException)
         {

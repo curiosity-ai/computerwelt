@@ -126,6 +126,48 @@ public class VtestStreamTests
         Assert.Equal(3, host.Stats.Opened);
     }
 
+    /// <summary>Each client is a context in the host's renderer: a stream has so many, all streams together so many.</summary>
+    [Fact]
+    public async Task ClientsPastTheCaps_AreRefused()
+    {
+        const int per = VtestStreamHost.MaxClientsPerStream, all = VtestStreamHost.MaxClients;
+        var renderer = new UpperRenderer();
+        var host = new VtestStreamHost(renderer);
+        static byte[] Opens(int from, int count) => [.. Enumerable.Range(from, count).SelectMany(i => VtestMux.Frame(VtestMux.Open, (uint)i))];
+        async Task<(Pipe, Task)> Link(int opens)
+        {
+            var pipe = new Pipe();
+            Task serve = host.ServeAsync(pipe.Read, b => pipe.FromHost.Writer.TryWrite(b));
+            Assert.Equal((0u, VtestMux.Ready, ""), await pipe.Next());
+            pipe.ToHost.Writer.TryWrite(Opens(1, opens));
+            return (pipe, serve);
+        }
+
+        // One past a stream's: closed at once, and never given to the renderer.
+        (Pipe first, Task served) = await Link(per + 1);
+        Assert.Equal((per + 1u, VtestMux.Close, ""), await first.Next());
+        Assert.Equal((per, 1L), (host.Stats.Clients, host.Stats.Refused));
+        Assert.Equal(per, renderer.Events.Count);
+        // One that closes frees its place.
+        first.ToHost.Writer.TryWrite([.. VtestMux.Frame(VtestMux.Close, 1), .. Opens(per + 2, 1), .. VtestMux.Frame(VtestMux.Data, per + 2, "a"u8)]);
+        Assert.Equal((per + 2u, VtestMux.Data, "A"), await first.Next());
+
+        // The others' streams share what is left of the total.
+        var links = new List<(Pipe Pipe, Task Serve)> { (first, served) };
+        for (int n = per; n < all; n += per) links.Add(await Link(per));
+        for (int i = 0; i < 1000 && Volatile.Read(ref host.Stats.Clients) < all; i++) await Task.Delay(10);
+        Assert.Equal(all, host.Stats.Clients);
+        links.Add(await Link(1));
+        Assert.Equal((1u, VtestMux.Close, ""), await links[^1].Pipe.Next());
+        Assert.Equal(all, host.Stats.Clients);
+        foreach ((Pipe pipe, Task serve) in links)
+        {
+            pipe.ToHost.Writer.Complete();
+            await serve.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+        Assert.Equal(0, host.Stats.Clients);
+    }
+
     [Fact]
     public async Task ABusyRenderer_StopsTheReads()
     {

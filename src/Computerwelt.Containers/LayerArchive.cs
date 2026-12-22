@@ -20,24 +20,27 @@ public static class LayerArchive
 {
     /// <summary>Applies the layer in <paramref name="archive"/> (compression detected from its first bytes) to <paramref name="fs"/>.</summary>
     public static Task<LayerApplyResult> ApplyAsync(Stream archive, IFileSystem fs, CancellationToken cancellationToken = default) =>
-        ApplyAsync(archive, fs, contents: null, cancellationToken);
+        ApplyAsync(archive, fs, contents: null, budget: null, cancellationToken);
 
     /// <summary>
     /// The same, with every regular file's bytes appended to <paramref name="contents"/> rather than held in
     /// <paramref name="fs"/>, when <paramref name="fs"/> is an <see cref="InMemoryFileSystem"/> (it keeps them as
-    /// <see cref="ExternalFileContent"/>).
+    /// <see cref="ExternalFileContent"/>); and with what is read counted against <paramref name="budget"/>, which an
+    /// image's layers share (null: one for this archive alone, of <paramref name="fs"/>'s limits).
     /// </summary>
-    internal static async Task<LayerApplyResult> ApplyAsync(Stream archive, IFileSystem fs, ImageContentFile? contents, CancellationToken cancellationToken)
+    internal static async Task<LayerApplyResult> ApplyAsync(Stream archive, IFileSystem fs, ImageContentFile? contents, ArchiveBudget? budget, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(archive);
         ArgumentNullException.ThrowIfNull(fs);
+        budget ??= ArchiveBudget.For(fs is InMemoryFileSystem own ? own.Limits : ImageStore.DefaultRootLimits);
         await using Stream tar = await DecompressAsync(archive, cancellationToken).ConfigureAwait(false);
-        await using var reader = new TarReader(new TarHeaderStream(tar), leaveOpen: true);
+        await using var reader = new TarReader(budget.Count(tar), leaveOpen: true);
         var created = new HashSet<string>(StringComparer.Ordinal);
-        var opaque = new List<string>();
+        var opaque = new HashSet<string>(StringComparer.Ordinal);
         int entries = 0, whiteouts = 0, skipped = 0;
         while (await reader.GetNextEntryAsync(copyData: false, cancellationToken).ConfigureAwait(false) is { } entry)
         {
+            budget.TakeEntry();
             string? path = Normalize(entry.Name);
             if (path is null) { skipped++; continue; }
             if (path == "/")
@@ -56,6 +59,8 @@ public static class LayerArchive
             }
             if (name.StartsWith(".wh.", StringComparison.Ordinal))
             {
+                // ".wh.", ".wh.." and ".wh..." name no entry of the directory, but itself or the one above.
+                if (name[4..] is "" or "." or "..") { skipped++; continue; }
                 VPath target = dir.Join(name[4..]);
                 if (!created.Contains(target.Value) && await LinkExistsAsync(fs, target, cancellationToken).ConfigureAwait(false))
                     await fs.RemoveAsync(target, recursive: true, cancellationToken).ConfigureAwait(false);

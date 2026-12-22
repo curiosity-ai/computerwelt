@@ -73,6 +73,10 @@ public sealed class MapfileBuiltin : IBuiltin
         var text = context.Input?.ReadToEnd() ?? context.StdinText;
         var lines = new List<string>();
 
+        // Each line becomes an element.
+        var size = (2L * text.Length) + (ElementSize * (text.AsSpan().Count(delimiter) + 1L));
+        context.Budget.HoldMemory(size);
+
         for (var start = 0; start < text.Length;)
         {
             context.Budget.ChargeWork(1);
@@ -95,7 +99,8 @@ public sealed class MapfileBuiltin : IBuiltin
             selected = selected.Take(count);
         }
 
-        var variable = context.State.GetOrCreate(name);
+        var variable = context.State.GetOrCreateForAssignment(name);
+        context.Budget.NoteAllocation(size);
 
         if (origin == 0)
         {
@@ -113,6 +118,8 @@ public sealed class MapfileBuiltin : IBuiltin
 
         return ValueTask.FromResult(ExecResult.Success);
     }
+
+    private const int ElementSize = Interpreter.ShellVariable.ElementOverhead + 32;
 
     private static int Number(string? text) =>
         int.TryParse(text, CultureInfo.InvariantCulture, out var value) ? value : 0;

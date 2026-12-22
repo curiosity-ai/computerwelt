@@ -38,16 +38,7 @@ public static class BraceExpander
     {
         HostStack.Ensure(limits.MaxNestingDepth);
 
-        work += text.Length + 1;
-        if (work > MaxWork)
-        {
-            throw new LimitExceededException("max_brace_expansion_work", MaxWork);
-        }
-
-        if (results.Count > limits.MaxBraceExpansionItems)
-        {
-            throw new LimitExceededException("max_brace_expansion_items", limits.MaxBraceExpansionItems);
-        }
+        Charge(text.Length, results, limits, ref work);
 
         var open = FindOpeningBrace(text);
         if (open < 0)
@@ -95,6 +86,9 @@ public static class BraceExpander
             {
                 foreach (var expandedSuffix in suffixes)
                 {
+                    // Every body meets every suffix, so the two lists' own checks do not bound
+                    // what they make together.
+                    Charge(prefix.Length + expandedBody.Length + expandedSuffix.Length + 2, results, limits, ref work);
                     results.Add(prefix + "{" + expandedBody + "}" + expandedSuffix);
                 }
             }
@@ -105,6 +99,20 @@ public static class BraceExpander
         foreach (var alternative in alternatives)
         {
             ExpandInto(prefix + alternative + suffix, results, limits, ref work);
+        }
+    }
+
+    private static void Charge(int length, List<string> results, ExecutionLimits limits, ref long work)
+    {
+        work += length + 1;
+        if (work > MaxWork)
+        {
+            throw new LimitExceededException("max_brace_expansion_work", MaxWork);
+        }
+
+        if (results.Count > limits.MaxBraceExpansionItems)
+        {
+            throw new LimitExceededException("max_brace_expansion_items", limits.MaxBraceExpansionItems);
         }
     }
 
@@ -286,23 +294,24 @@ public static class BraceExpander
                 return null;
             }
 
-            step = Math.Abs(step);
-            var start = parts[0][0];
-            var end = parts[1][0];
+            // Counted as numbers: a `char` wraps round past the end and may never meet it.
+            step = step == int.MinValue ? int.MaxValue : Math.Abs(step);
+            long start = parts[0][0];
+            long end = parts[1][0];
             var values = new List<string>();
 
             if (start <= end)
             {
-                for (var c = start; c <= end; c = (char)(c + step))
+                for (var c = start; c <= end; c += step)
                 {
-                    values.Add(c.ToString());
+                    values.Add(((char)c).ToString());
                 }
             }
             else
             {
-                for (var c = start; c >= end; c = (char)(c - step))
+                for (var c = start; c >= end; c -= step)
                 {
-                    values.Add(c.ToString());
+                    values.Add(((char)c).ToString());
                 }
             }
 

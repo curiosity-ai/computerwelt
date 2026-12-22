@@ -57,6 +57,7 @@ public sealed class Container : IAsyncDisposable
     IReadOnlyList<IFileSystem> _lowers;
     readonly IReadOnlyList<ContainerVolume> _volumes;
     readonly Dictionary<string, string> _env;
+    readonly HashSet<string> _secrets;
     readonly string? _user;
     readonly int _writableMiB;
     readonly ImageStore? _ownedStore;
@@ -64,13 +65,14 @@ public sealed class Container : IAsyncDisposable
     bool _disposed;
 
     internal Container(ContainerImage image, LinuxSandbox sandbox, IReadOnlyList<IFileSystem> lowers, IReadOnlyList<ContainerVolume> volumes,
-        Dictionary<string, string> env, string workdir, string? user, string? hostname, int writableMiB, ImageStore? ownedStore, ContainerSnapshot? restored = null)
+        Dictionary<string, string> env, IEnumerable<string> secrets, string workdir, string? user, string? hostname, int writableMiB, ImageStore? ownedStore, ContainerSnapshot? restored = null)
     {
         Image = image;
         Sandbox = sandbox;
         _lowers = lowers;
         _volumes = volumes;
         _env = env;
+        _secrets = new HashSet<string>(secrets, StringComparer.Ordinal);
         WorkingDirectory = CheckPath(workdir, nameof(workdir));
         _user = user;
         Id = restored?.Id ?? Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(32));
@@ -153,7 +155,9 @@ public sealed class Container : IAsyncDisposable
         for (int i = 0; i < _volumes.Count; i++)
         {
             string p = Quote(_volumes[i].ContainerPath);
-            script.Append($"mkdir -p \"$R\"{p}; mount -o bind {VolumesPath}/{i} \"$R\"{p}\n");
+            // A link in the image was refused before this; one in a volume mounted by now would take
+            // the mount outside the container's root, where this script runs.
+            script.Append($"mkdir -p \"$R\"{p}; [ \"$(readlink -f \"$R\"{p})\" = \"$R\"{p} ] || {{ echo \"\"{p}': a symbolic link is on the way to this volume' >&2; exit 1; }}; mount -o bind {VolumesPath}/{i} \"$R\"{p}\n");
         }
         script.Append("setsid unshare --pid --uts --ipc --mount --fork /bin/sh -c 'mount -t proc proc \"$0/proc\"; hostname \"$1\"; exec sleep 2147483647' $R \"$1\" </dev/null >/dev/null 2>&1 &\n");
         script.Append("p=$!; c=\n");
@@ -170,14 +174,15 @@ public sealed class Container : IAsyncDisposable
     /// <summary>
     /// Saves the container (<see cref="LinuxSandbox.SnapshotAsync"/>), which runs on: its machine,
     /// with the writable layer and the processes running in it, and the state the host keeps for
-    /// it. Resume it with <see cref="ContainerBuilder.FromSnapshot"/>, any number of times.
+    /// it. Resume it with <see cref="ContainerBuilder.FromSnapshot"/>, any number of times. Keep it
+    /// as the secret it is: see <see cref="ContainerSnapshot"/>.
     /// </summary>
     public async Task<ContainerSnapshot> SnapshotAsync(SnapshotOptions? options = null, CancellationToken cancellationToken = default)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         KernelSnapshot k = await Sandbox.SnapshotAsync(options, cancellationToken).ConfigureAwait(false);
         return new ContainerSnapshot(k, Image.ConfigDigest, _lowers.Count, [.. _volumes.Select(v => v.ContainerPath)], _holder, Id, Hostname,
-            WorkingDirectory, _user, new Dictionary<string, string>(_env, StringComparer.Ordinal));
+            WorkingDirectory, _user, _env.Where(kv => !_secrets.Contains(kv.Key)).ToDictionary(StringComparer.Ordinal), [.. _secrets.Order(StringComparer.Ordinal)]);
     }
 
     /// <summary>
@@ -243,19 +248,19 @@ public sealed class Container : IAsyncDisposable
 
     /// <summary>Copies a tree of <paramref name="fileSystem"/> into the container at <paramref name="containerPath"/> (<c>docker cp</c>).</summary>
     public ValueTask CopyToAsync(IFileSystem fileSystem, VPath from, string containerPath, CancellationToken cancellationToken = default) =>
-        Sandbox.ImportAsync(fileSystem, from, RootPath + CheckPath(containerPath, nameof(containerPath)), cancellationToken);
+        Sandbox.ImportInAsync(fileSystem, from, CheckPath(containerPath, nameof(containerPath)), EnterArgv(), cancellationToken);
 
     /// <summary>Copies a tree of the container at <paramref name="containerPath"/> to <paramref name="fileSystem"/> (<c>docker cp</c>).</summary>
     public ValueTask CopyFromAsync(string containerPath, IFileSystem fileSystem, VPath to, CancellationToken cancellationToken = default) =>
-        Sandbox.ExportAsync(RootPath + CheckPath(containerPath, nameof(containerPath)), fileSystem, to, cancellationToken);
+        Sandbox.ExportInAsync(CheckPath(containerPath, nameof(containerPath)), fileSystem, to, EnterArgv(), cancellationToken);
 
     /// <summary>Writes one file in the container.</summary>
     public ValueTask WriteFileAsync(string containerPath, ReadOnlyMemory<byte> content, int mode = 0b110_100_100, CancellationToken cancellationToken = default) =>
-        Sandbox.WriteFileAsync(RootPath + CheckPath(containerPath, nameof(containerPath)), content, mode, cancellationToken);
+        Sandbox.WriteFileInAsync(CheckPath(containerPath, nameof(containerPath)), content, mode, EnterArgv(), cancellationToken);
 
     /// <summary>Reads one file of the container.</summary>
     public ValueTask<byte[]> ReadFileAsync(string containerPath, CancellationToken cancellationToken = default) =>
-        Sandbox.ReadFileAsync(RootPath + CheckPath(containerPath, nameof(containerPath)), cancellationToken);
+        Sandbox.ReadFileInAsync(CheckPath(containerPath, nameof(containerPath)), EnterArgv(), cancellationToken);
 
     /// <summary>
     /// Sends <paramref name="signal"/> ("TERM", "SIGINT", "9") to every process in the container,
@@ -273,6 +278,22 @@ public sealed class Container : IAsyncDisposable
         // kill(-1) in the namespace: every process there but its init (the holder) and the kill itself.
         ExecResult r = await Sandbox.RunAsync("/bin/nsenter", ["-t", _holder, "-p", "/bin/kill", "-" + name.ToUpperInvariant(), "-1"], default, "/", cancellationToken).ConfigureAwait(false);
         return r.ExitCode == 0;
+    }
+
+    /// <summary>
+    /// What a program is run by to run in the container: its namespaces, then its root, and nothing after "--" an option.
+    /// </summary>
+    /// <remarks>
+    /// Two steps: one nsenter opens the root directory before it enters the mount namespace, so the
+    /// container would see the guest's tree under it (an empty /proc) rather than the holder's.
+    /// </remarks>
+    List<string> EnterArgv(string workdir = "/", int uid = 0, int gid = 0)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        List<string> argv = ["/bin/nsenter", "-t", _holder, "-p", "-m", "-u", "-i", "/bin/nsenter", "-r" + RootPath, "-w" + RootPath + (workdir == "/" ? "" : workdir)];
+        if (uid != 0 || gid != 0) argv.AddRange(["-S", uid.ToString(System.Globalization.CultureInfo.InvariantCulture), "-G", gid.ToString(System.Globalization.CultureInfo.InvariantCulture)]);
+        argv.Add("--");
+        return argv;
     }
 
     async Task<List<string>> ArgvAsync(IReadOnlyList<string> command, ContainerExecOptions? options, string? terminal, CancellationToken ct)
@@ -293,11 +314,7 @@ public sealed class Container : IAsyncDisposable
                 throw new ArgumentException($"environment variable '{k}' cannot be passed to a process");
             argv.Add($"{k}={v}");
         }
-        // Two steps: the namespaces first, then the root. One nsenter opens the root directory
-        // before it enters the mount namespace, so the container would see the guest's tree
-        // under it (an empty /proc) rather than the holder's.
-        argv.AddRange(["/bin/nsenter", "-t", _holder, "-p", "-m", "-u", "-i", "/bin/nsenter", "-r" + RootPath, "-w" + RootPath + (wd == "/" ? "" : wd)]);
-        if (uid != 0 || gid != 0) argv.AddRange(["-S", uid.ToString(System.Globalization.CultureInfo.InvariantCulture), "-G", gid.ToString(System.Globalization.CultureInfo.InvariantCulture)]);
+        argv.AddRange(EnterArgv(wd, uid, gid));
         argv.AddRange(command);
         return argv;
     }
@@ -321,7 +338,12 @@ public sealed class Container : IAsyncDisposable
             foreach (string line in passwd)
             {
                 string[] f = line.Split(':');
-                if (f.Length >= 6 && f[2] == name) { gid = int.Parse(f[3], System.Globalization.CultureInfo.InvariantCulture); home = f[5]; break; }
+                if (f.Length >= 6 && f[2] == name)
+                {
+                    if (!int.TryParse(f[3], System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out gid)) gid = -1;
+                    home = f[5];
+                    break;
+                }
             }
         }
         else
@@ -362,12 +384,17 @@ public sealed class Container : IAsyncDisposable
     /// <summary>A file of the image and its layers (the topmost that has it), as the container started; null when none has it.</summary>
     internal Task<string?> ReadLayeredTextAsync(string path, CancellationToken ct) => ReadLayeredTextAsync(_lowers, path, ct);
 
+    /// <summary>The largest /etc/passwd or /etc/group read from an image.</summary>
+    const int MaxDatabaseBytes = 1 << 20;
+
     static async Task<string?> ReadLayeredTextAsync(IReadOnlyList<IFileSystem> lowers, string path, CancellationToken ct)
     {
         for (int i = lowers.Count - 1; i >= 0; i--)
         {
             try
             {
+                long size = (await lowers[i].StatAsync(path, ct).ConfigureAwait(false)).Size;
+                if (size > MaxDatabaseBytes) throw new InvalidOperationException($"the image's {path} is {size} bytes (at most {MaxDatabaseBytes})");
                 return Encoding.UTF8.GetString(await lowers[i].ReadFileAsync(path, ct).ConfigureAwait(false));
             }
             catch (FileSystemException)

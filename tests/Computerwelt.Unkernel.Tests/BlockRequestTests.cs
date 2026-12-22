@@ -58,4 +58,97 @@ public class BlockRequestTests
         Assert.Equal(Eio, Submit(mem, imports, Write, ulong.MaxValue / 256, 512, 512));
         Assert.True(cow.OverlayBytes <= 1 << 20, $"{cow.OverlayBytes} bytes stored for a 1 MiB disk");
     }
+
+    /// <summary>Another CPU's write while the host serves a request, on one thread: a disk whose first transfer runs <paramref name="during"/>.</summary>
+    sealed class RacedDisk(IBlockDevice inner, Action during) : IBlockDevice
+    {
+        public readonly List<(long Offset, int Length)> Transfers = [];
+        public long Size => inner.Size;
+        public bool ReadOnly => false;
+
+        public void Read(long offset, Span<byte> destination)
+        {
+            inner.Read(offset, destination);
+            Moved(offset, destination.Length);
+        }
+
+        public void Write(long offset, ReadOnlySpan<byte> source)
+        {
+            inner.Write(offset, source);
+            Moved(offset, source.Length);
+        }
+
+        public void Flush() { }
+
+        void Moved(long offset, int length)
+        {
+            Transfers.Add((offset, length));
+            if (Transfers.Count == 1) during();
+        }
+    }
+
+    /// <summary>
+    /// The segments transferred are the ones that were checked: the request is in the guest's memory,
+    /// which it can write while the host serves it.
+    /// </summary>
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void A_request_rewritten_while_it_is_served_is_served_as_it_was_checked(int op)
+    {
+        GuestMemory mem = null!;
+        var disk = new RacedDisk(new MemoryDisk(new byte[1 << 16]), () =>
+        {
+            mem.SetU64(0x1000 + 32 + 16, 0x30000);   // the second segment: elsewhere, and longer
+            mem.SetU64(0x1000 + 40 + 16, 32768);
+        });
+        (mem, HostImports imports) = Host(disk);
+        mem.Span(0x30000, 32768).Fill(0xaa);
+        Assert.Equal(0, Submit(mem, imports, op, 0, 1024, 512, 512));
+        Assert.Equal([(0L, 512), (512L, 512)], disk.Transfers);
+        Assert.Equal(0xaa, mem.Span(0x30000, 1)[0]);
+    }
+
+    /// <summary>A disk's own writes stay within it, whoever asks: a file would grow, an overlay store what no read finds.</summary>
+    [Fact]
+    public void No_disk_writes_past_its_size()
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            File.WriteAllBytes(path, new byte[8192]);
+            using (var file = new FileDisk(path, writable: true))
+            {
+                var cow = new CowDisk(new MemoryDisk(new byte[8192], readOnly: true));
+                foreach (IBlockDevice d in new IBlockDevice[] { file, cow, new MemoryDisk(8192) })
+                {
+                    d.Write(8192 - 512, new byte[512]);
+                    Assert.ThrowsAny<ArgumentException>(() => d.Write(8192, new byte[512]));
+                    Assert.ThrowsAny<ArgumentException>(() => d.Write(8192 - 512, new byte[1024]));
+                    Assert.ThrowsAny<ArgumentException>(() => d.Write(-512, new byte[512]));
+                    // An offset whose low 32 bits are within it.
+                    Assert.ThrowsAny<ArgumentException>(() => d.Write(1L << 32, new byte[512]));
+                    Assert.ThrowsAny<ArgumentException>(() => d.Write(long.MaxValue - 100, new byte[512]));
+                }
+                Assert.Equal(4096, cow.OverlayBytes);
+            }
+            Assert.Equal(8192, new FileInfo(path).Length);
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+    }
+
+    /// <summary>A disk need not be whole blocks of the overlay's: part of its last one is written like any other.</summary>
+    [Fact]
+    public void An_overlay_writes_into_a_short_last_block()
+    {
+        var cow = new CowDisk(new MemoryDisk([.. Enumerable.Repeat((byte)7, 4096 + 1024)], readOnly: true));
+        cow.Write(4096, new byte[512]);
+        var back = new byte[1024];
+        cow.Read(4096, back);
+        Assert.Equal(0, back[0]);
+        Assert.Equal(7, back[512]);
+    }
 }

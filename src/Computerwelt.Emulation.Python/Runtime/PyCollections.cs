@@ -91,7 +91,30 @@ internal static class RecursionGuard
         return default;
     }
 
-    /// <summary>A level taken by <see cref="Descend"/>; a struct, so a per-element use allocates nothing.</summary>
+    /// <summary>
+    /// One charged level, refused with <paramref name="refusal"/> as the message — for a walk
+    /// CPython names in its error, such as an encoder's or a copier's.
+    /// </summary>
+    /// <remarks>
+    /// The level is the same shared one. A walk that counted only its own nesting would start
+    /// again from nothing each time the program called back into it, and the host stack would
+    /// run out long before any one count did.
+    /// </remarks>
+    public static Level Descend(string refusal)
+    {
+        try
+        {
+            Charge();
+        }
+        catch (PyRaise raise) when (raise.Exception.ExceptionType == PyExceptionType.RecursionError)
+        {
+            throw new PyRaise(new PyException(PyExceptionType.RecursionError, refusal));
+        }
+
+        return default;
+    }
+
+    /// <summary>A level taken by <see cref="Descend()"/>; a struct, so a per-element use allocates nothing.</summary>
     public readonly struct Level : IDisposable
     {
         /// <inheritdoc />
@@ -168,6 +191,19 @@ public sealed class PyList : PyObject
 
     /// <inheritdoc />
     public override string TypeName => "list";
+
+    /// <inheritdoc />
+    public override void MeasureMemory(MemoryMeter meter)
+    {
+        ArgumentNullException.ThrowIfNull(meter);
+
+        meter.Add(56 + (8L * Items.Capacity));
+
+        foreach (var item in Items)
+        {
+            meter.Follow(item);
+        }
+    }
 
     /// <inheritdoc />
     public override bool IsTruthy() => Items.Count > 0;
@@ -374,6 +410,21 @@ public class PyTuple : PyObject
     public override string TypeName => "tuple";
 
     /// <inheritdoc />
+    public override void MeasureMemory(MemoryMeter meter)
+    {
+        ArgumentNullException.ThrowIfNull(meter);
+
+        meter.Add(32 + (8L * Items.Count));
+
+        foreach (var item in Items)
+        {
+            meter.Follow(item);
+        }
+
+        meter.FollowFields(this, below: typeof(PyTuple));
+    }
+
+    /// <inheritdoc />
     public override bool IsTruthy() => Items.Count > 0;
 
     /// <inheritdoc />
@@ -542,6 +593,23 @@ public class PyDict : PyObject
 
     /// <inheritdoc />
     public override string TypeName => "dict";
+
+    /// <inheritdoc />
+    public override void MeasureMemory(MemoryMeter meter)
+    {
+        ArgumentNullException.ThrowIfNull(meter);
+
+        // The entries, with the index over the same keys.
+        meter.Add(96 + (40L * (_entries.Count + _index.Count) / 2));
+
+        foreach (var (key, value) in _entries)
+        {
+            meter.Follow(key);
+            meter.Follow(value);
+        }
+
+        meter.FollowFields(this, below: typeof(PyDict));
+    }
 
     /// <summary>The entries, in insertion order.</summary>
     public IReadOnlyList<KeyValuePair<PyObject, PyObject>> Entries => _entries;
@@ -895,6 +963,19 @@ public sealed class PySet : PyObject
 
     /// <inheritdoc />
     public override string TypeName => IsFrozen ? "frozenset" : "set";
+
+    /// <inheritdoc />
+    public override void MeasureMemory(MemoryMeter meter)
+    {
+        ArgumentNullException.ThrowIfNull(meter);
+
+        meter.Add(96 + (40L * _items.Count));
+
+        foreach (var item in _items.Values)
+        {
+            meter.Follow(item);
+        }
+    }
 
     /// <summary>The members, in insertion order.</summary>
     public IReadOnlyCollection<PyObject> Items => _items.Values;

@@ -48,6 +48,12 @@ internal readonly struct AwkValue : IEquatable<AwkValue>
     /// <summary>What this value is.</summary>
     public AwkValueKind Kind { get; }
 
+    /// <summary>The text this value holds, or null when it is a number or unassigned.</summary>
+    public string? HeldText => _text;
+
+    /// <summary>The length of the text this value holds.</summary>
+    public int TextLength => _text?.Length ?? 0;
+
     /// <summary>The uninitialized value.</summary>
     public static AwkValue Uninitialized => default;
 

@@ -515,6 +515,20 @@ the previous build's folder is still there and is not the one that will run.
 That defect had been invisible to both corpora, which read and write text. It is the same
 lesson `Computerwelt.AgentTests` keeps teaching: the failures live where the pieces meet.
 
+### Sizes a page chooses, and the proxy's connections
+
+Every value whose size a page or a server decides is held to `MaxTransferBytes`, through
+`PlaywrightObject.Held`; `TransferCoverageTests` enumerates the members and fails on one it does not
+know. Where the size can be known first the value is refused before the transfer: a string an
+`evaluate` produces is measured in the page by a wrapper that runs the expression once
+(`MeasuredScript`), markup before it is read, a response by its `Content-Length` or by what was
+received (`ResponseSize`). The rest is measured on arrival, so it is in host memory once: objects and
+arrays from `evaluate`, element text, compressed responses, `storage_state`.
+
+The proxy's connections are bounded: `MaxConnectionsPerContext` (128), `MaxConnections` (2048) and
+`ConnectionIdleTimeout` (ten minutes). Web workers and iframes count against no cap; the run's
+deadline bounds them, or the host's sweep under `KeepContextsBetweenRuns`. Tested on Chromium only.
+
 ### Deliberately absent
 
 | Absent | Why |
@@ -1387,6 +1401,31 @@ is noise around what the JIT allocates, below). Left, and why:
       from the one this host embeds: the 32-bit vmlinux32.wasm (this host embeds the wasm64
       one), with the Vulkan/VA drivers and busybox r31.
 
+### Hardening  (`JitHostTests`, `KernelValidationTests`, `BlockRequestTests`, `DisposeTests`, `HostBoundsTests`)
+
+A review of the host's side of the guest's interfaces, and of the engine as far as it got:
+- Background JIT compiles run no guest code (`PrepareMethod`) and hold the mapping while they work.
+- A module's counts are bounded by the bytes left, and its locals by 4 Mi in all; a compile that
+  runs out of memory is a refused compile.
+- A kernel the host supplies is validated, once per `KernelModule` (seconds; `SkipValidation` leaves
+  it out). Code images record `WrapMask` and `MinimumMemoryBytes`, so older images are refused.
+- Disk requests are copied before they are checked; no disk is written past its size.
+- A host command's user comes from the guest kernel, for the pid it stamped (`GetUserAsync`).
+- vtest clients are capped; exports refuse links in the destination; `DisposeAsync` waits up to 5 s
+  for host commands and 9p calls.
+- The network stack drops a packet whose IPv4 header length or TCP data offset does not fit it,
+  rather than reading header bytes as payload.
+
+Open:
+- An export checks and then writes, until `IFileSystem` has a write that follows no link.
+- `Dispose` and `Stop` do not wait for host work; GL, Vulkan and network serving are not counted.
+- Eagerly parsed modules keep no bytes for `ModuleCompiler.Attach` to compare.
+- The engine review did not reach GC casts, exceptions, stack switching, atomics or whether the
+  validator is complete; the WebAssembly spec's `.wast` corpus is not in the repository.
+- Fail now and then in full runs on a loaded 4-core machine, before this work too:
+  `A_wrapped_machine_runs_snapshots_and_restores`,
+  `ARestore_KeepsTheCompiledBlocks_SoAHotLoopIsNotCompiledAgain`.
+
 ## Containers and agent CLIs  (`src/Computerwelt.Containers/`, `src/Computerwelt.Agents/`)
 
 ### Done
@@ -1408,7 +1447,7 @@ is noise around what the JIT allocates, below). Left, and why:
 - [x] Two defects the installs found elsewhere: `InMemoryFileSystem` resolved a relative
       link part-way through a path against the whole path's parent (a stack overflow on
       Debian's `/lib -> usr/lib`); `TarReader` overflows on GNU base-256 owner ids, which npm
-      tarballs carry (`TarHeaderStream` rewrites them).
+      tarballs carry (.NET 11's `TarReader` reads them).
 - [x] A disposed kernel was never collected: the module's process-wide JIT code cache kept
       the compiling instance's own call sites, whose inline caches reach its code, engine,
       host functions and kernel, guest memory included. Every machine a process ran stayed
@@ -1485,8 +1524,31 @@ is noise around what the JIT allocates, below). Left, and why:
 - [ ] Only `linux/arm64` images: there is no emulation of another architecture.
 - [ ] `DockerOptions` has no per-host registry credentials: a `DockerHost` pulls with its
       store's client, so tenants with different credentials need a store (or client) each.
-- [ ] `ImageStoreMemoryTests.AFreedImage_IsBuiltAgainFromItsLayers` depends on a GC collecting
-      a weakly held root and fails now and then.
+- [ ] `ImageContentOnDiskTests.A_built_image_holds_its_tree_in_memory_not_its_bytes` fails now and
+      then on a loaded machine.
+
+### Hardening  (`RegistryTests`, `ImageStoreMemoryTests`, `BootedContainerTests`, `DockerCommandTests`, `InstallerTests`)
+
+- Registry: allowlist patterns are matched as normalised references; a digest pull never moves a
+  tag; a script's docker sees no image pulled with credentials; no cookies; manifests hold at most
+  128 layers, and sizes are checked before a blob is fetched.
+- Building an image counts every entry and byte, skipped ones included (`ArchiveBudget`), and is
+  cancelled when nobody waits. `TarHeaderStream` is gone: .NET 11's `TarReader` reads those headers.
+- docker: `run -d` is bound by the shell's timeout and `MaxLifetime` from the start and always gives
+  its machine back; `ConfigureContainer` is applied last (`--network none` still wins); at most 32
+  volumes, anonymous ones under one limit; `MaxExitedContainers` (64).
+- Containers: `--` before every command given to nsenter; copies, reads and writes run in the
+  container's root; no volume through a symbolic link; passwd and group at most 1 MiB.
+- Secrets: `WithSecretEnvironmentVariable`; a snapshot's header names them without values and a
+  restore must be given them. A snapshot stays a secret: guest memory may hold them.
+- Agents: publisher documents and downloads are bounded, cached downloads re-hashed on use, and
+  Vibe's wheels checked against PyPI's own JSON rather than the resolver container's report.
+- `UnkernelCommittedRequired=true` (the pipeline) checks the kernel's hash whatever its source.
+- [ ] Every process in an agent's container can read every key it was given: the documented design,
+      unless the network adds the key (`HttpInterceptionOptions`).
+- [ ] Finished layers and version documents in the agent cache are trusted because they are there.
+- [ ] `--` before the prompt for Codex, Claude Code and OpenCode: unverified, so not passed.
+- [ ] SDK version pinning, NuGet lock files, and a publishing job separate from the build.
 
 ### Compiling C# in a container  (`bench/Computerwelt.Unkernel.DotnetBuild/`)
 
@@ -1881,6 +1943,59 @@ preloaded `v8-names.mjs` that names V8's blocks by hash. First run (4 vCPU, shar
       other engine build, so it costs no compatibility, and the image's field accesses and
       small accessors would compile as the JIT's do. Then measure the tiered JIT's rejits again.
 - [ ] A compiled block's entry (above, and the ninth round's item).
+
+## The security review: limits a script could get round
+
+Each half of the sandbox was reviewed for ways past its limits, and what was found is fixed with
+a regression test that fails, crashes or never returns on the code before it, except where noted.
+
+### Shell  (`SandboxLimitTests`, `BudgetLifetimeTests`)
+
+`ExecutionLimits.MaxMemory` (256 MiB; Strict 64 MiB; Permissive 4 GiB; null is unlimited) bounds
+the shell's live state and builtins' work in progress; the virtual filesystem stays under
+`FsLimits`. It counts an estimate, so the process can peak at several times it. A new builtin that
+accumulates uses `OutputText`, `Budget.HoldMemory` or `CheckAllocation`; a long loop calls
+`Budget.Poll`; a regex takes `Budget.RegexTimeout`; anything that runs another command goes
+through `Interpreter.EnterNested`. `ParserTimeout` is enforced per parse. A run's budget ends with
+the run: what the host sets between runs is not charged to it.
+
+- Not shown failing before: the brace-product, repeated-`**` and glob-charging tests.
+- Left: a line of thousands of `exec` words takes seconds and ~390 MB before it is refused.
+- Known differences from bash: a circular nameref reads as unset instead of being an error;
+  `${@:n:m}` is off by one; `${x//*/z}` replaces twice; three-argument `[ a -a b ]` ignores its
+  right side; `printf '\xHH'` above 0x7f writes UTF-8 and `cat` is lossy on binary files.
+
+### Python  (`SandboxReviewTests`, `MemoryMeterTests`)
+
+Host recursion that follows a program's nesting is charged to the one `RecursionGuard`; no module
+keeps a depth of its own. Memory is measured by `PyObject.MeasureMemory`, by default over every
+field, with shared storage counted once; `MemoryMeterTests` fails for a type that is not accounted
+for. `MaxOutputCharacters` is enforced over stdout, stderr and displays. The deadline and
+cancellation are checked every 32 instructions and at every builtin, regexes are clamped to the
+time left, and gcd and division of enormous integers are refused. Nothing a program's `__str__`,
+`__repr__` or properties raise reaches the host, and completion runs none of them.
+`ZoneInfo('localtime')` is not a key.
+
+- Known limits: the estimate counts dicts, sets and instances at about half their real size and
+  does not see garbage, so a process can briefly exceed it several times over; one uninterruptible
+  .NET call can overrun a deadline by a second or two.
+- `'{:{}}'.format(a, b)` restarts automatic numbering in the nested field, unlike CPython.
+
+### File systems: limits on the routes around a write
+
+A review of the file systems found routes past `FsLimits` (`FileSystemLimitTests`, `TreeWalkTests`, `RealFileSystemTests`, `RealFileSystemReadLimitTests`, `FileSystemErrorTests`):
+- In memory: a file renamed onto itself left the quota; a rename, or a path through a link, passed `MaxDepth`; a directory moved into itself through a link was detached; directories (`MaxDirectories`, 10,000 as upstream) and links were not counted; a truncated file kept its memory; releasing a tree recursed.
+- Host files: every `RealFileSystem` over one directory shares a lock, so nothing changes between a path's check and its use; a link out of the root is not moved; `CopyAsync` refuses special files and is capped as it reads; errors never carry a host path; Windows device names and trailing dots or spaces are refused there.
+- Commands: `cp -r`, `chmod -R`, `grep -r` and `tree` followed links and charged nothing, so a few links outlasted the timeout.
+- Python: `os.remove`, `os.rmdir` and `os.rename` report the refusal, not a missing file.
+- Left: another host process, or a root nested in another, is not bound by the lock; a file grown in blocks holds up to twice its counted size; `Glob.cs`'s recursive walk has no stack probe; an in-memory rename still replaces an empty directory with a file and a file with a directory, which upstream refuses; the Windows name rules have not been run on Windows.
+
+### What it cost
+
+The shell corpus is about 5% slower (geometric mean of 96 cases, best of four alternating runs)
+and allocates 2% less; subshells, redirections and very small commands pay most, 15–30%, for the
+accounting around each command. Python's shared workloads are mostly within noise, up to about 10%
+where the interpreter loop dominates. Measured on a machine that was also doing other work.
 
 ## Known divergences
 

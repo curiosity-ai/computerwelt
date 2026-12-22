@@ -21,7 +21,7 @@ pool:
   vmImage: 'ubuntu-24.04'
 
 # The kernel Computerwelt.Unkernel embeds is committed (kernel/unkernel.wasm, checked against
-# UnkernelSha256 in its csproj): it is built from .reference/unkernel by build/build-kernel.sh
+# UnkernelSha256 in its csproj; UnkernelCommittedRequired below refuses any other): it is built from .reference/unkernel by build/build-kernel.sh
 # on a developer machine, not here (kernel/README.md).
 jobs:
 - job: build
@@ -68,7 +68,7 @@ jobs:
     inputs:
       command: 'build'
       projects: '$(solution)'
-      arguments: '-c $(buildConfiguration) --no-restore /p:Version=$(targetVersion)'
+      arguments: '-c $(buildConfiguration) --no-restore /p:Version=$(targetVersion) /p:UnkernelCommittedRequired=true'
 
   # The kernel's code compiled ahead of time (src/Computerwelt.Unkernel/KernelImage.cs):
   # boots the embedded kernel, runs a training workload, writes the functions it compiled
@@ -98,7 +98,7 @@ jobs:
       packagesToPack: '$(solution)'
       versioningScheme: 'off'
       configuration: '$(buildConfiguration)'
-      buildProperties: 'Version="$(targetVersion)";UnkernelImageRequired=true'
+      buildProperties: 'Version="$(targetVersion)";UnkernelImageRequired=true;UnkernelCommittedRequired=true'
       nobuild: true
       packDirectory: '$(Build.ArtifactStagingDirectory)'
 

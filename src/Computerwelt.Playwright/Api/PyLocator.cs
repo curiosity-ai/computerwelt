@@ -289,20 +289,20 @@ internal sealed class PyLocator : PlaywrightObject
             var timeout = Bridge.Timeout(arguments.Timeout());
             arguments.Done(1);
 
-            return Values.FromOptional(Bridge.Block(() => Locator.GetAttributeAsync(
+            return Held(name, Bridge.Block(() => Locator.GetAttributeAsync(
                 attribute, new LocatorGetAttributeOptions { Timeout = timeout })));
         }),
 
         "all_text_contents" => Method("all_text_contents", arguments =>
         {
             arguments.Done(0);
-            return Values.FromStrings(Bridge.Block(() => Locator.AllTextContentsAsync()));
+            return Held(name, Bridge.Block(() => Locator.AllTextContentsAsync()));
         }),
 
         "all_inner_texts" => Method("all_inner_texts", arguments =>
         {
             arguments.Done(0);
-            return Values.FromStrings(Bridge.Block(() => Locator.AllInnerTextsAsync()));
+            return Held(name, Bridge.Block(() => Locator.AllInnerTextsAsync()));
         }),
 
         "is_visible" => Predicate(name, timeout => Locator.IsVisibleAsync(new LocatorIsVisibleOptions { Timeout = timeout })),
@@ -331,8 +331,8 @@ internal sealed class PyLocator : PlaywrightObject
             var timeout = Bridge.Timeout(arguments.Timeout());
             arguments.Done(2);
 
-            return Bridge.Returned(Bridge.Block(() => Locator.EvaluateAsync<JsonElement?>(
-                expression, argument, new LocatorEvaluateOptions { Timeout = timeout })));
+            return Bridge.Evaluate(expression, argument, onTarget: true, (script, value) => Locator.EvaluateAsync<JsonElement?>(
+                script, value, new LocatorEvaluateOptions { Timeout = timeout }));
         }),
 
         "evaluate_all" => Method("evaluate_all", arguments =>
@@ -341,7 +341,7 @@ internal sealed class PyLocator : PlaywrightObject
             var argument = Values.ToScript(arguments.Value(1, "arg"), arguments.Name);
             arguments.Done(2);
 
-            return Bridge.Returned(Bridge.Block(() => Locator.EvaluateAllAsync<JsonElement?>(expression, argument)));
+            return Bridge.Evaluate(expression, argument, onTarget: true, (script, value) => Locator.EvaluateAllAsync<JsonElement?>(script, value));
         }),
 
         "bounding_box" => Method("bounding_box", arguments =>
@@ -388,9 +388,11 @@ internal sealed class PyLocator : PlaywrightObject
                 Bridge.Write(path, bytes);
             }
 
+            var answer = Held("screenshot", bytes);
+
             Bridge.Captured(PlaywrightCaptureKind.Screenshot, bytes, path, Locator.Page.Url);
 
-            return new PyBytes(bytes);
+            return answer;
         }),
 
         "select_option" => Method("select_option", arguments =>
@@ -405,7 +407,7 @@ internal sealed class PyLocator : PlaywrightObject
             var chosen = Locators.SelectValues(arguments, values);
             arguments.Done(1);
 
-            return Values.FromStrings(Bridge.Block(() => Locator.SelectOptionAsync(chosen, options)));
+            return Held(name, Bridge.Block(() => Locator.SelectOptionAsync(chosen, options)));
         }),
 
         "set_input_files" => Action("set_input_files", arguments =>
@@ -536,7 +538,7 @@ internal sealed class PyLocator : PlaywrightObject
             var timeout = Bridge.Timeout(arguments.Timeout());
             arguments.Done(0);
 
-            return Values.FromOptional(Bridge.Block(() => work(timeout)));
+            return Held(name, Bridge.Block(() => work(timeout)));
         });
 
     private PyObject Predicate(string name, Func<float?, Task<bool>> work) =>
@@ -617,19 +619,19 @@ internal sealed class PyElementHandle : PlaywrightObject
         "text_content" => Method("text_content", arguments =>
         {
             arguments.Done(0);
-            return Values.FromOptional(Bridge.Block(() => _handle.TextContentAsync()));
+            return Held(name, Bridge.Block(() => _handle.TextContentAsync()));
         }),
 
         "inner_text" => Method("inner_text", arguments =>
         {
             arguments.Done(0);
-            return new PyStr(Bridge.Block(() => _handle.InnerTextAsync()));
+            return Held(name, Bridge.Block(() => _handle.InnerTextAsync()));
         }),
 
         "inner_html" => Method("inner_html", arguments =>
         {
             arguments.Done(0);
-            return new PyStr(Bridge.Block(() => _handle.InnerHTMLAsync()));
+            return Held(name, Bridge.Block(() => _handle.InnerHTMLAsync()));
         }),
 
         "input_value" => Method("input_value", arguments =>
@@ -637,7 +639,7 @@ internal sealed class PyElementHandle : PlaywrightObject
             var timeout = Bridge.Timeout(arguments.Timeout());
             arguments.Done(0);
 
-            return new PyStr(Bridge.Block(() => _handle.InputValueAsync(
+            return Held(name, Bridge.Block(() => _handle.InputValueAsync(
                 new ElementHandleInputValueOptions { Timeout = timeout })));
         }),
 
@@ -646,7 +648,7 @@ internal sealed class PyElementHandle : PlaywrightObject
             var attribute = arguments.String(0, "name");
             arguments.Done(1);
 
-            return Values.FromOptional(Bridge.Block(() => _handle.GetAttributeAsync(attribute)));
+            return Held(name, Bridge.Block(() => _handle.GetAttributeAsync(attribute)));
         }),
 
         "is_visible" => Method("is_visible", arguments =>
@@ -722,7 +724,7 @@ internal sealed class PyElementHandle : PlaywrightObject
             var argument = Values.ToScript(arguments.Value(1, "arg"), arguments.Name);
             arguments.Done(2);
 
-            return Bridge.Returned(Bridge.Block(() => _handle.EvaluateAsync<JsonElement?>(expression, argument)));
+            return Bridge.Evaluate(expression, argument, onTarget: true, (script, value) => _handle.EvaluateAsync<JsonElement?>(script, value));
         }),
 
         "json_value" => Method("json_value", arguments =>

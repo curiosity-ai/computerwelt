@@ -21,7 +21,7 @@ namespace Computerwelt.Emulation.Bash.Builtins;
 /// </remarks>
 public sealed class SedBuiltin : IBuiltin
 {
-    private static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(1);
 
     /// <summary>How many instructions one input line may execute before the script is called looping.</summary>
     private const int MaxSteps = 1_000_000;
@@ -73,6 +73,7 @@ public sealed class SedBuiltin : IBuiltin
                     if (cursor.TakeValue() is { } file)
                     {
                         var bytes = await context.FileSystem.ReadFileAsync(context.ResolvePath(file), cancellationToken);
+                        context.Budget.HoldMemory(2L * bytes.Length);
                         scripts.Add(Encoding.UTF8.GetString(bytes));
                     }
 
@@ -107,9 +108,9 @@ public sealed class SedBuiltin : IBuiltin
             return ExecResult.Usage("sed", e.Message);
         }
 
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
         var inputs = await TextHelpers.ReadInputsAsync(context, operands, "sed", errors, cancellationToken);
-        var builder = new StringBuilder();
+        var builder = new OutputText(context.Budget);
         var exitCode = errors.Length == 0 ? 0 : ExitCodes.Failure;
         var files = await ResolveFilesAsync(context, program, cancellationToken);
 
@@ -119,8 +120,8 @@ public sealed class SedBuiltin : IBuiltin
             {
                 for (var i = 0; i < inputs.Count; i++)
                 {
-                    var output = new StringBuilder();
-                    var code = Run(program, TextHelpers.SplitLines(inputs[i].Content), quiet, output, files, context.Budget);
+                    var output = new OutputText(context.Budget);
+                    var code = Run(program, TextHelpers.SplitLines(context.Budget, inputs[i].Content), quiet, output, files, context.Budget);
 
                     if (inPlace && inputs[i].Name != "-")
                     {
@@ -142,7 +143,7 @@ public sealed class SedBuiltin : IBuiltin
             }
             else
             {
-                var lines = inputs.SelectMany(static i => TextHelpers.SplitLines(i.Content)).ToArray();
+                var lines = inputs.SelectMany(i => TextHelpers.SplitLines(context.Budget, i.Content)).ToArray();
                 var code = Run(program, lines, quiet, builder, files, context.Budget);
 
                 if (code != 0)
@@ -175,7 +176,7 @@ public sealed class SedBuiltin : IBuiltin
     /// </remarks>
     private static async ValueTask<SedFiles> ResolveFilesAsync(BuiltinContext context, SedProgram program, CancellationToken cancellationToken)
     {
-        var files = new SedFiles();
+        var files = new SedFiles(context.Budget);
 
         foreach (var command in program.Commands)
         {
@@ -188,7 +189,8 @@ public sealed class SedBuiltin : IBuiltin
             try
             {
                 var bytes = await context.FileSystem.ReadFileAsync(context.ResolvePath(name), cancellationToken);
-                files.Reads[name] = TextHelpers.SplitLines(Encoding.UTF8.GetString(bytes));
+                context.Budget.HoldMemory(2L * bytes.Length);
+                files.Reads[name] = TextHelpers.SplitLines(context.Budget, Encoding.UTF8.GetString(bytes));
             }
             catch (ShellException)
             {
@@ -217,12 +219,13 @@ public sealed class SedBuiltin : IBuiltin
 
     /// <summary>Runs the parsed program over the input lines.</summary>
     /// <returns>The exit code a <c>q</c> or <c>Q</c> asked for, or zero.</returns>
-    private static int Run(SedProgram program, string[] lines, bool quiet, StringBuilder output, SedFiles files, ExecutionBudget budget)
+    private static int Run(SedProgram program, string[] lines, bool quiet, OutputText output, SedFiles files, ExecutionBudget budget)
     {
         // Ranges are stateful, and `-s` runs the same program over each file in turn.
         program.Reset();
 
-        var state = new SedState(lines);
+        var state = new SedState(lines, budget);
+        budget.AddRoot(state);
 
         while (state.Index < lines.Length)
         {
@@ -266,7 +269,7 @@ public sealed class SedBuiltin : IBuiltin
     /// and <c>T</c> can be a plain assignment to the program counter. A block is an
     /// instruction that either falls through into its body or jumps past it.
     /// </remarks>
-    private static SedFlow Execute(SedProgram program, SedState state, bool quiet, StringBuilder output, SedFiles files, ExecutionBudget budget)
+    private static SedFlow Execute(SedProgram program, SedState state, bool quiet, OutputText output, SedFiles files, ExecutionBudget budget)
     {
         var commands = program.Commands;
         var pc = 0;
@@ -284,6 +287,7 @@ public sealed class SedBuiltin : IBuiltin
             var command = commands[pc];
 
             budget.ChargeWork(1);
+            state.NoteCopy(command.Kind);
 
             if (!command.Address.Matches(state))
             {
@@ -294,7 +298,7 @@ public sealed class SedBuiltin : IBuiltin
             switch (command.Kind)
             {
                 case SedKind.Substitute:
-                    state.PatternSpace = command.Substitute!.Apply(state.PatternSpace, out var changed);
+                    state.PatternSpace = command.Substitute!.Apply(state.PatternSpace, budget, out var changed);
                     if (changed)
                     {
                         // A substitution costs what it produced: a loop that grows the pattern
@@ -343,7 +347,7 @@ public sealed class SedBuiltin : IBuiltin
                     break;
 
                 case SedKind.Append:
-                    state.Appended.Add(command.Text ?? string.Empty);
+                    state.Append(command.Text ?? string.Empty);
                     break;
 
                 case SedKind.Insert:
@@ -433,7 +437,7 @@ public sealed class SedBuiltin : IBuiltin
                 {
                     var lines = files.LinesOf(command.Text ?? string.Empty);
 
-                    if (lines.Length > 0) state.Appended.Add(string.Join('\n', lines));
+                    if (lines.Length > 0) state.Append(string.Join('\n', lines));
 
                     break;
                 }
@@ -447,7 +451,7 @@ public sealed class SedBuiltin : IBuiltin
 
                     if (cursor < lines.Length)
                     {
-                        state.Appended.Add(lines[cursor]);
+                        state.Append(lines[cursor]);
                         files.ReadCursors[name] = cursor + 1;
                     }
 
@@ -503,7 +507,7 @@ public sealed class SedBuiltin : IBuiltin
     }
 
     /// <summary>Emits and clears the queued <c>a</c> text.</summary>
-    private static void Flush(SedState state, StringBuilder output)
+    private static void Flush(SedState state, OutputText output)
     {
         foreach (var appended in state.Appended)
         {
@@ -555,10 +559,8 @@ public sealed class SedBuiltin : IBuiltin
     /// through every command to serve four of them would distort the whole evaluator. A file
     /// that changes while sed is running over it is not a case a sandbox needs to model.
     /// </remarks>
-    private sealed class SedFiles
+    private sealed class SedFiles(ExecutionBudget budget)
     {
-        public static readonly SedFiles None = new();
-
         /// <summary>Lines of each file named by `r' or `R', empty when it could not be read.</summary>
         public Dictionary<string, string[]> Reads { get; } = new(StringComparer.Ordinal);
 
@@ -566,15 +568,15 @@ public sealed class SedBuiltin : IBuiltin
         public Dictionary<string, int> ReadCursors { get; } = new(StringComparer.Ordinal);
 
         /// <summary>What `w' and `W' produced, per file, to be written when the run ends.</summary>
-        public Dictionary<string, StringBuilder> Writes { get; } = new(StringComparer.Ordinal);
+        public Dictionary<string, OutputText> Writes { get; } = new(StringComparer.Ordinal);
 
         public string[] LinesOf(string name) => Reads.TryGetValue(name, out var lines) ? lines : [];
 
-        public StringBuilder WriterFor(string name)
+        public OutputText WriterFor(string name)
         {
             if (!Writes.TryGetValue(name, out var writer))
             {
-                writer = new StringBuilder();
+                writer = new OutputText(budget);
                 Writes[name] = writer;
             }
 
@@ -582,8 +584,50 @@ public sealed class SedBuiltin : IBuiltin
         }
     }
 
-    private sealed class SedState(string[] lines)
+    private sealed class SedState(string[] lines, ExecutionBudget budget) : IMemoryRoot
     {
+        /// <summary>Tests the pattern space, by the run's clock.</summary>
+        public bool IsMatch(Regex regex)
+        {
+            budget.ThrowIfExpired();
+            return regex.IsMatch(PatternSpace);
+        }
+
+        /// <summary>
+        /// Accounts for a command that copies the pattern space or the hold space, before it
+        /// does: <c>:a;H;G;ba</c> doubles both on every pass.
+        /// </summary>
+        public void NoteCopy(SedKind kind)
+        {
+            long length = kind switch
+            {
+                SedKind.HoldAppend or SedKind.GetAppend => (long)PatternSpace.Length + HoldSpace.Length,
+                SedKind.AppendNext => (long)PatternSpace.Length + (Index + 1 < Lines.Length ? Lines[Index + 1].Length : 0),
+                SedKind.DeleteFirstLine or SedKind.Transliterate => PatternSpace.Length,
+                _ => 0,
+            };
+
+            if (length > 0)
+            {
+                budget.Poll(length >> 4);
+                budget.NoteAllocation(2 * length);
+            }
+        }
+
+        /// <summary>Queues text to follow this cycle's output.</summary>
+        public void Append(string text)
+        {
+            budget.NoteAllocation(ExecutionBudget.SizeOf(text));
+            Appended.Add(text);
+        }
+
+        void IMemoryRoot.Measure(ExecutionBudget.MemoryMeasure measure)
+        {
+            measure.Add(PatternSpace);
+            measure.Add(HoldSpace);
+            measure.AddList(Appended);
+        }
+
         public string[] Lines { get; } = lines;
 
         /// <summary>The zero-based index of the line in the pattern space.</summary>
@@ -786,7 +830,7 @@ public sealed class SedBuiltin : IBuiltin
 
             if (Pattern is not null)
             {
-                return SafeMatch(Pattern, state.PatternSpace);
+                return state.IsMatch(Pattern);
             }
 
             return true;
@@ -814,19 +858,7 @@ public sealed class SedBuiltin : IBuiltin
                 return multiple <= 1 || state.LineNumber % multiple == 0;
             }
 
-            return EndPattern is not null && SafeMatch(EndPattern, state.PatternSpace);
-        }
-    }
-
-    private static bool SafeMatch(Regex regex, string text)
-    {
-        try
-        {
-            return regex.IsMatch(text);
-        }
-        catch (RegexMatchTimeoutException)
-        {
-            return false;
+            return EndPattern is not null && state.IsMatch(EndPattern);
         }
     }
 
@@ -835,10 +867,11 @@ public sealed class SedBuiltin : IBuiltin
     {
         public bool Print { get; } = print;
 
-        public string Apply(string input, out bool changed)
+        public string Apply(string input, ExecutionBudget budget, out bool changed)
         {
             var count = 0;
             var didChange = false;
+            long added = 0;
 
             string Evaluate(Match match)
             {
@@ -855,29 +888,34 @@ public sealed class SedBuiltin : IBuiltin
                 }
 
                 didChange = true;
-                return ExpandReplacement(replacement, match);
+
+                var expanded = ExpandReplacement(replacement, match, budget);
+                added += expanded.Length;
+                budget.CheckAllocation(2 * (input.Length + added));
+                return expanded;
             }
 
-            try
-            {
-                var result = pattern.Replace(input, Evaluate);
-                changed = didChange;
-                return result;
-            }
-            catch (RegexMatchTimeoutException)
-            {
-                changed = false;
-                return input;
-            }
+            budget.ThrowIfExpired();
+            var result = pattern.Replace(input, Evaluate);
+            changed = didChange;
+            budget.NoteAllocation(ExecutionBudget.SizeOf(result));
+            return result;
         }
 
         /// <summary>
         /// Expands the replacement text: <c>&amp;</c> is the whole match, <c>\1</c>..<c>\9</c>
         /// are groups, and <c>\n</c>/<c>\t</c> are escapes.
         /// </summary>
-        private static string ExpandReplacement(string replacement, Match match)
+        private static string ExpandReplacement(string replacement, Match match, ExecutionBudget budget)
         {
+            // Counted as it grows rather than held: a line can have any number of matches.
             var builder = new StringBuilder(replacement.Length);
+
+            void Add(string value)
+            {
+                budget.CheckAllocation(2L * (builder.Length + value.Length));
+                builder.Append(value);
+            }
 
             for (var i = 0; i < replacement.Length; i++)
             {
@@ -885,7 +923,7 @@ public sealed class SedBuiltin : IBuiltin
 
                 if (c == '&')
                 {
-                    builder.Append(match.Value);
+                    Add(match.Value);
                     continue;
                 }
 
@@ -902,7 +940,7 @@ public sealed class SedBuiltin : IBuiltin
                     case >= '0' and <= '9':
                     {
                         var group = next - '0';
-                        builder.Append(group < match.Groups.Count ? match.Groups[group].Value : string.Empty);
+                        Add(group < match.Groups.Count ? match.Groups[group].Value : string.Empty);
                         break;
                     }
 

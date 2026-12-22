@@ -42,6 +42,8 @@ internal static class YamlWriter
     private static void WriteNode(StringBuilder builder, JsonValue value, int indent, bool inline)
     {
         HostStack.Ensure();
+        JqBudget.Step();
+        JqBudget.Check(builder);
 
         switch (value)
         {
@@ -87,6 +89,8 @@ internal static class YamlWriter
             }
 
             first = false;
+            JqBudget.Step();
+            JqBudget.Check(builder);
             builder.Append("- ");
 
             if (item is JsonArray or JsonObject)
@@ -122,6 +126,9 @@ internal static class YamlWriter
             }
 
             first = false;
+            HostStack.Ensure();
+            JqBudget.Step();
+            JqBudget.Check(builder);
             builder.Append(Key(key)).Append(':');
 
             switch (json[key]!)

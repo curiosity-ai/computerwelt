@@ -15,7 +15,7 @@ namespace Computerwelt.Emulation.Bash.Builtins.Jq;
 /// </remarks>
 internal static class JqBuiltins
 {
-    private static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(1);
 
     /// <summary>Calls a builtin, or reports that no such filter exists.</summary>
     public static IEnumerable<JsonValue> Call(JqEvaluator evaluator, JqCall node, JsonValue input, JqScope scope)
@@ -69,8 +69,12 @@ internal static class JqBuiltins
                 return ByKey(evaluator, node, input, scope);
         }
 
-        var arguments = node.Arguments.Select(argument => evaluator.Eval(argument, input, scope).ToList()).ToList();
-        return Product(arguments, 0, [], values => Invoke(evaluator, node.Name, values, input));
+        var arguments = node.Arguments
+            .Select(argument => evaluator.Memory.Collect(evaluator.Eval(argument, input, scope)))
+            .ToList();
+
+        return Product(arguments, 0, [], values => Invoke(evaluator, node.Name, values, input))
+            .Select(value => ReferenceEquals(value, input) ? value : JqBudget.Note(value));
     }
 
     /// <summary>
@@ -111,7 +115,7 @@ internal static class JqBuiltins
             case ("tostring", 0): return [new JsonString(JqValues.ToText(input))];
             case ("tonumber", 0): return [new JsonNumber(JqValues.ToNumber(input))];
             case ("tojson", 0): return [new JsonString(JsonWriter.Write(input, JsonFormat.Compact))];
-            case ("fromjson", 0): return [JsonReader.Parse(Text(input, name))];
+            case ("fromjson", 0): return [JqBudget.Built(() => JsonReader.Parse(Text(input, name)))];
             case ("error", 1): throw new JqException(args[0]);
             case ("has", 1): return [JsonValue.Of(Has(input, args[0]))];
             case ("contains", 1): return [JsonValue.Of(JqValues.Contains(input, args[0]))];
@@ -205,7 +209,7 @@ internal static class JqBuiltins
                 return [new JsonNumber(ParseDate(Text(input, name)))];
 
             case ("debug", 0):
-                evaluator.Runtime.Stderr.Append(CultureInfo.InvariantCulture, $"[\"DEBUG:\",{input}]\n");
+                evaluator.Runtime.Stderr.Append("[\"DEBUG:\",").Append(input.ToString()).Append("]\n");
                 return [input];
 
             case ("stderr", 0):
@@ -253,9 +257,17 @@ internal static class JqBuiltins
             throw new JqException($"Cannot index {input.TypeName} with number");
         }
 
-        var keyed = array.Items
-            .Select(item => (Key: (JsonValue)new JsonArray(evaluator.Eval(node.Arguments[0], item, scope).ToList()), Item: item))
-            .ToList();
+        // The keys are held beside the items until the order is known.
+        using var held = evaluator.Memory.Hold();
+        var keys = new List<JsonValue>(array.Items.Count);
+        held.Items = keys;
+
+        foreach (var item in array.Items)
+        {
+            keys.Add(JqBudget.Note(new JsonArray(evaluator.Memory.Collect(evaluator.Eval(node.Arguments[0], item, scope)))));
+        }
+
+        var keyed = array.Items.Select((item, index) => (Key: keys[index], Item: item)).ToList();
 
         switch (node.Name)
         {
@@ -283,7 +295,8 @@ internal static class JqBuiltins
         }
 
         // A stable sort keeps equal keys in input order, which `group_by` relies on.
-        var sorted = keyed.OrderBy(static entry => entry.Key, Comparer<JsonValue>.Create(JsonValue.Compare)).ToList();
+        var sorted = GuardedSort.Run(() =>
+            keyed.OrderBy(static entry => entry.Key, Comparer<JsonValue>.Create(JsonValue.Compare)).ToList());
 
         if (node.Name == "sort_by")
         {
@@ -394,6 +407,7 @@ internal static class JqBuiltins
 
     private static JsonValue Explode(string text)
     {
+        JqBudget.Check(40L * text.Length);
         var codepoints = new List<JsonValue>();
 
         for (var i = 0; i < text.Length; i++)
@@ -429,7 +443,7 @@ internal static class JqBuiltins
                 throw new JqException($"Invalid codepoint literal {code}");
             }
 
-            builder.Append(char.ConvertFromUtf32(code));
+            builder.Append((Rune.IsValid(code) ? new Rune(code) : Rune.ReplacementChar).ToString());
         }
 
         return new JsonString(builder.ToString());
@@ -461,7 +475,13 @@ internal static class JqBuiltins
         }
 
         var items = array.Items.ToList();
-        items.Sort(JsonValue.Compare);
+
+        GuardedSort.Run(() =>
+        {
+            items.Sort(JsonValue.Compare);
+            return items;
+        });
+
         return new JsonArray(items);
     }
 
@@ -505,19 +525,28 @@ internal static class JqBuiltins
         }
 
         var flat = new List<JsonValue>();
+        FlattenInto(flat, array, depth);
+        return new JsonArray(flat);
+    }
+
+    private static void FlattenInto(List<JsonValue> flat, JsonArray array, int depth)
+    {
+        HostStack.Ensure();
 
         foreach (var item in array.Items)
         {
+            JqBudget.Step();
+
             if (depth > 0 && item is JsonArray nested)
             {
-                flat.AddRange(((JsonArray)Flatten(nested, depth - 1)).Items);
+                FlattenInto(flat, nested, depth - 1);
                 continue;
             }
 
+            // An array may hold the same one many times over, so there can be more than there is.
+            JqBudget.Check(16L * flat.Count);
             flat.Add(item);
         }
-
-        return new JsonArray(flat);
     }
 
     private static JsonValue Indices(JsonValue input, JsonValue needle)
@@ -540,6 +569,8 @@ internal static class JqBuiltins
                      i >= 0;
                      i = text.Value.IndexOf(search.Value, i + 1, StringComparison.Ordinal))
                 {
+                    JqBudget.Step(1 + (search.Value.Length >> 4));
+                    JqBudget.Check(40L * found.Count);
                     found.Add(new JsonNumber(i));
                 }
 
@@ -590,7 +621,11 @@ internal static class JqBuiltins
         // Deleting from the end backwards keeps earlier paths valid: removing element 0
         // would otherwise shift every later index.
         var ordered = list.Items.OfType<JsonArray>().ToList();
-        ordered.Sort(static (a, b) => JsonValue.Compare(b, a));
+        GuardedSort.Run(() =>
+        {
+            ordered.Sort(static (a, b) => JsonValue.Compare(b, a));
+            return ordered;
+        });
 
         var result = input;
 
@@ -613,6 +648,7 @@ internal static class JqBuiltins
         {
             for (var value = from; value < to; value += by)
             {
+                JqBudget.Step();
                 yield return new JsonNumber(value);
             }
 
@@ -621,6 +657,7 @@ internal static class JqBuiltins
 
         for (var value = from; value > to; value += by)
         {
+            JqBudget.Step();
             yield return new JsonNumber(value);
         }
     }
@@ -682,18 +719,18 @@ internal static class JqBuiltins
         return flags.Contains('g', StringComparison.Ordinal);
     }
 
-    private static List<Match> Matches(JsonValue input, IReadOnlyList<JsonValue> args, string name)
+    private static IEnumerable<Match> Matches(JsonValue input, IReadOnlyList<JsonValue> args, string name)
     {
         var subject = Text(input, name);
         var regex = Regex(args, input, name);
 
         // `scan` is inherently global; the others need the `g` flag.
         var global = name == "scan" || IsGlobal(args);
-        var matches = new List<Match>();
         var position = 0;
 
         while (position <= subject.Length)
         {
+            JqBudget.Step(MatchSteps);
             var match = regex.Match(subject, position);
 
             if (!match.Success)
@@ -701,7 +738,7 @@ internal static class JqBuiltins
                 break;
             }
 
-            matches.Add(match);
+            yield return match;
 
             if (!global)
             {
@@ -710,9 +747,10 @@ internal static class JqBuiltins
 
             position = match.Length == 0 ? match.Index + 1 : match.Index + match.Length;
         }
-
-        return matches;
     }
+
+    // What a match counts as to the clock: it may take a while, and does not say.
+    private const int MatchSteps = 1024;
 
     private static JsonValue MatchObject(Match match)
     {
@@ -767,8 +805,10 @@ internal static class JqBuiltins
         var parts = new List<JsonValue>();
         var position = 0;
 
-        foreach (Match match in regex.Matches(subject))
+        for (var match = regex.Match(subject); match.Success; match = match.NextMatch())
         {
+            JqBudget.Step(MatchSteps);
+            JqBudget.Check(64L * parts.Count);
             parts.Add(new JsonString(subject[position..match.Index]));
             position = match.Index + Math.Max(match.Length, 1);
         }
@@ -807,6 +847,8 @@ internal static class JqBuiltins
 
         while (position <= subject.Length)
         {
+            JqBudget.Step(MatchSteps);
+            JqBudget.Check(builder);
             var match = regex.Match(subject, position);
 
             if (!match.Success)

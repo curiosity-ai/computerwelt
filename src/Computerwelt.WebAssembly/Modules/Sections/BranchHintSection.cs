@@ -191,15 +191,12 @@ namespace Wacs.Core
             {
                 uint funcIdx = reader.ReadLeb128_u32();
                 uint hintCount = reader.ReadLeb128_u32();
-                var fnMap = new Dictionary<uint, BranchHint>((int)hintCount);
+                var fnMap = new Dictionary<uint, BranchHint>(reader.CheckCount(hintCount));
                 for (uint h = 0; h < hintCount; h++)
                 {
                     uint byteOffset = reader.ReadLeb128_u32();
                     uint dataLen = reader.ReadLeb128_u32();
-                    var data = reader.ReadBytes((int)dataLen);
-                    if (data.Length != (int)dataLen)
-                        throw new FormatException(
-                            $"branch_hint: short read on hint payload (expected {dataLen} bytes)");
+                    var data = reader.ReadExactBytes(dataLen);
                     if (fnMap.ContainsKey(byteOffset))
                         throw new FormatException(
                             $"branch_hint: duplicate hint at funcidx={funcIdx} offset={byteOffset}");

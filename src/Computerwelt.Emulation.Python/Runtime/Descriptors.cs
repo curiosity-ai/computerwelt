@@ -18,18 +18,34 @@ public sealed class PyClassMethod(PyObject function) : PyObject
     public override string TypeName => "classmethod";
 
     /// <inheritdoc />
-    public override string Repr() => $"<classmethod({Function.Repr()})>";
-
-    /// <inheritdoc />
-    public override PyObject? GetAttribute(string name) => name switch
+    public override string Repr()
     {
-        "__func__" or "__wrapped__" => Function,
-        "__isabstractmethod__" => Function.GetAttribute("__isabstractmethod__"),
-        _ => Function.GetAttribute(name),
-    };
+        using var level = RecursionGuard.Descend();
+        return $"<classmethod({Function.Repr()})>";
+    }
 
     /// <inheritdoc />
-    public override bool SetAttribute(string name, PyObject value) => Function.SetAttribute(name, value);
+    /// <remarks>
+    /// A program can wrap a wrapper as often as it likes, and each layer forwards by
+    /// recursion, so each is charged a level (<see cref="RecursionGuard"/>).
+    /// </remarks>
+    public override PyObject? GetAttribute(string name)
+    {
+        if (name is "__func__" or "__wrapped__")
+        {
+            return Function;
+        }
+
+        using var level = RecursionGuard.Descend();
+        return Function.GetAttribute(name);
+    }
+
+    /// <inheritdoc />
+    public override bool SetAttribute(string name, PyObject value)
+    {
+        using var level = RecursionGuard.Descend();
+        return Function.SetAttribute(name, value);
+    }
 }
 
 /// <summary><c>staticmethod(f)</c>: a function that receives no receiver at all.</summary>
@@ -42,17 +58,30 @@ public sealed class PyStaticMethod(PyObject function) : PyObject
     public override string TypeName => "staticmethod";
 
     /// <inheritdoc />
-    public override string Repr() => $"<staticmethod({Function.Repr()})>";
-
-    /// <inheritdoc />
-    public override PyObject? GetAttribute(string name) => name switch
+    public override string Repr()
     {
-        "__func__" or "__wrapped__" => Function,
-        _ => Function.GetAttribute(name),
-    };
+        using var level = RecursionGuard.Descend();
+        return $"<staticmethod({Function.Repr()})>";
+    }
 
     /// <inheritdoc />
-    public override bool SetAttribute(string name, PyObject value) => Function.SetAttribute(name, value);
+    public override PyObject? GetAttribute(string name)
+    {
+        if (name is "__func__" or "__wrapped__")
+        {
+            return Function;
+        }
+
+        using var level = RecursionGuard.Descend();
+        return Function.GetAttribute(name);
+    }
+
+    /// <inheritdoc />
+    public override bool SetAttribute(string name, PyObject value)
+    {
+        using var level = RecursionGuard.Descend();
+        return Function.SetAttribute(name, value);
+    }
 }
 
 /// <summary>
@@ -98,12 +127,18 @@ public sealed class PyProperty : PyObject
         "fset" => Setter ?? PyNone.Instance,
         "fdel" => Deleter ?? PyNone.Instance,
         "__doc__" => Doc ?? PyNone.Instance,
-        "__isabstractmethod__" => Getter?.GetAttribute("__isabstractmethod__") ?? PyBool.False,
+        "__isabstractmethod__" => IsAbstract(),
         "getter" => new PyBuiltinFunction("getter", arguments => Copy(getter: Single(arguments, "getter"))),
         "setter" => new PyBuiltinFunction("setter", arguments => Copy(setter: Single(arguments, "setter"))),
         "deleter" => new PyBuiltinFunction("deleter", arguments => Copy(deleter: Single(arguments, "deleter"))),
         _ => null,
     };
+
+    private PyObject IsAbstract()
+    {
+        using var level = RecursionGuard.Descend();
+        return Getter?.GetAttribute("__isabstractmethod__") ?? PyBool.False;
+    }
 
     private static PyObject Single(PyObject[] arguments, string name)
     {
@@ -128,21 +163,39 @@ public sealed class PyMethod(PyObject function, PyObject self) : PyCallable
     public PyObject Self { get; } = self;
 
     /// <inheritdoc />
-    public override string Name => (Function.GetAttribute("__name__") as PyStr)?.Value ?? "method";
+    public override string Name
+    {
+        get
+        {
+            using var level = RecursionGuard.Descend();
+            return (Function.GetAttribute("__name__") as PyStr)?.Value ?? "method";
+        }
+    }
 
     /// <inheritdoc />
     public override string TypeName => "method";
 
     /// <inheritdoc />
-    public override string Repr() => $"<bound method {Name} of {Self.Repr()}>";
+    public override string Repr()
+    {
+        using var level = RecursionGuard.Descend();
+        return $"<bound method {Name} of {Self.Repr()}>";
+    }
 
     /// <inheritdoc />
-    public override PyObject? GetAttribute(string name) => name switch
+    public override PyObject? GetAttribute(string name)
     {
-        "__func__" => Function,
-        "__self__" => Self,
-        _ => Function.GetAttribute(name) ?? base.GetAttribute(name),
-    };
+        switch (name)
+        {
+            case "__func__":
+                return Function;
+            case "__self__":
+                return Self;
+        }
+
+        using var level = RecursionGuard.Descend();
+        return Function.GetAttribute(name) ?? base.GetAttribute(name);
+    }
 }
 
 /// <summary>

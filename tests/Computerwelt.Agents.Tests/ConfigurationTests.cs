@@ -34,6 +34,20 @@ public class ConfigurationTests
     }
 
     [Fact]
+    public void Every_key_and_token_is_marked_secret()
+    {
+        Assert.Equal(["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"], new ClaudeCode().WithApiKey("k").WithAuthToken("t").SecretVariables.Order());
+        Assert.Equal(["CODEX_API_KEY", "OPENAI_API_KEY"], new Codex().WithApiKey("k").SecretVariables.Order());
+        Assert.Equal(["COPILOT_GITHUB_TOKEN", "COPILOT_PROVIDER_API_KEY"], new Copilot().WithGitHubToken("t").WithProvider("openai", "https://x.example.com", "k").SecretVariables.Order());
+        Assert.Equal(["WINDSURF_API_KEY"], new Devin().WithWindsurfApiKey("k").SecretVariables);
+        Assert.Equal(["XAI_API_KEY"], new Grok().WithApiKey("k").SecretVariables);
+        Assert.Equal(["MISTRAL_API_KEY"], new MistralVibe().WithApiKey("k").SecretVariables);
+        Assert.Equal(["ANTHROPIC_API_KEY"], new OpenCode().WithApiKey("anthropic", "k").SecretVariables);
+        Assert.Equal(["MISTRAL_API_KEY"], new Pi().WithApiKey("mistral", "k").SecretVariables);
+        Assert.Throws<ArgumentException>(() => new Pi().WithVersion(".."));
+    }
+
+    [Fact]
     public void Toml_strings_are_escaped()
     {
         Codex c = new Codex().WithModel("a\"b\\c");

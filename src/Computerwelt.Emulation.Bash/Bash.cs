@@ -72,11 +72,6 @@ public sealed class Bash
         ArgumentNullException.ThrowIfNull(options);
         script ??= string.Empty;
 
-        if (script.Length > Limits.MaxInputBytes)
-        {
-            throw new LimitExceededException("max_input_bytes", Limits.MaxInputBytes);
-        }
-
         var budget = new ExecutionBudget(Limits, cancellationToken);
 
         var savedPositional = State.Positional;
@@ -94,25 +89,21 @@ public sealed class Bash
 
         try
         {
-            Script parsed;
             try
             {
-                parsed = Parser.Parse(script, budget);
-            }
-            catch (ParseException e)
-            {
-                return ExecResult.Error($"bash: {e.Message}\n", ExitCodes.Usage);
-            }
+                if (script.Length > Limits.MaxInputBytes)
+                {
+                    throw new LimitExceededException("max_input_bytes", Limits.MaxInputBytes);
+                }
 
-            if (State.Options.NoExec)
-            {
-                return ExecResult.Success;
-            }
+                var parsed = Parser.Parse(script, budget);
 
-            var interpreter = new Interpreter.Interpreter(State, FileSystem, budget, _commands);
+                if (State.Options.NoExec)
+                {
+                    return ExecResult.Success;
+                }
 
-            try
-            {
+                var interpreter = new Interpreter.Interpreter(State, FileSystem, budget, _commands);
                 var result = await interpreter.RunAsync(parsed, options.Stdin, cancellationToken);
                 State.LastExitCode = result.ExitCode;
 
@@ -137,8 +128,8 @@ public sealed class Bash
             }
             catch (ParseException e)
             {
-                // A fragment parsed at run time that no narrower handler claimed: still a
-                // syntax error in the script, not a host exception leaving the sandbox.
+                // The script, or a fragment parsed at run time that no narrower handler
+                // claimed: a syntax error, not a host exception leaving the sandbox.
                 return ExecResult.Error($"bash: {e.Message}\n", ExitCodes.Usage);
             }
             catch (InsufficientExecutionStackException)
@@ -160,11 +151,21 @@ public sealed class Bash
             {
                 return ExecResult.Error($"bash: {e.Message}\n", e.ExitCode);
             }
+            catch (Exception e) when (e is not OperationCanceledException)
+            {
+                // The backstop. Every error a script can cause has its own handler nearer to
+                // where it arises, with the status and the flow bash gives it; one that none
+                // of them anticipated still ends the script, not the host's call.
+                return ExecResult.Error($"bash: {e.Message}\n", ExitCodes.Failure);
+            }
         }
         finally
         {
             State.Positional = savedPositional;
             State.ScriptName = savedName;
+
+            // The budget is this run's: what the host sets between runs is not measured against it.
+            State.Budget = null;
         }
     }
 

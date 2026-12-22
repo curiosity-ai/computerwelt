@@ -46,8 +46,10 @@ public sealed class BcBuiltin : IBuiltin
             }
         }
 
-        var session = new BcSession();
-        var output = new StringBuilder();
+        var session = new BcSession(context.Budget);
+        var output = new OutputText(context.Budget);
+
+        context.Budget.HoldMemory(TextHelpers.SizeOfLines(context.StdinText));
 
         foreach (var line in context.StdinText.Split('\n'))
         {
@@ -105,7 +107,7 @@ internal sealed class BcException(string message) : Exception(message);
 /// about. That trades bc's unbounded precision for a 28-digit ceiling, which no shell
 /// script's arithmetic reaches.
 /// </remarks>
-internal sealed class BcSession
+internal sealed class BcSession(ExecutionBudget budget)
 {
     private readonly Dictionary<string, decimal> _variables = new(StringComparer.Ordinal);
     private string _source = string.Empty;
@@ -333,15 +335,55 @@ internal sealed class BcSession
         }
 
         // Exponentiation is right-associative, and bc's exponent must be a whole number.
-        var exponent = (int)ParsePower();
-        var result = 1m;
+        var power = decimal.Truncate(ParsePower());
+        var result = Raise(left, Math.Abs(power));
 
-        for (var i = 0; i < Math.Abs(exponent); i++)
+        if (power >= 0)
         {
-            result *= left;
+            return result;
         }
 
-        return exponent < 0 ? Round(1 / result) : result;
+        return result == 0 ? throw new BcException("divide by zero") : Round(1 / result);
+    }
+
+    // The largest exponent worked out one multiplication at a time.
+    private const int MaxRepeated = 1000;
+
+    private decimal Raise(decimal value, decimal exponent)
+    {
+        var result = 1m;
+
+        if (exponent <= MaxRepeated)
+        {
+            for (var i = 0; i < exponent; i++)
+            {
+                budget.Poll(1);
+                result *= value;
+            }
+
+            return result;
+        }
+
+        // `1^2147483647` by squaring. Only a value within a hair of one gets this far without
+        // overflowing or vanishing.
+        while (exponent > 0)
+        {
+            budget.Poll(1);
+
+            if (exponent % 2 != 0)
+            {
+                result *= value;
+            }
+
+            exponent = decimal.Truncate(exponent / 2);
+
+            if (exponent > 0)
+            {
+                value *= value;
+            }
+        }
+
+        return result;
     }
 
     private decimal ParseUnary()

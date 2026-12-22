@@ -22,6 +22,7 @@ public sealed class ContainerBuilder
     RegistryClient? _client;
     bool? _verifyCached;
     readonly Dictionary<string, string> _env = new(StringComparer.Ordinal);
+    readonly HashSet<string> _secrets = new(StringComparer.Ordinal);
     readonly List<IFileSystem> _layers = [];
     readonly List<ContainerVolume> _volumes = [];
     Action<string>? _log;
@@ -115,6 +116,20 @@ public sealed class ContainerBuilder
         return this;
     }
 
+    /// <summary>
+    /// An environment variable whose value is a secret (an API key): every process of the container
+    /// gets it as any other, and a snapshot of the container names it without its value, which a
+    /// restore must then be given again (<see cref="FromSnapshot"/>). A key the container's programs
+    /// need not hold at all is better given to the network
+    /// (<see cref="HttpInterceptionOptions"/>), which adds it to the requests that need it.
+    /// </summary>
+    public ContainerBuilder WithSecretEnvironmentVariable(string name, string value)
+    {
+        WithEnvironmentVariable(name, value);
+        _secrets.Add(name);
+        return this;
+    }
+
     /// <summary>Environment variables for every process of the container.</summary>
     public ContainerBuilder WithEnvironment(IEnumerable<KeyValuePair<string, string>> variables)
     {
@@ -142,7 +157,7 @@ public sealed class ContainerBuilder
     public ContainerBuilder WithHostname(string hostname)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(hostname);
-        if (!hostname.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.') || hostname.Length > 63)
+        if (hostname[0] == '-' || !hostname.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.') || hostname.Length > 63)
             throw new ArgumentException($"'{hostname}' is not a host name", nameof(hostname));
         _hostname = hostname;
         return this;
@@ -249,6 +264,13 @@ public sealed class ContainerBuilder
         return this;
     }
 
+    /// <summary>No network, whatever was set before.</summary>
+    internal ContainerBuilder WithoutNetwork()
+    {
+        _network = null;
+        return this;
+    }
+
     /// <summary>A network reaching <paramref name="allowedHosts"/> and nothing else.</summary>
     public ContainerBuilder WithNetwork(params string[] allowedHosts) =>
         WithNetwork(new NetworkOptions { AllowedHosts = [.. allowedHosts] });
@@ -288,7 +310,9 @@ public sealed class ContainerBuilder
     /// starting a new container. The builder must be given what the snapshot's container was:
     /// the same image, the same layers (and trusted certificates), and volumes at the same paths,
     /// whose file systems are served again. Its environment, working directory, user and host
-    /// name are the snapshot's; memory is the machine's.
+    /// name are the snapshot's; memory is the machine's. Secret variables
+    /// (<see cref="WithSecretEnvironmentVariable"/>) are this builder's: those the snapshot names
+    /// (<see cref="ContainerSnapshot.SecretVariables"/>) must be given again.
     /// </summary>
     public ContainerBuilder FromSnapshot(ContainerSnapshot snapshot)
     {
@@ -332,7 +356,11 @@ public sealed class ContainerBuilder
                     throw new ArgumentException($"the snapshot's container has {s.Lowers} read-only layers, this one {lowers.Count}");
                 if (!s.VolumePaths.SequenceEqual(_volumes.Select(v => v.ContainerPath)))
                     throw new ArgumentException($"the snapshot's container has volumes at [{string.Join(", ", s.VolumePaths)}]; give the same");
+                string[] missing = [.. s.SecretVariables.Where(n => !_secrets.Contains(n))];
+                if (missing.Length > 0)
+                    throw new ArgumentException($"the snapshot does not hold the values of its container's secret variables: give {string.Join(", ", missing)} with WithSecretEnvironmentVariable");
                 env = new Dictionary<string, string>(s.Environment, StringComparer.Ordinal);
+                foreach (string name in _secrets) env[name] = _env[name];
             }
 
             var b = LinuxSandbox.CreateBuilder().WithMemory(_memory).WithLimits(_limits).WithUsername("root");
@@ -358,8 +386,8 @@ public sealed class ContainerBuilder
             if (_restore is not null) b.FromSnapshot(_restore.Kernel);
                 sandbox = b.Build();
             container = _restore is { } r
-                ? new Container(image, sandbox, lowers, [.. _volumes], env, r.WorkingDirectory, r.User, r.Hostname, _writableMiB ?? Math.Max(64, _memory / 2), owned, r)
-                : new Container(image, sandbox, lowers, [.. _volumes], env,
+                ? new Container(image, sandbox, lowers, [.. _volumes], env, _secrets, r.WorkingDirectory, r.User, r.Hostname, _writableMiB ?? Math.Max(64, _memory / 2), owned, r)
+                : new Container(image, sandbox, lowers, [.. _volumes], env, _secrets,
                     _workdir ?? image.Config.WorkingDir ?? "/", _user ?? image.Config.User, _hostname, _writableMiB ?? Math.Max(64, _memory / 2), owned);
         }
         catch

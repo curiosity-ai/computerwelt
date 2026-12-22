@@ -30,7 +30,7 @@ public sealed class Grok : AgentCli<Grok>
     private protected override IEnumerable<string> DefaultHosts => ["api.x.ai", "x.ai", "accounts.x.ai", "auth.x.ai", "grok.com"];
 
     /// <summary>An xAI API key (<c>XAI_API_KEY</c>).</summary>
-    public Grok WithApiKey(string apiKey) => WithEnvironmentVariable("XAI_API_KEY", apiKey);
+    public Grok WithApiKey(string apiKey) => WithSecretEnvironmentVariable("XAI_API_KEY", apiKey);
 
     /// <summary>The model (<c>model</c> in <c>$GROK_HOME/config.toml</c>; <c>-m</c> overrides it).</summary>
     public Grok WithModel(string model)

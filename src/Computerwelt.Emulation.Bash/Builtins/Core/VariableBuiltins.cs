@@ -16,7 +16,7 @@ public sealed class ExportBuiltin : IBuiltin
         // `export` and `export -p` both list what is exported.
         if (context.Arguments.Count == 0 || context.Arguments.All(static a => a is "-p"))
         {
-            var builder = new StringBuilder();
+            var builder = new OutputText(context.Budget);
             foreach (var (name, variable) in context.State.AllVariables().OrderBy(static p => p.Key, StringComparer.Ordinal))
             {
                 if (variable.IsExported)
@@ -30,6 +30,7 @@ public sealed class ExportBuiltin : IBuiltin
         }
 
         var remove = false;
+        var errors = new OutputText(context.Budget);
 
         foreach (var argument in context.Arguments)
         {
@@ -56,6 +57,12 @@ public sealed class ExportBuiltin : IBuiltin
 
             if (equals >= 0)
             {
+                if (variable.IsReadOnly)
+                {
+                    errors.Append("bash: ").Append(name).Append(": readonly variable\n");
+                    continue;
+                }
+
                 variable.SetScalar(argument[(equals + 1)..]);
             }
 
@@ -73,8 +80,12 @@ public sealed class ExportBuiltin : IBuiltin
             }
         }
 
-        return ValueTask.FromResult(ExecResult.Success);
+        return ValueTask.FromResult(Outcome(errors));
     }
+
+    /// <summary>Success, or failure with what each assignment to a readonly variable reported.</summary>
+    internal static ExecResult Outcome(OutputText errors) =>
+        errors.Length == 0 ? ExecResult.Success : ExecResult.Error(errors.ToString(), ExitCodes.Failure);
 
     internal static bool IsValidName(string name) =>
         name.Length > 0
@@ -98,6 +109,7 @@ public sealed class UnsetBuiltin : IBuiltin
     {
         var functionsOnly = false;
         var variablesOnly = false;
+        var errors = new OutputText(context.Budget);
 
         foreach (var argument in context.Arguments)
         {
@@ -119,7 +131,11 @@ public sealed class UnsetBuiltin : IBuiltin
                 var subscript = argument[(bracket + 1)..^1];
                 var variable = context.State.Lookup(name);
 
-                if (variable is not null)
+                if (variable is { IsReadOnly: true })
+                {
+                    errors.Append("bash: unset: ").Append(name).Append(": cannot unset: readonly variable\n");
+                }
+                else if (variable is not null)
                 {
                     var key = variable.IsAssociative
                         ? subscript
@@ -132,6 +148,12 @@ public sealed class UnsetBuiltin : IBuiltin
 
             if (!functionsOnly)
             {
+                if (context.State.Lookup(argument) is { IsReadOnly: true })
+                {
+                    errors.Append("bash: unset: ").Append(argument).Append(": cannot unset: readonly variable\n");
+                    continue;
+                }
+
                 context.State.Unset(argument);
             }
 
@@ -141,7 +163,7 @@ public sealed class UnsetBuiltin : IBuiltin
             }
         }
 
-        return ValueTask.FromResult(ExecResult.Success);
+        return ValueTask.FromResult(ExportBuiltin.Outcome(errors));
     }
 }
 
@@ -154,6 +176,8 @@ public sealed class ReadOnlyBuiltin : IBuiltin
     /// <inheritdoc />
     public ValueTask<ExecResult> ExecuteAsync(BuiltinContext context, CancellationToken cancellationToken = default)
     {
+        var errors = new OutputText(context.Budget);
+
         foreach (var argument in context.Arguments)
         {
             if (argument.StartsWith('-'))
@@ -167,13 +191,19 @@ public sealed class ReadOnlyBuiltin : IBuiltin
 
             if (equals >= 0)
             {
+                if (variable.IsReadOnly)
+                {
+                    errors.Append("bash: ").Append(name).Append(": readonly variable\n");
+                    continue;
+                }
+
                 variable.SetScalar(argument[(equals + 1)..]);
             }
 
             variable.Attributes |= VariableAttributes.ReadOnly;
         }
 
-        return ValueTask.FromResult(ExecResult.Success);
+        return ValueTask.FromResult(ExportBuiltin.Outcome(errors));
     }
 }
 
@@ -189,6 +219,7 @@ public sealed class LocalBuiltin : IBuiltin
         // At the top level the innermost scope is the global one, so `local` there is an
         // ordinary declaration rather than an error.
         var attributes = VariableAttributes.None;
+        var errors = new OutputText(context.Budget);
 
         foreach (var argument in context.Arguments)
         {
@@ -206,6 +237,12 @@ public sealed class LocalBuiltin : IBuiltin
             {
                 return ValueTask.FromResult(
                     ExecResult.Usage("local", $"`{argument}': not a valid identifier", ExitCodes.Failure));
+            }
+
+            if (context.State.IsReadOnlyToLocal(name))
+            {
+                errors.Append("bash: local: ").Append(name).Append(": readonly variable\n");
+                continue;
             }
 
             var variable = context.State.SetLocal(name, null);
@@ -227,7 +264,7 @@ public sealed class LocalBuiltin : IBuiltin
             DeclareBuiltin.AssignScalar(context, variable, value);
         }
 
-        return ValueTask.FromResult(ExecResult.Success);
+        return ValueTask.FromResult(ExportBuiltin.Outcome(errors));
     }
 }
 
@@ -246,12 +283,13 @@ public sealed class DeclareBuiltin : IBuiltin
         var attributes = VariableAttributes.None;
         var remove = false;
         var local = context.State.ScopeDepth > 0;
-        var printed = new StringBuilder();
+        var printed = new OutputText(context.Budget);
         var sawName = false;
         var print = false;
         var functions = false;
         var namesOnly = false;
         var missing = false;
+        var errors = new OutputText(context.Budget);
 
         foreach (var argument in context.Arguments)
         {
@@ -327,6 +365,13 @@ public sealed class DeclareBuiltin : IBuiltin
             var variable = context.State.LookupRaw(name)
                 ?? (local ? context.State.SetLocal(name, null) : context.State.GetOrCreate(name));
 
+            // Neither a value nor `+r` changes a variable that is already readonly.
+            if (variable.IsReadOnly && (value is not null || (remove && attributes.HasFlag(VariableAttributes.ReadOnly))))
+            {
+                errors.Append("bash: declare: ").Append(name).Append(": readonly variable\n");
+                continue;
+            }
+
             if (remove)
             {
                 variable.Attributes &= ~attributes;
@@ -372,12 +417,13 @@ public sealed class DeclareBuiltin : IBuiltin
             return ValueTask.FromResult(ExecResult.Ok(printed.ToString()));
         }
 
-        if (printed.Length > 0 || missing)
+        if (printed.Length > 0 || missing || errors.Length > 0)
         {
             return ValueTask.FromResult(new ExecResult
             {
                 Stdout = StreamData.FromText(printed.ToString()),
-                ExitCode = missing ? ExitCodes.Failure : 0,
+                Stderr = StreamData.FromText(errors.ToString()),
+                ExitCode = missing || errors.Length > 0 ? ExitCodes.Failure : 0,
             });
         }
 
@@ -498,6 +544,8 @@ public sealed class DeclareBuiltin : IBuiltin
     /// </remarks>
     internal static void AssignArrayLiteral(BuiltinContext context, ShellVariable variable, List<string> items)
     {
+        // An element of one character takes far more than its place in the literal.
+        context.Budget.NoteAllocation((ShellVariable.ElementOverhead + 32L) * items.Count);
         var positional = new List<string>();
 
         foreach (var item in items)
@@ -570,7 +618,7 @@ public sealed class SetBuiltin : IBuiltin
         // `export` and `export -p` both list what is exported.
         if (context.Arguments.Count == 0 || context.Arguments.All(static a => a is "-p"))
         {
-            var builder = new StringBuilder();
+            var builder = new OutputText(context.Budget);
             foreach (var (name, variable) in context.State.AllVariables().OrderBy(static p => p.Key, StringComparer.Ordinal))
             {
                 builder.Append(name).Append('=').Append(variable.Value).Append('\n');
@@ -710,7 +758,7 @@ public sealed class ShoptBuiltin : IBuiltin
         // `-p` reports settings as the commands that would restore them.
         if (print)
         {
-            var restore = new StringBuilder();
+            var restore = new OutputText(context.Budget);
 
             foreach (var name in names.Count > 0 ? names : KnownOptions.ToList())
             {
@@ -730,7 +778,7 @@ public sealed class ShoptBuiltin : IBuiltin
 
         if (names.Count == 0)
         {
-            var builder = new StringBuilder();
+            var builder = new OutputText(context.Budget);
             foreach (var name in KnownOptions)
             {
                 var value = options.GetByName(name) == true;
@@ -746,7 +794,7 @@ public sealed class ShoptBuiltin : IBuiltin
         }
 
         var allSet = true;
-        var output = new StringBuilder();
+        var output = new OutputText(context.Budget);
 
         foreach (var name in names)
         {

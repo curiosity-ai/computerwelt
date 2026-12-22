@@ -299,6 +299,7 @@ public sealed class NetStack
     {
         if (f.Length < 34 || f[14] >> 4 != 4) return;
         int ihl = (f[14] & 15) * 4;
+        if (ihl < 20) return; // shorter than the header itself: what follows would be read out of it
         int total = BinaryPrimitives.ReadUInt16BigEndian(f.AsSpan(16));
         byte proto = f[23];
         uint src = BinaryPrimitives.ReadUInt32BigEndian(f.AsSpan(26)), dst = BinaryPrimitives.ReadUInt32BigEndian(f.AsSpan(30));
@@ -718,6 +719,7 @@ public sealed class NetStack
         if (end - l4 < 20) return;
         Span<byte> s = f;
         int hl = (f[l4 + 12] >> 4) * 4;
+        if (hl < 20 || hl > end - l4) return; // inside the fixed header, or past the segment's end
         var seg = new Segment
         {
             SPort = BinaryPrimitives.ReadUInt16BigEndian(s[l4..]),
@@ -727,7 +729,7 @@ public sealed class NetStack
             Flags = f[l4 + 13],
             Win = BinaryPrimitives.ReadUInt16BigEndian(s[(l4 + 14)..]),
         };
-        int poff = Math.Min(l4 + hl, end);
+        int poff = l4 + hl;
         var payload = new ReadOnlyMemory<byte>(f, poff, end - poff);
         var key = (seg.SPort, dst, seg.DPort);
         _tcp.TryGetValue(key, out TcpConn? c);
@@ -747,7 +749,7 @@ public sealed class NetStack
                 SendTcp(dst, seg.DPort, seg.SPort, seg.Seq + 1, 0, null, Rst | Ack, 0, 0, default, 0);
                 return;
             }
-            for (int i = l4 + 20; i < l4 + hl && i < end;)
+            for (int i = l4 + 20; i < poff;)
             {
                 byte kind = f[i];
                 if (kind == 0) break;
@@ -756,9 +758,9 @@ public sealed class NetStack
                     i++;
                     continue;
                 }
-                if (i + 1 >= end) break;
-                if (kind == 2 && i + 3 < end) seg.Mss = BinaryPrimitives.ReadUInt16BigEndian(s[(i + 2)..]);
-                if (kind == 3 && i + 2 < end) seg.WScale = Math.Min(f[i + 2], (byte)14);
+                if (i + 1 >= poff) break;
+                if (kind == 2 && i + 3 < poff) seg.Mss = BinaryPrimitives.ReadUInt16BigEndian(s[(i + 2)..]);
+                if (kind == 3 && i + 2 < poff) seg.WScale = Math.Min(f[i + 2], (byte)14);
                 i += Math.Max(2, (int)f[i + 1]);
             }
             c = new TcpConn(this, key, seg);

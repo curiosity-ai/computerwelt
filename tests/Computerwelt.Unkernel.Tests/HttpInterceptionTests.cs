@@ -51,7 +51,8 @@ public sealed class EchoUpstream : IDisposable
             {
                 c = _ln.AcceptTcpClient();
             }
-            catch (SocketException)
+            // Stopped: during the accept, or between two, where the listener says it is not listening.
+            catch (Exception e) when (e is SocketException || (_closed && e is InvalidOperationException))
             {
                 return;
             }

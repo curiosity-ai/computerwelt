@@ -325,6 +325,7 @@ public sealed class AgentEnvironmentBuilder
             foreach (IFileSystem layer in layers) b.WithLayer(layer);
             if (config is not null) b.WithLayer(config);
             b.WithEnvironment(env);
+            foreach (string name in Expand().SelectMany(a => a.SecretVariables).Distinct(StringComparer.Ordinal)) b.WithSecretEnvironmentVariable(name, env[name]);
             if (_workspace is not null) b.WithVolume(_workspacePath, _workspace);
             b.WithWorkingDirectory(_workspacePath);
             foreach (Action<ContainerBuilder> c in _configure) c(b);

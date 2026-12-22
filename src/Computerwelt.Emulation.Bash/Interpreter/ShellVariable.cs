@@ -55,6 +55,37 @@ public sealed class ShellVariable
     private Dictionary<string, string>? _associative;
     private string? _scalar;
 
+    /// <summary>What an array element costs beside its text.</summary>
+    internal const int ElementOverhead = 64;
+
+    /// <summary>Counts what the variable holds.</summary>
+    internal void Measure(ExecutionBudget.MemoryMeasure measure)
+    {
+        measure.Add(ElementOverhead);
+        measure.Add(_scalar);
+
+        if (_indexed is not null)
+        {
+            measure.Add((long)_indexed.Count * ElementOverhead);
+
+            foreach (var value in _indexed.Values)
+            {
+                measure.Add(value);
+            }
+        }
+
+        if (_associative is not null)
+        {
+            measure.Add((long)_associative.Count * ElementOverhead);
+
+            foreach (var (key, value) in _associative)
+            {
+                measure.Add(key);
+                measure.Add(value);
+            }
+        }
+    }
+
     /// <summary>Creates an unset variable with the given attributes.</summary>
     public ShellVariable(VariableAttributes attributes = VariableAttributes.None) =>
         Attributes = attributes;

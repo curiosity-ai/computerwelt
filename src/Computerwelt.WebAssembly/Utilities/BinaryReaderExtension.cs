@@ -305,12 +305,24 @@ namespace Wacs.Core.Utilities
             return expectedContinuationBytes == 0;
         }
 
+        /// <summary>
+        /// Computerwelt: a count of bytes, or of elements of a byte or more each, that the module gives:
+        /// refused past the bytes left, before anything of that size is made.
+        /// </summary>
+        public static int CheckCount(this BinaryReader reader, uint count)
+        {
+            long left = reader.BaseStream.Length - reader.BaseStream.Position;
+            if (count > left || count > int.MaxValue)
+                throw new FormatException($"unexpected end: {count} at offset {reader.BaseStream.Position}, with {left} bytes left");
+            return (int)count;
+        }
+
+        /// <summary>Computerwelt: exactly <paramref name="count"/> bytes, checked against the bytes left first.</summary>
+        public static byte[] ReadExactBytes(this BinaryReader reader, uint count) => reader.ReadBytes(reader.CheckCount(count));
+
         public static string ReadUtf8String(this BinaryReader reader)
         {
-            uint length = ReadLeb128_u32(reader);
-            ReadOnlySpan<byte> bytes = reader.ReadBytes((int)length);
-            if (bytes == null)
-                throw new FormatException($"No bytes in utf-8 string");
+            ReadOnlySpan<byte> bytes = reader.ReadExactBytes(ReadLeb128_u32(reader));
             
             if (!IsValidUtf8(bytes))
                 throw new FormatException("Badly formed utf-8 string");
@@ -320,7 +332,7 @@ namespace Wacs.Core.Utilities
 
         public static T[] ParseVector<T>(this BinaryReader reader, Func<BinaryReader, T> elementParser, PostProcess<T>? postProcess = null)
         {
-            uint count = reader.ReadLeb128_u32();
+            int count = reader.CheckCount(reader.ReadLeb128_u32());
             var vector = new T[count]; // Initialize the array to hold vector elements
 
             for (int i = 0; i < count; i++)
@@ -334,8 +346,8 @@ namespace Wacs.Core.Utilities
 
         public static List<T> ParseList<T>(this BinaryReader reader, Func<BinaryReader, T> elementParser, PostProcess<T>? postProcess = null)
         {
-            uint count = reader.ReadLeb128_u32();
-            var vector = new List<T>((int)count);
+            int count = reader.CheckCount(reader.ReadLeb128_u32());
+            var vector = new List<T>(count);
 
             for (int i = 0; i < count; i++)
             {

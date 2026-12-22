@@ -156,10 +156,11 @@ internal static class JqValues
                 return new JsonNumber(a.Value + b.Value);
 
             case (JsonString a, JsonString b):
+                JqBudget.Check(2L * ((long)a.Value.Length + b.Value.Length));
                 return new JsonString(a.Value + b.Value);
 
             case (JsonArray a, JsonArray b):
-                return new JsonArray(a.Items.Concat(b.Items).ToList());
+                return Joined(a, b);
 
             case (JsonObject a, JsonObject b):
             {
@@ -177,6 +178,14 @@ internal static class JqValues
                 throw new JqException(
                     $"{JqEvaluator.Describe(left)} and {JqEvaluator.Describe(right)} cannot be added");
         }
+    }
+
+    private static JsonArray Joined(JsonArray left, JsonArray right)
+    {
+        var count = (long)left.Items.Count + right.Items.Count;
+        JqBudget.Check(8 * count);
+        JqBudget.Step(count >> 4);
+        return new JsonArray(left.Items.Concat(right.Items).ToList());
     }
 
     private static JsonValue Subtract(JsonValue left, JsonValue right)
@@ -221,8 +230,16 @@ internal static class JqValues
     /// <summary>Repeats a string, which jq turns into null for a non-positive count.</summary>
     private static JsonValue Repeat(string text, double count)
     {
-        var times = (int)count;
-        return times <= 0 ? JsonNull.Instance : new JsonString(string.Concat(Enumerable.Repeat(text, times)));
+        var times = (int)Math.Clamp(count, int.MinValue, int.MaxValue);
+
+        if (times <= 0)
+        {
+            return JsonNull.Instance;
+        }
+
+        // Sized before it is built: `"x" * 2000000000` is one short expression.
+        JqBudget.Check(2L * text.Length * times);
+        return new JsonString(text.Length == 0 ? text : string.Concat(Enumerable.Repeat(text, times)));
     }
 
     /// <summary>Merges two objects recursively, which is what <c>*</c> means for objects.</summary>
@@ -288,8 +305,11 @@ internal static class JqValues
     {
         if (separator.Length == 0)
         {
+            JqBudget.Check(64L * text.Length);
             return new JsonArray(text.Select(static c => (JsonValue)new JsonString(c.ToString())).ToList());
         }
+
+        JqBudget.Check((2L * text.Length) + (64L * text.AsSpan().Count(separator)));
 
         return new JsonArray(
             text.Split(separator, StringSplitOptions.None).Select(static p => (JsonValue)new JsonString(p)).ToList());
@@ -404,6 +424,9 @@ internal static class JqValues
         {
             case JsonString name:
             {
+                JqBudget.Step(1 + (((root as JsonObject)?.Count ?? 0) >> 2));
+                JqBudget.NoteBytes(JqBudget.SizeOf(root));
+
                 var json = root switch
                 {
                     JsonObject existing => new JsonObject(existing),
@@ -417,6 +440,9 @@ internal static class JqValues
 
             case JsonNumber number:
             {
+                JqBudget.Step(1 + (((root as JsonArray)?.Items.Count ?? 0) >> 4));
+                JqBudget.NoteBytes(JqBudget.SizeOf(root));
+
                 var array = root switch
                 {
                     JsonArray existing => new JsonArray(existing.Items.ToList()),
@@ -435,6 +461,10 @@ internal static class JqValues
                         throw new JqException("Out of bounds negative array index");
                     }
                 }
+
+                // `.[1000000000] = 1` is that many nulls.
+                JqBudget.Check(8L * index);
+                JqBudget.NoteBytes(8L * Math.Max(0, (long)index - array.Items.Count));
 
                 while (array.Items.Count <= index)
                 {
@@ -505,6 +535,8 @@ internal static class JqValues
                     return json;
                 }
 
+                JqBudget.Step(1 + (json.Count >> 2));
+                JqBudget.NoteBytes(JqBudget.SizeOf(json));
                 var copy = new JsonObject(json);
 
                 if (last)
@@ -533,6 +565,8 @@ internal static class JqValues
                     return array;
                 }
 
+                JqBudget.Step(1 + (array.Items.Count >> 4));
+                JqBudget.NoteBytes(JqBudget.SizeOf(array));
                 var items = array.Items.ToList();
 
                 if (last)

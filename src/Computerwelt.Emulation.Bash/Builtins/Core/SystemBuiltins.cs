@@ -337,7 +337,7 @@ public sealed class DirectoryStackBuiltin : IBuiltin
             return string.Join(' ', entries) + "\n";
         }
 
-        var builder = new StringBuilder();
+        var builder = new OutputText(context.Budget);
         for (var i = 0; i < entries.Count; i++)
         {
             if (layout == DirsLayout.Numbered)

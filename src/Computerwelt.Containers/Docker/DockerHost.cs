@@ -60,6 +60,7 @@ public sealed class DockerHost : IAsyncDisposable
         ArgumentOutOfRangeException.ThrowIfLessThan(Options.MaxContainers, 1, nameof(options));
         ArgumentOutOfRangeException.ThrowIfLessThan(Options.MemoryMiB, MinMemoryMiB, nameof(options));
         ArgumentOutOfRangeException.ThrowIfLessThan(Options.MaxLogBytes, 0, nameof(options));
+        ArgumentOutOfRangeException.ThrowIfLessThan(Options.MaxExitedContainers, 0, nameof(options));
         if (Options.ImageStore is { } store) Store = store;
         else Store = _ownedStore = new ImageStore();
     }
@@ -87,6 +88,9 @@ public sealed class DockerHost : IAsyncDisposable
     /// <summary>The <c>docker</c> command over this host.</summary>
     public IBuiltin AsBuiltin(string name = "docker") => new DockerCommand(this, name);
 
+    /// <summary>What a container's anonymous volumes (<c>-v /path</c>) hold, all of them together.</summary>
+    internal FsLimits AnonymousVolumeLimits { get; init; } = new();
+
     internal CancellationToken Closing => _closing.Token;
 
     internal Action<string> Log => Options.Log ?? (_ => { });
@@ -102,18 +106,42 @@ public sealed class DockerHost : IAsyncDisposable
         }
     }
 
-    /// <summary>Whether <paramref name="reference"/> is an image the host allows.</summary>
-    internal bool IsAllowed(string typed, ImageReference reference)
+    /// <summary>Whether <paramref name="reference"/> is an image the host allows (<see cref="DockerOptions.AllowedImages"/>).</summary>
+    internal bool IsAllowed(ImageReference reference) => Options.AllowedImages.Any(p => Matches(p.Trim(), reference));
+
+    /// <summary>
+    /// Whether <paramref name="pattern"/>, read the way <see cref="ImageReference.Parse"/> reads a
+    /// reference, names <paramref name="r"/>. Each part is matched against its own, so that a
+    /// wildcard for a repository or a tag never reaches another registry's.
+    /// </summary>
+    static bool Matches(string pattern, ImageReference r)
     {
-        string[] forms = [typed, reference.ToShortString(), reference.ToString()];
-        foreach (string pattern in Options.AllowedImages)
+        if (pattern == "*") return true;
+        string s = pattern;
+        string? digest = null, tag = null;
+        if (s.IndexOf('@') is >= 0 and int at) (s, digest) = (s[..at], s[(at + 1)..]);
+        if (s.LastIndexOf(':') is var colon && colon > s.LastIndexOf('/')) (s, tag) = (s[..colon], s[(colon + 1)..]);
+
+        string registry = ImageReference.DockerHub;
+        int slash = s.IndexOf('/');
+        if (slash > 0 && s[..slash] is var head && (head.Contains('.') || head.Contains(':') || head.Equals("localhost", StringComparison.OrdinalIgnoreCase)))
         {
-            foreach (string form in forms)
-            {
-                if (Glob(pattern, form)) return true;
-            }
+            registry = head.ToLowerInvariant();
+            if (registry is "index.docker.io" or "registry-1.docker.io") registry = ImageReference.DockerHub;
+            s = s[(slash + 1)..];
         }
-        return false;
+        if (!Glob(registry, r.Registry)) return false;
+
+        // On Docker Hub a name of one component is an official image (alpine is library/alpine).
+        string repository = registry == ImageReference.DockerHub && s != "*" && !s.Contains('/') ? "library/" + s : s;
+        if (!Glob(repository, r.Repository)) return false;
+
+        if (digest is not null) return r.Digest is not null && Glob(digest, r.Digest) && (tag is null || r.Tag is not null && Glob(tag, r.Tag));
+        // No tag is latest, as in a reference, unless the name ends in a wildcard: that takes any tag.
+        tag ??= s.EndsWith('*') ? "*" : "latest";
+        // A digest names any image of the repository whatever tag is written with it, so only a
+        // pattern open to every tag allows one it does not name.
+        return r.Digest is not null ? tag == "*" : Glob(tag, r.Tag ?? "latest");
     }
 
     static bool Glob(string pattern, string text)
@@ -175,6 +203,21 @@ public sealed class DockerHost : IAsyncDisposable
         lock (_lock) return _containers.Remove(c);
     }
 
+    /// <summary>
+    /// Marks a record as ended, its machine given back, and drops the oldest ended ones past
+    /// <see cref="DockerOptions.MaxExitedContainers"/>: each keeps its output, and a script may run
+    /// containers for as long as its session lives.
+    /// </summary>
+    void End(DockerContainer c)
+    {
+        lock (_lock)
+        {
+            c.Ended = true;
+            int over = _containers.Count(e => e.Ended) - Options.MaxExitedContainers;
+            if (over > 0) _containers.RemoveAll(e => e.Ended && over-- > 0);
+        }
+    }
+
     /// <summary>The container a script named: its name, its id, or a prefix of its id that only it has.</summary>
     internal DockerContainer? Find(string nameOrId)
     {
@@ -207,16 +250,28 @@ public sealed class DockerHost : IAsyncDisposable
 
     /// <summary>
     /// Starts a detached container's command and the watcher that collects its output and ends the
-    /// machine when it exits, or when <see cref="DockerOptions.MaxLifetime"/> is reached.
+    /// machine when it exits, or when <see cref="DockerOptions.MaxLifetime"/> is reached. The lifetime
+    /// counts from here, so it bounds the start too; when this throws, the caller stops the container.
     /// </summary>
     internal async Task StartMainAsync(DockerContainer c, Container machine, IReadOnlyList<string> command, ReadOnlyMemory<byte> stdin, CancellationToken cancellationToken)
     {
-        GuestSubprocess process = await machine.SpawnAsync(command, null, cancellationToken).ConfigureAwait(false);
-        c.MainProcess = process;
-        if (!stdin.IsEmpty) await process.WriteAsync(stdin, cancellationToken).ConfigureAwait(false);
-        process.CloseStandardInput();
         c.Life.CancelAfter(Options.MaxLifetime);
         CancellationToken life = c.Life.Token;
+        GuestSubprocess process;
+        using (CancellationTokenSource starting = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, life))
+        {
+            try
+            {
+                process = await machine.SpawnAsync(command, null, starting.Token).ConfigureAwait(false);
+                c.MainProcess = process;
+                if (!stdin.IsEmpty) await process.WriteAsync(stdin, starting.Token).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (life.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
+            {
+                throw new IOException($"the container ended, or reached its lifetime limit ({Options.MaxLifetime}), before it had taken its input");
+            }
+        }
+        process.CloseStandardInput();
         c.Main = Task.Run(async () =>
         {
             int? code = null;
@@ -240,8 +295,12 @@ public sealed class DockerHost : IAsyncDisposable
                     c.Stderr.Append(System.Text.Encoding.UTF8.GetBytes($"docker: {g.Message}\n"));
                 }
             }
-            await StopAsync(c, code ?? 137).ConfigureAwait(false);
-            if (c.AutoRemove) Remove(c);
+            finally
+            {
+                // However it ended: a machine nobody stops keeps its slot, and its memory.
+                await StopAsync(c, code ?? 137).ConfigureAwait(false);
+                if (c.AutoRemove) Remove(c);
+            }
         }, CancellationToken.None);
     }
 
@@ -268,8 +327,20 @@ public sealed class DockerHost : IAsyncDisposable
                 c.Finished = DateTimeOffset.UtcNow;
             }
         }
-        if (machine is null) return;
-        c.Life.Cancel();
+        if (machine is null)
+        {
+            // Stopped before it had a machine (its start gives the slot back), or by another caller.
+            if (c.Main is null) End(c);
+            return;
+        }
+        try
+        {
+            c.Life.Cancel();
+        }
+        catch (AggregateException e)
+        {
+            Log($"docker: {c.Name}: {e.InnerException?.Message}");
+        }
         try
         {
             await machine.DisposeAsync().ConfigureAwait(false);
@@ -277,6 +348,7 @@ public sealed class DockerHost : IAsyncDisposable
         finally
         {
             Release();
+            End(c);
         }
     }
 
@@ -324,6 +396,9 @@ internal sealed class DockerContainer(string id, string name, string image, IRea
     public int? ExitCode { get; set; }
     public Container? Machine { get; set; }
     public bool AutoRemove { get; init; }
+
+    /// <summary>Its machine is given back: only the record is left. Set under the host's lock.</summary>
+    public bool Ended { get; set; }
     public BoundedLog Stdout { get; } = new(maxLogBytes);
     public BoundedLog Stderr { get; } = new(maxLogBytes);
 

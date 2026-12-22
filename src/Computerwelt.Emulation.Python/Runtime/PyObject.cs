@@ -23,6 +23,22 @@ public abstract class PyObject
     /// <summary>The type name reported by <c>type(x).__name__</c> and in error messages.</summary>
     public abstract string TypeName { get; }
 
+    /// <summary>
+    /// Tells <paramref name="meter"/> what this object holds, for the run's memory limit.
+    /// </summary>
+    /// <remarks>
+    /// The default counts what every field holds, which is right for any type and is what a
+    /// type should leave alone unless there are very many of it, or it knows better: a type
+    /// whose storage the fields do not show, or whose contents are the host's. An override must
+    /// not call into the program, and must account for every field it declares.
+    /// </remarks>
+    public virtual void MeasureMemory(MemoryMeter meter)
+    {
+        ArgumentNullException.ThrowIfNull(meter);
+
+        meter.FollowFields(this);
+    }
+
     /// <summary>The value's truthiness, as <c>bool(x)</c> and <c>if x</c> see it.</summary>
     public virtual bool IsTruthy() => true;
 

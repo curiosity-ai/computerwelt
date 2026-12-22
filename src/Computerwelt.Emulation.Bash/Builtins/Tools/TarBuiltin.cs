@@ -136,6 +136,12 @@ public sealed class TarBuiltin : IBuiltin
     /// <param name="Mode">The permission bits.</param>
     private sealed record Member(string Path, byte[] Content, bool IsDirectory, int Mode);
 
+    /// <summary>How many bytes of content an archive being made holds so far.</summary>
+    private sealed class Gathered
+    {
+        public long Bytes;
+    }
+
     private async ValueTask<ExecResult> CreateAsync(
         BuiltinContext context,
         string? archive,
@@ -150,15 +156,24 @@ public sealed class TarBuiltin : IBuiltin
         }
 
         var members = new List<Member>();
-        var log = new StringBuilder();
+        var log = new OutputText(context.Budget);
+
+        var gathered = new Gathered();
 
         foreach (var operand in operands)
         {
-            if (!await CollectAsync(context, context.ResolvePath(operand), operand, members, cancellationToken))
+            try
             {
-                return ExecResult.Error(
-                    $"tar: {operand}: Cannot stat: No such file or directory\ntar: Exiting with failure status\n",
-                    ExitCodes.Usage);
+                if (!await CollectAsync(context, context.ResolvePath(operand), operand, members, gathered, cancellationToken))
+                {
+                    return ExecResult.Error(
+                        $"tar: {operand}: Cannot stat: No such file or directory\ntar: Exiting with failure status\n",
+                        ExitCodes.Usage);
+                }
+            }
+            catch (FileSystemException e) when (e.FsKind == FileSystemErrorKind.QuotaExceeded)
+            {
+                return ExecResult.Error($"tar: {operand}: {e.Message}\ntar: Exiting with failure status\n", ExitCodes.Usage);
             }
         }
 
@@ -171,7 +186,7 @@ public sealed class TarBuiltin : IBuiltin
         }
 
         var bytes = Write(members);
-        context.Budget.ChargeWork(bytes.Length);
+        context.Budget.ChargeWork(bytes.Length - gathered.Bytes); // the contents were charged as they were read
 
         if (gzip)
         {
@@ -192,8 +207,10 @@ public sealed class TarBuiltin : IBuiltin
         VPath path,
         string display,
         List<Member> members,
+        Gathered gathered,
         CancellationToken cancellationToken)
     {
+        HostStack.Ensure();
         context.Budget.ChargeWork(1);
         FileMetadata metadata;
 
@@ -208,11 +225,22 @@ public sealed class TarBuiltin : IBuiltin
 
         if (!metadata.IsDirectory)
         {
-            members.Add(new Member(
-                display,
-                await context.FileSystem.ReadFileAsync(path, cancellationToken),
-                IsDirectory: false,
-                metadata.Mode));
+            // Held once for the member and once for the archive.
+            context.Budget.HoldMemory(2 * metadata.Size);
+
+            // A link's target is stored whole, so links to one file could gather it any number of
+            // times: what is gathered is charged as it is read, and held to what the file system
+            // could hold.
+            var content = await context.FileSystem.ReadFileAsync(path, cancellationToken);
+            context.Budget.ChargeWork(content.Length);
+            gathered.Bytes += content.Length;
+
+            if (gathered.Bytes > context.FileSystem.Limits.MaxTotalBytes)
+            {
+                throw FsErrors.QuotaExceeded($"archive exceeds {context.FileSystem.Limits.MaxTotalBytes} bytes");
+            }
+
+            members.Add(new Member(display, content, IsDirectory: false, metadata.Mode));
 
             return true;
         }
@@ -228,6 +256,7 @@ public sealed class TarBuiltin : IBuiltin
                 path.Join(entry.Name),
                 display.TrimEnd('/') + "/" + entry.Name,
                 members,
+                gathered,
                 cancellationToken);
         }
 
@@ -255,7 +284,7 @@ public sealed class TarBuiltin : IBuiltin
             return ExecResult.Error($"tar: {archive}: Cannot open: No such file or directory\n", ExitCodes.Usage);
         }
 
-        var output = new StringBuilder();
+        var output = new OutputText(context.Budget);
 
         foreach (var member in members)
         {
@@ -289,7 +318,7 @@ public sealed class TarBuiltin : IBuiltin
             return ExecResult.Error($"tar: {archive}: Cannot open: No such file or directory\n", ExitCodes.Usage);
         }
 
-        var output = new StringBuilder();
+        var output = new OutputText(context.Budget);
         var root = directory is null ? context.WorkingDirectory : context.ResolvePath(directory);
 
         foreach (var member in members)
@@ -408,6 +437,7 @@ public sealed class TarBuiltin : IBuiltin
                 }
 
                 context.Budget.ChargeWork(n);
+                context.Budget.HoldMemory(2L * n);
                 buffer.Write(chunk, 0, n);
             }
         }

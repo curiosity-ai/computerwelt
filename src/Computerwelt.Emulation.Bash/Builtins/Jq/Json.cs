@@ -65,6 +65,13 @@ internal abstract class JsonValue
     {
         // Values can be built deeper than any reader would accept (`reduce … ([.])`).
         HostStack.Ensure();
+        JqBudget.Step();
+
+        // The same value, which may hold a part of itself many times over.
+        if (ReferenceEquals(left, right))
+        {
+            return 0;
+        }
 
         if (left.Kind != right.Kind)
         {
@@ -317,7 +324,15 @@ internal static class JsonWriter
     public static string Write(JsonValue value, JsonFormat format)
     {
         var builder = new StringBuilder();
-        Write(builder, value, format, 0);
+        Write(builder, value, format, 0, int.MaxValue);
+        return builder.ToString();
+    }
+
+    /// <summary>The start of a value's text: at least <paramref name="length"/> characters when it has them.</summary>
+    public static string Preview(JsonValue value, int length)
+    {
+        var builder = new StringBuilder();
+        Write(builder, value, JsonFormat.Compact, 0, length);
         return builder.ToString();
     }
 
@@ -367,6 +382,11 @@ internal static class JsonWriter
 
         foreach (var c in value)
         {
+            if ((builder.Length & 4095) < 8)
+            {
+                JqBudget.Check(builder);
+            }
+
             switch (c)
             {
                 case '"': builder.Append("\\\""); break;
@@ -390,10 +410,17 @@ internal static class JsonWriter
         builder.Append('"');
     }
 
-    private static void Write(StringBuilder builder, JsonValue value, JsonFormat format, int depth)
+    private static void Write(StringBuilder builder, JsonValue value, JsonFormat format, int depth, int enough)
     {
         // Values can be built deeper than any reader would accept (`reduce … ([.])`).
         HostStack.Ensure();
+        JqBudget.Step();
+        JqBudget.Check(builder);
+
+        if (builder.Length > enough)
+        {
+            return;
+        }
 
         switch (value)
         {
@@ -410,20 +437,20 @@ internal static class JsonWriter
                 return;
 
             case JsonString text:
-                Quote(builder, text.Value);
+                Quote(builder, text.Value.Length > enough ? text.Value[..enough] : text.Value);
                 return;
 
             case JsonArray array:
-                WriteArray(builder, array, format, depth);
+                WriteArray(builder, array, format, depth, enough);
                 return;
 
             case JsonObject json:
-                WriteObject(builder, json, format, depth);
+                WriteObject(builder, json, format, depth, enough);
                 return;
         }
     }
 
-    private static void WriteArray(StringBuilder builder, JsonArray array, JsonFormat format, int depth)
+    private static void WriteArray(StringBuilder builder, JsonArray array, JsonFormat format, int depth, int enough)
     {
         if (array.Items.Count == 0)
         {
@@ -433,7 +460,7 @@ internal static class JsonWriter
 
         builder.Append('[');
 
-        for (var i = 0; i < array.Items.Count; i++)
+        for (var i = 0; i < array.Items.Count && builder.Length <= enough; i++)
         {
             if (i > 0)
             {
@@ -441,14 +468,14 @@ internal static class JsonWriter
             }
 
             NewLine(builder, format, depth + 1);
-            Write(builder, array.Items[i], format, depth + 1);
+            Write(builder, array.Items[i], format, depth + 1, enough);
         }
 
         NewLine(builder, format, depth);
         builder.Append(']');
     }
 
-    private static void WriteObject(StringBuilder builder, JsonObject json, JsonFormat format, int depth)
+    private static void WriteObject(StringBuilder builder, JsonObject json, JsonFormat format, int depth, int enough)
     {
         if (json.Count == 0)
         {
@@ -459,7 +486,7 @@ internal static class JsonWriter
         var keys = format.SortKeys ? json.Keys.Order(StringComparer.Ordinal).ToList() : json.Keys.ToList();
         builder.Append('{');
 
-        for (var i = 0; i < keys.Count; i++)
+        for (var i = 0; i < keys.Count && builder.Length <= enough; i++)
         {
             if (i > 0)
             {
@@ -475,7 +502,7 @@ internal static class JsonWriter
                 builder.Append(' ');
             }
 
-            Write(builder, json[keys[i]]!, format, depth + 1);
+            Write(builder, json[keys[i]]!, format, depth + 1, enough);
         }
 
         NewLine(builder, format, depth);

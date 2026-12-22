@@ -161,6 +161,7 @@ internal sealed partial class NdArray
 
         for (var i = 0; i < Shape[0]; i++)
         {
+            VirtualMachine.Tick();
             items.Add(NDim == 1 ? GetBoxed(Offset + (i * Strides[0])) : ((NdArray)Row(i)).ToList());
         }
 

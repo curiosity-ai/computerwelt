@@ -63,6 +63,65 @@ public class HostBoundsTests
         Assert.Throws<ArgumentOutOfRangeException>(() => send([new Value(0x100), new Value((int)(mem.Length - 10)), new Value(100)], r));
     }
 
+    [Fact]
+    public void VsockRecv_RefusesANegativeLength_AndKeepsThePacket()
+    {
+        (Kernel k, GuestMemory mem) = Unbooted();
+        using var _k = k;
+        var imports = new HostImports();
+        k.VsockDev.Register(imports);
+        var r = new Value[1];
+        imports.Get("unkernel", "wasm_driver_vsock_init")([new Value(3), new Value(65536 + 44)], r);
+        // Nobody listens: the host answers with a reset, which waits for the guest.
+        k.Vsock.Receive(Packet(5000, 4999, VsockProtocol.OpRequest, bufAlloc: 0));
+        HostFunc recv = imports.Get("unkernel", "wasm_driver_vsock_recv"), len = imports.Get("unkernel", "wasm_driver_vsock_rx_len");
+        recv([new Value(0x100), new Value(-1)], r);
+        Assert.Equal(-22, r[0].Data.Int32);
+        len([], r);
+        int waiting = r[0].Data.Int32;
+        Assert.True(waiting > 0);
+        recv([new Value(0x100), new Value(waiting)], r);
+        Assert.Equal(waiting, r[0].Data.Int32);
+        Assert.Equal(VsockProtocol.OpRst, VsockProtocol.Decode(mem.Span(0x100, waiting).ToArray()).Op);
+    }
+
+    /// <summary>
+    /// The kernel's WASI pointers are 32 bits in a memory that may have more: a buffer at the end of them
+    /// is EFAULT, where its later fields once landed at address 0, and one past 2 GiB is an address like any other.
+    /// </summary>
+    [Fact]
+    public void WasiBuffers_DoNotWrapAt4GiB()
+    {
+        if (!OperatingSystem.IsLinux()) return; // the memory is reserved, not committed, only here
+        const long bytes = (1L << 32) + 65536;
+        using var mapping = Wacs.Core.Runtime.Types.MappedMemory.CreateAnonymous(bytes, hugePages: false);
+        using var k = new Kernel(new KernelOptions { Log = _ => { } });
+        var type = new Wacs.Core.Types.MemoryType(new Wacs.Core.Types.Limits(Wacs.Core.Types.Defs.AddrType.I64, bytes / 65536, bytes / 65536));
+        var mem = new GuestMemory(new Wacs.Core.Runtime.Types.MemoryInstance(type, mapping));
+        typeof(Kernel).GetProperty("Memory", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(k, mem);
+        var imports = new HostImports();
+        new WasiHost(k, ["vmlinux", "a=b"], []).Register(imports);
+        int Call(string name, params int[] args)
+        {
+            var r = new Value[1];
+            imports.Get("wasi_snapshot_preview1", name)([.. args.Select(a => new Value(a))], r);
+            return r[0].Data.Int32;
+        }
+        mem.Span(0, 64).Fill(0xee);
+        Assert.Equal(WasiHost.ErrFault, Call("fd_filestat_get", 1, -16));
+        Assert.Equal(WasiHost.ErrFault, Call("fd_prestat_get", 3, -4));
+        Assert.Equal(WasiHost.ErrFault, Call("args_get", 0x100, -8));
+        Assert.Equal(WasiHost.ErrFault, Call("args_sizes_get", 0x100, -2));
+        Assert.True(mem.Span(0, 64).IndexOfAnyExcept((byte)0xee) < 0, "written at address 0");
+
+        const long high = 0x9000_0000;
+        Assert.Equal(0, Call("args_sizes_get", unchecked((int)high), unchecked((int)high + 4)));
+        Assert.Equal((2u, 12u), (mem.U32(high), mem.U32(high + 4)));
+        Assert.Equal(0, Call("args_get", unchecked((int)high), unchecked((int)high + 16)));
+        Assert.Equal("vmlinux\0a=b\0", Encoding.ASCII.GetString(mem.Span(high + 16, 12)));
+        Assert.Equal((uint)high + 24, mem.U32(high + 4));
+    }
+
     // --- G: what the host queues for a guest that does not read -------------------------------
 
     static byte[] Packet(uint guestPort, uint hostPort, ushort op, uint bufAlloc, ReadOnlySpan<byte> payload = default) =>
@@ -211,6 +270,10 @@ public class HostBoundsTests
         Assert.Throws<SnapshotException>(() => MountTable.FromJson(Mounts("""{"fid":1,"path":7,"type":"dir"}""")));
         Assert.Throws<SnapshotException>(() => MountTable.FromJson(Mounts("""{"fid":1,"path":"/","type":"dir","open":{"read":"yes"}}""")));
         Assert.Throws<SnapshotException>(() => MountTable.FromJson(Mounts("""{"fid":4294967296,"path":"/","type":"dir"}""")));
+        // A path is what a walk makes: names from the root, none of them empty, "." or "..".
+        Assert.NotNull(MountTable.FromJson(Mounts("""{"fid":1,"path":"/a/..b/.c","type":"file"}""")));
+        foreach (string path in new[] { "", "a", "/..", "/a/../b", "/./a", "/a/.", "//a", "/a//b", "/a/" })
+            Assert.Throws<SnapshotException>(() => MountTable.FromJson(Mounts($$"""{"fid":1,"path":"{{path}}","type":"file"}""")));
         string many = string.Join(",", Enumerable.Range(0, NineP.P9.MaxFids + 1).Select(i => $$"""{"fid":{{i}},"path":"/","type":"dir"}"""));
         Assert.Throws<SnapshotException>(() => MountTable.FromJson(Mounts(many)));
     }

@@ -67,7 +67,7 @@ internal sealed partial class MountTable
         if (saved.Mounts.Count == 0) return (keep, given);
         if (!_kernel.VsockDev.Enabled) throw new MountException("ENODEV", "host file systems in a snapshot need the vsock device");
         P9Server server;
-        lock (_gate) server = _server ??= new P9Server(_kernel.Vsock, _kernel.Log);
+        lock (_gate) server = _server ??= new P9Server(_kernel.Vsock, _kernel.Log, _kernel.HostWork);
         server.Next = Math.Max(server.Next, saved.Next);
         foreach (MountSnapshot m in saved.Mounts)
         {
@@ -171,6 +171,7 @@ internal sealed partial class MountTable
                         dir = [];
                         foreach (JsonNode? x in d) dir.Add(new DirectoryEntry((string)x!["name"]!, TypeOf((string)x["type"]!)));
                     }
+                    if (!P9.IsWalked((string)f["path"]!)) throw new FormatException($"a fid at {f["path"]!.ToJsonString()}, not a path from the root");
                     fids.Add(new P9FidSnapshot((uint)f["fid"]!, (string)f["path"]!, TypeOf((string)f["type"]!), open is not null,
                         open is not null && (bool)open["read"]!, open is not null && (bool)open["write"]!, open is not null && (bool)open["append"]!,
                         f["orphan"] is not null && (bool)f["orphan"]!, f["gone"] is not null && (bool)f["gone"]!, dir));

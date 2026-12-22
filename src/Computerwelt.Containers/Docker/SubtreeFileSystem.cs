@@ -239,7 +239,7 @@ internal sealed class SubtreeFileSystem : IRandomAccessFileSystem
             return;
         }
         byte[] all = await _inner.ExistsAsync(inner, cancellationToken).ConfigureAwait(false) ? await _inner.ReadFileAsync(inner, cancellationToken).ConfigureAwait(false) : [];
-        long end = offset + data.Length;
+        long end = offset > long.MaxValue - data.Length ? long.MaxValue : offset + data.Length;
         if (end > Limits.MaxFileBytes) throw FsErrors.QuotaExceeded($"{path}: a file of {end} bytes is over the limit");
         byte[] next = new byte[Math.Max(all.Length, end)];
         all.CopyTo(next, 0);

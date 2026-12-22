@@ -122,6 +122,7 @@ public sealed class BuiltinContext
 
         if (operands.Count == 0)
         {
+            Budget.HoldMemory(2L * (Stdin?.Length ?? 0));
             results.Add(("-", StdinText));
             return results;
         }
@@ -130,11 +131,15 @@ public sealed class BuiltinContext
         {
             if (operand == "-")
             {
+                Budget.HoldMemory(2L * (Stdin?.Length ?? 0));
                 results.Add(("-", StdinText));
                 continue;
             }
 
             var bytes = await FileSystem.ReadFileAsync(ResolvePath(operand), cancellationToken);
+
+            // The same file can be named any number of times.
+            Budget.HoldMemory(2L * bytes.Length);
             results.Add((operand, System.Text.Encoding.UTF8.GetString(bytes)));
         }
 

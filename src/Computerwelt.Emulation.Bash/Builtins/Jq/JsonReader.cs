@@ -68,7 +68,16 @@ internal sealed class JsonReader
         }
     }
 
+    // Counted as held by the caller's memory scope: two characters of text make a value of thirty bytes.
     private JsonValue ReadValue(int depth)
+    {
+        var value = ReadValueCore(depth);
+        JqBudget.Step();
+        JqBudget.Hold(16 + JqBudget.SizeOf(value));
+        return value;
+    }
+
+    private JsonValue ReadValueCore(int depth)
     {
         if (depth > MaxDepth)
         {

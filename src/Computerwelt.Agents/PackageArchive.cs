@@ -46,11 +46,22 @@ internal static class PackageArchive
         MaxTotalBytes = 16L << 30,
         MaxFileBytes = int.MaxValue - 64,
         MaxFiles = 4_000_000,
+        MaxDirectories = 4_000_000,
         MaxDepth = 256,
     };
 
     /// <summary>A fresh in-memory tree with room for a tool.</summary>
     internal static InMemoryFileSystem NewLayer() => new(LayerLimits);
+
+    static FsLimits LimitsOf(IFileSystem fs) => fs is InMemoryFileSystem memory ? memory.Limits : LayerLimits;
+
+    /// <summary>Room for a member of the size its archive claims, checked against what a file may hold before it is allocated.</summary>
+    static byte[] Buffer(IFileSystem fs, string name, long length)
+    {
+        long max = LimitsOf(fs).MaxFileBytes;
+        if (length < 0 || length > max) throw new InvalidDataException($"{name}: {length} bytes, more than a file may hold ({max})");
+        return length == 0 ? [] : new byte[length];
+    }
 
     /// <summary>
     /// Extracts the members of a tar archive (any compression) that <paramref name="map"/>
@@ -60,13 +71,15 @@ internal static class PackageArchive
     internal static async Task<int> ExtractAsync(Stream archive, IFileSystem fs, Func<string, string?> map, CancellationToken ct)
     {
         await using Stream tar = await LayerArchive.DecompressAsync(archive, ct).ConfigureAwait(false);
-        await using var reader = new TarReader(new TarHeaderStream(tar), leaveOpen: true);
+        ArchiveBudget budget = ArchiveBudget.For(LimitsOf(fs));
+        await using var reader = new TarReader(budget.Count(tar), leaveOpen: true);
         int placed = 0;
         // Links this archive made: nothing is placed below one (the layer would follow it, and a
         // link to /usr/local/bin would put the archive's files outside where it was mapped to).
         var links = new HashSet<string>(StringComparer.Ordinal);
         while (await reader.GetNextEntryAsync(copyData: false, ct).ConfigureAwait(false) is { } entry)
         {
+            budget.TakeEntry();
             string? name = LayerArchive.Normalize(entry.Name);
             if (name is null || name == "/") continue;
             string? target = map(name[1..]);
@@ -82,7 +95,7 @@ internal static class PackageArchive
                     break;
                 case TarEntryType.RegularFile or TarEntryType.V7RegularFile or TarEntryType.ContiguousFile:
                 {
-                    byte[] content = new byte[entry.Length];
+                    byte[] content = Buffer(fs, name, entry.Length);
                     if (entry.DataStream is { } data && content.Length > 0) await data.ReadExactlyAsync(content, ct).ConfigureAwait(false);
                     if (await fs.ExistsAsync(p, ct).ConfigureAwait(false)) await fs.RemoveAsync(p, recursive: true, ct).ConfigureAwait(false);
                     await fs.WriteFileAsync(p, content, ct).ConfigureAwait(false);
@@ -170,7 +183,7 @@ internal static class PackageArchive
             }
             VPath p = VPath.Parse(target + "/" + string.Join('/', parts));
             if (p.Parent is { IsRoot: false } parent) await fs.CreateDirectoryAsync(parent, recursive: true, ct).ConfigureAwait(false);
-            byte[] content = new byte[entry.Length];
+            byte[] content = Buffer(fs, name, entry.Length);
             await using (Stream data = await entry.OpenAsync(ct).ConfigureAwait(false)) await data.ReadExactlyAsync(content, ct).ConfigureAwait(false);
             await fs.WriteFileAsync(p, content, ct).ConfigureAwait(false);
             // The Unix mode, where the archiver recorded one; a shared object needs no execute bit to load.

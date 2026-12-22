@@ -11,14 +11,31 @@ namespace Computerwelt.Emulation.Python.Runtime;
 /// </remarks>
 public static class BraceFormatter
 {
+    /// <summary>How many formats may be inside one another: the string itself, and a field in a field's spec.</summary>
+    private const int MaxNesting = 2;
+
     /// <summary>Formats <paramref name="format"/> with the given arguments.</summary>
-    public static string Format(string format, PyObject[] arguments, PyDict? keywords)
+    public static string Format(string format, PyObject[] arguments, PyDict? keywords) =>
+        Format(format, arguments, keywords, MaxNesting);
+
+    /// <remarks>
+    /// The nesting is CPython's limit, and it is also what bounds the work: each level copies
+    /// the rest of the string, so <c>'{:' * n + '}' * n</c> would hold n copies of it at once,
+    /// n levels deep in the host's stack.
+    /// </remarks>
+    private static string Format(string format, PyObject[] arguments, PyDict? keywords, int nesting)
     {
+        if (nesting <= 0)
+        {
+            throw new PyRaise(PyErrors.ValueError("Max string recursion exceeded"));
+        }
+
         var builder = new StringBuilder(format.Length);
         var automatic = 0;
 
         for (var i = 0; i < format.Length; i++)
         {
+            VirtualMachine.Tick();
             var c = format[i];
 
             if (c == '{' && i + 1 < format.Length && format[i + 1] == '{')
@@ -48,7 +65,7 @@ public static class BraceFormatter
                 throw new PyRaise(PyErrors.ValueError("Single '{' encountered in format string"));
             }
 
-            builder.Append(FormatField(format[(i + 1)..end], arguments, keywords, ref automatic));
+            builder.Append(FormatField(format[(i + 1)..end], arguments, keywords, ref automatic, nesting));
             i = end;
         }
 
@@ -81,7 +98,7 @@ public static class BraceFormatter
         return -1;
     }
 
-    private static string FormatField(string field, PyObject[] arguments, PyDict? keywords, ref int automatic)
+    private static string FormatField(string field, PyObject[] arguments, PyDict? keywords, ref int automatic, int nesting)
     {
         var (selector, conversion, spec) = Split(field);
         var value = Select(selector, arguments, keywords, ref automatic);
@@ -97,7 +114,7 @@ public static class BraceFormatter
         // A nested field in the spec is itself formatted first: `{:{width}}`.
         if (spec.Contains('{', StringComparison.Ordinal))
         {
-            spec = Format(spec, arguments, keywords);
+            spec = Format(spec, arguments, keywords, nesting - 1);
         }
 
         return StringFormatter.Format(converted, spec);

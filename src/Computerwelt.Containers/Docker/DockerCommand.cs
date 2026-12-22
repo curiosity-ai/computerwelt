@@ -225,7 +225,7 @@ internal sealed class DockerCommand(DockerHost host, string name) : IBuiltin
         {
             return Fail($"invalid reference format: {e.Message}", RunError);
         }
-        if (!host.IsAllowed(typed, reference)) return Fail($"image '{typed}' is not allowed in this sandbox", RunError);
+        if (!host.IsAllowed(reference)) return Fail($"image '{typed}' is not allowed in this sandbox", RunError);
 
         if (o.Last("platform") is { } platform && platform is not ("linux/arm64" or "linux/arm64/v8" or "arm64"))
             return Fail($"--platform {platform}: containers here are linux/arm64", RunError);
@@ -286,11 +286,14 @@ internal sealed class DockerCommand(DockerHost host, string name) : IBuiltin
 
         // Volumes: directories of this shell's file system, never host paths.
         List<(string Path, IFileSystem Fs, bool ReadOnly)> volumes = [];
+        if (o.All("volume").Count > MaxVolumes) return Fail($"{o.All("volume").Count} volumes: this sandbox mounts at most {MaxVolumes} in a container", RunError);
+        // The anonymous ones are directories of one file system, so that they share its limits.
+        Lazy<IFileSystem> anonymous = new(() => new InMemoryFileSystem(host.AnonymousVolumeLimits));
         foreach (string v in o.All("volume"))
         {
             (string Path, IFileSystem Fs, bool ReadOnly)? volume;
             string? error;
-            (volume, error) = await VolumeAsync(ctx, v, ct).ConfigureAwait(false);
+            (volume, error) = await VolumeAsync(ctx, v, anonymous, ct).ConfigureAwait(false);
             if (volume is null) return Fail(error!, RunError);
             volumes.Add(volume.Value);
         }
@@ -300,7 +303,7 @@ internal sealed class DockerCommand(DockerHost host, string name) : IBuiltin
         StreamData pullNote = default;
         try
         {
-            if (policy != PullPolicy.Always && host.Store.TryGet(typed) is { } stored) image = stored;
+            if (policy != PullPolicy.Always && host.Store.TryGetOwn(reference) is { } stored) image = stored;
             else
             {
                 if (policy == PullPolicy.Never) return Fail($"No such image: {typed}", RunError);
@@ -349,13 +352,15 @@ internal sealed class DockerCommand(DockerHost host, string name) : IBuiltin
                 .WithMemory(memory)
                 .WithLimits(limits);
             if (host.Options.Log is { } log) builder.WithLog(log);
-            host.Options.ConfigureContainer?.Invoke(builder);
             builder.WithEnvironment(env);
             if (o.Last("workdir") is { } workdir) builder.WithWorkingDirectory(workdir);
             if (o.Last("user") is { } user) builder.WithUser(user);
             foreach ((string path, IFileSystem fs, bool ro) in volumes) builder.WithVolume(path, fs, ro);
             if (network && host.Options.Network is { } options) builder.WithNetwork(options);
             if (host.Options.TrustedCertificates is { } pem) builder.WithTrustedCertificates(pem);
+            // Last, so that the host's settings win over the script's; but a script that wants no network gets none.
+            host.Options.ConfigureContainer?.Invoke(builder);
+            if (!network && o.Last("network") == "none") builder.WithoutNetwork();
             machine = await Bounded(ctx, ct, t => builder.StartAsync(t)).ConfigureAwait(false);
         }
         catch (Exception e) when (e is not ShellException and not OperationCanceledException)
@@ -373,8 +378,14 @@ internal sealed class DockerCommand(DockerHost host, string name) : IBuiltin
         if (!host.Attach(record, machine))
         {
             // Removed (rm -f) while it started.
-            await machine.DisposeAsync().ConfigureAwait(false);
-            host.Release();
+            try
+            {
+                await machine.DisposeAsync().ConfigureAwait(false);
+            }
+            finally
+            {
+                host.Release();
+            }
             return Fail($"Error response from daemon: container {containerName} was removed while it started", RunError, pullNote);
         }
 
@@ -383,11 +394,18 @@ internal sealed class DockerCommand(DockerHost host, string name) : IBuiltin
         {
             try
             {
-                await host.StartMainAsync(record, machine, command, stdin, ct).ConfigureAwait(false);
+                await Bounded(ctx, ct, async t =>
+                {
+                    await host.StartMainAsync(record, machine, command, stdin, t).ConfigureAwait(false);
+                    return 0;
+                }).ConfigureAwait(false);
             }
-            catch (Exception e) when (e is not ShellException and not OperationCanceledException)
+            catch (Exception e)
             {
-                await host.StopAsync(record, 127).ConfigureAwait(false);
+                // Whatever stopped it, the shell's timeout included, no watcher runs yet to give the machine back.
+                bool shell = e is ShellException or OperationCanceledException;
+                await host.StopAsync(record, shell ? 137 : 127).ConfigureAwait(false);
+                if (shell) throw;
                 return Fail($"Error response from daemon: failed to start {Join(command)}: {e.Message}", RunError, pullNote);
             }
             return new ExecResult { Stdout = id + "\n", Stderr = pullNote };
@@ -411,6 +429,9 @@ internal sealed class DockerCommand(DockerHost host, string name) : IBuiltin
         if (result.ExitCode == 124) ctx.Budget.ThrowIfExpired();
         return result with { Stderr = pullNote + Reword(result) };
     }
+
+    /// <summary>The most <c>-v</c> a container takes: each is a mount, with a server of its own.</summary>
+    const int MaxVolumes = 32;
 
     void Finish(DockerContainer record, int code, bool remove)
     {
@@ -454,13 +475,17 @@ internal sealed class DockerCommand(DockerHost host, string name) : IBuiltin
         return true;
     }
 
-    async ValueTask<((string Path, IFileSystem Fs, bool ReadOnly)?, string?)> VolumeAsync(BuiltinContext ctx, string spec, CancellationToken ct)
+    async ValueTask<((string Path, IFileSystem Fs, bool ReadOnly)?, string?)> VolumeAsync(BuiltinContext ctx, string spec, Lazy<IFileSystem> anonymous, CancellationToken ct)
     {
         string[] parts = spec.Split(':');
         if (parts.Length == 1)
         {
             // An anonymous volume: an empty directory the container owns.
-            return parts[0].StartsWith('/') ? ((parts[0], new InMemoryFileSystem(), false), null) : (null, $"invalid volume specification: '{spec}'");
+            if (!parts[0].StartsWith('/')) return (null, $"invalid volume specification: '{spec}'");
+            VPath own = VPath.Root.Join("volume-" + Convert.ToHexStringLower(RandomNumberGenerator.GetBytes(8)));
+            await anonymous.Value.CreateDirectoryAsync(own, recursive: true, ct).ConfigureAwait(false);
+            await anonymous.Value.ChangeModeAsync(own, 0b111_101_101, ct).ConfigureAwait(false);
+            return ((parts[0], new SubtreeFileSystem(anonymous.Value, own), false), null);
         }
         if (parts.Length > 3 || parts[0].Length == 0 || !parts[1].StartsWith('/')) return (null, $"invalid volume specification: '{spec}'");
         bool readOnly = false;
@@ -867,7 +892,7 @@ internal sealed class DockerCommand(DockerHost host, string name) : IBuiltin
         {
             return Fail($"invalid reference format: {e.Message}", 1);
         }
-        if (!host.IsAllowed(typed, reference)) return Fail($"image '{typed}' is not allowed in this sandbox", 1);
+        if (!host.IsAllowed(reference)) return Fail($"image '{typed}' is not allowed in this sandbox", 1);
         ContainerImage image;
         try
         {
@@ -887,8 +912,9 @@ internal sealed class DockerCommand(DockerHost host, string name) : IBuiltin
     {
         Parsed o = ImagesOptions.Parse(args, interspersed: true);
         if (o.Has("help")) return Ok($"Usage:  {Name} images [OPTIONS] [REPOSITORY[:TAG]]\n\nList the images this sandbox may run\n");
-        // Only the images the host allows: the cache may be shared, and what others pulled is not this session's to see.
-        IEnumerable<ContainerImage> images = host.Store.List().Where(i => host.IsAllowed(i.Reference.ToShortString(), i.Reference));
+        // Only the images the host allows: the cache may be shared, and what others pulled (with
+        // credentials of their own above all) is not this session's to see.
+        IEnumerable<ContainerImage> images = host.Store.List(credentialed: false).Where(i => host.IsAllowed(i.Reference));
         if (o.Positionals.Count > 0)
         {
             string filter = o.Positionals[0];

@@ -57,7 +57,7 @@ public sealed class NodeJs : AgentCli<NodeJs>
         {
             string? v = release?["version"]?.GetValue<string>();
             bool arm = (release?["files"] as JsonArray)?.Any(f => f?.GetValue<string>() == "linux-arm64") == true;
-            if (v is not null && arm && v.StartsWith($"v{_major}.", StringComparison.Ordinal)) return v[1..];
+            if (v is not null && arm && v.StartsWith($"v{_major}.", StringComparison.Ordinal)) return Install.CleanVersion(v, $"{Dist}/index.json");
         }
         throw new AgentInstallException($"nodejs.org has no linux-arm64 release of Node.js {_major}");
     }

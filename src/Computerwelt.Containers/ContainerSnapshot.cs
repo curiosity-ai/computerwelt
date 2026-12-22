@@ -14,12 +14,20 @@ namespace Computerwelt.Containers;
 /// again by the restored machine, and are not in the snapshot. What the container wrote over
 /// the image (its writable layer, in guest memory) is.
 /// </summary>
+/// <remarks>
+/// A snapshot, encoded or not, is a secret: keep it as you would the keys the container was given.
+/// It holds the machine's whole memory, with whatever its programs had in theirs (their environment
+/// included), and in its header, readable, the container's environment variables. Those given with
+/// <see cref="ContainerBuilder.WithSecretEnvironmentVariable"/> are named there without their values,
+/// but a program that was running with one still has it in memory. A key the network adds to requests
+/// (<see cref="Computerwelt.Unkernel.Network.HttpInterceptionOptions"/>) never enters the machine, nor a snapshot.
+/// </remarks>
 public sealed class ContainerSnapshot
 {
     const string Magic = "CWCSNAP1";
 
     internal ContainerSnapshot(KernelSnapshot kernel, string imageConfigDigest, int lowers, IReadOnlyList<string> volumePaths, string holder, string id,
-        string hostname, string workingDirectory, string? user, IReadOnlyDictionary<string, string> environment)
+        string hostname, string workingDirectory, string? user, IReadOnlyDictionary<string, string> environment, IReadOnlyList<string> secrets)
     {
         Kernel = kernel;
         ImageConfigDigest = imageConfigDigest;
@@ -31,6 +39,7 @@ public sealed class ContainerSnapshot
         WorkingDirectory = workingDirectory;
         User = user;
         Environment = environment;
+        SecretVariables = secrets;
     }
 
     /// <summary>The machine.</summary>
@@ -47,6 +56,9 @@ public sealed class ContainerSnapshot
 
     /// <summary>The container's id.</summary>
     public string Id { get; }
+
+    /// <summary>The secret variables the container had (<see cref="ContainerBuilder.WithSecretEnvironmentVariable"/>), whose values are not here.</summary>
+    public IReadOnlyList<string> SecretVariables { get; }
 
     internal string Holder { get; }
     internal string Hostname { get; }
@@ -69,6 +81,7 @@ public sealed class ContainerSnapshot
             ["workdir"] = WorkingDirectory,
             ["user"] = User,
             ["env"] = new JsonObject([.. Environment.Select(kv => KeyValuePair.Create(kv.Key, (JsonNode?)kv.Value))]),
+            ["secrets"] = new JsonArray([.. SecretVariables.Select(n => (JsonNode)n)]),
         };
         byte[] header = Encoding.UTF8.GetBytes(h.ToJsonString());
         Span<byte> u32 = stackalloc byte[4];
@@ -120,7 +133,7 @@ public sealed class ContainerSnapshot
             int lowers = (int)h["lowers"]!;
             if (lowers is < 1 or > 128) throw new FormatException("a layer count out of range");
             string hostname = (string)h["hostname"]!;
-            if (hostname.Length is 0 or > 64 || !hostname.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.'))
+            if (hostname.Length is 0 or > 64 || hostname[0] == '-' || !hostname.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '.'))
                 throw new FormatException("a hostname a container cannot have");
             string id = (string)h["id"]!;
             if (id.Length is 0 or > 128 || !id.All(char.IsAsciiLetterOrDigit)) throw new FormatException("an id a container cannot have");
@@ -130,9 +143,13 @@ public sealed class ContainerSnapshot
             var env = h["env"]!.AsObject().ToDictionary(kv => kv.Key, kv => (string)kv.Value!, StringComparer.Ordinal);
             if (env.Any(kv => kv.Key.Length == 0 || kv.Key[0] == '-' || kv.Key.Contains('=') || kv.Key.Contains('\0') || kv.Value.Contains('\0')))
                 throw new FormatException("an environment variable a container cannot have");
+            // Absent from a snapshot written before variables could be marked: every value is in "env".
+            List<string> secrets = [.. (h["secrets"]?.AsArray() ?? []).Select(n => (string)n!)];
+            if (secrets.Any(n => n.Length == 0 || n[0] == '-' || n.Contains('=') || n.Contains('\0')))
+                throw new FormatException("an environment variable a container cannot have");
             return new ContainerSnapshot(kernel, (string)h["image"]!, lowers,
                 [.. h["volumes"]!.AsArray().Select(n => Container.CheckPath((string)n!, "volume"))], holder, id, hostname,
-                Container.CheckPath((string)h["workdir"]!, "workdir"), user, env);
+                Container.CheckPath((string)h["workdir"]!, "workdir"), user, env, secrets);
         }
         catch (Exception e) when (e is InvalidOperationException or NullReferenceException or FormatException or JsonException or ArgumentException or InvalidCastException)
         {

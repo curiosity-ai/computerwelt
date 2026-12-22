@@ -61,6 +61,7 @@ public sealed class XargsBuiltin : IBuiltin
         }
 
         var items = Split(context.StdinText, nullSeparated, delimiter);
+        context.Budget.AddRoot(items);
 
         // Default command is `echo`, which is what makes `xargs` alone a joiner.
         var template = cursor.Operands.Count > 0 ? cursor.Operands : ["echo"];
@@ -72,8 +73,8 @@ public sealed class XargsBuiltin : IBuiltin
             return ExecResult.Success;
         }
 
-        var output = new StringBuilder();
-        var errors = new StringBuilder();
+        var output = new OutputText(context.Budget);
+        var errors = new OutputText(context.Budget);
         var exitCode = 0;
 
         if (replace is not null)
@@ -82,6 +83,7 @@ public sealed class XargsBuiltin : IBuiltin
             for (var i = 0; i < items.Count; i++)
             {
                 var item = items[i];
+                context.Budget.CheckAllocation(ReplacedSize(template, replace, item));
                 var words = template.Select(word => word.Replace(replace, item, StringComparison.Ordinal)).ToList();
                 AssignSlot(context, slotVariable, slots, i);
                 var result = await RunAsync(context, words, trace, cancellationToken);
@@ -97,10 +99,10 @@ public sealed class XargsBuiltin : IBuiltin
 
         var batch = 0;
 
-        for (var offset = 0; offset < items.Count; offset += batchSize)
+        for (var offset = 0; offset < items.Count; offset += Math.Min(batchSize, items.Count - offset))
         {
             var words = new List<string>(template);
-            words.AddRange(items.Skip(offset).Take(batchSize));
+            words.AddRange(items.GetRange(offset, Math.Min(batchSize, items.Count - offset)));
             AssignSlot(context, slotVariable, slots, batch++);
 
             var result = await RunAsync(context, words, trace, cancellationToken);
@@ -110,6 +112,27 @@ public sealed class XargsBuiltin : IBuiltin
         }
 
         return Combine(output, errors, exitCode);
+    }
+
+    /// <summary>
+    /// The size of a template's words once every <paramref name="marker"/> is an item: a word of a
+    /// thousand markers makes one a thousand times the item's size.
+    /// </summary>
+    internal static long ReplacedSize(IEnumerable<string> template, string marker, string item)
+    {
+        if (marker.Length == 0)
+        {
+            return 0;
+        }
+
+        long size = 0;
+
+        foreach (var word in template)
+        {
+            size += ExecutionBudget.SizeOf(word) + (2L * item.Length * word.AsSpan().Count(marker));
+        }
+
+        return size;
     }
 
     /// <summary>
@@ -132,7 +155,7 @@ public sealed class XargsBuiltin : IBuiltin
         context.State.GetOrCreate(name).Attributes |= Interpreter.VariableAttributes.Exported;
     }
 
-    private static ExecResult Combine(StringBuilder output, StringBuilder errors, int exitCode) => new()
+    private static ExecResult Combine(OutputText output, OutputText errors, int exitCode) => new()
     {
         Stdout = StreamData.FromText(output.ToString()),
         Stderr = StreamData.FromText(errors.ToString()),

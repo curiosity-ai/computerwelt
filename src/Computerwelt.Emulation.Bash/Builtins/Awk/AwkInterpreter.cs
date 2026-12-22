@@ -57,7 +57,7 @@ internal sealed class AwkFrame
 /// is stopped by the same limits that bound the rest of the shell.
 /// </para>
 /// </remarks>
-internal sealed class AwkInterpreter
+internal sealed class AwkInterpreter : IMemoryRoot
 {
     private readonly AwkProgram _program;
     private readonly ExecutionBudget _budget;
@@ -90,6 +90,9 @@ internal sealed class AwkInterpreter
         _program = program;
         _budget = budget;
         _readFile = readFile;
+        Stdout = new OutputText(budget);
+        Stderr = new OutputText(budget);
+        budget.AddRoot(this);
 
         _globals["FS"] = AwkValue.Text(" ");
         _globals["OFS"] = AwkValue.Text(" ");
@@ -106,10 +109,10 @@ internal sealed class AwkInterpreter
     }
 
     /// <summary>Everything written to standard output.</summary>
-    public StringBuilder Stdout { get; } = new();
+    public OutputText Stdout { get; }
 
     /// <summary>Everything written to standard error.</summary>
-    public StringBuilder Stderr { get; } = new();
+    public OutputText Stderr { get; }
 
     /// <summary>The status <c>exit</c> asked for, when it was given one.</summary>
     public int? ExitCode { get; private set; }
@@ -119,11 +122,8 @@ internal sealed class AwkInterpreter
 
     /// <summary>A file the program wrote through <c>&gt;</c> or <c>&gt;&gt;</c>.</summary>
     /// <param name="Append">True when the first redirection to it was <c>&gt;&gt;</c>.</param>
-    public sealed record AwkOutput(bool Append)
-    {
-        /// <summary>The accumulated text.</summary>
-        public StringBuilder Content { get; } = new();
-    }
+    /// <param name="Content">The accumulated text.</param>
+    public sealed record AwkOutput(bool Append, OutputText Content);
 
     /// <summary>One input file, kept separate so <c>FNR</c> and <c>FILENAME</c> can track it.</summary>
     /// <param name="Name">The name to report in <c>FILENAME</c>.</param>
@@ -158,6 +158,89 @@ internal sealed class AwkInterpreter
         }
 
         RunRules(AwkPatternKind.End);
+    }
+
+    void IMemoryRoot.Measure(ExecutionBudget.MemoryMeasure measure)
+    {
+        void Scalars(Dictionary<string, AwkValue> values)
+        {
+            foreach (var (name, value) in values)
+            {
+                measure.Add(ElementOverhead);
+                measure.Add(name);
+                measure.Add(value.HeldText);
+            }
+        }
+
+        void Arrays(Dictionary<string, Dictionary<string, AwkValue>> arrays)
+        {
+            foreach (var array in arrays.Values)
+            {
+                if (measure.Visit(array))
+                {
+                    Scalars(array);
+                }
+            }
+        }
+
+        Scalars(_globals);
+        Arrays(_globalArrays);
+
+        foreach (var frame in _frames)
+        {
+            Scalars(frame.Scalars);
+            Arrays(frame.Arrays);
+        }
+
+        measure.Add(_record);
+        measure.AddList(_fields);
+        measure.Add(ReturnValue.HeldText);
+    }
+
+    // What an array element costs beside its text: a dictionary entry and its share of the table.
+    private const int ElementOverhead = 64;
+
+    /// <summary>
+    /// Counts a value while something else is evaluated, for as long as only this frame knows it.
+    /// </summary>
+    private T Holding<T>(string text, Func<T> evaluate)
+    {
+        var size = ExecutionBudget.SizeOf(text);
+        _budget.HoldMemory(size);
+
+        try
+        {
+            return evaluate();
+        }
+        finally
+        {
+            _budget.ReleaseMemory(size);
+        }
+    }
+
+    /// <summary>Evaluates a list of operands, counting them together.</summary>
+    private List<AwkValue> EvaluateAll(IReadOnlyList<AwkExpression> expressions, int skip)
+    {
+        var values = new List<AwkValue>(Math.Max(expressions.Count - skip, 0));
+        long held = 0;
+
+        try
+        {
+            for (var i = skip; i < expressions.Count; i++)
+            {
+                var value = Evaluate(expressions[i]);
+                var size = 32 + (2L * value.TextLength);
+                _budget.HoldMemory(size);
+                held += size;
+                values.Add(value);
+            }
+
+            return values;
+        }
+        finally
+        {
+            _budget.ReleaseMemory(held);
+        }
     }
 
     private bool RunRules(AwkPatternKind kind)
@@ -222,7 +305,7 @@ internal sealed class AwkInterpreter
             // A pattern with no action prints the record.
             if (rule.Action is null)
             {
-                Write(GetField(0) + Text("ORS"), null);
+                Write(GetField(0), null, Text("ORS"));
                 continue;
             }
 
@@ -319,7 +402,9 @@ internal sealed class AwkInterpreter
     {
         _record = line;
         _fields.Clear();
+        _budget.NoteAllocation(ExecutionBudget.SizeOf(line));
         _fields.AddRange(SplitRecord(line, Text("FS")));
+        NoteParts(line, _fields.Count);
     }
 
     /// <summary>
@@ -331,8 +416,16 @@ internal sealed class AwkInterpreter
     /// than six. A single other character is literal even when it is a regex metacharacter,
     /// and anything longer is an ERE.
     /// </remarks>
-    private static List<string> SplitRecord(string line, string separator)
+    private List<string> SplitRecord(string line, string separator)
     {
+        // A record of separators is a field per character.
+        if (line.Length > 65536 && separator.Length < 2)
+        {
+            _budget.CheckAllocation(separator.Length == 0
+                ? 40L * line.Length
+                : 8L * line.AsSpan().Count(separator[0]));
+        }
+
         if (separator == " ")
         {
             return [.. line.Split([' ', '\t', '\n'], StringSplitOptions.RemoveEmptyEntries)];
@@ -359,9 +452,13 @@ internal sealed class AwkInterpreter
         }
         catch (RegexMatchTimeoutException)
         {
-            return [line];
+            throw AwkRegexes.TimedOut();
         }
     }
+
+    // The parts of a text together are no longer than it is.
+    private void NoteParts(string text, int count) =>
+        _budget.NoteAllocation((2L * text.Length) + (40L * count));
 
     private string GetField(int index)
     {
@@ -386,22 +483,24 @@ internal sealed class AwkInterpreter
             throw new AwkRuntimeException($"awk: attempt to access field {index}");
         }
 
-        while (_fields.Count < index)
-        {
-            _fields.Add(string.Empty);
-        }
-
-        _fields[index - 1] = value;
-        _record = string.Join(Text("OFS"), _fields);
+        SetFieldCount(Math.Max(_fields.Count, index), index, value);
     }
 
-    private void SetFieldCount(int count)
+    /// <summary>
+    /// Makes the record <paramref name="count"/> fields long, sets one of them when asked, and
+    /// puts the record together again.
+    /// </summary>
+    private void SetFieldCount(int count, int index = 0, string value = "")
     {
         count = Math.Max(count, 0);
+        var separator = Text("OFS");
 
-        while (_fields.Count > count)
+        // `$2000000000=1` is as many separators, whatever the fields hold.
+        _budget.CheckAllocation((8L * count) + (2L * separator.Length * count));
+
+        if (_fields.Count > count)
         {
-            _fields.RemoveAt(_fields.Count - 1);
+            _fields.RemoveRange(count, _fields.Count - count);
         }
 
         while (_fields.Count < count)
@@ -409,7 +508,21 @@ internal sealed class AwkInterpreter
             _fields.Add(string.Empty);
         }
 
-        _record = string.Join(Text("OFS"), _fields);
+        if (index > 0)
+        {
+            _fields[index - 1] = value;
+        }
+
+        var length = (long)separator.Length * count;
+
+        foreach (var field in _fields)
+        {
+            length += field.Length;
+        }
+
+        _budget.Poll(count + (length >> 4));
+        _budget.NoteAllocation(2 * length);
+        _record = string.Join(separator, _fields);
     }
 
     // ---- variables ----
@@ -435,7 +548,7 @@ internal sealed class AwkInterpreter
     {
         if (name == "NF")
         {
-            SetFieldCount((int)value.ToNumber());
+            SetFieldCount((int)Math.Clamp(value.ToNumber(), 0, int.MaxValue));
             return;
         }
 
@@ -482,7 +595,7 @@ internal sealed class AwkInterpreter
             return Evaluate(parts[0]).ToText(ConvFmt);
         }
 
-        return string.Join(Text("SUBSEP"), parts.Select(part => Evaluate(part).ToText(ConvFmt)));
+        return Join(Text("SUBSEP"), [.. EvaluateAll(parts, 0).Select(part => part.ToText(ConvFmt))]);
     }
 
     /// <summary>
@@ -499,6 +612,12 @@ internal sealed class AwkInterpreter
         {
             throw new AwkRuntimeException("awk: expression nested too deeply");
         }
+    }
+
+    private string Join(string separator, List<string> parts)
+    {
+        _budget.CheckAllocation(2 * parts.Sum(part => (long)part.Length + separator.Length));
+        return string.Join(separator, parts);
     }
 
     // ---- statements ----
@@ -676,30 +795,29 @@ internal sealed class AwkInterpreter
     private static List<string> OrderedKeys(Dictionary<string, AwkValue> array)
     {
         var keys = array.Keys.ToList();
-        var numeric = keys.Count > 0 && keys.TrueForAll(static key =>
-            double.TryParse(key, NumberStyles.Float, CultureInfo.InvariantCulture, out _));
+        var numbers = new double[keys.Count];
 
-        if (numeric)
+        for (var i = 0; i < numbers.Length; i++)
         {
-            keys.Sort(static (left, right) =>
-                double.Parse(left, CultureInfo.InvariantCulture)
-                    .CompareTo(double.Parse(right, CultureInfo.InvariantCulture)));
-        }
-        else
-        {
-            keys.Sort(StringComparer.Ordinal);
+            if (!double.TryParse(keys[i], NumberStyles.Float, CultureInfo.InvariantCulture, out numbers[i]))
+            {
+                keys.Sort(StringComparer.Ordinal);
+                return keys;
+            }
         }
 
-        return keys;
+        var sorted = keys.ToArray();
+        Array.Sort(numbers, sorted);
+        return [.. sorted];
     }
 
     private AwkFlow ExecutePrint(AwkPrint print)
     {
         var text = print.Arguments.Count == 0
             ? GetField(0)
-            : string.Join(Text("OFS"), print.Arguments.Select(argument => Output(Evaluate(argument))));
+            : Join(Text("OFS"), [.. EvaluateAll(print.Arguments, 0).Select(Output)]);
 
-        Write(text + Text("ORS"), print.Redirect);
+        Write(text, print.Redirect, Text("ORS"));
         return AwkFlow.Normal;
     }
 
@@ -711,9 +829,9 @@ internal sealed class AwkInterpreter
         }
 
         var format = Evaluate(printf.Arguments[0]).ToText(ConvFmt);
-        var operands = printf.Arguments.Skip(1).Select(Evaluate).ToList();
+        var operands = EvaluateAll(printf.Arguments, 1);
 
-        Write(AwkFormatter.Format(format, operands, ConvFmt), printf.Redirect);
+        Write(AwkFormatter.Format(format, operands, ConvFmt, _budget), printf.Redirect);
         return AwkFlow.Normal;
     }
 
@@ -723,11 +841,11 @@ internal sealed class AwkInterpreter
             ? AwkValue.FormatNumber(value.ToNumber(), OutFmt)
             : value.ToText(ConvFmt);
 
-    private void Write(string text, AwkRedirect? redirect)
+    private void Write(string text, AwkRedirect? redirect, string terminator = "")
     {
         if (redirect is null)
         {
-            Stdout.Append(text);
+            Stdout.Append(text).Append(terminator);
             return;
         }
 
@@ -736,11 +854,11 @@ internal sealed class AwkInterpreter
         switch (target)
         {
             case "/dev/stdout" or "-":
-                Stdout.Append(text);
+                Stdout.Append(text).Append(terminator);
                 return;
 
             case "/dev/stderr":
-                Stderr.Append(text);
+                Stderr.Append(text).Append(terminator);
                 return;
         }
 
@@ -754,11 +872,11 @@ internal sealed class AwkInterpreter
 
         if (!_outputs.TryGetValue(target, out var output))
         {
-            output = new AwkOutput(redirect.Kind == AwkRedirectKind.Append);
+            output = new AwkOutput(redirect.Kind == AwkRedirectKind.Append, new OutputText(_budget));
             _outputs[target] = output;
         }
 
-        output.Content.Append(text);
+        output.Content.Append(text).Append(terminator);
     }
 
     // ---- expressions ----
@@ -795,6 +913,7 @@ internal sealed class AwkInterpreter
                 // AWK's behaviour, surprising as it is.
                 if (!array.TryGetValue(key, out var value))
                 {
+                    _budget.NoteAllocation(ElementOverhead + ExecutionBudget.SizeOf(key));
                     array[key] = AwkValue.Uninitialized;
                     return AwkValue.Uninitialized;
                 }
@@ -817,8 +936,15 @@ internal sealed class AwkInterpreter
                 };
 
             case AwkConcat concat:
-                return AwkValue.Text(
-                    Evaluate(concat.Left).ToText(ConvFmt) + Evaluate(concat.Right).ToText(ConvFmt));
+            {
+                var left = Evaluate(concat.Left).ToText(ConvFmt);
+                var right = left.Length < 1024
+                    ? Evaluate(concat.Right).ToText(ConvFmt)
+                    : Holding(left, () => Evaluate(concat.Right).ToText(ConvFmt));
+
+                _budget.NoteAllocation(2L * ((long)left.Length + right.Length));
+                return AwkValue.Text(left + right);
+            }
 
             case AwkAssign assign:
                 return EvaluateAssign(assign);
@@ -959,8 +1085,12 @@ internal sealed class AwkInterpreter
                 break;
 
             case AwkIndex index:
-                GetArray(index.Name)[Subscript(index.Subscript)] = value;
+            {
+                var key = Subscript(index.Subscript);
+                _budget.NoteAllocation(ElementOverhead + ExecutionBudget.SizeOf(key) + (2L * value.TextLength));
+                GetArray(index.Name)[key] = value;
                 break;
+            }
 
             default:
                 throw new AwkRuntimeException("awk: assignment to a non-lvalue");
@@ -978,6 +1108,7 @@ internal sealed class AwkInterpreter
     {
         using var depth = _budget.EnterFunction();
         var frame = new AwkFrame();
+        long held = 0;
 
         for (var i = 0; i < function.Parameters.Count; i++)
         {
@@ -1005,8 +1136,14 @@ internal sealed class AwkInterpreter
             var value = Evaluate(arguments[i]);
             frame.Names.Add(name);
             frame.Scalars[name] = value;
+
+            // Not a root until the call begins.
+            _budget.HoldMemory(2L * value.TextLength);
+            held += 2L * value.TextLength;
         }
 
+        _budget.ReleaseMemory(held);
+        _budget.NoteAllocation(held + (ElementOverhead * (long)function.Parameters.Count));
         _frames.Push(frame);
         var saved = ReturnValue;
         ReturnValue = AwkValue.Uninitialized;
@@ -1078,10 +1215,11 @@ internal sealed class AwkInterpreter
                 return Match(arguments);
 
             case "sprintf":
-                return AwkValue.Text(AwkFormatter.Format(
-                    Arg(arguments, 0),
-                    arguments.Skip(1).Select(Evaluate).ToList(),
-                    ConvFmt));
+            {
+                var formatted = AwkFormatter.Format(Arg(arguments, 0), EvaluateAll(arguments, 1), ConvFmt, _budget);
+                _budget.NoteAllocation(ExecutionBudget.SizeOf(formatted));
+                return AwkValue.Text(formatted);
+            }
 
             case "printf":
             {
@@ -1091,18 +1229,19 @@ internal sealed class AwkInterpreter
                 {
                     Stdout.Append(AwkFormatter.Format(
                         Arg(arguments, 0),
-                        arguments.Skip(1).Select(Evaluate).ToList(),
-                        ConvFmt));
+                        EvaluateAll(arguments, 1),
+                        ConvFmt,
+                        _budget));
                 }
 
                 return AwkValue.Uninitialized;
             }
 
             case "toupper":
-                return AwkValue.Text(Arg(arguments, 0).ToUpperInvariant());
+                return Copied(Arg(arguments, 0), static text => text.ToUpperInvariant());
 
             case "tolower":
-                return AwkValue.Text(Arg(arguments, 0).ToLowerInvariant());
+                return Copied(Arg(arguments, 0), static text => text.ToLowerInvariant());
 
             case "sin": return AwkValue.Number(Math.Sin(Number(arguments, 0)));
             case "cos": return AwkValue.Number(Math.Cos(Number(arguments, 0)));
@@ -1144,6 +1283,12 @@ internal sealed class AwkInterpreter
         }
     }
 
+    private AwkValue Copied(string text, Func<string, string> convert)
+    {
+        _budget.NoteAllocation(ExecutionBudget.SizeOf(text));
+        return AwkValue.Text(convert(text));
+    }
+
     private string Arg(IReadOnlyList<AwkExpression> arguments, int index) =>
         index < arguments.Count ? Evaluate(arguments[index]).ToText(ConvFmt) : string.Empty;
 
@@ -1167,7 +1312,13 @@ internal sealed class AwkInterpreter
         var from = (int)Math.Clamp(start, 1, text.Length + 1);
         var to = (int)Math.Clamp(end, 1, text.Length + 1);
 
-        return AwkValue.Text(from >= to ? string.Empty : text[(from - 1)..(to - 1)]);
+        if (from >= to)
+        {
+            return AwkValue.Text(string.Empty);
+        }
+
+        _budget.NoteAllocation(2L * (to - from));
+        return AwkValue.Text(text[(from - 1)..(to - 1)]);
     }
 
     private AwkValue Split(IReadOnlyList<AwkExpression> arguments)
@@ -1184,6 +1335,8 @@ internal sealed class AwkInterpreter
         array.Clear();
 
         var parts = SplitRecord(text, separator);
+        NoteParts(text, parts.Count);
+        _budget.NoteAllocation((ElementOverhead + 40L) * parts.Count);
 
         for (var i = 0; i < parts.Count; i++)
         {
@@ -1205,6 +1358,7 @@ internal sealed class AwkInterpreter
 
         if (count > 0)
         {
+            _budget.NoteAllocation(ExecutionBudget.SizeOf(result));
             Assign(target, AwkValue.Text(result));
         }
 
@@ -1239,7 +1393,7 @@ internal sealed class AwkInterpreter
             }
 
             builder.Append(subject, position, match.Index - position);
-            builder.Append(ExpandGensub(replacement, match));
+            Expand(builder, replacement, match, groups: true);
             position = match.Index + match.Length;
 
             if (!global)
@@ -1249,6 +1403,7 @@ internal sealed class AwkInterpreter
         }
 
         builder.Append(subject, position, subject.Length - position);
+        _budget.NoteAllocation(2L * builder.Length);
         return AwkValue.Text(builder.ToString());
     }
 
@@ -1271,7 +1426,7 @@ internal sealed class AwkInterpreter
         }
         catch (RegexMatchTimeoutException)
         {
-            match = System.Text.RegularExpressions.Match.Empty;
+            throw AwkRegexes.TimedOut();
         }
 
         if (!match.Success)
@@ -1285,6 +1440,7 @@ internal sealed class AwkInterpreter
         {
             for (var group = 0; group < match.Groups.Count; group++)
             {
+                _budget.NoteAllocation(ElementOverhead + (2L * match.Groups[group].Length));
                 captures[group.ToString(CultureInfo.InvariantCulture)] =
                     AwkValue.Input(match.Groups[group].Value);
             }
@@ -1295,43 +1451,42 @@ internal sealed class AwkInterpreter
         return AwkValue.Number(match.Index + 1);
     }
 
-    private static List<System.Text.RegularExpressions.Match> Matches(string subject, string pattern)
+    private IEnumerable<System.Text.RegularExpressions.Match> Matches(string subject, string pattern)
     {
-        List<System.Text.RegularExpressions.Match> matches = [];
+        var regex = AwkRegexes.Get(pattern);
+        var position = 0;
 
-        try
+        while (position <= subject.Length)
         {
-            var regex = AwkRegexes.Get(pattern);
-            var position = 0;
+            _budget.ThrowIfExpired();
+            System.Text.RegularExpressions.Match match;
 
-            while (position <= subject.Length)
+            try
             {
-                var match = regex.Match(subject, position);
-
-                if (!match.Success)
-                {
-                    break;
-                }
-
-                matches.Add(match);
-
-                // An empty match must still advance, or the scan never terminates.
-                position = match.Length == 0 ? match.Index + 1 : match.Index + match.Length;
+                match = regex.Match(subject, position);
             }
-        }
-        catch (RegexMatchTimeoutException)
-        {
-            return [];
-        }
+            catch (RegexMatchTimeoutException)
+            {
+                throw AwkRegexes.TimedOut();
+            }
 
-        return matches;
+            if (!match.Success)
+            {
+                yield break;
+            }
+
+            yield return match;
+
+            // An empty match must still advance, or the scan never terminates.
+            position = match.Length == 0 ? match.Index + 1 : match.Index + match.Length;
+        }
     }
 
     /// <summary>
     /// Applies a <c>sub</c>/<c>gsub</c> replacement, in which <c>&amp;</c> stands for the
     /// matched text and <c>\&amp;</c> for a literal ampersand.
     /// </summary>
-    private static string ReplaceAll(
+    private string ReplaceAll(
         string subject,
         string pattern,
         string replacement,
@@ -1349,7 +1504,7 @@ internal sealed class AwkInterpreter
             }
 
             builder.Append(subject, position, match.Index - position);
-            builder.Append(ExpandAmpersand(replacement, match.Value));
+            Expand(builder, replacement, match, groups: false);
             position = match.Index + match.Length;
             count++;
 
@@ -1363,48 +1518,33 @@ internal sealed class AwkInterpreter
         return builder.ToString();
     }
 
-    private static string ExpandAmpersand(string replacement, string matched)
+    /// <summary>
+    /// Writes a replacement for one match. <c>\1</c> to <c>\9</c> are groups for <c>gensub</c>
+    /// only.
+    /// </summary>
+    private void Expand(StringBuilder builder, string replacement, System.Text.RegularExpressions.Match match, bool groups)
     {
-        var builder = new StringBuilder(replacement.Length);
-
-        for (var i = 0; i < replacement.Length; i++)
+        void Add(string text)
         {
-            var c = replacement[i];
-
-            if (c == '\\' && i + 1 < replacement.Length && replacement[i + 1] is '&' or '\\')
-            {
-                builder.Append(replacement[++i]);
-                continue;
-            }
-
-            if (c == '&')
-            {
-                builder.Append(matched);
-                continue;
-            }
-
-            builder.Append(c);
+            _budget.Poll(1 + (text.Length >> 4));
+            _budget.CheckAllocation(2L * ((long)builder.Length + text.Length));
+            builder.Append(text);
         }
 
-        return builder.ToString();
-    }
-
-    private static string ExpandGensub(string replacement, System.Text.RegularExpressions.Match match)
-    {
-        var builder = new StringBuilder(replacement.Length);
+        _budget.CheckAllocation(2L * ((long)builder.Length + replacement.Length));
 
         for (var i = 0; i < replacement.Length; i++)
         {
             var c = replacement[i];
 
-            if (c == '\\' && i + 1 < replacement.Length)
+            if (c == '\\' && i + 1 < replacement.Length && (groups || replacement[i + 1] is '&' or '\\'))
             {
                 var next = replacement[++i];
 
-                if (next is >= '0' and <= '9')
+                if (groups && char.IsAsciiDigit(next))
                 {
                     var group = next - '0';
-                    builder.Append(group < match.Groups.Count ? match.Groups[group].Value : string.Empty);
+                    Add(group < match.Groups.Count ? match.Groups[group].Value : string.Empty);
                     continue;
                 }
 
@@ -1414,14 +1554,12 @@ internal sealed class AwkInterpreter
 
             if (c == '&')
             {
-                builder.Append(match.Value);
+                Add(match.Value);
                 continue;
             }
 
             builder.Append(c);
         }
-
-        return builder.ToString();
     }
 
     // ---- getline ----
@@ -1461,7 +1599,7 @@ internal sealed class AwkInterpreter
                     return -1;
                 }
 
-                input = new AwkInput(SplitLines(content));
+                input = new AwkInput(SplitLines(_budget, content));
                 _inputs[name] = input;
             }
 
@@ -1486,13 +1624,14 @@ internal sealed class AwkInterpreter
     }
 
     /// <summary>Splits input into records, dropping a single trailing newline.</summary>
-    public static string[] SplitLines(string content)
+    public static string[] SplitLines(ExecutionBudget budget, string content)
     {
         if (content.Length == 0)
         {
             return [];
         }
 
+        budget.HoldMemory((4L * content.Length) + (40L * content.AsSpan().Count('\n')));
         var trimmed = content.EndsWith('\n') ? content[..^1] : content;
         return trimmed.Split('\n');
     }

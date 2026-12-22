@@ -23,7 +23,11 @@ public interface IBlockDevice
     /// <summary>Fills <paramref name="destination"/> from byte offset <paramref name="offset"/>.</summary>
     void Read(long offset, Span<byte> destination);
 
-    /// <summary>Writes <paramref name="source"/> at byte offset <paramref name="offset"/>.</summary>
+    /// <summary>
+    /// Writes <paramref name="source"/> at byte offset <paramref name="offset"/>. A write that does not
+    /// lie within <see cref="Size"/> is refused (<see cref="ArgumentOutOfRangeException"/>), and nothing
+    /// of it written.
+    /// </summary>
     void Write(long offset, ReadOnlySpan<byte> source);
 
     /// <summary>Makes what was written durable.</summary>
@@ -84,6 +88,15 @@ internal sealed class BlockHost(Kernel k, IReadOnlyList<IBlockDevice> disks)
     const int ReqSegs = 32;
     /// <summary>The most segments one request may have (the driver sends far fewer: a request is bounded by the queue limits).</summary>
     const uint MaxSegments = 4096;
+    /// <summary>Requests of up to this many segments take nothing from the heap.</summary>
+    const uint InlineSegments = 128;
+
+    /// <summary>Refuses a transfer of <paramref name="length"/> bytes at <paramref name="offset"/> that does not lie within a disk of <paramref name="size"/>.</summary>
+    internal static void CheckRange(long offset, int length, long size)
+    {
+        if (offset < 0 || length > size || offset > size - length)
+            throw new ArgumentOutOfRangeException(nameof(offset), offset, $"{length} bytes at {offset} are not within the disk's {size}");
+    }
 
     public BlockStats Stats { get; } = new();
 
@@ -121,15 +134,20 @@ internal sealed class BlockHost(Kernel k, IReadOnlyList<IBlockDevice> disks)
         IBlockDevice d = disks[dev];
         // Every number here is the guest's: the request must lie within the disk (overflow-free),
         // and its segments add up to exactly the request, each within one span of guest memory.
+        // They are copied out first: the guest can write them while they are served, and what is
+        // transferred must be what was checked.
+        scoped Span<(long Address, int Length)> segments = default;
         if (op != OpFlush)
         {
             ulong size = (ulong)d.Size;
             if (sector > size / 512 || rawBytes > size - sector * 512 || nseg > MaxSegments) return -Eio;
+            segments = nseg <= InlineSegments ? stackalloc (long, int)[(int)nseg] : new (long, int)[nseg];
             ulong sum = 0;
-            for (uint i = 0; i < nseg; i++)
+            for (int i = 0; i < segments.Length; i++)
             {
                 ulong len = m.U64(p + ReqSegs + 16L * i + 8);
                 if (len > int.MaxValue || len > rawBytes - sum) return -Eio;
+                segments[i] = ((long)m.U64(p + ReqSegs + 16L * i), (int)len);
                 sum += len;
             }
             if (sum != rawBytes) return -Eio;
@@ -142,10 +160,9 @@ internal sealed class BlockHost(Kernel k, IReadOnlyList<IBlockDevice> disks)
                 case OpRead:
                     Stats.Reads++;
                     Stats.BytesRead += bytes;
-                    for (uint i = 0; i < nseg; i++)
+                    foreach ((long addr, int len) in segments)
                     {
-                        long addr = (long)m.U64(p + ReqSegs + 16L * i), len = (long)m.U64(p + ReqSegs + 16L * i + 8);
-                        d.Read(off, m.Span(addr, (int)len));
+                        d.Read(off, m.Span(addr, len));
                         off += len;
                     }
                     return 0;
@@ -153,10 +170,9 @@ internal sealed class BlockHost(Kernel k, IReadOnlyList<IBlockDevice> disks)
                     if (d.ReadOnly) return -Erofs;
                     Stats.Writes++;
                     Stats.BytesWritten += bytes;
-                    for (uint i = 0; i < nseg; i++)
+                    foreach ((long addr, int len) in segments)
                     {
-                        long addr = (long)m.U64(p + ReqSegs + 16L * i), len = (long)m.U64(p + ReqSegs + 16L * i + 8);
-                        d.Write(off, m.Span(addr, (int)len));
+                        d.Write(off, m.Span(addr, len));
                         off += len;
                     }
                     return 0;
@@ -219,7 +235,11 @@ public sealed class FileDisk : ISnapshotDisk, IDisposable
     }
 
     /// <inheritdoc/>
-    public void Write(long offset, ReadOnlySpan<byte> source) => RandomAccess.Write(_handle, source, offset);
+    public void Write(long offset, ReadOnlySpan<byte> source)
+    {
+        BlockHost.CheckRange(offset, source.Length, Size); // else the file grows
+        RandomAccess.Write(_handle, source, offset);
+    }
 
     /// <inheritdoc/>
     public void Flush() => RandomAccess.FlushToDisk(_handle);
@@ -346,6 +366,7 @@ public sealed class CowDisk(IBlockDevice baseDisk) : ISnapshotDisk
     /// <inheritdoc/>
     public void Write(long offset, ReadOnlySpan<byte> source)
     {
+        BlockHost.CheckRange(offset, source.Length, Size);
         if (_sealed)
         {
             _sealed = false;
@@ -364,7 +385,7 @@ public sealed class CowDisk(IBlockDevice baseDisk) : ISnapshotDisk
             if (!_blocks.TryGetValue(block, out byte[]? data))
             {
                 data = new byte[Block];
-                if (take < Block) baseDisk.Read(block * Block, data);
+                if (take < Block) baseDisk.Read(block * Block, data.AsSpan(0, (int)Math.Min(Block, Size - block * Block)));
                 _blocks[block] = data;
             }
             else if (_frozen is not null && _frozen.TryGetValue(block, out byte[]? held) && ReferenceEquals(held, data))
@@ -434,11 +455,16 @@ public sealed class MemoryDisk : ISnapshotDisk
     public bool ReadOnly { get; }
 
     /// <inheritdoc/>
-    public void Read(long offset, Span<byte> destination) => _data.AsSpan((int)offset, destination.Length).CopyTo(destination);
+    public void Read(long offset, Span<byte> destination)
+    {
+        BlockHost.CheckRange(offset, destination.Length, Size);
+        _data.AsSpan((int)offset, destination.Length).CopyTo(destination);
+    }
 
     /// <inheritdoc/>
     public void Write(long offset, ReadOnlySpan<byte> source)
     {
+        BlockHost.CheckRange(offset, source.Length, Size);
         if (_sealed)
         {
             _sealed = false;

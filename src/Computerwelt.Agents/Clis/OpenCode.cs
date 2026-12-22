@@ -41,7 +41,7 @@ public sealed class OpenCode : AgentCli<OpenCode>
     {
         (string variable, string host) = Providers.Of(provider);
         AllowUrlHost(host);
-        return WithEnvironmentVariable(variable, apiKey);
+        return WithSecretEnvironmentVariable(variable, apiKey);
     }
 
     /// <summary>The model, as <c>provider/model</c> (<c>model</c> in the configuration).</summary>

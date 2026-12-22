@@ -51,7 +51,7 @@ public sealed class ChownBuiltin : IBuiltin
             return ExecResult.Error($"{Name}: missing operand\n", ExitCodes.Failure);
         }
 
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
 
         foreach (var operand in operands.Skip(1))
         {
@@ -108,7 +108,7 @@ public sealed class KillBuiltin : IBuiltin
 
         if (context.Arguments[0] is "-l" or "--list")
         {
-            var output = new StringBuilder();
+            var output = new OutputText(context.Budget);
 
             for (var i = 0; i < Signals.Length; i++)
             {
@@ -117,7 +117,8 @@ public sealed class KillBuiltin : IBuiltin
 
             if (output.Length > 0 && output[^1] == '\t')
             {
-                output[^1] = '\n';
+                output.Length--;
+                output.Append('\n');
             }
 
             return ValueTask.FromResult(ExecResult.Ok(output.ToString()));
