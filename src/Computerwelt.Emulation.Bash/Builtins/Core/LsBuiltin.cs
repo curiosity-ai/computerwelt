@@ -88,8 +88,8 @@ public sealed class LsBuiltin : IBuiltin
         }
 
         var operands = cursor.Operands.Count == 0 ? ["."] : cursor.Operands;
-        var builder = new StringBuilder();
-        var errors = new StringBuilder();
+        var builder = new OutputText(context.Budget);
+        var errors = new OutputText(context.Budget);
         var state = new ListingState();
         var options = new Options(
             longFormat, showHidden, almostAll, onePerLine, recursive, reverse, sortByTime, sortBySize,
@@ -205,7 +205,7 @@ public sealed class LsBuiltin : IBuiltin
         BuiltinContext context,
         VPath path,
         string display,
-        StringBuilder builder,
+        OutputText builder,
         bool showHeader,
         ListingState state,
         Options options,
@@ -323,7 +323,7 @@ public sealed class LsBuiltin : IBuiltin
 
     private static string FormatMode(int mode)
     {
-        var builder = new StringBuilder(9);
+        var builder = new StringBuilder();
         for (var shift = 6; shift >= 0; shift -= 3)
         {
             var bits = (mode >> shift) & 7;

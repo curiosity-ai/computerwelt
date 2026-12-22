@@ -32,6 +32,7 @@ internal static class JqPaths
         JqScope scope)
     {
         evaluator.Runtime.Budget.ThrowIfExpired();
+        HostStack.Ensure();
 
         switch (node)
         {
@@ -339,6 +340,8 @@ internal static class JqPaths
     /// <summary>The path to the value itself and, depth-first, to everything inside it.</summary>
     private static IEnumerable<JqPath> Recurse(JqPath current)
     {
+        HostStack.Ensure();
+        JqBudget.Step(1 + (current.Path.Count >> 2));
         yield return current;
 
         switch (current.Value)

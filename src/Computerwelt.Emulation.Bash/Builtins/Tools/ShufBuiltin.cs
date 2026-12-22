@@ -193,7 +193,7 @@ public sealed class ShufBuiltin : IBuiltin
         }
 
         var random = Random.Shared;
-        var output = new StringBuilder();
+        var output = new OutputText(context.Budget);
         var separator = zero ? '\0' : '\n';
 
         if (repeat)

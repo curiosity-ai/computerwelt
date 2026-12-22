@@ -44,7 +44,7 @@ public sealed class DfBuiltin : IBuiltin
         var used = 0L;
         var free = Math.Max(total - used, 0);
 
-        var output = new StringBuilder();
+        var output = new OutputText(context.Budget);
 
         output.Append(human
             ? "Filesystem      Size  Used Avail Use% Mounted on\n"
@@ -148,8 +148,8 @@ public sealed class DuBuiltin : IBuiltin
             operands.Add(".");
         }
 
-        var output = new StringBuilder();
-        var errors = new StringBuilder();
+        var output = new OutputText(context.Budget);
+        var errors = new OutputText(context.Budget);
         var failed = false;
         long total = 0;
 
@@ -197,7 +197,7 @@ public sealed class DuBuiltin : IBuiltin
         bool all,
         bool human,
         bool isTop,
-        StringBuilder output,
+        OutputText output,
         CancellationToken cancellationToken)
     {
         context.Budget.ChargeWork(1);
@@ -247,7 +247,7 @@ public sealed class DuBuiltin : IBuiltin
         return total;
     }
 
-    private static void Report(StringBuilder output, long bytes, string display, bool human) =>
+    private static void Report(OutputText output, long bytes, string display, bool human) =>
         output.Append(human ? DfBuiltin.Human(bytes) : Math.Max(bytes / 1024, bytes > 0 ? 1 : 0).ToString(CultureInfo.InvariantCulture))
             .Append('\t')
             .Append(display)

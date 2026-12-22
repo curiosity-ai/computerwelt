@@ -79,7 +79,7 @@ public sealed class OdBuiltin : IBuiltin
                 case 't': type = Take() ?? "o2"; break;
                 case 'j': skip = ParseSize(Take()); break;
                 case 'N': limit = ParseSize(Take()); break;
-                case 'w': width = (int)Math.Max(ParseSize(Take()), 1); break;
+                case 'w': width = (int)Math.Clamp(ParseSize(Take()), 1, Array.MaxLength); break;
                 case 'c': type = "c"; break;
                 case 'x': type = "x2"; break;
                 case 'b': type = "o1"; break;
@@ -91,6 +91,11 @@ public sealed class OdBuiltin : IBuiltin
             }
         }
 
+        if (UnitSize(type) is not { } size)
+        {
+            return ExecResult.Error($"od: invalid type string '{type}'\n", ExitCodes.Failure);
+        }
+
         var bytes = new List<byte>();
 
         foreach (var (_, content) in await context.ReadOperandsAsync(operands, cancellationToken))
@@ -98,10 +103,10 @@ public sealed class OdBuiltin : IBuiltin
             bytes.AddRange(Encoding.UTF8.GetBytes(content));
         }
 
-        var data = bytes.Skip((int)skip).Take((int)(limit ?? int.MaxValue)).ToArray();
+        var data = bytes.Skip((int)Math.Clamp(skip, 0, int.MaxValue)).Take((int)Math.Clamp(limit ?? int.MaxValue, 0, int.MaxValue)).ToArray();
         context.Budget.ChargeWork(data.Length);
 
-        return ExecResult.Ok(Dump(data, address, type, width, skip));
+        return ExecResult.Ok(Dump(context.Budget, data, address, type, size, width, skip));
     }
 
     private static long ParseSize(string? text)
@@ -129,12 +134,27 @@ public sealed class OdBuiltin : IBuiltin
         return long.TryParse(digits, CultureInfo.InvariantCulture, out var value) ? value * multiplier : 0;
     }
 
-    private static string Dump(byte[] data, char address, string type, int width, long start)
+    /// <summary>The bytes in one unit of a type, or null for a size no integer has.</summary>
+    private static int? UnitSize(string type)
     {
-        var output = new StringBuilder();
-        var size = type == "c" ? 1 : type.Length > 1 && char.IsAsciiDigit(type[1]) ? type[1] - '0' : 2;
+        if (type == "c")
+        {
+            return 1;
+        }
 
-        for (var offset = 0; offset < data.Length; offset += width)
+        if (type.Length < 2 || !char.IsAsciiDigit(type[1]))
+        {
+            return 2;
+        }
+
+        return type[1] is '1' or '2' or '4' or '8' ? type[1] - '0' : null;
+    }
+
+    private static string Dump(ExecutionBudget budget, byte[] data, char address, string type, int size, int width, long start)
+    {
+        var output = new OutputText(budget);
+
+        for (var offset = 0; offset < data.Length; offset += Math.Min(width, data.Length - offset))
         {
             AppendAddress(output, address, start + offset);
             var count = Math.Min(width, data.Length - offset);
@@ -158,7 +178,7 @@ public sealed class OdBuiltin : IBuiltin
         return output.ToString();
     }
 
-    private static void AppendAddress(StringBuilder output, char address, long offset)
+    private static void AppendAddress(OutputText output, char address, long offset)
     {
         switch (address)
         {
@@ -292,6 +312,11 @@ public sealed class XxdBuiltin : IBuiltin
             }
         }
 
+        if (columns < 1 || (columns > 256 && !plain))
+        {
+            return ExecResult.Error("xxd: invalid number of columns (max. 256).\n", ExitCodes.Failure);
+        }
+
         var text = string.Concat((await context.ReadOperandsAsync(operands, cancellationToken))
             .Select(static file => file.Content));
 
@@ -309,15 +334,15 @@ public sealed class XxdBuiltin : IBuiltin
         }
 
         context.Budget.ChargeWork(data.Length);
-        return ExecResult.Ok(plain ? Plain(data, columns) : Grouped(data, columns));
+        return ExecResult.Ok(plain ? Plain(context.Budget, data, columns) : Grouped(context.Budget, data, columns));
     }
 
-    private static string Plain(byte[] data, int columns)
+    private static string Plain(ExecutionBudget budget, byte[] data, int columns)
     {
-        var output = new StringBuilder();
+        var output = new OutputText(budget);
         var perLine = columns == 16 ? 30 : columns;
 
-        for (var offset = 0; offset < data.Length; offset += perLine)
+        for (var offset = 0; offset < data.Length; offset += Math.Min(perLine, data.Length - offset))
         {
             output.Append(Convert.ToHexStringLower(data, offset, Math.Min(perLine, data.Length - offset)))
                 .Append('\n');
@@ -326,9 +351,9 @@ public sealed class XxdBuiltin : IBuiltin
         return output.ToString();
     }
 
-    private static string Grouped(byte[] data, int columns)
+    private static string Grouped(ExecutionBudget budget, byte[] data, int columns)
     {
-        var output = new StringBuilder();
+        var output = new OutputText(budget);
 
         for (var offset = 0; offset < data.Length; offset += columns)
         {

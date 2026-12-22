@@ -45,7 +45,7 @@ public sealed class BasenameBuiltin : IBuiltin
             cursor.Operands.RemoveAt(1);
         }
 
-        var builder = new StringBuilder();
+        var builder = new OutputText(context.Budget);
         foreach (var operand in cursor.Operands)
         {
             builder.Append(Strip(operand, suffix)).Append('\n');
@@ -102,7 +102,7 @@ public sealed class DirnameBuiltin : IBuiltin
             return ValueTask.FromResult(ExecResult.Usage("dirname", "missing operand", ExitCodes.Failure));
         }
 
-        var builder = new StringBuilder();
+        var builder = new OutputText(context.Budget);
         foreach (var operand in cursor.Operands)
         {
             builder.Append(Directory(operand)).Append('\n');
@@ -158,7 +158,7 @@ public sealed class EnvBuiltin : IBuiltin
         // `printenv NAME` prints one value and fails when it is unset.
         if (Name == "printenv" && context.Arguments.Count > 0)
         {
-            var builder = new StringBuilder();
+            var builder = new OutputText(context.Budget);
             var missing = false;
 
             foreach (var name in context.Arguments)
@@ -180,7 +180,7 @@ public sealed class EnvBuiltin : IBuiltin
             });
         }
 
-        var output = new StringBuilder();
+        var output = new OutputText(context.Budget);
         foreach (var (name, value) in environment.OrderBy(static p => p.Key, StringComparer.Ordinal))
         {
             output.Append(name).Append('=').Append(value).Append('\n');
@@ -232,7 +232,7 @@ public sealed class EnvBuiltin : IBuiltin
             }
         }
 
-        var output = new StringBuilder();
+        var output = new OutputText(context.Budget);
 
         foreach (var (name, value) in result.OrderBy(static p => p.Key, StringComparer.Ordinal))
         {
@@ -315,7 +315,7 @@ public sealed class ReadBuiltin : IBuiltin
 
             if (arrayName is not null)
             {
-                context.State.GetOrCreate(arrayName).SetArray([]);
+                context.State.GetOrCreateForAssignment(arrayName).SetArray([]);
             }
 
             if (names.Count == 0)
@@ -341,8 +341,10 @@ public sealed class ReadBuiltin : IBuiltin
 
         if (arrayName is not null)
         {
-            var variable = context.State.GetOrCreate(arrayName);
-            variable.SetArray(SplitFields(line, context.State.Ifs));
+            var variable = context.State.GetOrCreateForAssignment(arrayName);
+            var fields = SplitFields(line, context.State.Ifs);
+            context.Budget.NoteAllocation((2L * line.Length) + (ArrayElementSize * (long)fields.Count));
+            variable.SetArray(fields);
             return ValueTask.FromResult(ExecResult.FromExitCode(status));
         }
 
@@ -359,6 +361,8 @@ public sealed class ReadBuiltin : IBuiltin
 
         return ValueTask.FromResult(ExecResult.FromExitCode(status));
     }
+
+    private const int ArrayElementSize = Interpreter.ShellVariable.ElementOverhead + 32;
 
     /// <summary>Splits a line into every field it holds, for <c>read -a</c>.</summary>
     private static List<string> SplitFields(string line, string ifs)
@@ -475,7 +479,7 @@ public sealed class ReadBuiltin : IBuiltin
             return text;
         }
 
-        var builder = new StringBuilder(text.Length);
+        var builder = new StringBuilder();
         for (var i = 0; i < text.Length; i++)
         {
             if (text[i] == '\\' && i + 1 < text.Length)
@@ -523,7 +527,7 @@ public sealed class AliasBuiltin : IBuiltin
     {
         if (context.Arguments.Count == 0)
         {
-            var builder = new StringBuilder();
+            var builder = new OutputText(context.Budget);
             foreach (var (name, value) in context.State.Aliases.OrderBy(static p => p.Key, StringComparer.Ordinal))
             {
                 builder.Append("alias ").Append(name).Append("='").Append(value).Append("'\n");
@@ -532,7 +536,7 @@ public sealed class AliasBuiltin : IBuiltin
             return ValueTask.FromResult(ExecResult.Ok(builder.ToString()));
         }
 
-        var output = new StringBuilder();
+        var output = new OutputText(context.Budget);
         var missing = false;
 
         foreach (var argument in context.Arguments)
@@ -617,7 +621,7 @@ public sealed class TypeBuiltin : IBuiltin
             }
         }
 
-        var builder = new StringBuilder();
+        var builder = new OutputText(context.Budget);
         var allFound = true;
 
         foreach (var name in cursor.Operands)

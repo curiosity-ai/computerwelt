@@ -154,7 +154,7 @@ public sealed class CommandBuiltin : IBuiltin
 
         if (describe || verbose)
         {
-            var builder = new StringBuilder();
+            var builder = new OutputText(context.Budget);
             var allFound = true;
 
             foreach (var name in rest)
@@ -215,7 +215,7 @@ public sealed class WhichBuiltin : IBuiltin
             return ValueTask.FromResult(ExecResult.Usage("which", $"invalid option -- '{option.TrimStart('-')}'"));
         }
 
-        var builder = new StringBuilder();
+        var builder = new OutputText(context.Budget);
         var allFound = true;
 
         foreach (var name in cursor.Operands)
@@ -419,7 +419,7 @@ public sealed class TrapBuiltin : IBuiltin
     {
         if (context.Arguments.Count == 0 || context.Arguments[0] == "-p")
         {
-            var builder = new StringBuilder();
+            var builder = new OutputText(context.Budget);
             foreach (var (signal, handler) in context.State.Traps.OrderBy(static p => p.Key, StringComparer.Ordinal))
             {
                 builder.Append("trap -- '").Append(handler).Append("' ").Append(signal).Append('\n');

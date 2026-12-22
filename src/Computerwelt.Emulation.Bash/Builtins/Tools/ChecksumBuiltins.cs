@@ -76,7 +76,7 @@ public sealed class ChecksumBuiltin : IBuiltin
             operands.Add(argument);
         }
 
-        var output = new StringBuilder();
+        var output = new OutputText(context.Budget);
         var failed = false;
 
         if (operands.Count == 0)
@@ -85,7 +85,7 @@ public sealed class ChecksumBuiltin : IBuiltin
             return ExecResult.Ok(output.ToString());
         }
 
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
 
         foreach (var operand in operands)
         {

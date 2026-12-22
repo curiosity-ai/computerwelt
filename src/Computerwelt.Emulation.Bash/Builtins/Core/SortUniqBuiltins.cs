@@ -100,18 +100,19 @@ public sealed class SortBuiltin : IBuiltin
             }
         }
 
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
         var inputs = await TextHelpers.ReadInputsAsync(context, cursor.Operands, "sort", errors, cancellationToken);
         var lines = new List<string>();
 
         foreach (var (_, content) in inputs)
         {
+            context.Budget.HoldMemory(TextHelpers.SizeOfLines(content));
             lines.AddRange(nullTerminated
                 ? content.Split('\0', StringSplitOptions.RemoveEmptyEntries)
-                : TextHelpers.SplitLines(content));
+                : TextHelpers.SplitLines(context.Budget, content));
         }
 
-        var comparer = new LineComparer(global, keys, fieldSeparator, stable);
+        var comparer = new LineComparer(context.Budget, global, keys, fieldSeparator, stable);
 
         if (checkOnly)
         {
@@ -127,7 +128,7 @@ public sealed class SortBuiltin : IBuiltin
         }
 
         // OrderBy is a stable sort, which is what `-s` needs and what never hurts otherwise.
-        var sorted = lines.OrderBy(static line => line, comparer).ToList();
+        var sorted = GuardedSort.Run(() => lines.OrderBy(static line => line, comparer).ToList());
 
         if (unique)
         {
@@ -280,12 +281,15 @@ public sealed class SortBuiltin : IBuiltin
                 index++;
             }
 
-            return index == start ? 0 : int.Parse(text[start..index], CultureInfo.InvariantCulture);
+            return index == start ? 0
+                : int.TryParse(text.AsSpan(start, index - start), CultureInfo.InvariantCulture, out var number) ? number
+                : int.MaxValue;
         }
     }
 
     /// <summary>Orders lines according to the selected sort options and key fields.</summary>
     private sealed class LineComparer(
+        ExecutionBudget budget,
         SortFlags global,
         List<SortKey> keys,
         string? fieldSeparator,
@@ -295,6 +299,9 @@ public sealed class SortBuiltin : IBuiltin
         {
             var left = x ?? string.Empty;
             var right = y ?? string.Empty;
+
+            // Reading the keys goes over both lines, once for each.
+            budget.Poll(1 + ((long)(left.Length + right.Length) * (keys.Count + 1) >> 4));
             var result = CompareKeys(left, right);
 
             if (result != 0 || stable)
@@ -572,11 +579,11 @@ public sealed class UniqBuiltin : IBuiltin
             }
         }
 
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
         var inputs = await TextHelpers.ReadInputsAsync(context, cursor.Operands.Take(1).ToList(), "uniq", errors, cancellationToken);
-        var lines = inputs.Count > 0 ? TextHelpers.SplitLines(inputs[0].Content) : [];
+        var lines = inputs.Count > 0 ? TextHelpers.SplitLines(context.Budget, inputs[0].Content) : [];
 
-        var builder = new StringBuilder();
+        var builder = new OutputText(context.Budget);
         var index = 0;
 
         while (index < lines.Length)
@@ -584,6 +591,7 @@ public sealed class UniqBuiltin : IBuiltin
             var run = 1;
             while (index + run < lines.Length && KeysEqual(lines[index], lines[index + run], skipFields, ignoreCase))
             {
+                context.Budget.Poll(1 + (lines[index].Length >> 4));
                 run++;
             }
 
@@ -651,13 +659,13 @@ public sealed class RevBuiltin : IBuiltin
     /// <inheritdoc />
     public async ValueTask<ExecResult> ExecuteAsync(BuiltinContext context, CancellationToken cancellationToken = default)
     {
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
         var inputs = await TextHelpers.ReadInputsAsync(context, context.Arguments, "rev", errors, cancellationToken);
-        var builder = new StringBuilder();
+        var builder = new OutputText(context.Budget);
 
         foreach (var (_, content) in inputs)
         {
-            foreach (var line in TextHelpers.SplitLines(content))
+            foreach (var line in TextHelpers.SplitLines(context.Budget, content))
             {
                 var characters = line.ToCharArray();
                 Array.Reverse(characters);
@@ -687,13 +695,13 @@ public sealed class TacBuiltin : IBuiltin
             return ExecResult.Usage("tac", $"invalid option -- '{option.TrimStart('-')}'", ExitCodes.Usage);
         }
 
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
         var inputs = await TextHelpers.ReadInputsAsync(context, cursor.Operands, "tac", errors, cancellationToken);
         var lines = new List<string>();
 
         foreach (var (_, content) in inputs)
         {
-            lines.AddRange(TextHelpers.SplitLines(content));
+            lines.AddRange(TextHelpers.SplitLines(context.Budget, content));
         }
 
         lines.Reverse();

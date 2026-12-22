@@ -150,7 +150,7 @@ public sealed class TarBuiltin : IBuiltin
         }
 
         var members = new List<Member>();
-        var log = new StringBuilder();
+        var log = new OutputText(context.Budget);
 
         foreach (var operand in operands)
         {
@@ -208,6 +208,8 @@ public sealed class TarBuiltin : IBuiltin
 
         if (!metadata.IsDirectory)
         {
+            // Once for the member and once for the archive: a file can be named any number of times.
+            context.Budget.HoldMemory(2 * metadata.Size);
             members.Add(new Member(
                 display,
                 await context.FileSystem.ReadFileAsync(path, cancellationToken),
@@ -255,7 +257,7 @@ public sealed class TarBuiltin : IBuiltin
             return ExecResult.Error($"tar: {archive}: Cannot open: No such file or directory\n", ExitCodes.Usage);
         }
 
-        var output = new StringBuilder();
+        var output = new OutputText(context.Budget);
 
         foreach (var member in members)
         {
@@ -289,7 +291,7 @@ public sealed class TarBuiltin : IBuiltin
             return ExecResult.Error($"tar: {archive}: Cannot open: No such file or directory\n", ExitCodes.Usage);
         }
 
-        var output = new StringBuilder();
+        var output = new OutputText(context.Budget);
         var root = directory is null ? context.WorkingDirectory : context.ResolvePath(directory);
 
         foreach (var member in members)
@@ -408,6 +410,7 @@ public sealed class TarBuiltin : IBuiltin
                 }
 
                 context.Budget.ChargeWork(n);
+                context.Budget.HoldMemory(2L * n);
                 buffer.Write(chunk, 0, n);
             }
         }

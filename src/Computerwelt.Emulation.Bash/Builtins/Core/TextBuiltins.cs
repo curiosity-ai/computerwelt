@@ -10,15 +10,26 @@ internal static class TextHelpers
     /// Splits text into lines. A trailing newline is a terminator, not a separator, so it
     /// must not produce a phantom final empty line — <c>printf 'a\n' | wc -l</c> is 1.
     /// </summary>
-    public static string[] SplitLines(string text)
+    public static string[] SplitLines(ExecutionBudget budget, string text)
     {
         if (text.Length == 0)
         {
             return [];
         }
 
+        budget.CheckAllocation(SizeOfLines(text));
         var trimmed = text.EndsWith('\n') ? text[..^1] : text;
         return trimmed.Split('\n');
+    }
+
+    /// <summary>
+    /// The memory a text takes as lines: each is a string, so one of a character takes twenty
+    /// times what it does in the text.
+    /// </summary>
+    public static long SizeOfLines(string text)
+    {
+        var breaks = text.AsSpan().Count('\n') + 1;
+        return (2L * text.Length) + (8L * breaks) + (32L * Math.Min(breaks, text.Length - breaks + 1));
     }
 
     /// <summary>Joins lines back with a trailing newline, or returns empty for no lines.</summary>
@@ -38,13 +49,14 @@ internal static class TextHelpers
         BuiltinContext context,
         IReadOnlyList<string> operands,
         string command,
-        StringBuilder errors,
+        OutputText errors,
         CancellationToken cancellationToken)
     {
         var inputs = new List<(string, string)>();
 
         if (operands.Count == 0)
         {
+            context.Budget.HoldMemory(2L * (context.Stdin?.Length ?? 0));
             inputs.Add(("-", context.StdinText));
             return inputs;
         }
@@ -53,6 +65,7 @@ internal static class TextHelpers
         {
             if (operand == "-")
             {
+                context.Budget.HoldMemory(2L * (context.Stdin?.Length ?? 0));
                 inputs.Add(("-", context.StdinText));
                 continue;
             }
@@ -60,6 +73,9 @@ internal static class TextHelpers
             try
             {
                 var bytes = await context.FileSystem.ReadFileAsync(context.ResolvePath(operand), cancellationToken);
+
+                // The same file can be named any number of times.
+                context.Budget.HoldMemory(2L * bytes.Length);
                 inputs.Add((operand, Encoding.UTF8.GetString(bytes)));
             }
             catch (FileSystemException e)
@@ -124,9 +140,9 @@ public sealed class HeadBuiltin : IBuiltin
             }
         }
 
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
         var inputs = await TextHelpers.ReadInputsAsync(context, cursor.Operands, "head", errors, cancellationToken);
-        var builder = new StringBuilder();
+        var builder = new OutputText(context.Budget);
         var showHeaders = verbose || (inputs.Count > 1 && !quiet);
         var first = true;
 
@@ -150,7 +166,7 @@ public sealed class HeadBuiltin : IBuiltin
                 continue;
             }
 
-            var lines = TextHelpers.SplitLines(content);
+            var lines = TextHelpers.SplitLines(context.Budget, content);
             builder.Append(TextHelpers.JoinLines(lines.Take(Math.Max(0, count))));
         }
 
@@ -237,9 +253,9 @@ public sealed class TailBuiltin : IBuiltin
             }
         }
 
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
         var inputs = await TextHelpers.ReadInputsAsync(context, cursor.Operands, "tail", errors, cancellationToken);
-        var builder = new StringBuilder();
+        var builder = new OutputText(context.Budget);
         var showHeaders = verbose || (inputs.Count > 1 && !quiet);
         var first = true;
 
@@ -265,7 +281,7 @@ public sealed class TailBuiltin : IBuiltin
                 continue;
             }
 
-            var lines = TextHelpers.SplitLines(content);
+            var lines = TextHelpers.SplitLines(context.Budget, content);
             var selected = fromStart
                 ? lines.Skip(Math.Max(0, count - 1))
                 : lines.Skip(Math.Max(0, lines.Length - count));
@@ -320,9 +336,9 @@ public sealed class WcBuiltin : IBuiltin
             lines = words = bytes = true;
         }
 
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
         var inputs = await TextHelpers.ReadInputsAsync(context, cursor.Operands, "wc", errors, cancellationToken);
-        var builder = new StringBuilder();
+        var builder = new OutputText(context.Budget);
 
         long totalLines = 0, totalWords = 0, totalChars = 0, totalBytes = 0, totalMax = 0;
 
@@ -332,7 +348,7 @@ public sealed class WcBuiltin : IBuiltin
             var wordCount = content.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length;
             var charCount = content.Length;
             var byteCount = Encoding.UTF8.GetByteCount(content);
-            var longest = TextHelpers.SplitLines(content).Select(static l => l.Length).DefaultIfEmpty(0).Max();
+            var longest = TextHelpers.SplitLines(context.Budget, content).Select(static l => l.Length).DefaultIfEmpty(0).Max();
 
             totalLines += lineCount;
             totalWords += wordCount;
@@ -362,7 +378,7 @@ public sealed class WcBuiltin : IBuiltin
     }
 
     private static void AppendRow(
-        StringBuilder builder,
+        OutputText builder,
         bool lines, bool words, bool chars, bool bytes, bool maxLine,
         long lineCount, long wordCount, long charCount, long byteCount, long longest,
         string? label)
@@ -476,31 +492,45 @@ public sealed class SeqBuiltin : IBuiltin
         var decimals = Math.Max(Decimals(operands.Count >= 2 ? operands[0] : "1"),
             Math.Max(Decimals(operands.Count == 3 ? operands[1] : "1"), Decimals(operands[^1])));
 
-        var values = new List<string>();
-        var width = 0;
+        // Every number is written with as many decimals as the longest operand has.
+        context.Budget.CheckAllocation(2L * decimals);
+        var format = "F" + decimals.ToString(CultureInfo.InvariantCulture);
+        string Format(decimal value) => value.ToString(format, CultureInfo.InvariantCulture);
+
+        var count = 0;
+        var final = first;
 
         for (var value = first; increment > 0 ? value <= last : value >= last; value += increment)
         {
-            var text = value.ToString("F" + decimals.ToString(CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
-            width = Math.Max(width, text.Length);
-            values.Add(text);
+            final = value;
 
-            if (values.Count > context.Budget.Limits.MaxLoopIterations)
+            if (++count > context.Budget.Limits.MaxLoopIterations)
             {
                 throw new LimitExceededException("max_loop_iterations", context.Budget.Limits.MaxLoopIterations);
             }
         }
 
-        if (equalWidth)
+        if (count == 0)
         {
-            for (var i = 0; i < values.Count; i++)
+            return ValueTask.FromResult(ExecResult.Success);
+        }
+
+        // The widest number is at one end of the sequence or the other.
+        var width = equalWidth ? Math.Max(Format(first).Length, Format(final).Length) : 0;
+        var output = new OutputText(context.Budget);
+        var next = first;
+
+        for (var i = 0; i < count; i++)
+        {
+            output.Append(i == 0 ? string.Empty : separator).Append(Format(next).PadLeft(width, '0'));
+
+            if (i + 1 < count)
             {
-                values[i] = values[i].PadLeft(width, '0');
+                next += increment;
             }
         }
 
-        var output = values.Count == 0 ? string.Empty : string.Join(separator, values) + "\n";
-        return ValueTask.FromResult(ExecResult.Ok(output));
+        return ValueTask.FromResult(ExecResult.Ok(output.Append('\n').ToString()));
     }
 
     private static bool TryParse(string text, out decimal value) =>
@@ -528,7 +558,7 @@ public sealed class YesBuiltin : IBuiltin
         // An unbounded `yes` would hang the sandbox, so it fills the output budget and
         // stops — which is what a real `yes` piped into a bounded consumer looks like.
         var limit = context.Budget.Limits.MaxOutputBytes;
-        var builder = new StringBuilder();
+        var builder = new OutputText(context.Budget);
 
         while (builder.Length + line.Length <= limit)
         {

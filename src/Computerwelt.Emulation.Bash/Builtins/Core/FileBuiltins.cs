@@ -57,7 +57,7 @@ public sealed class CatBuiltin : IBuiltin
             }
         }
 
-        var builder = new StringBuilder();
+        var builder = new OutputText(context.Budget);
 
         foreach (var operand in cursor.Operands.Count == 0 ? ["-"] : cursor.Operands)
         {
@@ -171,7 +171,7 @@ public sealed class MkdirBuiltin : IBuiltin
             return ExecResult.Usage("mkdir", "missing operand", ExitCodes.Failure);
         }
 
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
 
         foreach (var operand in cursor.Operands)
         {
@@ -230,7 +230,7 @@ public sealed class RmBuiltin : IBuiltin
             return force ? ExecResult.Success : ExecResult.Usage("rm", "missing operand", ExitCodes.Failure);
         }
 
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
 
         foreach (var operand in cursor.Operands)
         {
@@ -326,7 +326,7 @@ public sealed class TouchBuiltin : IBuiltin
             }
         }
 
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
         var now = stamp ?? DateTimeOffset.UtcNow;
 
         foreach (var operand in cursor.Operands)
@@ -417,7 +417,7 @@ public sealed class CpBuiltin : IBuiltin
             return ExecResult.Error($"cp: target '{cursor.Operands[^1]}' is not a directory\n", ExitCodes.Failure);
         }
 
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
 
         foreach (var source in sources)
         {
@@ -504,7 +504,7 @@ public sealed class MvBuiltin : IBuiltin
         var destination = context.ResolvePath(cursor.Operands[^1]);
         var destinationIsDirectory = await CpBuiltin.IsDirectoryAsync(context, destination, cancellationToken);
 
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
 
         foreach (var source in sources)
         {

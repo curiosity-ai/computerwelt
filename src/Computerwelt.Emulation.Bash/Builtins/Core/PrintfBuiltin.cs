@@ -40,13 +40,13 @@ public sealed class PrintfBuiltin : IBuiltin
 
         var format = context.Arguments[index++];
         var arguments = context.Arguments.Skip(index).ToList();
-        var builder = new StringBuilder();
+        var builder = new OutputText(context.Budget);
 
         var consumed = 0;
         do
         {
             var before = consumed;
-            FormatOnce(builder, format, arguments, ref consumed);
+            FormatOnce(context.Budget, builder, format, arguments, ref consumed);
 
             // Stop when a pass consumes nothing, or the format would repeat forever.
             if (consumed == before)
@@ -67,7 +67,7 @@ public sealed class PrintfBuiltin : IBuiltin
         return ValueTask.FromResult(ExecResult.Ok(text));
     }
 
-    private static void FormatOnce(StringBuilder builder, string format, List<string> arguments, ref int consumed)
+    private static void FormatOnce(ExecutionBudget budget, OutputText builder, string format, List<string> arguments, ref int consumed)
     {
         for (var i = 0; i < format.Length; i++)
         {
@@ -92,12 +92,12 @@ public sealed class PrintfBuiltin : IBuiltin
                 continue;
             }
 
-            i += AppendConversion(builder, format, i, arguments, ref consumed);
+            i += AppendConversion(budget, builder, format, i, arguments, ref consumed);
         }
     }
 
     /// <summary>Appends one escape sequence and returns how many extra characters it consumed.</summary>
-    private static int AppendEscape(StringBuilder builder, string format, int index)
+    private static int AppendEscape(OutputText builder, string format, int index)
     {
         var c = format[index + 1];
 
@@ -150,7 +150,7 @@ public sealed class PrintfBuiltin : IBuiltin
                     return 1;
                 }
 
-                builder.Append(value <= 0x10FFFF ? char.ConvertFromUtf32(value) : string.Empty);
+                builder.Append(Rune.IsValid(value) ? new Rune(value).ToString() : "\uFFFD");
                 return digits + 1;
             }
 
@@ -188,7 +188,7 @@ public sealed class PrintfBuiltin : IBuiltin
     }
 
     /// <summary>Appends one conversion and returns how many extra characters it consumed.</summary>
-    private static int AppendConversion(StringBuilder builder, string format, int start, List<string> arguments, ref int consumed)
+    private static int AppendConversion(ExecutionBudget budget, OutputText builder, string format, int start, List<string> arguments, ref int consumed)
     {
         var i = start + 1;
         var flags = new StringBuilder();
@@ -207,6 +207,9 @@ public sealed class PrintfBuiltin : IBuiltin
             precision = ReadNumberOrStar(format, ref i, arguments, ref consumed) ?? 0;
         }
 
+        // A field is built to its full width before it is written.
+        budget.CheckAllocation(2L * Math.Max(Math.Abs(width ?? 0), Math.Abs(precision ?? 0)));
+
         // Length modifiers carry no meaning here; every integer is 64-bit.
         while (i < format.Length && format[i] is 'l' or 'h' or 'j' or 'z' or 't' or 'L')
         {
@@ -221,7 +224,7 @@ public sealed class PrintfBuiltin : IBuiltin
 
         var conversion = format[i];
         var argument = consumed < arguments.Count ? arguments[consumed++] : string.Empty;
-        var text = ApplyConversion(conversion, argument, precision, flags.ToString());
+        var text = ApplyConversion(conversion, argument, precision, flags.ToString(), budget);
 
         builder.Append(Pad(text, width, flags.ToString(), conversion));
         return i - start;
@@ -346,7 +349,7 @@ public sealed class PrintfBuiltin : IBuiltin
             : int.Parse(format[start..i], CultureInfo.InvariantCulture);
     }
 
-    private static string ApplyConversion(char conversion, string argument, int? precision, string flags)
+    private static string ApplyConversion(char conversion, string argument, int? precision, string flags, ExecutionBudget budget)
     {
         switch (conversion)
         {
@@ -355,7 +358,7 @@ public sealed class PrintfBuiltin : IBuiltin
 
             case 'b':
             {
-                var builder = new StringBuilder();
+                var builder = new OutputText(budget);
                 for (var i = 0; i < argument.Length; i++)
                 {
                     if (argument[i] == '\\' && i + 1 < argument.Length)

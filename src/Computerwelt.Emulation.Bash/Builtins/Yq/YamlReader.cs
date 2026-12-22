@@ -29,8 +29,11 @@ internal sealed class YamlReader
     private readonly List<string> _lines;
     private int _index;
 
-    private YamlReader(string text) =>
+    private YamlReader(string text)
+    {
+        JqBudget.Hold((4L * text.Length) + (40L * text.AsSpan().Count('\n')));
         _lines = [.. text.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n')];
+    }
 
     /// <summary>Parses a stream of YAML documents.</summary>
     public static List<JsonValue> ParseAll(string text)
@@ -112,7 +115,7 @@ internal sealed class YamlReader
 
         try
         {
-            return ReadBlockCore(indent);
+            return Held(ReadBlockCore(indent));
         }
         finally
         {
@@ -372,8 +375,10 @@ internal sealed class YamlReader
         if (text[0] is '[' or '{')
         {
             var flow = new StringBuilder(text);
+            var balance = default(FlowBalance);
+            balance.Add(text);
 
-            while (!IsBalanced(flow.ToString()))
+            while (!balance.IsBalanced)
             {
                 if (_index >= _lines.Count)
                 {
@@ -381,7 +386,9 @@ internal sealed class YamlReader
                         $"did not find expected node content at line {_lines.Count} column 1, while parsing a flow node");
                 }
 
-                flow.Append(' ').Append(_lines[_index++].Trim());
+                var line = _lines[_index++].Trim();
+                balance.Add(line);
+                flow.Append(' ').Append(line);
             }
 
             return ParseFlow(flow.ToString(), out _);
@@ -391,32 +398,38 @@ internal sealed class YamlReader
         return ScalarValue(text);
     }
 
-    private static bool IsBalanced(string text)
+    /// <summary>Follows the brackets of a flow collection as its lines are added.</summary>
+    private struct FlowBalance
     {
-        var depth = 0;
-        var quote = '\0';
+        private int _depth;
+        private char _quote;
 
-        foreach (var c in text)
+        /// <summary>True when every bracket is closed.</summary>
+        public readonly bool IsBalanced => _depth == 0;
+
+        /// <summary>Takes the next part of the text.</summary>
+        public void Add(string text)
         {
-            if (quote != '\0')
+            foreach (var c in text)
             {
-                if (c == quote)
+                if (_quote != '\0')
                 {
-                    quote = '\0';
+                    if (c == _quote)
+                    {
+                        _quote = '\0';
+                    }
+
+                    continue;
                 }
 
-                continue;
-            }
-
-            switch (c)
-            {
-                case '"' or '\'': quote = c; break;
-                case '[' or '{': depth++; break;
-                case ']' or '}': depth--; break;
+                switch (c)
+                {
+                    case '"' or '\'': _quote = c; break;
+                    case '[' or '{': _depth++; break;
+                    case ']' or '}': _depth--; break;
+                }
             }
         }
-
-        return depth == 0;
     }
 
     private static JsonValue ParseFlow(string text, out int consumed)
@@ -437,7 +450,7 @@ internal sealed class YamlReader
 
         try
         {
-            return ParseFlowNodeCore(text, ref position);
+            return Held(ParseFlowNodeCore(text, ref position))!;
         }
         finally
         {
@@ -619,7 +632,17 @@ internal sealed class YamlReader
     /// dropped the boolean spellings), but <c>"1"</c> stays a string while <c>1</c> is a
     /// number, and that distinction survives the round-trip through jq's value model.
     /// </remarks>
-    private static JsonValue ScalarValue(string text)
+    private static JsonValue ScalarValue(string text) => Held(PlainOrQuoted(text))!;
+
+    /// <summary>Counts a value among the document's: two characters of text make a hundred bytes of it.</summary>
+    private static JsonValue? Held(JsonValue? value)
+    {
+        JqBudget.Step();
+        JqBudget.Hold(value is null ? 0 : 16 + JqBudget.SizeOf(value));
+        return value;
+    }
+
+    private static JsonValue PlainOrQuoted(string text)
     {
         if (text.Length >= 2 && text[0] == text[^1] && text[0] is '"' or '\'')
         {

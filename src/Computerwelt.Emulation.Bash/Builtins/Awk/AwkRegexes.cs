@@ -20,7 +20,7 @@ namespace Computerwelt.Emulation.Bash.Builtins.Awk;
 internal static class AwkRegexes
 {
     private static readonly ConcurrentDictionary<string, Regex> Cache = new(StringComparer.Ordinal);
-    private static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(1);
 
     // The cache is shared by every session in the process, and a program can build a new
     // pattern per record ("x" ~ ("p" i)). Bounded, and cleared when full (as the glob cache
@@ -67,6 +67,12 @@ internal static class AwkRegexes
         }
     }
 
+    /// <summary>
+    /// The error a match that ran out of time ends the program with: calling it "no match" would
+    /// be a wrong answer.
+    /// </summary>
+    public static AwkRuntimeException TimedOut() => new("awk: regular expression took too long to match");
+
     /// <summary>True when <paramref name="pattern"/> matches anywhere in <paramref name="text"/>.</summary>
     public static bool IsMatch(string text, string pattern)
     {
@@ -76,7 +82,7 @@ internal static class AwkRegexes
         }
         catch (RegexMatchTimeoutException)
         {
-            return false;
+            throw TimedOut();
         }
     }
 

@@ -106,7 +106,8 @@ public sealed class JqBuiltin : IBuiltin
         List<JsonValue> inputs,
         string? filename)
     {
-        var stdout = new StringBuilder();
+        using var running = JqBudget.Enter(context.Budget);
+        var stdout = new OutputText(context.Budget);
         var format = options.Compact
             ? JsonFormat.Compact with { SortKeys = options.SortKeys }
             : new JsonFormat(options.Indent, options.SortKeys);
@@ -126,6 +127,7 @@ public sealed class JqBuiltin : IBuiltin
         };
 
         var evaluator = new JqEvaluator(runtime);
+        context.Budget.AddRoot(evaluator.Memory);
         var scope = BuildScope(options);
         var lastWasFalsey = true;
         var produced = false;
@@ -185,7 +187,7 @@ public sealed class JqBuiltin : IBuiltin
                 return new ExecResult
                 {
                     Stdout = StreamData.FromText(stdout.ToString()),
-                    Stderr = StreamData.FromText($"{runtime.Stderr}jq: error: {exception.Message}\n"),
+                    Stderr = StreamData.FromText(runtime.Stderr.Append("jq: error: ").Append(exception.Message).Append('\n').ToString()),
                     ExitCode = 5,
                 };
             }
@@ -208,7 +210,7 @@ public sealed class JqBuiltin : IBuiltin
         };
     }
 
-    private static void Emit(StringBuilder stdout, JsonValue value, JqOptions options, JsonFormat format)
+    private static void Emit(OutputText stdout, JsonValue value, JqOptions options, JsonFormat format)
     {
         if (options.Raw && value is JsonString text)
         {
@@ -372,7 +374,7 @@ public sealed class JqBuiltin : IBuiltin
                 {
                     try
                     {
-                        options.Bindings.Add((arguments[i + 1], JsonReader.Parse(arguments[i + 2])));
+                        options.Bindings.Add((arguments[i + 1], Parsed(context, arguments[i + 2], JsonReader.Parse)));
                     }
                     catch (JqException exception)
                     {
@@ -409,7 +411,7 @@ public sealed class JqBuiltin : IBuiltin
                         return options;
                     }
 
-                    options.Bindings.Add((arguments[i + 1], new JsonArray(JsonReader.ParseAll(text))));
+                    options.Bindings.Add((arguments[i + 1], new JsonArray(Parsed(context, text, JsonReader.ParseAll))));
                     i += 2;
                     continue;
                 }
@@ -495,7 +497,7 @@ public sealed class JqBuiltin : IBuiltin
         JqOptions options,
         CancellationToken cancellationToken)
     {
-        var text = new StringBuilder();
+        var text = new OutputText(context.Budget);
         string? filename = null;
 
         if (options.Files.Count == 0)
@@ -524,8 +526,8 @@ public sealed class JqBuiltin : IBuiltin
         try
         {
             values = options.RawInput
-                ? ReadRaw(text.ToString(), options.Slurp)
-                : JsonReader.ParseAll(text.ToString());
+                ? Parsed(context, text.ToString(), all => ReadRaw(all, options.Slurp))
+                : Parsed(context, text.ToString(), JsonReader.ParseAll);
         }
         catch (JqException exception)
         {
@@ -538,6 +540,12 @@ public sealed class JqBuiltin : IBuiltin
         }
 
         return (values, filename, null);
+    }
+
+    private static T Parsed<T>(BuiltinContext context, string text, Func<string, T> parse)
+    {
+        using var running = JqBudget.Enter(context.Budget);
+        return parse(text);
     }
 
     /// <summary>Reads input as text: one string per line, or one string for the whole stream.</summary>
@@ -553,6 +561,7 @@ public sealed class JqBuiltin : IBuiltin
             return [];
         }
 
+        JqBudget.Hold((4L * text.Length) + (64L * text.AsSpan().Count('\n')));
         var trimmed = text.EndsWith('\n') ? text[..^1] : text;
         return [.. trimmed.Split('\n').Select(static line => (JsonValue)new JsonString(line))];
     }

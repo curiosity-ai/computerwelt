@@ -50,8 +50,8 @@ public sealed class FindBuiltin : IBuiltin
             return ExecResult.Usage("find", e.Message);
         }
 
-        var builder = new StringBuilder();
-        var errors = new StringBuilder();
+        var builder = new OutputText(context.Budget);
+        var errors = new OutputText(context.Budget);
 
         foreach (var root in roots)
         {
@@ -85,7 +85,7 @@ public sealed class FindBuiltin : IBuiltin
         string display,
         int depth,
         FindExpression expression,
-        StringBuilder output,
+        OutputText output,
         CancellationToken cancellationToken)
     {
         context.Budget.ChargeWork(1);
@@ -152,7 +152,7 @@ public sealed class FindBuiltin : IBuiltin
         public ValueTask<bool> MatchesAsync(FindEntry entry, CancellationToken cancellationToken) =>
             Root.EvaluateAsync(entry, cancellationToken);
 
-        public async ValueTask ActAsync(FindEntry entry, StringBuilder output, CancellationToken cancellationToken)
+        public async ValueTask ActAsync(FindEntry entry, OutputText output, CancellationToken cancellationToken)
         {
             // With no explicit action, `find` prints — which is why bare `find .` works.
             if (Actions.Count == 0)
@@ -220,11 +220,11 @@ public sealed class FindBuiltin : IBuiltin
 
     internal abstract class FindAction
     {
-        public abstract ValueTask RunAsync(FindEntry entry, StringBuilder output, CancellationToken cancellationToken);
+        public abstract ValueTask RunAsync(FindEntry entry, OutputText output, CancellationToken cancellationToken);
 
         public sealed class Print(char terminator = '\n') : FindAction
         {
-            public override ValueTask RunAsync(FindEntry entry, StringBuilder output, CancellationToken cancellationToken)
+            public override ValueTask RunAsync(FindEntry entry, OutputText output, CancellationToken cancellationToken)
             {
                 output.Append(entry.Display).Append(terminator);
                 return ValueTask.CompletedTask;
@@ -241,7 +241,7 @@ public sealed class FindBuiltin : IBuiltin
         /// </remarks>
         public sealed class PrintFormat(string format) : FindAction
         {
-            public override ValueTask RunAsync(FindEntry entry, StringBuilder output, CancellationToken cancellationToken)
+            public override ValueTask RunAsync(FindEntry entry, OutputText output, CancellationToken cancellationToken)
             {
                 for (var i = 0; i < format.Length; i++)
                 {
@@ -286,7 +286,7 @@ public sealed class FindBuiltin : IBuiltin
 
         public sealed class Delete : FindAction
         {
-            public override async ValueTask RunAsync(FindEntry entry, StringBuilder output, CancellationToken cancellationToken)
+            public override async ValueTask RunAsync(FindEntry entry, OutputText output, CancellationToken cancellationToken)
             {
                 try
                 {
@@ -306,8 +306,9 @@ public sealed class FindBuiltin : IBuiltin
         /// </summary>
         public sealed class Exec(IReadOnlyList<string> template) : FindAction
         {
-            public override async ValueTask RunAsync(FindEntry entry, StringBuilder output, CancellationToken cancellationToken)
+            public override async ValueTask RunAsync(FindEntry entry, OutputText output, CancellationToken cancellationToken)
             {
+                entry.Context.Budget.CheckAllocation(XargsBuiltin.ReplacedSize(template, "{}", entry.Display));
                 var words = template
                     .Select(word => word.Replace("{}", entry.Display, StringComparison.Ordinal))
                     .ToList();
@@ -450,21 +451,21 @@ public sealed class FindBuiltin : IBuiltin
                 {
                     var pattern = Value();
                     return new Predicate.Test((entry, _) =>
-                        ValueTask.FromResult(PatternMatcher.IsMatch(entry.Path.FileName, pattern)));
+                        ValueTask.FromResult(PatternMatcher.IsMatch(entry.Path.FileName, pattern, entry.Context.Budget, caseInsensitive: false, extGlob: false)));
                 }
 
                 case "-iname":
                 {
                     var pattern = Value();
                     return new Predicate.Test((entry, _) =>
-                        ValueTask.FromResult(PatternMatcher.IsMatch(entry.Path.FileName, pattern, caseInsensitive: true)));
+                        ValueTask.FromResult(PatternMatcher.IsMatch(entry.Path.FileName, pattern, entry.Context.Budget, caseInsensitive: true, extGlob: false)));
                 }
 
                 case "-path" or "-wholename":
                 {
                     var pattern = Value();
                     return new Predicate.Test((entry, _) =>
-                        ValueTask.FromResult(PatternMatcher.IsMatch(entry.Display, pattern)));
+                        ValueTask.FromResult(PatternMatcher.IsMatch(entry.Display, pattern, entry.Context.Budget, caseInsensitive: false, extGlob: false)));
                 }
 
                 case "-type":

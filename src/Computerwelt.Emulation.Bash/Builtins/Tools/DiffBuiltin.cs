@@ -74,7 +74,7 @@ public sealed class DiffBuiltin : IBuiltin
                 var text = argument.Length > 2 ? argument[2..]
                     : i + 1 < context.Arguments.Count ? context.Arguments[++i] : null;
 
-                contextLines = int.TryParse(text, CultureInfo.InvariantCulture, out var n) ? n : 3;
+                contextLines = int.TryParse(text, CultureInfo.InvariantCulture, out var n) ? Math.Clamp(n, 0, MaxContext) : 3;
                 continue;
             }
 
@@ -114,8 +114,8 @@ public sealed class DiffBuiltin : IBuiltin
             return ExecResult.Error($"diff: {exception.Message}\n", ExitCodes.Usage);
         }
 
-        var left = Lines(files[0].Content);
-        var right = Lines(files[1].Content);
+        var left = Lines(context.Budget, files[0].Content);
+        var right = Lines(context.Budget, files[1].Content);
         context.Budget.ChargeWork(left.Count + right.Count);
 
         string Key(string line)
@@ -124,7 +124,7 @@ public sealed class DiffBuiltin : IBuiltin
             return ignoreCase ? value.ToUpperInvariant() : value;
         }
 
-        var edits = Edits(left, right, Key);
+        var edits = Edits(context.Budget, left, right, Key);
 
         if (edits.Count == 0)
         {
@@ -137,22 +137,26 @@ public sealed class DiffBuiltin : IBuiltin
         }
 
         var output = unified
-            ? Unified(operands[0], operands[1], left, right, edits, contextLines)
-            : Normal(left, right, edits);
+            ? Unified(context.Budget, operands[0], operands[1], left, right, edits, contextLines)
+            : Normal(context.Budget, left, right, edits);
 
         return ExecResult.Ok(output) with { ExitCode = ExitCodes.Failure };
     }
 
-    private static List<string> Lines(string content)
+    private static List<string> Lines(ExecutionBudget budget, string content)
     {
         if (content.Length == 0)
         {
             return [];
         }
 
+        budget.HoldMemory(TextHelpers.SizeOfLines(content));
         var trimmed = content.EndsWith('\n') ? content[..^1] : content;
         return [.. trimmed.Split('\n')];
     }
+
+    // More lines of context than any file has, and few enough to add to a line number.
+    private const int MaxContext = 1_000_000_000 / 2;
 
     /// <summary>One contiguous change: lines removed from the left, lines added from the right.</summary>
     /// <param name="LeftStart">The first left-hand line index affected.</param>
@@ -164,27 +168,82 @@ public sealed class DiffBuiltin : IBuiltin
     /// <summary>
     /// Computes the changes between two files by way of their longest common subsequence.
     /// </summary>
-    private static List<Edit> Edits(List<string> left, List<string> right, Func<string, string> key)
+    /// <remarks>
+    /// Every line of one file is compared with every line of the other, so a line is turned into
+    /// a number once, and of each comparison only the bit that says which way to go is kept: two
+    /// files of ten thousand lines take a dozen megabytes rather than four hundred.
+    /// </remarks>
+    private static List<Edit> Edits(ExecutionBudget budget, List<string> left, List<string> right, Func<string, string> key)
     {
-        var table = new int[left.Count + 1, right.Count + 1];
+        var numbers = new Dictionary<string, int>(StringComparer.Ordinal);
+        budget.HoldMemory(64L * (left.Count + right.Count));
 
-        for (var i = left.Count - 1; i >= 0; i--)
+        int[] Number(List<string> lines)
         {
-            for (var j = right.Count - 1; j >= 0; j--)
+            var result = new int[lines.Count];
+
+            for (var i = 0; i < result.Length; i++)
             {
-                table[i, j] = string.Equals(key(left[i]), key(right[j]), StringComparison.Ordinal)
-                    ? table[i + 1, j + 1] + 1
-                    : Math.Max(table[i + 1, j], table[i, j + 1]);
+                budget.Poll(1 + (lines[i].Length >> 4));
+                var text = key(lines[i]);
+
+                if (!numbers.TryGetValue(text, out result[i]))
+                {
+                    budget.HoldMemory(ReferenceEquals(text, lines[i]) ? 0 : ExecutionBudget.SizeOf(text));
+                    result[i] = numbers.Count;
+                    numbers.Add(text, result[i]);
+                }
             }
+
+            return result;
+        }
+
+        var a = Number(left);
+        var b = Number(right);
+
+        // What the files share at the start is no part of any change.
+        var same = 0;
+
+        while (same < a.Length && same < b.Length && a[same] == b[same])
+        {
+            same++;
+        }
+
+        // One bit per pair of lines: whether the common part is as long without the right one.
+        var rows = a.Length - same;
+        var columns = b.Length - same;
+        var stride = (columns + 63) / 64;
+        var skipRight = new ulong[rows][];
+
+        var below = new int[columns + 1];
+        var current = new int[columns + 1];
+
+        for (var i = rows - 1; i >= 0; i--)
+        {
+            budget.Poll(columns);
+            budget.HoldMemory(32 + (8L * stride));
+            var bits = new ulong[stride];
+
+            for (var j = columns - 1; j >= 0; j--)
+            {
+                if (current[j + 1] >= below[j])
+                {
+                    bits[j / 64] |= 1UL << (j % 64);
+                }
+
+                current[j] = a[same + i] == b[same + j] ? below[j + 1] + 1 : Math.Max(below[j], current[j + 1]);
+            }
+
+            skipRight[i] = bits;
+            (below, current) = (current, below);
         }
 
         var edits = new List<Edit>();
-        int x = 0, y = 0;
+        int x = same, y = same;
 
-        while (x < left.Count || y < right.Count)
+        while (x < a.Length || y < b.Length)
         {
-            if (x < left.Count && y < right.Count
-                && string.Equals(key(left[x]), key(right[y]), StringComparison.Ordinal))
+            if (x < a.Length && y < b.Length && a[x] == b[y])
             {
                 x++;
                 y++;
@@ -195,15 +254,15 @@ public sealed class DiffBuiltin : IBuiltin
             var startY = y;
 
             // Collect the whole run of non-matching lines into one hunk.
-            while (x < left.Count || y < right.Count)
+            while (x < a.Length || y < b.Length)
             {
-                if (x < left.Count && y < right.Count
-                    && string.Equals(key(left[x]), key(right[y]), StringComparison.Ordinal))
+                if (x < a.Length && y < b.Length && a[x] == b[y])
                 {
                     break;
                 }
 
-                if (y < right.Count && (x >= left.Count || table[x, y + 1] >= table[x + 1, y]))
+                if (y < b.Length
+                    && (x >= a.Length || (skipRight[x - same][(y - same) / 64] & (1UL << ((y - same) % 64))) != 0))
                 {
                     y++;
                     continue;
@@ -218,9 +277,9 @@ public sealed class DiffBuiltin : IBuiltin
         return edits;
     }
 
-    private static string Normal(List<string> left, List<string> right, List<Edit> edits)
+    private static string Normal(ExecutionBudget budget, List<string> left, List<string> right, List<Edit> edits)
     {
-        var output = new StringBuilder();
+        var output = new OutputText(budget);
 
         foreach (var edit in edits)
         {
@@ -264,6 +323,7 @@ public sealed class DiffBuiltin : IBuiltin
     }
 
     private static string Unified(
+        ExecutionBudget budget,
         string leftName,
         string rightName,
         List<string> left,
@@ -271,7 +331,7 @@ public sealed class DiffBuiltin : IBuiltin
         List<Edit> edits,
         int contextLines)
     {
-        var output = new StringBuilder()
+        var output = new OutputText(budget)
             .Append("--- ").Append(leftName).Append('\n')
             .Append("+++ ").Append(rightName).Append('\n');
 

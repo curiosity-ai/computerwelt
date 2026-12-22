@@ -22,7 +22,7 @@ namespace Computerwelt.Emulation.Bash.Builtins;
 /// </remarks>
 public sealed class GrepBuiltin : IBuiltin
 {
-    private static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan MatchTimeout = TimeSpan.FromSeconds(1);
 
     /// <summary>How the prefixing modes name standard input.</summary>
     private const string StandardInput = "(standard input)";
@@ -63,7 +63,7 @@ public sealed class GrepBuiltin : IBuiltin
             return help;
         }
 
-        var options = new GrepOptions
+        var options = new GrepOptions(context.Budget)
         {
             Extended = Name == "egrep",
             Fixed = Name == "fgrep",
@@ -191,7 +191,7 @@ public sealed class GrepBuiltin : IBuiltin
             try
             {
                 var bytes = await context.FileSystem.ReadFileAsync(context.ResolvePath(file), cancellationToken);
-                patterns.AddRange(TextHelpers.SplitLines(Encoding.UTF8.GetString(bytes)));
+                patterns.AddRange(TextHelpers.SplitLines(context.Budget, Encoding.UTF8.GetString(bytes)));
             }
             catch (FileSystemException)
             {
@@ -212,8 +212,8 @@ public sealed class GrepBuiltin : IBuiltin
         var targets = await ResolveTargetsAsync(context, operands, options, cancellationToken);
         var showNames = options.ForceNames || (!options.SuppressNames && (targets.Count > 1 || options.Recursive));
 
-        var builder = new StringBuilder();
-        var errors = new StringBuilder();
+        var builder = new OutputText(context.Budget);
+        var errors = new OutputText(context.Budget);
         var anyMatch = false;
         var anyError = false;
 
@@ -256,7 +256,7 @@ public sealed class GrepBuiltin : IBuiltin
             {
                 // Binary content is reported rather than printed, so a terminal is not left
                 // holding control bytes. The counting and listing modes are unaffected.
-                var sink = new StringBuilder();
+                var sink = new OutputText(context.Budget);
                 matched = Search(regex, content, label, showNames, options, sink);
 
                 if (options.CountOnly || options.NamesOnly || options.NamesWithoutMatch)
@@ -295,12 +295,12 @@ public sealed class GrepBuiltin : IBuiltin
         };
     }
 
-    private static bool Search(Regex regex, string content, string label, bool showNames, GrepOptions options, StringBuilder builder)
+    private static bool Search(Regex regex, string content, string label, bool showNames, GrepOptions options, OutputText builder)
     {
         // `-z` makes NUL the record separator rather than the newline.
         var lines = options.NullData
             ? content.Split('\0', StringSplitOptions.RemoveEmptyEntries)
-            : TextHelpers.SplitLines(content);
+            : TextHelpers.SplitLines(options.Budget, content);
 
         var matches = new List<int>();
 
@@ -311,17 +311,10 @@ public sealed class GrepBuiltin : IBuiltin
 
         for (var i = 0; i < lines.Length; i++)
         {
-            bool isMatch;
-            try
-            {
-                isMatch = regex.IsMatch(lines[i]);
-            }
-            catch (RegexMatchTimeoutException)
-            {
-                isMatch = false;
-            }
+            // A line may take as long as a match may, and there may be any number of lines.
+            options.Budget.ThrowIfExpired();
 
-            if (isMatch != options.Invert)
+            if (regex.IsMatch(lines[i]) != options.Invert)
             {
                 matches.Add(i);
 
@@ -343,7 +336,7 @@ public sealed class GrepBuiltin : IBuiltin
         string label,
         bool showNames,
         GrepOptions options,
-        StringBuilder builder)
+        OutputText builder)
     {
         if (options.CountOnly)
         {
@@ -385,14 +378,21 @@ public sealed class GrepBuiltin : IBuiltin
 
         // Context lines are emitted with `-` instead of `:` after the name, and runs of
         // context are separated by `--`, exactly as GNU grep does.
-        var emitted = new SortedSet<int>();
+        var emitted = new List<int>();
+        var next = 0;
+
         foreach (var index in matches)
         {
-            for (var i = Math.Max(0, index - options.Before); i <= Math.Min(lines.Length - 1, index + options.After); i++)
+            // The matches are in order, so what an earlier one's context reached is not gone over again.
+            var last = (int)Math.Min(lines.Length - 1, (long)index + options.After);
+
+            for (next = Math.Max(next, index - options.Before); next <= last; next++)
             {
-                emitted.Add(i);
+                emitted.Add(next);
             }
         }
+
+        var matching = new HashSet<int>(matches);
 
         var previous = -2;
         var hasContext = options.Before > 0 || options.After > 0;
@@ -406,7 +406,7 @@ public sealed class GrepBuiltin : IBuiltin
             }
 
             previous = index;
-            var isMatchLine = matches.Contains(index);
+            var isMatchLine = matching.Contains(index);
             var separator = isMatchLine ? ':' : '-';
 
             if (options.OnlyMatching)
@@ -416,8 +416,11 @@ public sealed class GrepBuiltin : IBuiltin
                     continue;
                 }
 
-                foreach (Match match in regex.Matches(lines[index]))
+                options.Budget.ThrowIfExpired();
+
+                for (var match = regex.Match(lines[index]); match.Success; match = match.NextMatch())
                 {
+                    options.Budget.ThrowIfExpired();
                     AppendPrefix(builder, label, showNames, index, separator, options, offsets[index] + match.Index);
                     builder.Append(match.Value).Append('\n');
                 }
@@ -454,7 +457,7 @@ public sealed class GrepBuiltin : IBuiltin
     }
 
     private static void AppendPrefix(
-        StringBuilder builder,
+        OutputText builder,
         string label,
         bool showNames,
         int index,
@@ -592,26 +595,27 @@ public sealed class GrepBuiltin : IBuiltin
     private static bool IncludedDirectory(string name, GrepOptions options)
     {
         if (options.IncludedDirectories.Count > 0
-            && !options.IncludedDirectories.Any(pattern => Interpreter.PatternMatcher.IsMatch(name, pattern)))
+            && !options.IncludedDirectories.Any(pattern => Interpreter.PatternMatcher.IsMatch(name, pattern, options.Budget, caseInsensitive: false, extGlob: false)))
         {
             return false;
         }
 
-        return !options.ExcludedDirectories.Any(pattern => Interpreter.PatternMatcher.IsMatch(name, pattern));
+        return !options.ExcludedDirectories.Any(pattern => Interpreter.PatternMatcher.IsMatch(name, pattern, options.Budget, caseInsensitive: false, extGlob: false));
     }
 
     private static bool Included(string name, GrepOptions options)
     {
-        if (options.Include is { } include && !Interpreter.PatternMatcher.IsMatch(name, include))
+        if (options.Include is { } include && !Interpreter.PatternMatcher.IsMatch(name, include, options.Budget, caseInsensitive: false, extGlob: false))
         {
             return false;
         }
 
-        return options.Exclude is not { } exclude || !Interpreter.PatternMatcher.IsMatch(name, exclude);
+        return options.Exclude is not { } exclude || !Interpreter.PatternMatcher.IsMatch(name, exclude, options.Budget, caseInsensitive: false, extGlob: false);
     }
 
-    private sealed class GrepOptions
+    private sealed class GrepOptions(ExecutionBudget budget)
     {
+        public readonly ExecutionBudget Budget = budget;
         public bool IgnoreCase;
         public bool Invert;
         public bool LineNumbers;

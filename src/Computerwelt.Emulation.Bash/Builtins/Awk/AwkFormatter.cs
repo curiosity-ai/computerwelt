@@ -27,8 +27,11 @@ internal static class AwkFormatter
     /// </remarks>
     private const int MaxFieldSize = 10000;
 
+    // The longest a number becomes through CONVFMT or OFMT, where no budget is at hand.
+    private const int MaxNumberSize = 100_000;
+
     /// <summary>Formats <paramref name="arguments"/> according to <paramref name="format"/>.</summary>
-    public static string Format(string format, IReadOnlyList<AwkValue> arguments, string convfmt)
+    public static string Format(string format, IReadOnlyList<AwkValue> arguments, string convfmt, ExecutionBudget? budget = null)
     {
         var builder = new StringBuilder();
         var next = 0;
@@ -48,6 +51,15 @@ internal static class AwkFormatter
                 builder.Append('%');
                 i++;
                 continue;
+            }
+
+            // A conversion of a few characters makes ten thousand, or as many as its operand has.
+            var room = MaxFieldSize + (next < arguments.Count ? arguments[next].TextLength : 0);
+            budget?.CheckAllocation(2L * ((long)builder.Length + room));
+
+            if (budget is null && builder.Length > MaxNumberSize)
+            {
+                throw new AwkRuntimeException($"awk: formatted number exceeds maximum ({MaxNumberSize})");
             }
 
             i = AppendConversion(builder, format, i, arguments, ref next, convfmt);
@@ -70,7 +82,12 @@ internal static class AwkFormatter
 
         while (i < format.Length && format[i] is '-' or '+' or ' ' or '0' or '#' or '\'')
         {
-            flags += format[i++];
+            if (!flags.Contains(format[i], StringComparison.Ordinal))
+            {
+                flags += format[i];
+            }
+
+            i++;
         }
 
         var width = ReadNumberOrStar(format, ref i, arguments, ref next);
@@ -196,7 +213,7 @@ internal static class AwkFormatter
                     || (argument.Kind is AwkValueKind.StrNum && argument.IsNumeric))
                 {
                     var code = (int)argument.ToNumber();
-                    return code is > 0 and <= 0x10FFFF ? char.ConvertFromUtf32(code) : string.Empty;
+                    return code > 0 && Rune.IsValid(code) ? new Rune(code).ToString() : string.Empty;
                 }
 
                 var text = argument.ToText(convfmt);

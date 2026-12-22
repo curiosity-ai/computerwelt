@@ -66,15 +66,15 @@ public sealed class CutBuiltin : IBuiltin
             return ExecResult.Usage("cut", e.Message);
         }
 
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
         var inputs = await TextHelpers.ReadInputsAsync(context, cursor.Operands, "cut", errors, cancellationToken);
-        var builder = new StringBuilder();
+        var builder = new OutputText(context.Budget);
 
         foreach (var (_, content) in inputs)
         {
             var records = nullTerminated
                 ? content.Split('\0', StringSplitOptions.RemoveEmptyEntries)
-                : TextHelpers.SplitLines(content);
+                : TextHelpers.SplitLines(context.Budget, content);
 
             foreach (var line in records)
             {
@@ -234,8 +234,8 @@ public sealed class TrBuiltin : IBuiltin
             return ValueTask.FromResult(ExecResult.Usage("tr", "missing operand"));
         }
 
-        var set1 = ExpandSet(cursor.Operands[0]);
-        var set2 = cursor.Operands.Count > 1 ? ExpandSet(cursor.Operands[1]) : string.Empty;
+        var set1 = ExpandSet(cursor.Operands[0], context.Budget);
+        var set2 = cursor.Operands.Count > 1 ? ExpandSet(cursor.Operands[1], context.Budget) : string.Empty;
 
         if (!delete && !squeeze && set2.Length == 0)
         {
@@ -243,12 +243,16 @@ public sealed class TrBuiltin : IBuiltin
         }
 
         var input = context.StdinText;
-        var builder = new StringBuilder(input.Length);
+        var builder = new OutputText(context.Budget);
         var previousSqueezed = '\0';
         var hasPrevious = false;
 
+        // Each character is looked for in the set, however long the script made it.
+        var stepCost = 1 + (set1.Length >> 3) + (set2.Length >> 3);
+
         foreach (var c in input)
         {
+            context.Budget.Poll(stepCost);
             var inSet1 = complement ? !set1.Contains(c, StringComparison.Ordinal) : set1.Contains(c, StringComparison.Ordinal);
 
             if (delete && inSet1)
@@ -291,9 +295,9 @@ public sealed class TrBuiltin : IBuiltin
     /// Expands <c>tr</c> set notation: <c>a-z</c> ranges, <c>[:class:]</c> classes,
     /// <c>[c*n]</c> repeats and backslash escapes.
     /// </summary>
-    internal static string ExpandSet(string spec)
+    internal static string ExpandSet(string spec, ExecutionBudget budget)
     {
-        var builder = new StringBuilder();
+        var builder = new OutputText(budget);
 
         for (var i = 0; i < spec.Length; i++)
         {
@@ -341,7 +345,7 @@ public sealed class TrBuiltin : IBuiltin
                 {
                     var countText = spec[(i + 3)..close];
                     var count = int.TryParse(countText, CultureInfo.InvariantCulture, out var parsed) ? parsed : 1;
-                    builder.Append(new string(spec[i + 1], Math.Max(1, count)));
+                    builder.Append(spec[i + 1], Math.Max(1, count));
                     i = close;
                     continue;
                 }
@@ -349,9 +353,10 @@ public sealed class TrBuiltin : IBuiltin
 
             if (i + 2 < spec.Length && spec[i + 1] == '-' && spec[i + 2] != ']')
             {
-                for (var value = c; value <= spec[i + 2]; value++)
+                // Counted as a number: a `char` that reached the last one would wrap round.
+                for (int value = c; value <= spec[i + 2]; value++)
                 {
-                    builder.Append(value);
+                    builder.Append((char)value);
                 }
 
                 i += 2;
@@ -379,7 +384,7 @@ public sealed class TrBuiltin : IBuiltin
         _ => c,
     };
 
-    private static void AppendClass(StringBuilder builder, string className)
+    private static void AppendClass(OutputText builder, string className)
     {
         for (var c = (char)0; c < 128; c++)
         {
@@ -450,14 +455,22 @@ public sealed class NlBuiltin : IBuiltin
             }
         }
 
-        var errors = new StringBuilder();
+        if (width < 1)
+        {
+            return ExecResult.Error("nl: invalid line number field width\n", ExitCodes.Failure);
+        }
+
+        // Every number is padded to the full width.
+        context.Budget.CheckAllocation(2L * width);
+
+        var errors = new OutputText(context.Budget);
         var inputs = await TextHelpers.ReadInputsAsync(context, cursor.Operands, "nl", errors, cancellationToken);
-        var builder = new StringBuilder();
+        var builder = new OutputText(context.Budget);
         var number = start;
 
         foreach (var (_, content) in inputs)
         {
-            foreach (var line in TextHelpers.SplitLines(content))
+            foreach (var line in TextHelpers.SplitLines(context.Budget, content))
             {
                 // Style `t` (the default) skips blank lines; `a` numbers everything;
                 // `n` numbers nothing.
@@ -478,7 +491,7 @@ public sealed class NlBuiltin : IBuiltin
                 {
                     // An unnumbered line is indented to where the text of a numbered one
                     // would start — the number field plus the separator.
-                    builder.Append(new string(' ', width + separator.Length)).Append(line).Append('\n');
+                    builder.Append(' ', width).Append(' ', separator.Length).Append(line).Append('\n');
                 }
             }
         }
@@ -523,7 +536,7 @@ public sealed class PasteBuiltin : IBuiltin
                         return ExecResult.Usage("paste", $"option requires an argument -- '{option.TrimStart('-')}'", ExitCodes.Failure);
                     }
 
-                    delimiters = TrBuiltin.ExpandSet(value);
+                    delimiters = TrBuiltin.ExpandSet(value, context.Budget);
                     break;
                 case "-s" or "--serial": serial = true; break;
                 default:
@@ -536,10 +549,11 @@ public sealed class PasteBuiltin : IBuiltin
             delimiters = "\0";
         }
 
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
         var inputs = await TextHelpers.ReadInputsAsync(context, cursor.Operands, "paste", errors, cancellationToken);
-        var columns = inputs.Select(static i => TextHelpers.SplitLines(i.Content)).ToList();
-        var builder = new StringBuilder();
+        context.Budget.HoldMemory(inputs.Sum(static i => TextHelpers.SizeOfLines(i.Content)));
+        var columns = inputs.Select(i => TextHelpers.SplitLines(context.Budget, i.Content)).ToList();
+        var builder = new OutputText(context.Budget);
 
         if (serial)
         {
@@ -610,7 +624,7 @@ public sealed class TeeBuiltin : IBuiltin
         }
 
         var payload = context.Stdin ?? StreamData.Empty;
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
 
         foreach (var operand in cursor.Operands)
         {

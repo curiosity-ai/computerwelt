@@ -138,7 +138,7 @@ public sealed class CompgenBuiltin : IBuiltin
             ? results
             : new SortedSet<string>(results.Where(r => r.StartsWith(prefix, StringComparison.Ordinal)), StringComparer.Ordinal);
 
-        var output = new StringBuilder();
+        var output = new OutputText(context.Budget);
 
         foreach (var match in matches)
         {

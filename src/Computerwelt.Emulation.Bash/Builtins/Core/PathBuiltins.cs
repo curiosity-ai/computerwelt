@@ -38,8 +38,8 @@ public sealed class RealpathBuiltin : IBuiltin
             return ExecResult.Usage("realpath", "missing operand", ExitCodes.Usage);
         }
 
-        var builder = new StringBuilder();
-        var errors = new StringBuilder();
+        var builder = new OutputText(context.Budget);
+        var errors = new OutputText(context.Budget);
 
         foreach (var operand in cursor.Operands)
         {
@@ -94,7 +94,7 @@ public sealed class ReadlinkBuiltin : IBuiltin
             }
         }
 
-        var builder = new StringBuilder();
+        var builder = new OutputText(context.Budget);
         var failed = false;
 
         foreach (var operand in cursor.Operands)
@@ -243,7 +243,7 @@ public sealed class ChmodBuiltin : IBuiltin
         }
 
         var modeSpec = cursor.Operands[0];
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
 
         foreach (var operand in cursor.Operands.Skip(1))
         {
@@ -254,7 +254,7 @@ public sealed class ChmodBuiltin : IBuiltin
     }
 
     private static async ValueTask ApplyAsync(
-        BuiltinContext context, VPath path, string label, string modeSpec, bool recursive, StringBuilder errors, CancellationToken cancellationToken)
+        BuiltinContext context, VPath path, string label, string modeSpec, bool recursive, OutputText errors, CancellationToken cancellationToken)
     {
         FileMetadata metadata;
         try
@@ -403,8 +403,8 @@ public sealed class StatBuiltin : IBuiltin
             }
         }
 
-        var builder = new StringBuilder();
-        var errors = new StringBuilder();
+        var builder = new OutputText(context.Budget);
+        var errors = new OutputText(context.Budget);
 
         foreach (var operand in cursor.Operands)
         {
@@ -419,7 +419,7 @@ public sealed class StatBuiltin : IBuiltin
                 continue;
             }
 
-            builder.Append(format is null ? Describe(operand, metadata) : Format(format, operand, metadata));
+            builder.Append(format is null ? Describe(operand, metadata) : Format(format, operand, metadata, context.Budget));
         }
 
         return errors.Length == 0
@@ -432,9 +432,9 @@ public sealed class StatBuiltin : IBuiltin
             };
     }
 
-    private static string Format(string format, string name, FileMetadata metadata)
+    private static string Format(string format, string name, FileMetadata metadata, ExecutionBudget budget)
     {
-        var builder = new StringBuilder();
+        var builder = new OutputText(budget);
 
         for (var i = 0; i < format.Length; i++)
         {
@@ -501,7 +501,7 @@ public sealed class StatBuiltin : IBuiltin
 
     private static string DescribeMode(FileMetadata metadata)
     {
-        var builder = new StringBuilder(10);
+        var builder = new StringBuilder();
         builder.Append(metadata.Type switch
         {
             FileType.Directory => 'd',
@@ -572,7 +572,7 @@ public sealed class TruncateBuiltin : IBuiltin
             }
         }
 
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
 
         foreach (var operand in cursor.Operands)
         {
@@ -767,7 +767,7 @@ public sealed class RmdirBuiltin : IBuiltin
             return ExecResult.Usage("rmdir", "missing operand", ExitCodes.Failure);
         }
 
-        var errors = new StringBuilder();
+        var errors = new OutputText(context.Budget);
 
         foreach (var operand in cursor.Operands)
         {

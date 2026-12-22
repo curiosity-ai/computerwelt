@@ -262,7 +262,7 @@ public sealed class DateBuiltin : IBuiltin
     /// <summary>Applies a strftime format string.</summary>
     internal static string Format(string format, DateTimeOffset moment)
     {
-        var builder = new StringBuilder(format.Length);
+        var builder = new StringBuilder();
         var time = moment.UtcDateTime;
 
         for (var i = 0; i < format.Length; i++)
@@ -377,14 +377,16 @@ public sealed class DateBuiltin : IBuiltin
 
 /// <summary><c>timeout</c> — runs a command with a time limit.</summary>
 /// <remarks>
-/// The timed command is a builtin running in-process, so there is nothing to kill: the
-/// limit is applied by racing the command against a delay and reporting 124 if the delay
-/// wins. The command's own work still ends when the execution budget does.
+/// The timed command is a builtin running in-process, so there is nothing to kill: the limit
+/// cancels it, which the command notices wherever the budget's clock is read, and the command is
+/// always waited for. One left running would go on writing files after the script had ended.
 /// </remarks>
 public sealed class TimeoutBuiltin : IBuiltin
 {
     /// <summary>The status <c>timeout</c> reports when the limit was reached.</summary>
     public const int TimedOut = 124;
+
+    private static readonly TimeSpan LongestTimer = TimeSpan.FromDays(40);
 
     /// <summary>The status coreutils uses for a <c>timeout</c> that could not run at all.</summary>
     private const int TimeoutFailure = 125;
@@ -440,27 +442,30 @@ public sealed class TimeoutBuiltin : IBuiltin
         }
 
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var command = context.Hooks.RunCommand(words, context.Stdin, linked.Token).AsTask();
-        var expiry = Task.Delay(limit, linked.Token);
 
-        var winner = await Task.WhenAny(command, expiry);
-
-        if (winner == command)
-        {
-            await linked.CancelAsync();
-            return await command;
-        }
-
-        await linked.CancelAsync();
+        // A timer cannot be set for longer than some weeks, and no run lasts as long.
+        linked.CancelAfter(limit < LongestTimer ? limit : LongestTimer);
 
         try
         {
-            await command;
+            using (context.Budget.EnterCancellation(linked.Token))
+            {
+                var result = await context.Hooks.RunCommand(words, context.Stdin, linked.Token);
+
+                if (!linked.IsCancellationRequested)
+                {
+                    return result;
+                }
+            }
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
             // Expected: the command was abandoned when the limit expired.
         }
+
+        // The host's cancellation, and the end of the run, are not this command's limit.
+        cancellationToken.ThrowIfCancellationRequested();
+        context.Budget.ThrowIfExpired();
 
         return ExecResult.FromExitCode(preserveStatus ? ExitCodes.Terminated : TimedOut);
     }
