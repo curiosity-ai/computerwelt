@@ -163,6 +163,9 @@ public sealed class Bash
         {
             State.Positional = savedPositional;
             State.ScriptName = savedName;
+
+            // The budget is this run's: what the host sets between runs is not measured against it.
+            State.Budget = null;
         }
     }
 
