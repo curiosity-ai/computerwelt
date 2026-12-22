@@ -555,6 +555,7 @@ internal sealed partial class NdArray : PyObject
 
         for (var k = 0; k < result.Length; k++)
         {
+            VirtualMachine.Tick();
             result[k] = GetBoxed(offsets[k]);
         }
 

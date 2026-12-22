@@ -75,7 +75,7 @@ internal static class EnumModule
             if (arguments[0] is PyClass type && type.BehaviourState is EnumState state)
             {
                 var aliases = state.ByName
-                    .Where(entry => !ReferenceEquals(state.Members.FirstOrDefault(m => Name(m) == entry.Key), entry.Value))
+                    .Where(entry => !ReferenceEquals(state.Members.FirstOrDefault(m => { VirtualMachine.Tick(); return Name(m) == entry.Key; }), entry.Value))
                     .Select(entry => $"{entry.Key} -> {Name(entry.Value)}")
                     .ToList();
 
@@ -234,6 +234,16 @@ internal static class EnumModule
     private static PyObject FieldOf(PyObject member, string name) =>
         member is PyInstance instance && instance.Fields.TryGetValue(name, out var value) ? value : PyNone.Instance;
 
+    /// <summary>
+    /// Whether <paramref name="member"/> is the one with this value. Members are looked through
+    /// in order, for each one defined, so the run's clock is looked at here.
+    /// </summary>
+    private static bool HasValue(PyInstance member, PyObject value)
+    {
+        VirtualMachine.Tick();
+        return PyObject.SameOrEqual(FieldOf(member, "_value_"), value);
+    }
+
     private static string? Name(PyInstance member) => FieldOf(member, "_name_") is PyStr name ? name.Value : null;
 
     private static PyObject ValueOf(PyObject member) => member is PyInstance { BuiltinValue: { } inner } ? inner : FieldOf(member, "_value_");
@@ -320,7 +330,7 @@ internal static class EnumModule
                 var member = Build(running, type, name, value);
                 var memberValue = FieldOf(member, "_value_");
 
-                var existing = state.Members.FirstOrDefault(m => PyObject.SameOrEqual(FieldOf(m, "_value_"), memberValue));
+                var existing = state.Members.FirstOrDefault(m => HasValue(m, memberValue));
 
                 if (existing is not null)
                 {
@@ -395,7 +405,7 @@ internal static class EnumModule
         {
             var state = State(type);
 
-            if (state.Members.FirstOrDefault(m => Bits(m) == bits) is { } canonical)
+            if (state.Members.FirstOrDefault(m => { VirtualMachine.Tick(); return Bits(m) == bits; }) is { } canonical)
             {
                 return canonical;
             }
@@ -453,7 +463,7 @@ internal static class EnumModule
 
             foreach (var member in state.Members)
             {
-                if (PyObject.SameOrEqual(FieldOf(member, "_value_"), value))
+                if (HasValue(member, value))
                 {
                     return member;
                 }
@@ -563,7 +573,7 @@ internal static class EnumModule
         public override bool? Contains(PyClass type, PyObject item) =>
             item is PyInstance member && member.Class.IsSubclassOf(type)
                 ? true
-                : State(type).Members.Any(m => PyObject.SameOrEqual(FieldOf(m, "_value_"), item));
+                : State(type).Members.Any(m => HasValue(m, item));
 
         public override PyObject? GetItem(PyClass type, PyObject index) =>
             State(type).ByName.TryGetValue(index.Display(), out var member) && index is PyStr

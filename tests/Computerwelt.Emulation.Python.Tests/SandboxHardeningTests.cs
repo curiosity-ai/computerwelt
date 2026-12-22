@@ -15,6 +15,7 @@ namespace Computerwelt.Emulation.Python.Tests;
 /// .NET exception thrown out of <see cref="PythonRunner.Run(string, string, CancellationToken)"/>,
 /// or a call that ignored the run's timeout.
 /// </remarks>
+[Collection(TimedCollection.Name)]
 public sealed class SandboxHardeningTests
 {
     private static RunResult Run(string source, ExecutionLimits? limits = null) =>

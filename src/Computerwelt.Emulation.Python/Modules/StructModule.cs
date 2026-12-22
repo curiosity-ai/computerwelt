@@ -252,10 +252,18 @@ public static class StructModule
                 items.Add(new FormatItem(c, (int)count, size, itemSize));
                 size += count;
             }
+            else if (c == 'x')
+            {
+                // Padding is only room: nothing reads or writes it.
+                size += count;
+            }
             else
             {
+                VirtualMachine.CheckAllocation(count * 24);
+
                 for (var i = 0; i < count; i++)
                 {
+                    VirtualMachine.Tick();
                     items.Add(new FormatItem(c, 1, size, itemSize));
                     size += itemSize;
                 }

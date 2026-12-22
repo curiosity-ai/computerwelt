@@ -13,6 +13,7 @@ namespace Computerwelt.Emulation.Python.Tests;
 /// <see cref="A_value_that_holds_itself_does_not_convert_for_the_host"/>, did worse: a host
 /// stack overflow, which ends the process and every tenant in it.
 /// </remarks>
+[Collection(TimedCollection.Name)]
 public sealed class SandboxReviewTests
 {
     private const long Mebibyte = 1024 * 1024;
@@ -145,6 +146,18 @@ public sealed class SandboxReviewTests
         Assert.Equal(string.Empty, result.Stdout);
     }
 
+    [Theory]
+    [InlineData("import numpy as np\nx = np.arange(16000000).tolist()")]
+    [InlineData("import pandas as pd\npd.date_range('1700-01-01', '2200-01-01', freq='s')")]
+    [InlineData("import struct\nstruct.calcsize('16000000b')")]
+    public void One_call_that_makes_millions_of_objects_is_stopped_while_it_makes_them(string source)
+    {
+        var result = Run(source, new ExecutionLimits { MaxMemory = 128 * Mebibyte });
+
+        Assert.Equal("MemoryError", result.ExceptionType);
+        Assert.Contains("memory limit exceeded", result.Traceback, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void An_arrays_views_do_not_each_count_its_storage()
     {
@@ -222,6 +235,7 @@ public sealed class SandboxReviewTests
         "import hashlib\nfor i in range(1000): hashlib.pbkdf2_hmac('sha256', b'a', b'b', 500000)",
         "import numpy as np\nfor i in range(10000): np.sort(np.random.rand(2000000))",
         "while True: ('a,' * 1000000).split(',')",
+        "import enum\nenum.IntFlag('F', {'a%d' % i: 1 << i for i in range(6000)})\nwhile True: enum.Enum('E', {'a%d' % i: i for i in range(20000)})",
         "import csv\nwhile True: list(csv.reader(['a,b'] * 200000))",
     };
 
