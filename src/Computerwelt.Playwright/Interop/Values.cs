@@ -221,7 +221,10 @@ internal static class Values
     public static PyList FromStrings(IEnumerable<string?> values) =>
         new([.. values.Select(static value => value is null ? (PyObject)PyNone.Instance : new PyStr(value))]);
 
-    /// <summary>A <c>str</c>, or <c>None</c> when the driver had nothing to report.</summary>
+    /// <summary>
+    /// A <c>str</c>, or <c>None</c> when the driver had nothing to report. For the driver's own words;
+    /// what a page wrote is held to the transfer cap (<c>PlaywrightObject.Held</c>).
+    /// </summary>
     public static PyObject FromOptional(string? value) => value is null ? PyNone.Instance : new PyStr(value);
 
     /// <summary>Parses JSON the driver returned as text — a response body, a storage state.</summary>

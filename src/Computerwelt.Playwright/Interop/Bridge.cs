@@ -139,7 +139,7 @@ internal sealed class Bridge
         }
         catch (Exception exception)
         {
-            throw Errors.Translate(exception);
+            throw Errors.Translate(exception, Cut);
         }
     }
 
@@ -160,7 +160,7 @@ internal sealed class Bridge
         }
         catch (Exception exception)
         {
-            throw Errors.Translate(exception);
+            throw Errors.Translate(exception, Cut);
         }
     }
 
@@ -369,6 +369,43 @@ internal sealed class Bridge
         }
 
         return text;
+    }
+
+    /// <summary>Refuses texts from the browser that are together larger than the cap.</summary>
+    public void Bounded(IEnumerable<string?> texts, string what)
+    {
+        var left = (long)Options.MaxTransferBytes;
+
+        foreach (var text in texts)
+        {
+            left -= Encoding.UTF8.GetByteCount(text ?? string.Empty);
+
+            if (left < 0)
+            {
+                throw OverLimit(what);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The message of a failed call, cut to fit the cap: it can quote the page, and what a page throws is
+    /// as long as the page likes. Cut rather than refused, so the failure stays the one it was.
+    /// </summary>
+    public string Cut(string message)
+    {
+        const string NOTE = "... (cut at PlaywrightOptions.MaxTransferBytes)";
+
+        // A character is at most three bytes of UTF-8, so this many always fit.
+        var keep = (Options.MaxTransferBytes / 3) - NOTE.Length;
+
+        if (message.Length <= Options.MaxTransferBytes / 3 || Encoding.UTF8.GetByteCount(message) <= Options.MaxTransferBytes)
+        {
+            return message;
+        }
+
+        keep = Math.Max(keep, 0);
+
+        return message[..(keep > 0 && char.IsHighSurrogate(message[keep - 1]) ? keep - 1 : keep)] + NOTE;
     }
 
     /// <summary>What text over the cap is refused with.</summary>

@@ -14,16 +14,16 @@ internal sealed class PyResponse : PlaywrightObject
 
     public override string TypeName => "Response";
 
-    public override string Repr() => $"<Response status={_response.Status} url={_response.Url}>";
+    public override string Repr() => $"<Response status={_response.Status} url={Bridge.Bounded(_response.Url, "Response.url")}>";
 
     public override PyObject? GetAttribute(string name) => name switch
     {
         // Properties upstream, so values here.
-        "url" => new PyStr(_response.Url),
+        "url" => Held(name, _response.Url),
         "ok" => PyBool.Of(_response.Ok),
         "status" => PyInt.From(_response.Status),
-        "status_text" => new PyStr(_response.StatusText),
-        "headers" => Values.FromMapping(_response.Headers),
+        "status_text" => Held(name, _response.StatusText),
+        "headers" => Held(name, _response.Headers),
         "from_service_worker" => PyBool.Of(_response.FromServiceWorker),
         "request" => new PyRequest(Bridge, _response.Request),
 
@@ -68,7 +68,7 @@ internal sealed class PyResponse : PlaywrightObject
         "all_headers" => Method("all_headers", arguments =>
         {
             arguments.Done(0);
-            return Values.FromMapping(Bridge.Block(() => _response.AllHeadersAsync()));
+            return Held(name, Bridge.Block(() => _response.AllHeadersAsync()));
         }),
 
         "header_value" => Method("header_value", arguments =>
@@ -76,7 +76,7 @@ internal sealed class PyResponse : PlaywrightObject
             var header = arguments.String(0, "name");
             arguments.Done(1);
 
-            return Values.FromOptional(Bridge.Block(() => _response.HeaderValueAsync(header)));
+            return Held(name, Bridge.Block(() => _response.HeaderValueAsync(header)));
         }),
 
         "header_values" => Method("header_values", arguments =>
@@ -84,7 +84,7 @@ internal sealed class PyResponse : PlaywrightObject
             var header = arguments.String(0, "name");
             arguments.Done(1);
 
-            return Values.FromStrings(Bridge.Block(() => _response.HeaderValuesAsync(header)));
+            return Held(name, Bridge.Block(() => _response.HeaderValuesAsync(header)));
         }),
 
         "http_version" => Method("http_version", arguments =>
@@ -122,19 +122,19 @@ internal sealed class PyRequest : PlaywrightObject
 
     public override string TypeName => "Request";
 
-    public override string Repr() => $"<Request {_request.Method} {_request.Url}>";
+    public override string Repr() => $"<Request {Bridge.Bounded(_request.Method, "Request.method")} {Bridge.Bounded(_request.Url, "Request.url")}>";
 
     public override PyObject? GetAttribute(string name) => name switch
     {
-        "url" => new PyStr(_request.Url),
-        "method" => new PyStr(_request.Method),
+        "url" => Held(name, _request.Url),
+        "method" => Held(name, _request.Method),
         "resource_type" => new PyStr(_request.ResourceType),
-        "headers" => Values.FromMapping(_request.Headers),
-        "post_data" => Values.FromOptional(_request.PostData),
+        "headers" => Held(name, _request.Headers),
+        "post_data" => Held(name, _request.PostData),
         "failure" => Values.FromOptional(_request.Failure),
 
         "post_data_buffer" => _request.PostDataBuffer is { } buffer
-            ? new PyBytes(buffer)
+            ? Held(name, buffer)
             : PyNone.Instance,
 
         "post_data_json" => _request.PostData is { } body
@@ -170,7 +170,7 @@ internal sealed class PyRequest : PlaywrightObject
         "all_headers" => Method("all_headers", arguments =>
         {
             arguments.Done(0);
-            return Values.FromMapping(Bridge.Block(() => _request.AllHeadersAsync()));
+            return Held(name, Bridge.Block(() => _request.AllHeadersAsync()));
         }),
 
         "header_value" => Method("header_value", arguments =>
@@ -178,7 +178,7 @@ internal sealed class PyRequest : PlaywrightObject
             var header = arguments.String(0, "name");
             arguments.Done(1);
 
-            return Values.FromOptional(Bridge.Block(() => _request.HeaderValueAsync(header)));
+            return Held(name, Bridge.Block(() => _request.HeaderValueAsync(header)));
         }),
 
         "frame" or "service_worker" or "timing" or "sizes" => throw new PyRaise(PyErrors.AttributeError(
@@ -197,21 +197,21 @@ internal sealed class PyConsoleMessage : PlaywrightObject
 
     public override string TypeName => "ConsoleMessage";
 
-    public override string Repr() => $"<ConsoleMessage {_message.Type}: {_message.Text}>";
+    public override string Repr() => $"<ConsoleMessage {_message.Type}: {Display()}>";
 
     /// <inheritdoc />
     /// <remarks>
     /// Upstream's <c>__str__</c> is the message text, and scripts print these in loops, so
     /// the same shorthand is worth keeping.
     /// </remarks>
-    public override string Display() => _message.Text;
+    public override string Display() => Bridge.Bounded(_message.Text, "ConsoleMessage.text");
 
     public override PyObject? GetAttribute(string name) => name switch
     {
         "type" => new PyStr(_message.Type),
-        "text" => new PyStr(_message.Text),
+        "text" => Held(name, _message.Text),
         "timestamp" => new PyFloat(_message.Timestamp),
-        "location" => new PyStr(_message.Location),
+        "location" => Held(name, _message.Location),
 
         "args" or "page" or "worker" => throw new PyRaise(PyErrors.AttributeError(
             TypeName, $"{name}: not modelled in this port; the message's text and type are")),

@@ -43,6 +43,39 @@ internal abstract class PlaywrightObject : PyObject
         });
 
     /// <summary>
+    /// Text a page or a server wrote, as the answer to <paramref name="name"/>: a <c>str</c>, or
+    /// <c>None</c> when there is none, refused over <see cref="PlaywrightOptions.MaxTransferBytes"/>.
+    /// </summary>
+    /// <remarks>
+    /// Whatever a page decides the size of is answered through this and its siblings, never as a value
+    /// built on the spot. <c>TransferCoverageTests</c> lists the members, and fails on one it does not know.
+    /// </remarks>
+    protected PyObject Held(string name, string? text) =>
+        text is null ? PyNone.Instance : new PyStr(Bridge.Bounded(text, $"{TypeName}.{name}"));
+
+    /// <summary>A list of texts, held to the cap in total.</summary>
+    protected PyObject Held(string name, IEnumerable<string> texts)
+    {
+        var all = texts.ToArray();
+
+        Bridge.Bounded(all, $"{TypeName}.{name}");
+        return Values.FromStrings(all);
+    }
+
+    /// <summary>A mapping of texts - headers - held to the cap in total, its keys included.</summary>
+    protected PyObject Held(string name, IEnumerable<KeyValuePair<string, string>> entries)
+    {
+        var all = entries.ToArray();
+
+        Bridge.Bounded(all.SelectMany(static e => new[] { e.Key, e.Value }), $"{TypeName}.{name}");
+        return Values.FromMapping(all);
+    }
+
+    /// <summary>Bytes, held to the cap.</summary>
+    protected PyObject Held(string name, byte[] bytes) =>
+        bytes.Length > Bridge.Options.MaxTransferBytes ? throw Bridge.OverLimit($"{TypeName}.{name}") : new PyBytes(bytes);
+
+    /// <summary>
     /// Reports that a member exists upstream and is not implemented here.
     /// </summary>
     /// <remarks>

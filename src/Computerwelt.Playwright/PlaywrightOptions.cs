@@ -153,7 +153,7 @@ public sealed record PlaywrightOptions
     /// </remarks>
     public float ConnectionIdleTimeout { get; init; } = 600_000;
 
-    /// <summary>The largest screenshot, PDF or response body that may cross into the sandbox.</summary>
+    /// <summary>The largest value a page or a server decides the size of that may cross into the sandbox: a text, a list of them in total, a response body, a screenshot, a PDF.</summary>
     /// <remarks>
     /// The sandbox's filesystem has a quota of its own, but a body is materialised in memory
     /// before it reaches the filesystem at all, so it needs a bound here too.
