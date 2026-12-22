@@ -46,6 +46,25 @@ internal sealed class PyPage : PlaywrightObject
     /// <summary>The driver object, for the assertions and the locators built from it.</summary>
     public IPage Page => _page;
 
+    // The markup's length is asked for first, so markup over the cap is refused where it is. The page can
+    // interfere with that answer, or be on its way elsewhere, so the check on what arrives stays.
+    private async Task<string> ContentAsync()
+    {
+        bool over;
+
+        try
+        {
+            over = await _page.EvaluateAsync<bool>(
+                "limit => document.documentElement.outerHTML.length > limit", Bridge.Options.MaxTransferBytes).ConfigureAwait(false);
+        }
+        catch (PlaywrightException)
+        {
+            over = false;
+        }
+
+        return over ? throw Bridge.OverLimit("the page's content") : await _page.ContentAsync().ConfigureAwait(false);
+    }
+
     public override PyObject? GetAttribute(string name) => name switch
     {
         // Properties upstream, so values here rather than methods.
@@ -67,7 +86,7 @@ internal sealed class PyPage : PlaywrightObject
         "content" => Method("content", arguments =>
         {
             arguments.Done(0);
-            return new PyStr(Bridge.Bounded(Bridge.Block(() => _page.ContentAsync()), "the page's content"));
+            return new PyStr(Bridge.Bounded(Bridge.Block(ContentAsync), "the page's content"));
         }),
 
         "goto" => Method("goto", Goto),
@@ -449,7 +468,7 @@ internal sealed class PyPage : PlaywrightObject
             var argument = Values.ToScript(arguments.Value(1, "arg"), arguments.Name);
             arguments.Done(2);
 
-            return Bridge.Returned(Bridge.Block(() => _page.EvaluateAsync<JsonElement?>(expression, argument)));
+            return Bridge.Evaluate(expression, argument, onTarget: false, (script, value) => _page.EvaluateAsync<JsonElement?>(script, value));
         }),
 
         "eval_on_selector" => Method("eval_on_selector", arguments =>
@@ -460,8 +479,8 @@ internal sealed class PyPage : PlaywrightObject
             var strict = arguments.Bool("strict");
             arguments.Done(3);
 
-            return Bridge.Returned(Bridge.Block(() => _page.EvalOnSelectorAsync<JsonElement?>(
-                selector, expression, argument, new PageEvalOnSelectorOptions { Strict = strict })));
+            return Bridge.Evaluate(expression, argument, onTarget: true, (script, value) => _page.EvalOnSelectorAsync<JsonElement?>(
+                selector, script, value, new PageEvalOnSelectorOptions { Strict = strict }));
         }),
 
         "eval_on_selector_all" => Method("eval_on_selector_all", arguments =>
@@ -471,8 +490,8 @@ internal sealed class PyPage : PlaywrightObject
             var argument = Values.ToScript(arguments.Value(2, "arg"), arguments.Name);
             arguments.Done(3);
 
-            return Bridge.Returned(Bridge.Block(() => _page.EvalOnSelectorAllAsync<JsonElement?>(
-                selector, expression, argument)));
+            return Bridge.Evaluate(expression, argument, onTarget: true, (script, value) => _page.EvalOnSelectorAllAsync<JsonElement?>(
+                selector, script, value));
         }),
 
         "screenshot" => Method("screenshot", Screenshot),

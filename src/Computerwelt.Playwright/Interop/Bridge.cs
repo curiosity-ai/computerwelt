@@ -346,17 +346,34 @@ internal sealed class Bridge
     public PyObject Returned(System.Text.Json.JsonElement? element) =>
         Values.FromScript(element, Options.MaxTransferBytes);
 
+    /// <summary>
+    /// Evaluates a script's expression with one of the driver's evaluate calls. A string over
+    /// <see cref="PlaywrightOptions.MaxTransferBytes"/> is refused in the page, before it is sent
+    /// (<see cref="MeasuredScript"/>); everything else is checked as it is turned into a Python value.
+    /// </summary>
+    /// <param name="expression">The expression, as the script gave it.</param>
+    /// <param name="argument">Its argument, converted (<see cref="Values.ToScript(PyObject?, string)"/>).</param>
+    /// <param name="onTarget">Whether the driver passes an element, or a list of them, before the argument.</param>
+    /// <param name="evaluate">The driver's call, given the expression and argument to make it with.</param>
+    public PyObject Evaluate(
+        string expression, object? argument, bool onTarget,
+        Func<string, object, Task<System.Text.Json.JsonElement?>> evaluate) =>
+        Returned(Block(() => new MeasuredScript(expression, argument, Options.MaxTransferBytes, onTarget).RunAsync(evaluate)));
+
     /// <summary>Refuses text from the browser larger than <see cref="PlaywrightOptions.MaxTransferBytes"/>.</summary>
     public string Bounded(string text, string what)
     {
         if (text.Length > Options.MaxTransferBytes / 3 && Encoding.UTF8.GetByteCount(text) > Options.MaxTransferBytes)
         {
-            throw Errors.Fail(
-                $"{what} is over PlaywrightOptions.MaxTransferBytes ({Options.MaxTransferBytes} bytes).");
+            throw OverLimit(what);
         }
 
         return text;
     }
+
+    /// <summary>What text over the cap is refused with.</summary>
+    public PyRaise OverLimit(string what) => Errors.Fail(
+        $"{what} is over PlaywrightOptions.MaxTransferBytes ({Options.MaxTransferBytes} bytes).");
 
     /// <summary>
     /// Clamps a timeout a script asked for to the host's ceiling.

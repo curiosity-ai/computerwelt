@@ -30,20 +30,19 @@ internal sealed class PyResponse : PlaywrightObject
         "text" => Method("text", arguments =>
         {
             arguments.Done(0);
-            return new PyStr(Bridge.Bounded(Bridge.Block(() => _response.TextAsync()), "the response body"));
+            return new PyStr(Bridge.Bounded(
+                Fetch(() => _response.TextAsync(), _ => Bridge.OverLimit("the response body")), "the response body"));
         }),
 
         "body" => Method("body", arguments =>
         {
             arguments.Done(0);
 
-            var bytes = Bridge.Block(() => _response.BodyAsync());
+            var bytes = Fetch(() => _response.BodyAsync(), BodyOverLimit);
 
             if (bytes.Length > Bridge.Options.MaxTransferBytes)
             {
-                throw Errors.Fail(
-                    $"the response body is {bytes.Length} bytes, over "
-                    + $"PlaywrightOptions.MaxTransferBytes ({Bridge.Options.MaxTransferBytes}).");
+                throw BodyOverLimit(bytes.Length);
             }
 
             return new PyBytes(bytes);
@@ -55,7 +54,8 @@ internal sealed class PyResponse : PlaywrightObject
 
             // Decoded here rather than by the driver, so a body that is not JSON raises the
             // error a script catches with `except JSONDecodeError` and not a driver failure.
-            var text = Bridge.Block(() => _response.TextAsync());
+            var text = Fetch(
+                () => _response.TextAsync(), _ => Values.TextOverLimit(arguments.Name, Bridge.Options.MaxTransferBytes));
             return Values.FromJsonText(text, arguments.Name, Bridge.Options.MaxTransferBytes);
         }),
 
@@ -98,6 +98,19 @@ internal sealed class PyResponse : PlaywrightObject
 
         _ => null,
     };
+
+    // The body, asked for only once what is known of its size does not already rule it out.
+    private T Fetch<T>(Func<Task<T>> fetch, Func<long?, PyRaise> refusal) => Bridge.Block(async () =>
+    {
+        var (over, bytes) = await ResponseSize.OverAsync(_response, Bridge.Options.MaxTransferBytes).ConfigureAwait(false);
+
+        return over ? throw refusal(bytes) : await fetch().ConfigureAwait(false);
+    });
+
+    private PyRaise BodyOverLimit(long? bytes) => Errors.Fail(
+        bytes is null
+            ? $"the response body is over PlaywrightOptions.MaxTransferBytes ({Bridge.Options.MaxTransferBytes})."
+            : $"the response body is {bytes} bytes, over PlaywrightOptions.MaxTransferBytes ({Bridge.Options.MaxTransferBytes}).");
 }
 
 /// <summary>A <c>Request</c>: one thing the page asked for.</summary>
