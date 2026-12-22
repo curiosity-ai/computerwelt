@@ -505,17 +505,7 @@ public sealed class PlaywrightSession : IAsyncDisposable
             // The backstop the whole policy rests on: `page.goto` is checked for the sake of a
             // good error message, but *this* is what a redirect, an iframe, an image or a
             // `fetch()` the page issues has to get past.
-            await context.RouteAsync("**/*", route =>
-            {
-                if (policy.IsAllowed(route.Request.Url))
-                {
-                    _ = route.ContinueAsync();
-                }
-                else
-                {
-                    _ = route.AbortAsync("blockedbyclient");
-                }
-            }).ConfigureAwait(false);
+            await context.RouteAsync("**/*", route => Decide(route, policy)).ConfigureAwait(false);
         }
         catch
         {
@@ -539,6 +529,22 @@ public sealed class PlaywrightSession : IAsyncDisposable
         return context;
     }
 
+    /// <summary>Lets a page's request go on, or refuses it, by <paramref name="policy"/>.</summary>
+    /// <remarks>
+    /// Nobody waits for the answer to arrive, and it fails whenever the page or its context closes with
+    /// the request still in flight. That is ordinary, so the failure is observed here rather than left
+    /// to surface as an unobserved task exception in the host.
+    /// </remarks>
+    internal static void Decide(IRoute route, NavigationPolicy policy) =>
+        Observe(policy.IsAllowed(route.Request.Url) ? route.ContinueAsync() : route.AbortAsync("blockedbyclient"));
+
+    // A call nobody waits for: its failure, when it comes, is observed rather than left to the finalizer.
+    private static void Observe(Task task) => _ = task.ContinueWith(
+        static t => _ = t.Exception,
+        CancellationToken.None,
+        TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+        TaskScheduler.Default);
+
     /// <summary>Closes <paramref name="page"/> when it takes its context past <paramref name="cap"/> pages.</summary>
     internal static void ClosePastCap(IBrowserContext context, IPage page, int cap)
     {
@@ -547,11 +553,7 @@ public sealed class PlaywrightSession : IAsyncDisposable
             return;
         }
 
-        _ = page.CloseAsync().ContinueWith(
-            static t => _ = t.Exception,
-            CancellationToken.None,
-            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
-            TaskScheduler.Default);
+        Observe(page.CloseAsync());
     }
 
     // The proxy a context is opened with is what enforces its host list, so nobody else picks it.
