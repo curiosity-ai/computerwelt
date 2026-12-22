@@ -78,14 +78,15 @@ public static class DisplayModule
     {
         // Looked up on the object, as IPython does; a class (rather than an instance) whose
         // namespace happens to hold the method is not asking to be displayed richly.
-        if (value is PyClass || Attributes.TryGet(machine, value, method) is not { } bound)
+        if (value is PyClass)
         {
             return null;
         }
 
         try
         {
-            return machine.Call(bound, []);
+            // The lookup is inside too: a property or a `__getattr__` is code of the program's.
+            return Attributes.TryGet(machine, value, method) is { } bound ? machine.Call(bound, []) : null;
         }
         catch (PyRaise)
         {

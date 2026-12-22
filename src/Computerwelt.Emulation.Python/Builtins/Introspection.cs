@@ -289,6 +289,12 @@ internal static class Introspection
             return SortedNames(VirtualMachine.RequireIterable(names).Select(static n => n.Display()));
         }
 
+        return StaticDir(machine, value);
+    }
+
+    /// <summary>The names an object and its class hold, whatever its own <c>__dir__</c> would say.</summary>
+    internal static PyList StaticDir(VirtualMachine machine, PyObject value)
+    {
         var collected = new HashSet<string>(StringComparer.Ordinal);
 
         switch (value)
@@ -363,7 +369,11 @@ internal static class Introspection
     {
         foreach (var (key, _) in dict.Entries)
         {
-            collected.Add(key.Display());
+            // A namespace reached through `__dict__` can be given a key that is not a name.
+            if (key is PyStr name)
+            {
+                collected.Add(name.Value);
+            }
         }
     }
 

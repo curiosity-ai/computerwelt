@@ -321,6 +321,7 @@ internal sealed partial class PdSeries : PyObject, IPyOperand
 
         for (var i = 0; i < Count; i++)
         {
+            VirtualMachine.Tick();
             var value = Data.Values[i];
             raw[i] = keepMissing && Data.IsMissing(i) ? value : function(value);
         }

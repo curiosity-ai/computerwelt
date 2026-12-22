@@ -26,6 +26,8 @@ internal static class PdSort
 
         int Compare(int a, int b)
         {
+            VirtualMachine.Tick();
+
             for (var k = 0; k < keys.Count; k++)
             {
                 var column = keys[k];

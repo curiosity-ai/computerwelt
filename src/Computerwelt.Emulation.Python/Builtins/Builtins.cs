@@ -563,7 +563,7 @@ public static class BuiltinNamespace
                     "pow() 2nd argument cannot be negative when 3rd argument specified"));
             }
 
-            var power = BigInteger.ModPow(((PyInt)arguments[0]).Value, exponent, modulus);
+            var power = BigMath.ModPow(((PyInt)arguments[0]).Value, exponent, modulus);
 
             // The result takes the modulus's sign, as `%` does.
             return PyInt.From(power.Sign != 0 && power.Sign != modulus.Sign ? power + modulus : power);

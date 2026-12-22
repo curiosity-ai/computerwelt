@@ -476,6 +476,7 @@ public static class PdModule
             {
                 for (var current = start.Micro; periods is { } n ? values.Count < n : current <= end!.Micro; current += step)
                 {
+                    VirtualMachine.Tick();
                     values.Add(new PdTimestamp(current));
                     Pd.CheckSize(values.Count);
                 }
@@ -484,6 +485,7 @@ public static class PdModule
             {
                 for (var k = periods!.Value - 1; k >= 0; k--)
                 {
+                    VirtualMachine.Tick();
                     values.Add(new PdTimestamp(end!.Micro - (k * step)));
                 }
             }

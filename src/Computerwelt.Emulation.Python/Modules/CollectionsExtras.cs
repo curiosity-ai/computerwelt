@@ -353,11 +353,17 @@ public sealed class PyChainMap : PyObject, IPyHostTyped, IPyMapping
     }
 
     /// <inheritdoc />
-    public override void SetItem(PyObject index, PyObject value) => First.SetItem(index, value);
+    public override void SetItem(PyObject index, PyObject value)
+    {
+        using var level = RecursionGuard.Descend();
+        First.SetItem(index, value);
+    }
 
     /// <inheritdoc />
     public override void DeleteItem(PyObject index)
     {
+        using var level = RecursionGuard.Descend();
+
         if (!First.Contains(index))
         {
             throw new PyRaise(PyErrors.KeyError(new PyStr($"Key not found in the first mapping: {index.Repr()}")));

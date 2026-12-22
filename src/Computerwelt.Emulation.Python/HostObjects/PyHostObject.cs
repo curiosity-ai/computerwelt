@@ -55,6 +55,15 @@ public sealed class PyHostObject : PyObject, IPyAttributeNames, IPyHasShape
     /// <inheritdoc />
     public override string TypeName => Target.GetType().Name;
 
+    /// <inheritdoc />
+    public override void MeasureMemory(MemoryMeter meter)
+    {
+        ArgumentNullException.ThrowIfNull(meter);
+
+        // What is behind it is the host's: the program neither made it nor can drop it.
+        meter.Add(24);
+    }
+
     /// <summary>Wraps a host value for a program: converted when it is a plain value, a host object when the policy exposes its type.</summary>
     public static PyObject Wrap(object? value, HostObjectPolicy policy)
     {
@@ -323,7 +332,7 @@ public sealed class PyHostObject : PyObject, IPyAttributeNames, IPyHasShape
         {
             throw Translate(aggregate.InnerExceptions[0]);
         }
-        catch (Exception e) when (e is not PyRaise and not OperationCanceledException and not ResourceLimitExceededException)
+        catch (Exception e) when (e is not PyRaise and not OperationCanceledException and not ResourceLimitExceededException and not OutOfMemoryException)
         {
             throw Translate(e);
         }
@@ -331,7 +340,7 @@ public sealed class PyHostObject : PyObject, IPyAttributeNames, IPyHasShape
 
     private static Exception Translate(Exception exception) => exception switch
     {
-        PyRaise or OperationCanceledException or ResourceLimitExceededException => exception,
+        PyRaise or OperationCanceledException or ResourceLimitExceededException or OutOfMemoryException => exception,
         TargetInvocationException { InnerException: { } inner } => Translate(inner),
         AggregateException { InnerExceptions.Count: 1 } aggregate => Translate(aggregate.InnerExceptions[0]),
         ArgumentException or FormatException => new PyRaise(PyErrors.ValueError(exception.Message)),
@@ -439,10 +448,17 @@ public sealed class PyHostObject : PyObject, IPyAttributeNames, IPyHasShape
     // ---- Python -> host
 
     /// <summary>Converts to <paramref name="target"/>, or returns null when the value cannot be one. The boxed result may itself be null.</summary>
-    private (object? Value, bool Ok)? Convert(PyObject value, Type target) =>
-        TryConvert(value, target, _policy, out var converted) ? (converted, true) : null;
+    private (object? Value, bool Ok)? Convert(PyObject value, Type target)
+    {
+        long budget = _policy.MaxItems;
+        return TryConvert(value, target, _policy, ref budget, out var converted) ? (converted, true) : null;
+    }
 
-    private static bool TryConvert(PyObject value, Type target, HostObjectPolicy policy, out object? converted)
+    /// <remarks>
+    /// A list may hold itself, or one list many times over at every level, so the walk has the
+    /// budget the way out to Python has (<see cref="Spend"/>) and charges its nesting.
+    /// </remarks>
+    private static bool TryConvert(PyObject value, Type target, HostObjectPolicy policy, ref long budget, out object? converted)
     {
         converted = null;
 
@@ -470,8 +486,8 @@ public sealed class PyHostObject : PyObject, IPyAttributeNames, IPyHasShape
                 PyFloat f => f.Value,
                 PyStr s => s.Value,
                 PyBytes bytes => bytes.Value,
-                PyList or PyTuple => ConvertSequence(value, typeof(List<object?>), policy),
-                PyDict => ConvertDictionary((PyDict)value, typeof(Dictionary<string, object?>), policy),
+                PyList or PyTuple => ConvertSequence(value, typeof(List<object?>), policy, ref budget),
+                PyDict => ConvertDictionary((PyDict)value, typeof(Dictionary<string, object?>), policy, ref budget),
                 _ => null,
             };
 
@@ -499,11 +515,11 @@ public sealed class PyHostObject : PyObject, IPyAttributeNames, IPyHasShape
                 return true;
 
             case PyList or PyTuple when IsSequenceTarget(target):
-                converted = ConvertSequence(value, target, policy);
+                converted = ConvertSequence(value, target, policy, ref budget);
                 return converted is not null;
 
             case PyDict dict when IsDictionaryTarget(target):
-                converted = ConvertDictionary(dict, target, policy);
+                converted = ConvertDictionary(dict, target, policy, ref budget);
                 return converted is not null;
         }
 
@@ -598,15 +614,18 @@ public sealed class PyHostObject : PyObject, IPyAttributeNames, IPyHasShape
         target.IsGenericType && target.GetGenericTypeDefinition() is var d
         && (d == typeof(Dictionary<,>) || d == typeof(IDictionary<,>) || d == typeof(IReadOnlyDictionary<,>));
 
-    private static object? ConvertSequence(PyObject value, Type target, HostObjectPolicy policy)
+    private static object? ConvertSequence(PyObject value, Type target, HostObjectPolicy policy, ref long budget)
     {
+        using var level = RecursionGuard.Descend();
         var items = value is PyList list ? list.Items : ((PyTuple)value).Items.ToList();
         var element = target.IsArray ? target.GetElementType()! : target.GetGenericArguments()[0];
         var converted = new List<object?>(items.Count);
 
         foreach (var item in items)
         {
-            if (!TryConvert(item, element, policy, out var one))
+            Spend(ref budget, policy);
+
+            if (!TryConvert(item, element, policy, ref budget, out var one))
             {
                 return null;
             }
@@ -629,14 +648,17 @@ public sealed class PyHostObject : PyObject, IPyAttributeNames, IPyHasShape
         return Activator.CreateInstance(typeof(List<>).MakeGenericType(element), array);
     }
 
-    private static object? ConvertDictionary(PyDict value, Type target, HostObjectPolicy policy)
+    private static object? ConvertDictionary(PyDict value, Type target, HostObjectPolicy policy, ref long budget)
     {
+        using var level = RecursionGuard.Descend();
         var arguments = target.GetGenericArguments();
         var result = (IDictionary)Activator.CreateInstance(typeof(Dictionary<,>).MakeGenericType(arguments))!;
 
         foreach (var (key, item) in value.Entries)
         {
-            if (!TryConvert(key, arguments[0], policy, out var k) || k is null || !TryConvert(item, arguments[1], policy, out var v))
+            Spend(ref budget, policy);
+
+            if (!TryConvert(key, arguments[0], policy, ref budget, out var k) || k is null || !TryConvert(item, arguments[1], policy, ref budget, out var v))
             {
                 return null;
             }

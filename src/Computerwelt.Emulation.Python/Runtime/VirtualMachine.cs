@@ -24,6 +24,13 @@ public sealed class VirtualMachine
     private readonly ExecutionLimits _limits;
     private readonly StringBuilder _stdout = new();
     private readonly StringBuilder _stderr = new();
+
+    /// <summary>What a run must allocate between two measurements of its memory (<see cref="CheckMemory"/>).</summary>
+    private readonly long _measuringInterval;
+    private int _objectsMeasured;
+
+    /// <summary>Characters charged against <see cref="ExecutionLimits.MaxOutputCharacters"/> so far.</summary>
+    private long _outputCharacters;
     private long _instructionCount;
     private int _depth;
 
@@ -33,6 +40,7 @@ public sealed class VirtualMachine
         Globals = globals;
         Builtins = builtins;
         _limits = limits ?? ExecutionLimits.Default;
+        _measuringInterval = Math.Max((_limits.MaxMemory ?? 0) / 4, 4L << 20);
     }
 
     /// <summary>The module namespace.</summary>
@@ -161,14 +169,62 @@ public sealed class VirtualMachine
 
     private void CheckCancellation()
     {
+        if ((_instructionCount & 0x1F) != 0)
+        {
+            return;
+        }
+
         if ((_instructionCount & 0x3FF) == 0)
+        {
+            Checkpoint();
+        }
+        else
+        {
+            CheckClock();
+        }
+    }
+
+    /// <summary>
+    /// The part of a <see cref="Checkpoint"/> cheap enough to do around every builtin call:
+    /// whether the run was cancelled or its time is up.
+    /// </summary>
+    /// <remarks>
+    /// A thousand instructions are nothing as bytecode and half a minute as a thousand calls
+    /// of a builtin that takes twenty milliseconds, so the clock is looked at on each call as
+    /// well as between instructions. It is the coarse system tick, a few nanoseconds to read;
+    /// <see cref="Checkpoint"/> decides by the exact one.
+    /// </remarks>
+    internal void CheckClock()
+    {
+        if (Cancellation.IsCancellationRequested
+            || (_deadline != 0 && Environment.TickCount64 >= _coarseDeadline))
         {
             Checkpoint();
         }
     }
 
+    /// <summary>
+    /// <paramref name="most"/>, or the time the running program has left when that is less:
+    /// what one uninterruptible host operation, a regular expression's match, may take.
+    /// </summary>
+    internal static TimeSpan TimeLeft(TimeSpan most)
+    {
+        if (s_running is not { _deadline: not 0 } machine)
+        {
+            return most;
+        }
+
+        machine.CheckClock();
+        var left = System.Diagnostics.Stopwatch.GetElapsedTime(System.Diagnostics.Stopwatch.GetTimestamp(), machine._deadline);
+
+        return left >= most ? most : left > TimeSpan.FromMilliseconds(1) ? left : TimeSpan.FromMilliseconds(1);
+    }
+
     /// <summary>When the run must end by (a <see cref="System.Diagnostics.Stopwatch"/> timestamp), or 0 for no deadline.</summary>
     private long _deadline;
+
+    /// <summary><see cref="_deadline"/> on <see cref="Environment.TickCount64"/>'s clock, for <see cref="CheckClock"/>.</summary>
+    private long _coarseDeadline;
 
     /// <summary>The thread whose allocation counter <see cref="_allocationMark"/> was read on.</summary>
     private int _allocationThread = -1;
@@ -193,11 +249,26 @@ public sealed class VirtualMachine
     /// <summary>Notes the entry into a builtin, returning the mark to restore when it returns.</summary>
     private long EnterBuiltin()
     {
+        // A wrapped callable calling a wrapped callable recurses here without a frame of the
+        // program's between, so the host stack is looked at too.
+        RecursionGuard.EnsureStack();
+        CheckClock();
+
         var outer = _builtinMark;
 
         if (_limits.MaxMemory is not null)
         {
-            _builtinMark = GC.GetAllocatedBytesForCurrentThread();
+            var allocated = GC.GetAllocatedBytesForCurrentThread();
+
+            // What the calls before this one allocated: builtins that each return a large
+            // result reach the limit in fewer calls than the instruction loop's next look.
+            if (allocated - _allocationMark >= _measuringInterval)
+            {
+                CheckMemory(insideBuiltin: outer >= 0);
+                allocated = GC.GetAllocatedBytesForCurrentThread();
+            }
+
+            _builtinMark = allocated;
         }
 
         return outer;
@@ -264,6 +335,7 @@ public sealed class VirtualMachine
         {
             _deadline = System.Diagnostics.Stopwatch.GetTimestamp()
                 + (long)(timeout.TotalSeconds * System.Diagnostics.Stopwatch.Frequency);
+            _coarseDeadline = Environment.TickCount64 + (long)Math.Min(timeout.TotalMilliseconds, long.MaxValue / 2);
         }
     }
 
@@ -322,7 +394,7 @@ public sealed class VirtualMachine
     /// <remarks>
     /// The trigger is the thread's own allocation counter, so a run that allocates nothing
     /// pays nothing and one sharing the process with other tenants is not charged for
-    /// theirs. The measurement walks what the program can reach (<see cref="MemoryEstimator"/>):
+    /// theirs. The measurement walks what the program can reach (<see cref="MemoryMeter"/>):
     /// it is approximate, but it is this program's memory and nobody else's, and since it
     /// runs at most once per quarter of the limit allocated, its cost is amortised.
     /// </remarks>
@@ -348,7 +420,7 @@ public sealed class VirtualMachine
             ObserveHeap(allocated);
         }
 
-        if (allocated - _allocationMark < Math.Max(limit / 4, 4L << 20))
+        if (allocated - _allocationMark < _measuringInterval)
         {
             return;
         }
@@ -358,7 +430,7 @@ public sealed class VirtualMachine
         // A builtin's work in progress is not reachable from the program yet; count it.
         var inFlight = insideBuiltin ? InFlight(allocated) : 0;
 
-        var used = MemoryEstimator.Estimate(this, limit - inFlight) + inFlight;
+        var used = MemoryMeter.Estimate(this, limit - inFlight, ref _objectsMeasured) + inFlight;
 
         // The measurement allocates too; what it allocated is not the program's, and must
         // not count towards the next one or the next one comes at once, and so on.
@@ -429,6 +501,7 @@ public sealed class VirtualMachine
         _depth = 0;
         _stdout.Clear();
         _stderr.Clear();
+        _outputCharacters = 0;
         CallStack.Clear();
     }
 
@@ -453,11 +526,74 @@ public sealed class VirtualMachine
     /// <summary>Frames currently executing, innermost last. Used to build tracebacks.</summary>
     internal List<Frame> CallStack { get; } = [];
 
-    /// <summary>Writes to the captured standard output.</summary>
-    public void Write(string text) => _stdout.Append(text);
+    /// <summary>Writes to the captured standard output, up to <see cref="ExecutionLimits.MaxOutputCharacters"/>.</summary>
+    public void Write(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
 
-    /// <summary>Writes to the captured standard error.</summary>
-    public void WriteError(string text) => _stderr.Append(text);
+        ChargeOutput(text.Length);
+        _stdout.Append(text);
+    }
+
+    /// <summary>Writes to the captured standard error, which shares standard output's limit.</summary>
+    public void WriteError(string text)
+    {
+        ArgumentNullException.ThrowIfNull(text);
+
+        ChargeOutput(text.Length);
+        _stderr.Append(text);
+    }
+
+    /// <summary>
+    /// Charges output the run is about to produce, ending the run when it would pass
+    /// <see cref="ExecutionLimits.MaxOutputCharacters"/>.
+    /// </summary>
+    /// <remarks>
+    /// The host holds what a program prints until the run ends, outside the memory the
+    /// program can reach, so nothing else bounds it. The run ends as at any resource limit,
+    /// with an error the program cannot catch: a shortened output would pass for all of it.
+    /// </remarks>
+    internal void ChargeOutput(long characters)
+    {
+        if (_outputCharacters + characters > _limits.MaxOutputCharacters)
+        {
+            throw OutputLimit(_limits);
+        }
+
+        _outputCharacters += characters;
+    }
+
+    internal static ResourceLimitExceededException OutputLimit(ExecutionLimits limits) =>
+        new(new PyException(
+            PyExceptionType.MemoryError,
+            $"output limit exceeded: more than {limits.MaxOutputCharacters} characters"));
+
+    /// <summary>Gives back what <see cref="ChargeOutput"/> took for output that is no longer held.</summary>
+    internal void RefundOutput(long characters) => _outputCharacters -= characters;
+
+    /// <summary>
+    /// Runs <paramref name="query"/> with no way for it to execute any of the program's code:
+    /// the first instruction any frame tries to run raises instead.
+    /// </summary>
+    /// <remarks>
+    /// For host questions about the program's objects — code completion — that must not have
+    /// effects. Nothing is counted against the program, and its clock does not run.
+    /// </remarks>
+    internal T Inert<T>(Func<T> query)
+    {
+        var (instructions, deadline) = (_instructionCount, _deadline);
+        (_instructionCount, _deadline) = (_limits.MaxInstructions, 0);
+
+        try
+        {
+            using var running = Enter();
+            return query();
+        }
+        finally
+        {
+            (_instructionCount, _deadline) = (instructions, deadline);
+        }
+    }
 
     /// <summary>Runs a module's code object in the program's own namespace.</summary>
     public PyObject RunModule(CodeObject code) => RunModule(code, Globals);
@@ -640,11 +776,20 @@ public sealed class VirtualMachine
             case PyExceptionType exceptionType:
                 return exceptionType.Instantiate(arguments);
 
+            // A wrapper around a function costs no level of its own — the function's call is
+            // charged — but a wrapper around a wrapper recurses here before anything else
+            // would be, and a program can nest them a million deep.
             case PyMethod method:
+            {
+                using var level = method.Function is PyMethod or PyStaticMethod ? EnterRecursion() : default;
                 return Call(method.Function, [method.Self, .. arguments], keywords);
+            }
 
             case PyStaticMethod staticMethod:
+            {
+                using var level = staticMethod.Function is PyMethod or PyStaticMethod ? EnterRecursion() : default;
                 return Call(staticMethod.Function, arguments, keywords);
+            }
 
             default:
                 return CallThroughDunder(callable, arguments, keywords);
@@ -1458,6 +1603,9 @@ public sealed class VirtualMachine
         /// </remarks>
         public Dictionary<string, PyCell> Cells =>
             _cells ??= new Dictionary<string, PyCell>(StringComparer.Ordinal);
+
+        /// <summary>The cells there are, without making the dictionary real.</summary>
+        internal IEnumerable<PyCell> CapturedCells => _cells is null ? [] : _cells.Values;
 
         public bool TryGetCell(string name, out PyCell cell)
         {
@@ -3364,7 +3512,14 @@ public sealed record ExecutionLimits
     /// <summary>Maximum Python call depth. Default 200.</summary>
     public int MaxRecursionDepth { get; init; } = 200;
 
-    /// <summary>Maximum characters written to stdout and stderr. Default 10 MB.</summary>
+    /// <summary>
+    /// Maximum characters of output: stdout, stderr and a session's displays together.
+    /// Default 10 million.
+    /// </summary>
+    /// <remarks>
+    /// Reaching it ends the run with a <c>MemoryError</c> the program cannot catch; what was
+    /// written before is still in the result.
+    /// </remarks>
     public int MaxOutputCharacters { get; init; } = 10_000_000;
 
     /// <summary>

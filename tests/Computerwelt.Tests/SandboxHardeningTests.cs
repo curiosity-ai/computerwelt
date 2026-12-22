@@ -54,6 +54,37 @@ public sealed class SandboxHardeningTests
     }
 
     [Fact]
+    public async Task A_call_no_instruction_interrupts_ends_at_the_shell_timeout()
+    {
+        var watch = Stopwatch.StartNew();
+        var (status, stdout, _) = await Python("x = (1 << 400000) - 1\nprint(pow(3, x, x - 2))");
+
+        Assert.NotEqual(0, status);
+        Assert.Equal(string.Empty, stdout);
+        Assert.True(watch.Elapsed < TimeSpan.FromSeconds(15), $"ran {watch.Elapsed}");
+    }
+
+    [Fact]
+    public async Task Output_past_the_python_limit_ends_the_command()
+    {
+        var bash = Bash.CreateBuilder().WithPython(new PythonOptions { MaxOutputCharacters = 10_000 }).Build();
+
+        var result = await bash.ExecAsync("python -c \"while True: print('x' * 100)\"");
+
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.Contains("output limit exceeded", result.Stderr.ToString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task An_error_that_cannot_describe_itself_is_still_reported_as_python_would()
+    {
+        var (status, _, stderr) = await Python("class X(Exception):\n    def __str__(s): raise ValueError('b')\nraise X()");
+
+        Assert.Equal(1, status);
+        Assert.Equal("X: <exception str() failed>", stderr.TrimEnd('\n').Split('\n')[^1]);
+    }
+
+    [Fact]
     public async Task A_path_with_a_nul_never_reaches_the_shell_filesystem()
     {
         var (status, stdout, stderr) = await Python("""

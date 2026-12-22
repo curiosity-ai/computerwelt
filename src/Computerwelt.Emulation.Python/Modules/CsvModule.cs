@@ -477,6 +477,8 @@ internal sealed class CsvReader : PyIterator
     /// <summary>Parses the next record, or returns null at the end of the input.</summary>
     public override PyObject? Next()
     {
+        RecursionGuard.EnsureStack();
+        VirtualMachine.Tick();
         _fields = [];
         _field.Clear();
         _mode = State.StartRecord;
@@ -708,6 +710,7 @@ internal sealed class CsvReader : PyIterator
 
     private void SaveField()
     {
+        VirtualMachine.Tick();
         var text = _field.ToString();
         _field.Clear();
 
@@ -1095,7 +1098,7 @@ internal sealed class CsvSniffer(CsvModule.CsvState state) : PyObject
 
     private static readonly string[] Preferred = [",", "\t", ";", " ", ":"];
 
-    private static readonly Regex[] QuotePatterns =
+    private static readonly BoundedRegex[] QuotePatterns =
     [
         new(@"(?<delim>[^\w\n""'])(?<space> ?)(?<quote>[""']).*?\k<quote>\k<delim>", RegexOptions.Singleline | RegexOptions.Multiline, MatchTimeout),
         new(@"(?:^|\n)(?<quote>[""']).*?\k<quote>(?<delim>[^\w\n""'])(?<space> ?)", RegexOptions.Singleline | RegexOptions.Multiline, MatchTimeout),
@@ -1191,12 +1194,12 @@ internal sealed class CsvSniffer(CsvModule.CsvState state) : PyObject
 
     private static (string Quote, bool DoubleQuote, string Delimiter, bool SkipSpace) GuessQuoteAndDelimiter(string data, string? delimiters)
     {
-        MatchCollection? matches = null;
-        Regex? used = null;
+        List<Match>? matches = null;
+        BoundedRegex? used = null;
 
         foreach (var pattern in QuotePatterns)
         {
-            var found = pattern.Matches(data);
+            var found = pattern.Matches(data).ToList();
 
             if (found.Count > 0)
             {
@@ -1214,9 +1217,9 @@ internal sealed class CsvSniffer(CsvModule.CsvState state) : PyObject
         var quotes = new Dictionary<string, int>(StringComparer.Ordinal);
         var delims = new Dictionary<string, int>(StringComparer.Ordinal);
         var spaces = 0;
-        var hasDelimiter = used.GetGroupNames().Contains("delim");
+        var hasDelimiter = used.Full.GetGroupNames().Contains("delim");
 
-        foreach (Match match in matches)
+        foreach (var match in matches)
         {
             var quote = match.Groups["quote"].Value;
 
@@ -1270,7 +1273,7 @@ internal sealed class CsvSniffer(CsvModule.CsvState state) : PyObject
         // An extra quote between delimiters means the quote is doubled to escape it.
         var escaped = Regex.Escape(delimiter);
         var quoteEscaped = Regex.Escape(quoteChar);
-        var doubled = new Regex(
+        var doubled = new BoundedRegex(
             $@"(({escaped})|^)\W*{quoteEscaped}[^{escaped}\n]*{quoteEscaped}[^{escaped}\n]*{quoteEscaped}\W*(({escaped})|$)",
             RegexOptions.Multiline,
             MatchTimeout);

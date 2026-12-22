@@ -12,6 +12,7 @@ namespace Computerwelt.Emulation.Python.Tests;
 /// Every program here used to end the host process — a stack overflow, which .NET cannot
 /// catch — or to run past its timeout, or to exhaust the host's memory.
 /// </remarks>
+[Collection(TimedCollection.Name)]
 public sealed class ResourceLimitTests
 {
     private static string Repeat(string text, int count) => string.Concat(Enumerable.Repeat(text, count));

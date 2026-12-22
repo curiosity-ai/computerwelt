@@ -534,7 +534,7 @@ public static class Operators
         // Squaring a number thirty times over is a few lines; the product has at most
         // bits(x) + bits(y) bits, which is checked before it is computed.
         VirtualMachine.CheckAllocation((x.GetBitLength() + y.GetBitLength()) / 8 * BigProductCost);
-        return PyInt.From(x * y);
+        return PyInt.From(BigMath.Multiply(x, y));
     }
 
     private static PyObject Multiply(PyObject left, PyObject right)
@@ -738,9 +738,9 @@ public static class Operators
         // Python floors toward negative infinity; C# truncates toward zero.
         var x = AsInt(left);
         var y = AsInt(right);
-        var quotient = BigInteger.Divide(x, y);
+        var quotient = BigMath.DivRem(x, y, out var remainder);
 
-        if ((x % y) != 0 && ((x < 0) != (y < 0)))
+        if (!remainder.IsZero && ((x.Sign < 0) != (y.Sign < 0)))
         {
             quotient -= 1;
         }
@@ -786,7 +786,7 @@ public static class Operators
         // The result takes the sign of the divisor, as Python specifies.
         var x = AsInt(left);
         var y = AsInt(right);
-        var remainder = BigInteger.Remainder(x, y);
+        var remainder = BigMath.Remainder(x, y);
 
         if (!remainder.IsZero && ((remainder < 0) != (y < 0)))
         {

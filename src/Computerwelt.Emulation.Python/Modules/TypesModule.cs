@@ -173,12 +173,21 @@ public sealed class PySimpleNamespace : PyObject, IPyHostTyped
 public sealed class PyMappingProxy(PyObject mapping, VirtualMachine machine, PyType type) : PyObject, IPyHostTyped, IPyMapping
 {
     /// <inheritdoc />
-    public PyDict Snapshot() => mapping switch
+    /// <remarks>
+    /// A proxy may view a proxy viewing a proxy, a million deep; every forward below recurses
+    /// once per layer, so each is charged a level (<see cref="RecursionGuard"/>).
+    /// </remarks>
+    public PyDict Snapshot()
     {
-        PyDict dict => dict.Copy(),
-        IPyMapping inner => inner.Snapshot(),
-        _ => new PyDict(),
-    };
+        using var level = RecursionGuard.Descend();
+
+        return mapping switch
+        {
+            PyDict dict => dict.Copy(),
+            IPyMapping inner => inner.Snapshot(),
+            _ => new PyDict(),
+        };
+    }
 
     /// <inheritdoc />
     PyObject IPyHostTyped.Type => type;
@@ -194,22 +203,46 @@ public sealed class PyMappingProxy(PyObject mapping, VirtualMachine machine, PyT
     }
 
     /// <inheritdoc />
-    public override string Display() => mapping.Display();
+    public override string Display()
+    {
+        using var level = RecursionGuard.Descend();
+        return mapping.Display();
+    }
 
     /// <inheritdoc />
-    public override bool IsTruthy() => mapping.IsTruthy();
+    public override bool IsTruthy()
+    {
+        using var level = RecursionGuard.Descend();
+        return mapping.IsTruthy();
+    }
 
     /// <inheritdoc />
-    public override int? Length() => mapping.Length();
+    public override int? Length()
+    {
+        using var level = RecursionGuard.Descend();
+        return mapping.Length();
+    }
 
     /// <inheritdoc />
-    public override IEnumerable<PyObject>? Iterate() => mapping.Iterate();
+    public override IEnumerable<PyObject>? Iterate()
+    {
+        using var level = RecursionGuard.Descend();
+        return mapping.Iterate();
+    }
 
     /// <inheritdoc />
-    public override bool Contains(PyObject item) => mapping.Contains(item);
+    public override bool Contains(PyObject item)
+    {
+        using var level = RecursionGuard.Descend();
+        return mapping.Contains(item);
+    }
 
     /// <inheritdoc />
-    public override PyObject GetItem(PyObject index) => mapping.GetItem(index);
+    public override PyObject GetItem(PyObject index)
+    {
+        using var level = RecursionGuard.Descend();
+        return mapping.GetItem(index);
+    }
 
     /// <inheritdoc />
     public override void SetItem(PyObject index, PyObject value) =>
@@ -220,20 +253,28 @@ public sealed class PyMappingProxy(PyObject mapping, VirtualMachine machine, PyT
         throw new PyRaise(PyErrors.TypeError("'mappingproxy' object does not support item deletion"));
 
     /// <inheritdoc />
-    public override bool PyEquals(PyObject other) =>
-        other is PyMappingProxy proxy ? SameOrEqual(mapping, proxy.Inner) : SameOrEqual(mapping, other);
+    public override bool PyEquals(PyObject other)
+    {
+        using var level = RecursionGuard.Descend();
+        return other is PyMappingProxy proxy ? SameOrEqual(mapping, proxy.Inner) : SameOrEqual(mapping, other);
+    }
 
     internal PyObject Inner => mapping;
 
     /// <inheritdoc />
-    public override PyObject? GetAttribute(string name) => name switch
+    public override PyObject? GetAttribute(string name)
     {
-        // Reading methods only: the view hands out the mapping's own, and nothing that writes.
-        "get" or "keys" or "values" or "items" or "copy" =>
-            mapping.GetAttribute(name) ?? BuiltinMethods.TryBind(machine, mapping, name),
-        "__class__" => type,
-        _ => null,
-    };
+        using var level = RecursionGuard.Descend();
+
+        return name switch
+        {
+            // Reading methods only: the view hands out the mapping's own, and nothing that writes.
+            "get" or "keys" or "values" or "items" or "copy" =>
+                mapping.GetAttribute(name) ?? BuiltinMethods.TryBind(machine, mapping, name),
+            "__class__" => type,
+            _ => null,
+        };
+    }
 }
 
 /// <summary>A small extension for building a value and filling it in one expression.</summary>

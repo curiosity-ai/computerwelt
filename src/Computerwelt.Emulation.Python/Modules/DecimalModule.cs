@@ -240,7 +240,7 @@ public static class DecimalModule
 
         var negative = double.IsNegative(value);
         var (numerator, denominator) = FractionsModule.Ratio(Math.Abs(value));
-        var common = BigInteger.GreatestCommonDivisor(numerator, denominator);
+        var common = BigMath.Gcd(numerator, denominator);
         (numerator, denominator) = common.IsZero ? (numerator, denominator) : (numerator / common, denominator / common);
 
         // The denominator is a power of two, 2**k, and n / 2**k is n * 5**k / 10**k exactly.

@@ -36,6 +36,9 @@ public sealed partial class PythonSession : IDisposable
     private readonly PyDict _history = new();
     private int _stdoutMark;
     private int _stderrMark;
+
+    /// <summary>What the displays now in <see cref="_outputs"/> were charged, given back by <c>clear_output()</c>.</summary>
+    private long _displayed;
     private bool _disposed;
 
     internal PythonSession(VirtualMachine machine)
@@ -86,90 +89,83 @@ public sealed partial class PythonSession : IDisposable
         _outputs.Clear();
         _stdoutMark = 0;
         _stderrMark = 0;
+        _displayed = 0;
 
         PyObject value = PyNone.Instance;
-        string? error = null;
-        string? errorName = null;
-        PyException? exception = null;
+        CellFailure? failure = null;
 
         try
         {
-            // Parsed and compiled under the cell's clock, as exec()'s source is.
-            Compilation.CodeObject code;
-
-            using (_machine.Enter())
+            try
             {
+                // Parsed and compiled under the cell's clock, as exec()'s source is.
                 _machine.StartClock();
-                code = Compiler.CompileModule(Parser.Parse(source), fileName);
-            }
+                var code = Compiler.CompileModule(Parser.Parse(source), fileName);
+                value = _machine.RunModule(code, _machine.Globals);
+                FlushStreams();
 
-            value = _machine.RunModule(code, _machine.Globals);
-        }
-        catch (PythonSyntaxError syntax)
-        {
-            errorName = "SyntaxError";
-            error = $"  File \"{fileName}\", line {syntax.Line}\nSyntaxError: {syntax.Message}";
-        }
-        catch (PyRaise raise) when (raise.Exception.IsInstanceOf(PyExceptionType.SystemExit))
-        {
-            // `sys.exit()` in a notebook ends the cell, not the session.
-            exception = raise.Exception;
-            errorName = "SystemExit";
-            error = "SystemExit: " + raise.Exception.Display();
-        }
-        catch (PyRaise raise)
-        {
-            exception = raise.Exception;
-            errorName = raise.Exception.TypeName;
-            error = raise.Exception.FormatTraceback(fileName);
+                // A trailing expression's value is the cell's result, unless the line ends in
+                // `;` — the notebook convention for "run this, but do not show it". Showing it
+                // calls the value's own representation methods, so it is part of the cell: under
+                // its limits, interrupted with it, and failing it when they raise.
+                if (value is not PyNone && !EndsWithSemicolon(source))
+                {
+                    var bundle = Bundle(value);
+                    FlushStreams();
+                    _outputs.Add(new CellOutput(CellOutputKind.Result, bundle));
+                    _machine.Globals.Set(new PyStr("_"), value);
+                    _machine.Globals.Set(new PyStr($"_{number}"), value);
+                    _history.Set(PyInt.From(number), value);
+                }
+            }
+            catch (PythonSyntaxError syntax)
+            {
+                failure = new("SyntaxError", $"  File \"{fileName}\", line {syntax.Line}\nSyntaxError: {syntax.Message}");
+            }
+            catch (PyRaise raise) when (raise.Exception.IsInstanceOf(PyExceptionType.SystemExit))
+            {
+                // `sys.exit()` in a notebook ends the cell, not the session.
+                failure = new("SystemExit", "SystemExit: " + PythonRunner.MessageOf(raise.Exception), raise.Exception);
+            }
+            catch (PyRaise raise)
+            {
+                failure = new(raise.Exception.TypeName, PythonRunner.FormatTraceback(_machine, raise.Exception, fileName), raise.Exception);
+            }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            errorName = "KeyboardInterrupt";
-            error = "KeyboardInterrupt";
+            failure = new("KeyboardInterrupt", "KeyboardInterrupt");
         }
-        catch (Exception failure) when (PythonRunner.ResourceFailure(failure) is { } limit)
+        catch (Exception fatal) when (PythonRunner.ResourceFailure(fatal) is { } limit)
         {
-            exception = limit;
-            errorName = limit.TypeName;
-            error = limit.FormatTraceback(fileName);
+            failure = new(limit.TypeName, limit.FormatLimitTraceback(fileName), limit);
         }
         finally
         {
             _machine.Cancellation = default;
         }
 
-        FlushStreams();
-
-        // A trailing expression's value is the cell's result, unless the line ends in `;`
-        // — the notebook convention for "run this, but do not show it".
-        if (error is null && value is not PyNone && !EndsWithSemicolon(source))
+        if (failure is not null)
         {
-            _outputs.Add(new CellOutput(CellOutputKind.Result, Bundle(value)));
-            _machine.Globals.Set(new PyStr("_"), value);
-            _machine.Globals.Set(new PyStr($"_{number}"), value);
-            _history.Set(PyInt.From(number), value);
-        }
-
-        if (error is not null)
-        {
+            // What the cell printed before it failed comes before the error.
+            FlushStreams();
             _outputs.Add(new CellOutput(CellOutputKind.Error, new Dictionary<string, string>(StringComparer.Ordinal)
             {
-                ["text/plain"] = error,
-            }) { ErrorName = errorName });
+                ["text/plain"] = failure.Text,
+            }) { ErrorName = failure.Name });
         }
 
         return new CellResult
         {
             ExecutionCount = number,
-            Succeeded = error is null,
+            Succeeded = failure is null,
             Stdout = _machine.Stdout,
             Stderr = _machine.Stderr,
             Value = value,
             Outputs = [.. _outputs],
-            Exception = exception,
-            ErrorName = errorName,
-            Traceback = error,
+            Exception = failure?.Exception,
+            ErrorName = failure?.Name,
+            Traceback = failure?.Text,
         };
     }
 
@@ -200,12 +196,16 @@ public sealed partial class PythonSession : IDisposable
 
         var keep = new[] { "__name__", "__file__", "Out" };
 
-        foreach (var key in _machine.Globals.Entries.Select(static e => e.Key).ToList())
+        // Rebuilt rather than removed from: a name `globals()` was given need not be a string,
+        // and finding one that is not would call its own `__eq__`.
+        var kept = _machine.Globals.Entries
+            .Where(e => e.Key is PyStr name && keep.Contains(name.Value))
+            .ToList();
+        _machine.Globals.Clear();
+
+        foreach (var (key, value) in kept)
         {
-            if (!keep.Contains(key.Display()))
-            {
-                _machine.Globals.Remove(key);
-            }
+            _machine.Globals.Set(key, value);
         }
 
         _history.Clear();
@@ -231,13 +231,40 @@ public sealed partial class PythonSession : IDisposable
         if (ReferenceEquals(bundle, DisplayModule.ClearOutput))
         {
             _outputs.Clear();
+            _machine.RefundOutput(_displayed);
+            _displayed = 0;
             return;
         }
 
-        _outputs.Add(new CellOutput(CellOutputKind.Display, bundle ?? Bundle(value)));
+        var shown = bundle is null ? Bundle(value) : Charged(bundle);
+
+        // A representation method may itself have printed, or displayed, and that came first.
+        FlushStreams();
+        _outputs.Add(new CellOutput(CellOutputKind.Display, shown));
     }
 
-    private Dictionary<string, string> Bundle(PyObject value) => DisplayModule.Format(_machine, value);
+    private IReadOnlyDictionary<string, string> Bundle(PyObject value) => Charged(DisplayModule.Format(_machine, value));
+
+    /// <summary>What one display costs beyond its text, so a million empty ones are not free.</summary>
+    private const int DisplayOverhead = 64;
+
+    /// <summary>Charges a bundle to the cell's output limit, with what it printed.</summary>
+    private IReadOnlyDictionary<string, string> Charged(IReadOnlyDictionary<string, string> bundle)
+    {
+        long characters = DisplayOverhead;
+
+        foreach (var (mime, data) in bundle)
+        {
+            characters += mime.Length + data.Length;
+        }
+
+        _machine.ChargeOutput(characters);
+        _displayed += characters;
+        return bundle;
+    }
+
+    /// <summary>Why a cell ended early, as it is reported.</summary>
+    private sealed record CellFailure(string Name, string Text, PyException? Exception = null);
 
     /// <summary>Turns text printed since the last output into stream outputs, so order is kept.</summary>
     private void FlushStreams()
