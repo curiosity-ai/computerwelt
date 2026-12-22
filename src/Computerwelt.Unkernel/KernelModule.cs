@@ -26,9 +26,10 @@ public sealed class KernelModule
 
     readonly Dictionary<string, ReadOnlyMemory<byte>> _custom;
 
-    KernelModule(byte[] bytes)
+    KernelModule(byte[] bytes, bool trusted)
     {
         WireBytes = bytes;
+        _trusted = trusted;
         _custom = ReadCustomSections(bytes);
     }
 
@@ -108,20 +109,33 @@ public sealed class KernelModule
         return 0;
     }
 
-    /// <summary>Loads a module from its bytes (validated when it is decoded for a kernel).</summary>
-    public static KernelModule FromBytes(byte[] bytes)
+    /// <summary>
+    /// Loads a module from its bytes, which must not change afterwards. It is validated when the
+    /// first kernel boots from it, which takes a second or more for a whole kernel, and not again
+    /// for later ones: keep the <see cref="KernelModule"/> rather than loading it per kernel
+    /// (<see cref="KernelOptions.SkipValidation"/> leaves it out).
+    /// </summary>
+    public static KernelModule FromBytes(byte[] bytes) => FromBytes(bytes, trusted: false);
+
+    /// <summary>The package's own kernel: the build checked its bytes against a pinned SHA-256.</summary>
+    internal static KernelModule FromBundle(byte[] bytes) => FromBytes(bytes, trusted: true);
+
+    /// <summary>A module of the same bytes, with nothing decoded or compiled yet.</summary>
+    internal KernelModule Fresh() => new(WireBytes, _trusted);
+
+    static KernelModule FromBytes(byte[] bytes, bool trusted)
     {
         ArgumentNullException.ThrowIfNull(bytes);
         if (bytes.Length < 8 || bytes[0] != 0 || bytes[1] != (byte)'a' || bytes[2] != (byte)'s' || bytes[3] != (byte)'m')
             throw new InvalidDataException("not a WebAssembly module");
-        return new KernelModule(bytes);
+        return new KernelModule(bytes, trusted);
     }
 
     /// <summary>Loads a module from a file.</summary>
     public static KernelModule FromFile(string path) => FromBytes(File.ReadAllBytes(path));
 
     /// <summary>A custom section's payload, if the module has one of that name.</summary>
-    public ReadOnlyMemory<byte>? CustomSection(string name) => _custom.TryGetValue(name, out var s) ? s : null;
+    public ReadOnlyMemory<byte>? CustomSection(string name) => _custom.TryGetValue(name, out var s) ? s : (ReadOnlyMemory<byte>?)null;
 
     /// <summary>The bundled base initramfs (newc cpio), or null.</summary>
     public ReadOnlyMemory<byte>? BundledInitrd => CustomSection(InitrdSection);
@@ -172,8 +186,35 @@ public sealed class KernelModule
             if (!HasSmpPatch) return IsSmp ? this : null;
             lock (_smpLock)
             {
-                return _smp ??= new KernelModule(KernelPatch.SmpKernelFromBundle(WireBytes)!);
+                return _smp ??= new KernelModule(KernelPatch.SmpKernelFromBundle(WireBytes)!, _trusted);
             }
+        }
+    }
+
+    /// <summary>Whether this is the package's own kernel (or made from it), whose bytes the build pinned by their SHA-256.</summary>
+    readonly bool _trusted;
+
+    /// <summary>Whether the module needs no (further) validation: it is the package's own, or was validated.</summary>
+    internal bool Validated => _trusted || Volatile.Read(ref _validations) > 0;
+
+    /// <summary>How often the module was validated: once, however many kernels boot from it.</summary>
+    internal int Validations => Volatile.Read(ref _validations);
+    int _validations;
+    readonly object _validateLock = new();
+
+    /// <summary>
+    /// Validates the module unless it was already or is the package's own: once for every kernel
+    /// of it, since what is decoded does not change. Throws <see cref="Wacs.Core.Validation.ValidationException"/>
+    /// or <see cref="FormatException"/> if it is invalid. A whole kernel takes a second or more.
+    /// </summary>
+    internal void Validate(Wacs.Core.Runtime.RuntimeAttributes attributes)
+    {
+        if (Validated) return;
+        lock (_validateLock)
+        {
+            if (Validated) return;
+            Decode().ValidateAndThrow(attributes);
+            Volatile.Write(ref _validations, _validations + 1);
         }
     }
 

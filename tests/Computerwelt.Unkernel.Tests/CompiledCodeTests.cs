@@ -253,10 +253,10 @@ public class StackCheckTests
 
 /// <summary>
 /// A function over the outlining budget is split into region methods; compiled in the
-/// background, its regions are compiled there too (their warmer calls each with no frames,
-/// which a region returns from at once), and the code computes what it would otherwise.
+/// background, its regions are compiled there too (none of them is called for it), and the
+/// code computes what it would otherwise.
 /// </summary>
-public class RegionWarmerTests
+public class RegionCompileTests
 {
     const int Blocks = 300, Steps = 8;
 
@@ -339,29 +339,48 @@ public class RegionWarmerTests
     static long Placeholder(long x) => -1;
 
     [Fact]
-    public void AFunctionOverTheBudget_HasARegionWarmer()
-    {
-        var (runtime, engine, f) = Instantiate();
-        Assert.True(engine.CompileNow(f));
-        Action? warmer = engine.FindCode(f)!.RegionWarmer;
-        Assert.NotNull(warmer);
-        // Each region returns at once when called with no frames.
-        warmer();
-        Assert.Equal(Expected(5), runtime.Invoke(f, [new Value(5L)])[0].Data.Int64);
-    }
-
-    [Fact]
-    public async Task ABackgroundCompile_WarmsTheRegionsAndComputesTheSame()
+    public async Task ABackgroundCompile_CompilesTheRegionsAndComputesTheSame()
     {
         var (runtime, engine, f) = Instantiate();
         var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         Func<long, long> placeholder = Placeholder;
-        int warmed = 0;
-        Assert.True(engine.CompileInBackground(f, placeholder, d => Interlocked.Increment(ref warmed), ok => done.SetResult(ok)));
+        Assert.True(engine.CompileInBackground(f, placeholder, ok => done.SetResult(ok)));
         Assert.True(await done.Task.WaitAsync(TimeSpan.FromMinutes(2)));
-        Assert.Equal(1, warmed);
-        Assert.Null(engine.FindCode(f)!.RegionWarmer);
+        WasmCode code = engine.FindCode(f)!;
+        Assert.Null(code.DynamicMethods);
         Assert.Equal(Expected(7), runtime.Invoke(f, [new Value(7L)])[0].Data.Int64);
+
+        // Compiled again, on this thread: the function and its regions are the methods it lists.
+        var (_, other, g) = Instantiate();
+        WasmCode again = other.FindCode(g)!;
+        Assert.NotNull(again.Instance!.Compiler.CompileFunction(again, out _));
+        Assert.True(again.DynamicMethods!.Length > 1, "the function was not split into regions");
+    }
+
+    [Fact]
+    public async Task AFunctionCompiledInTheBackground_HasNothingLeftToCompileAtItsFirstCall()
+    {
+        var (runtime, engine, f) = Instantiate();
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        Assert.True(engine.CompileInBackground(f, (Func<long, long>)Placeholder, ok => done.SetResult(ok)));
+        Assert.True(await done.Task.WaitAsync(TimeSpan.FromMinutes(2)));
+        // What the first call of any function compiles of the engine's own is compiled by another's.
+        // It has all of its own methods left to compile (the function's and its regions').
+        var (first, firstEngine, g) = Instantiate();
+        first.GetExecContext();
+        Assert.True(firstEngine.CompileNow(g));
+        long before = System.Runtime.JitInfo.GetCompiledMethodCount(currentThread: true);
+        first.Invoke(g, [new Value(7L)]);
+        Assert.True(System.Runtime.JitInfo.GetCompiledMethodCount(currentThread: true) - before > 1);
+        // As is this thread's execution context.
+        engine.FindCode(f)!.Instance!.EnterThread();
+        _ = runtime.GetExecContext();
+        var entry = (Func<long, long>)engine.FindCode(f)!.Entry;
+        before = System.Runtime.JitInfo.GetCompiledMethodCount(currentThread: true);
+        long result = entry(7);
+        long compiled = System.Runtime.JitInfo.GetCompiledMethodCount(currentThread: true) - before;
+        Assert.Equal(Expected(7), result);
+        Assert.Equal(0, compiled);
     }
 }
 

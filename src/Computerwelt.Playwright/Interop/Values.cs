@@ -132,10 +132,17 @@ internal static class Values
 
         if (budget < 0)
         {
-            throw Errors.Fail(
-                $"the value the page returned is over PlaywrightOptions.MaxTransferBytes ({limit} bytes).");
+            throw OverLimit(limit);
         }
     }
+
+    /// <summary>What a value the page returned is refused with when it is over the cap.</summary>
+    public static PyRaise OverLimit(long limit) => Errors.Fail(
+        $"the value the page returned is over PlaywrightOptions.MaxTransferBytes ({limit} bytes).");
+
+    /// <summary>What JSON text over the cap is refused with.</summary>
+    public static PyRaise TextOverLimit(string where, long limit) => Errors.Fail(
+        $"{where}: the text is over PlaywrightOptions.MaxTransferBytes ({limit} bytes).");
 
     private static PyObject FromJson(JsonElement element, ref long budget, long limit, int depth)
     {
@@ -214,7 +221,10 @@ internal static class Values
     public static PyList FromStrings(IEnumerable<string?> values) =>
         new([.. values.Select(static value => value is null ? (PyObject)PyNone.Instance : new PyStr(value))]);
 
-    /// <summary>A <c>str</c>, or <c>None</c> when the driver had nothing to report.</summary>
+    /// <summary>
+    /// A <c>str</c>, or <c>None</c> when the driver had nothing to report. For the driver's own words;
+    /// what a page wrote is held to the transfer cap (<c>PlaywrightObject.Held</c>).
+    /// </summary>
     public static PyObject FromOptional(string? value) => value is null ? PyNone.Instance : new PyStr(value);
 
     /// <summary>Parses JSON the driver returned as text — a response body, a storage state.</summary>
@@ -225,7 +235,7 @@ internal static class Values
     {
         if (limit != long.MaxValue && Encoding.UTF8.GetByteCount(text) > limit)
         {
-            throw Errors.Fail($"{where}: the text is over PlaywrightOptions.MaxTransferBytes ({limit} bytes).");
+            throw TextOverLimit(where, limit);
         }
 
         try

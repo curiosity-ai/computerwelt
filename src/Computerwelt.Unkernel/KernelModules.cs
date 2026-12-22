@@ -23,6 +23,6 @@ public static class KernelModules
             ?? throw new InvalidOperationException("this build of Computerwelt.Unkernel carries no kernel (unkernel.wasm was not embedded); set COMPUTERWELT_UNKERNEL_WASM or pass KernelOptions.Module");
         var bytes = new byte[s.Length];
         s.ReadExactly(bytes);
-        return KernelModule.FromBytes(bytes);
+        return KernelModule.FromBundle(bytes);
     }
 }

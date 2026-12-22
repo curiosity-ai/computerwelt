@@ -86,6 +86,14 @@ namespace Wacs.Core
 
         public static uint MaximumFunctionLocals = 2048;
 
+        /// <summary>
+        /// Computerwelt: the most locals the functions of one module may declare together. A few
+        /// bytes declare <see cref="MaximumFunctionLocals"/> of them, so without it a module of a
+        /// MiB makes the host hold hundreds of times that. Far above what modules have: the
+        /// bundled kernel's functions together declare under an eighth of it.
+        /// </summary>
+        public const long MaximumModuleLocals = 4 << 20;
+
         public static readonly SectionId[] SectionOrder = new[]
         {
             SectionId.Type,

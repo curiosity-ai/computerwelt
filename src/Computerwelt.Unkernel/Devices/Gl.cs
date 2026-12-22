@@ -95,6 +95,8 @@ public sealed class VtestStats
     public int Clients;
     /// <summary>Clients opened since the start.</summary>
     public long Opened;
+    /// <summary>Clients refused, past <see cref="VtestStreamHost.MaxClientsPerStream"/> or <see cref="VtestStreamHost.MaxClients"/>.</summary>
+    public long Refused;
 }
 
 /// <summary>The stream link's message types (gl-stream.ts MUX).</summary>
@@ -169,6 +171,17 @@ internal sealed class VtestDeframer
 /// </summary>
 public sealed class VtestStreamHost
 {
+    /// <summary>
+    /// The most clients one stream has open at once. Each is a context and its resources in the
+    /// host's renderer, and any guest process can open them: past this an OPEN is answered with a
+    /// CLOSE, as if the renderer had dropped the client. (A guest's forwarder carries all of its GL
+    /// programs over one stream.)
+    /// </summary>
+    public const int MaxClientsPerStream = 128;
+
+    /// <summary>The most clients open at once over all streams.</summary>
+    public const int MaxClients = 256;
+
     sealed record Route(uint StreamId, Action<byte, uint, byte[]?> Send, Dictionary<uint, Client> Mine);
 
     sealed class Client(int id, IVtestClient? renderer)
@@ -240,6 +253,12 @@ public sealed class VtestStreamHost
                         Client client;
                         lock (_gate)
                         {
+                            if (mine.Count >= MaxClientsPerStream || Stats.Clients >= MaxClients)
+                            {
+                                Stats.Refused++;
+                                Send(VtestMux.Close, id, null);
+                                continue;
+                            }
                             client = new Client(_nextId++, null);
                             mine[id] = client;
                             _routes[client.Id] = new Route(id, Send, mine);

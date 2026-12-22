@@ -23,7 +23,8 @@
 // handler's cancellation token fires.
 //
 // What the guest sends is a claim, not a credential: any guest process can
-// connect to port 1020 and say any name, arguments, cwd, pid or uid. What it
+// connect to port 1020 and say any name, arguments, cwd, pid or uid (the pid
+// and the user come from the guest kernel instead). What it
 // cannot do is make the host run anything the host did not register: a name
 // not in the table is answered with ERROR, and the links `kwbox cmd sync`
 // makes are only a convenience (a guest that makes its own runs nothing new).
@@ -77,11 +78,17 @@ public readonly record struct HostCommandResult
     public static implicit operator HostCommandResult(int exitCode) => Exit(exitCode);
 }
 
+/// <summary>The user a guest process runs as, read from the guest kernel (<see cref="HostCommandContext.GetUserAsync"/>).</summary>
+/// <param name="Uid">Its file-system uid: the effective one, unless the process set another.</param>
+/// <param name="Gid">Its file-system gid.</param>
+public readonly record struct GuestUser(uint Uid, uint Gid);
+
 /// <summary>What a host command gets: the guest process that runs it (commands.ts HostCommandContext).</summary>
 /// <remarks>
-/// Everything here but the streams and the file system is what the guest process said
-/// about itself: a guest program can connect to the command port and claim any argument,
-/// directory, pid or uid. Treat it as input, not as identity.
+/// The pid, the user (<see cref="GetUserAsync"/>) and the file system are the guest kernel's word
+/// about the process that opened the connection. The rest is what the process said about itself: a
+/// guest program can connect to the command port and claim any argument, environment, directory
+/// or terminal. Treat that as input, not as identity.
 /// </remarks>
 public sealed class HostCommandContext
 {
@@ -89,7 +96,7 @@ public sealed class HostCommandContext
     IFileSystem? _fs;
 
     internal HostCommandContext(Kernel kernel, string name, IReadOnlyList<string> args, IReadOnlyDictionary<string, string> env, string cwd,
-        uint pid, uint uid, uint gid, int ttys, int rows, int cols, Stream stdin, Stream stdout, Stream stderr, CancellationToken cancellationToken)
+        uint pid, int ttys, int rows, int cols, Stream stdin, Stream stdout, Stream stderr, CancellationToken cancellationToken)
     {
         _kernel = kernel;
         Name = name;
@@ -97,8 +104,6 @@ public sealed class HostCommandContext
         Environment = env;
         WorkingDirectory = cwd;
         Pid = pid;
-        Uid = uid;
-        Gid = gid;
         StdinIsTerminal = (ttys & 1) != 0;
         StdoutIsTerminal = (ttys & 2) != 0;
         StderrIsTerminal = (ttys & 4) != 0;
@@ -122,14 +127,47 @@ public sealed class HostCommandContext
     /// <summary>The guest process's working directory (a guest path).</summary>
     public string WorkingDirectory { get; }
 
-    /// <summary>The guest process's pid.</summary>
+    /// <summary>The guest process's pid, in the guest's initial pid namespace: the one the guest kernel says opened the connection.</summary>
     public uint Pid { get; }
 
-    /// <summary>The user the guest process runs as.</summary>
-    public uint Uid { get; }
+    Task<GuestUser>? _user;
+    readonly object _userLock = new();
 
-    /// <summary>The group the guest process runs as.</summary>
-    public uint Gid { get; }
+    /// <summary>
+    /// The user the guest process runs as, read from the guest kernel (its /proc entry, by a
+    /// file server that runs as root there): never what the process said, which upstream hands on
+    /// as <c>uid</c> and <c>gid</c>. Looked up when first asked for, and once: a few round trips to
+    /// the guest, and the start of that server for the first command of a kernel that needs it.
+    /// Throws a <see cref="HostCommandException"/> (EREMOTE) when it cannot be told: decide nothing by it then.
+    /// </summary>
+    public Task<GuestUser> GetUserAsync(CancellationToken cancellationToken = default)
+    {
+        Task<GuestUser> user;
+        // The lookup serves every caller: it ends with the guest process, not with one of them.
+        lock (_userLock) user = _user ??= LookUpUserAsync();
+        return user.WaitAsync(cancellationToken);
+    }
+
+    async Task<GuestUser> LookUpUserAsync()
+    {
+        try
+        {
+            GuestUser user = await _kernel.GuestFileServers.UserOfAsync(Pid, Name, CancellationToken).ConfigureAwait(false);
+            // Gone meanwhile, its pid may have been another process's when it was read.
+            CancellationToken.ThrowIfCancellationRequested();
+            return user;
+        }
+        catch (Exception e) when (e is FileSystemException or GuestProcessException or VsockException or IOException)
+        {
+            throw new HostCommandException("EREMOTE", $"{Name}: the guest process's user is not known: {e.Message}", e);
+        }
+    }
+
+    /// <summary>The user, where the caller read it already.</summary>
+    internal void SetUser(GuestUser user)
+    {
+        lock (_userLock) _user = Task.FromResult(user);
+    }
 
     /// <summary>Whether the guest process's stdin is a terminal.</summary>
     public bool StdinIsTerminal { get; }
@@ -379,7 +417,8 @@ internal sealed class HostCommandTable
                 conn.Reset();
                 continue;
             }
-            _ = Task.Run(async () =>
+            // Counted (Kernel.DisposeAsync waits for it), and on the thread pool: this loop goes on.
+            bool counted = _kernel.HostWork.TryRun(() => Task.Run(async () =>
             {
                 try
                 {
@@ -394,7 +433,8 @@ internal sealed class HostCommandTable
                 {
                     Interlocked.Decrement(ref _serving);
                 }
-            });
+            }), out _);
+            if (!counted) conn.Reset();
         }
     }
 
@@ -623,12 +663,14 @@ internal sealed class CommandProcess(HostCommandTable table, VsockConnection con
         _ = conn.Closed.ContinueWith(_ => _gone.Cancel(), CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
         string cwd = Encoding.UTF8.GetString(start.AsSpan(20));
         var ctx = new HostCommandContext(table.Kernel, _name, argv.GetRange(1, argv.Count - 1), env, cwd.Length > 0 ? cwd : "/",
-            pid, BinaryPrimitives.ReadUInt32LittleEndian(start.AsSpan(12)),
-            BinaryPrimitives.ReadUInt32LittleEndian(start.AsSpan(16)), ttys,
+            pid, ttys, // not START's uid and gid (at 12 and 16), a claim: HostCommandContext.GetUserAsync
             BinaryPrimitives.ReadUInt16LittleEndian(start.AsSpan(4)), BinaryPrimitives.ReadUInt16LittleEndian(start.AsSpan(6)),
             new StdinStream(this), new OutputStream(this, HostCommandTable.Data), new OutputStream(this, HostCommandTable.Stderr), _gone.Token);
         if (table.Kernel.RootFileSystem is not null)
-            ctx.HostRootView = await table.Kernel.GuestFileServers.IsInitialRootAsync(pid, _name, _gone.Token).ConfigureAwait(false);
+        {
+            (ctx.HostRootView, GuestUser user) = await table.Kernel.GuestFileServers.IsInitialRootAsync(pid, _name, _gone.Token).ConfigureAwait(false);
+            ctx.SetUser(user);
+        }
         _ctx = ctx;
         // A guest file server ends with the guest process, even while the handler runs on.
         using CancellationTokenRegistration onGone = _gone.Token.Register(static c =>

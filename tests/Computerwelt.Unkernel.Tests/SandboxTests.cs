@@ -175,6 +175,38 @@ public class SandboxTests(BootedSandbox fixture) : IClassFixture<BootedSandbox>
         }
     }
 
+    /// <summary>
+    /// Nor through a link that was in the destination already (an earlier export's, whose target the
+    /// guest chose): at the file, at a directory of the tree, or above either. The target itself is the
+    /// host's word, and may be a link.
+    /// </summary>
+    [Theory]
+    [InlineData("/dst/f", "/outside/kept")]
+    [InlineData("/dst/f", "/outside/new")]
+    [InlineData("/dst/d", "/outside")]
+    [InlineData("/dst/d/e", "/outside")]
+    public async Task AnExport_NeverWritesThroughALinkOfTheDestination(string link, string target)
+    {
+        var fs = new InMemoryFileSystem();
+        await fs.CreateDirectoryAsync("/outside", true);
+        await fs.WriteFileAsync("/outside/kept", "kept"u8.ToArray());
+        int mode = (await fs.StatAsync("/outside")).Mode;
+        await fs.CreateDirectoryAsync(VPath.Parse(link).Parent!.Value, true);
+        await fs.CreateSymlinkAsync(target, link);
+        ExecResult r = await Linux.ExecAsync("rm -rf /into && mkdir -p /into/d/e && echo x > /into/f && echo y > /into/d/e/kept && chmod 700 /into/d /into/d/e");
+        Assert.True(r.ExitCode == 0, r.Stderr.ToString());
+
+        var e = await Assert.ThrowsAsync<IOException>(async () => await Linux.ExportAsync("/into", fs, "/dst"));
+        Assert.Contains("symbolic link", e.Message, StringComparison.Ordinal);
+        Assert.Equal(["kept"], (await fs.ReadDirectoryAsync("/outside")).Select(x => x.Name));
+        Assert.Equal("kept", Encoding.UTF8.GetString(await fs.ReadFileAsync("/outside/kept")));
+        Assert.Equal(mode, (await fs.StatAsync("/outside")).Mode);
+
+        await fs.CreateSymlinkAsync("/outside", "/chosen");
+        await Linux.ExportAsync("/into/d/e", fs, "/chosen");
+        Assert.Equal("y\n", Encoding.UTF8.GetString(await fs.ReadFileAsync("/outside/kept")));
+    }
+
     [Fact]
     public async Task TheLinuxCommand_RunsInABashSession()
     {

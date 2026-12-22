@@ -162,8 +162,14 @@ public sealed record KernelOptions
     /// </summary>
     public bool HugePages { get; init; }
 
-    /// <summary>Skip validating the module when it is instantiated (a trusted, bundled kernel).</summary>
-    public bool SkipValidation { get; init; } = true;
+    /// <summary>
+    /// Boot <see cref="Module"/> without validating it: only for a module whose bytes the host
+    /// vouches for, since the engine compiles an invalid one into code that may do anything. By
+    /// default a module the host gives is validated once, at the first boot from it
+    /// (<see cref="KernelModule.FromBytes(byte[])"/>); the kernel the package carries never is, its
+    /// bytes having been checked at build time.
+    /// </summary>
+    public bool SkipValidation { get; init; }
 
     /// <summary>
     /// CPUs (cpu.ts, createKernel({ cpus })): more than one runs the SMP kernel the bundle carries

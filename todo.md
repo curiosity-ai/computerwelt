@@ -515,6 +515,20 @@ the previous build's folder is still there and is not the one that will run.
 That defect had been invisible to both corpora, which read and write text. It is the same
 lesson `Computerwelt.AgentTests` keeps teaching: the failures live where the pieces meet.
 
+### Sizes a page chooses, and the proxy's connections
+
+Every value whose size a page or a server decides is held to `MaxTransferBytes`, through
+`PlaywrightObject.Held`; `TransferCoverageTests` enumerates the members and fails on one it does not
+know. Where the size can be known first the value is refused before the transfer: a string an
+`evaluate` produces is measured in the page by a wrapper that runs the expression once
+(`MeasuredScript`), markup before it is read, a response by its `Content-Length` or by what was
+received (`ResponseSize`). The rest is measured on arrival, so it is in host memory once: objects and
+arrays from `evaluate`, element text, compressed responses, `storage_state`.
+
+The proxy's connections are bounded: `MaxConnectionsPerContext` (128), `MaxConnections` (2048) and
+`ConnectionIdleTimeout` (ten minutes). Web workers and iframes count against no cap; the run's
+deadline bounds them, or the host's sweep under `KeepContextsBetweenRuns`. Tested on Chromium only.
+
 ### Deliberately absent
 
 | Absent | Why |
@@ -1386,6 +1400,31 @@ is noise around what the JIT allocates, below). Left, and why:
 - [ ] compare.sh still runs Node on the npm release 0.3.0-261208-e33fa0c, a different kernel
       from the one this host embeds: the 32-bit vmlinux32.wasm (this host embeds the wasm64
       one), with the Vulkan/VA drivers and busybox r31.
+
+### Hardening  (`JitHostTests`, `KernelValidationTests`, `BlockRequestTests`, `DisposeTests`, `HostBoundsTests`)
+
+A review of the host's side of the guest's interfaces, and of the engine as far as it got:
+- Background JIT compiles run no guest code (`PrepareMethod`) and hold the mapping while they work.
+- A module's counts are bounded by the bytes left, and its locals by 4 Mi in all; a compile that
+  runs out of memory is a refused compile.
+- A kernel the host supplies is validated, once per `KernelModule` (seconds; `SkipValidation` leaves
+  it out). Code images record `WrapMask` and `MinimumMemoryBytes`, so older images are refused.
+- Disk requests are copied before they are checked; no disk is written past its size.
+- A host command's user comes from the guest kernel, for the pid it stamped (`GetUserAsync`).
+- vtest clients are capped; exports refuse links in the destination; `DisposeAsync` waits up to 5 s
+  for host commands and 9p calls.
+- The network stack drops a packet whose IPv4 header length or TCP data offset does not fit it,
+  rather than reading header bytes as payload.
+
+Open:
+- An export checks and then writes, until `IFileSystem` has a write that follows no link.
+- `Dispose` and `Stop` do not wait for host work; GL, Vulkan and network serving are not counted.
+- Eagerly parsed modules keep no bytes for `ModuleCompiler.Attach` to compare.
+- The engine review did not reach GC casts, exceptions, stack switching, atomics or whether the
+  validator is complete; the WebAssembly spec's `.wast` corpus is not in the repository.
+- Fail now and then in full runs on a loaded 4-core machine, before this work too:
+  `A_wrapped_machine_runs_snapshots_and_restores`,
+  `ARestore_KeepsTheCompiledBlocks_SoAHotLoopIsNotCompiledAgain`.
 
 ## Containers and agent CLIs  (`src/Computerwelt.Containers/`, `src/Computerwelt.Agents/`)
 

@@ -83,7 +83,7 @@ namespace Wacs.Core
             private static (uint size, byte[] bytes) ParseByteVector(BinaryReader reader)
             {
                 var size = reader.ReadLeb128_u32();
-                var bytes = reader.ReadBytes((int)size);
+                var bytes = reader.ReadExactBytes(size);
                 return (size, bytes);
             }
 
