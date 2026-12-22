@@ -314,7 +314,10 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
     /// <summary>
     /// Copies <paramref name="from"/> (a file or a directory tree) out of the
     /// guest into a Computerwelt file system at <paramref name="to"/>, under
-    /// that file system's limits.
+    /// that file system's limits. A symbolic link already there below
+    /// <paramref name="to"/>, where the tree has a file or a directory, is not
+    /// followed: the export fails with an <see cref="IOException"/>
+    /// (<paramref name="to"/> itself may be one).
     /// </summary>
     public async ValueTask ExportAsync(string from, IFileSystem fileSystem, VPath to, CancellationToken cancellationToken = default)
     {
@@ -378,15 +381,42 @@ public sealed partial class LinuxSandbox : IAsyncDisposable, IDisposable
                 throw new IOException($"linux: listing {from}: a malformed record");
             // Permission bits only: the guest's set-user-ID, set-group-ID and sticky bits stay there.
             int mode = Convert.ToInt32(third, 8) & 0x1FF;
-            if (kind == "d") await fileSystem.CreateDirectoryAsync(dst, true, cancellationToken).ConfigureAwait(false);
-            else await fileSystem.WriteFileAsync(dst, await ReadFileAsync(from.TrimEnd('/') + "/" + name, cancellationToken).ConfigureAwait(false), cancellationToken).ConfigureAwait(false);
+            byte[]? content = kind == "f" ? await ReadFileAsync(from.TrimEnd('/') + "/" + name, cancellationToken).ConfigureAwait(false) : null;
+            await RefuseLinksAsync(fileSystem, to, name, cancellationToken).ConfigureAwait(false);
+            if (content is null) await fileSystem.CreateDirectoryAsync(dst, true, cancellationToken).ConfigureAwait(false);
+            else await fileSystem.WriteFileAsync(dst, content, cancellationToken).ConfigureAwait(false);
             await fileSystem.ChangeModeAsync(dst, mode, cancellationToken).ConfigureAwait(false);
         }
         foreach ((string kind, string name, string third) in records)
         {
             if (kind != "l") continue;
             string target = third.EndsWith('\n') ? third[..^1] : third;
+            if (name.LastIndexOf('/') is > 0 and int parent) await RefuseLinksAsync(fileSystem, to, name[..parent], cancellationToken).ConfigureAwait(false);
             await fileSystem.CreateSymlinkAsync(target, to.Join(name), cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    /// <summary>
+    /// Refuses a symbolic link at any component of <paramref name="name"/> (names between slashes) below
+    /// <paramref name="to"/>. One left by an earlier export has a target the guest chose, and writing
+    /// through it would write wherever that is. Looked at right before each write: an
+    /// <see cref="IFileSystem"/> has no write that does not follow links.
+    /// </summary>
+    static async Task RefuseLinksAsync(IFileSystem fileSystem, VPath to, string name, CancellationToken cancellationToken)
+    {
+        for (int end = name.IndexOf('/'); ; end = name.IndexOf('/', end + 1))
+        {
+            VPath path = to.Join(end < 0 ? name : name[..end]);
+            try
+            {
+                if ((await fileSystem.StatLinkAsync(path, cancellationToken).ConfigureAwait(false)).Type == FileType.Symlink)
+                    throw new IOException($"linux: {path}: a symbolic link is in the way of the export, which does not write through it");
+            }
+            catch (FileSystemException e) when (e.FsKind == FileSystemErrorKind.NotFound)
+            {
+                return; // nor is anything below it
+            }
+            if (end < 0) return;
         }
     }
 
