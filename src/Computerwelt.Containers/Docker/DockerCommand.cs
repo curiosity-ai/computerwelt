@@ -225,7 +225,7 @@ internal sealed class DockerCommand(DockerHost host, string name) : IBuiltin
         {
             return Fail($"invalid reference format: {e.Message}", RunError);
         }
-        if (!host.IsAllowed(typed, reference)) return Fail($"image '{typed}' is not allowed in this sandbox", RunError);
+        if (!host.IsAllowed(reference)) return Fail($"image '{typed}' is not allowed in this sandbox", RunError);
 
         if (o.Last("platform") is { } platform && platform is not ("linux/arm64" or "linux/arm64/v8" or "arm64"))
             return Fail($"--platform {platform}: containers here are linux/arm64", RunError);
@@ -300,7 +300,7 @@ internal sealed class DockerCommand(DockerHost host, string name) : IBuiltin
         StreamData pullNote = default;
         try
         {
-            if (policy != PullPolicy.Always && host.Store.TryGet(typed) is { } stored) image = stored;
+            if (policy != PullPolicy.Always && host.Store.TryGetOwn(reference) is { } stored) image = stored;
             else
             {
                 if (policy == PullPolicy.Never) return Fail($"No such image: {typed}", RunError);
@@ -867,7 +867,7 @@ internal sealed class DockerCommand(DockerHost host, string name) : IBuiltin
         {
             return Fail($"invalid reference format: {e.Message}", 1);
         }
-        if (!host.IsAllowed(typed, reference)) return Fail($"image '{typed}' is not allowed in this sandbox", 1);
+        if (!host.IsAllowed(reference)) return Fail($"image '{typed}' is not allowed in this sandbox", 1);
         ContainerImage image;
         try
         {
@@ -887,8 +887,9 @@ internal sealed class DockerCommand(DockerHost host, string name) : IBuiltin
     {
         Parsed o = ImagesOptions.Parse(args, interspersed: true);
         if (o.Has("help")) return Ok($"Usage:  {Name} images [OPTIONS] [REPOSITORY[:TAG]]\n\nList the images this sandbox may run\n");
-        // Only the images the host allows: the cache may be shared, and what others pulled is not this session's to see.
-        IEnumerable<ContainerImage> images = host.Store.List().Where(i => host.IsAllowed(i.Reference.ToShortString(), i.Reference));
+        // Only the images the host allows: the cache may be shared, and what others pulled (with
+        // credentials of their own above all) is not this session's to see.
+        IEnumerable<ContainerImage> images = host.Store.List(credentialed: false).Where(i => host.IsAllowed(i.Reference));
         if (o.Positionals.Count > 0)
         {
             string filter = o.Positionals[0];

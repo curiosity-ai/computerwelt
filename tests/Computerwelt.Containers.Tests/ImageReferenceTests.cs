@@ -10,6 +10,8 @@ public class ImageReferenceTests
     [InlineData("index.docker.io/library/debian", "docker.io", "library/debian", "latest", null)]
     [InlineData("ghcr.io/owner/repo/tool:1.2", "ghcr.io", "owner/repo/tool", "1.2", null)]
     [InlineData("localhost:5000/app", "localhost:5000", "app", "latest", null)]
+    [InlineData("GHCR.io/owner/app:1", "ghcr.io", "owner/app", "1", null)] // a host has no case
+    [InlineData("Index.Docker.IO/alpine", "docker.io", "library/alpine", "latest", null)]
     [InlineData("localhost/app:dev", "localhost", "app", "dev", null)]
     [InlineData("ghcr.io/a__b/c--d/e.f_g:1", "ghcr.io", "a__b/c--d/e.f_g", "1", null)]
     public void Parses_registry_repository_and_tag(string text, string registry, string repository, string? tag, string? digest)

@@ -95,9 +95,13 @@ credentials pulled therefore reaches Bob only if the registry shows Bob the same
 pull never carries her tokens (each pull's client caches its own). The cached blobs are content
 addressed, and a registry that serves a manifest serves the blobs it lists to the same reader,
 so reusing them grants nothing the registry did not. `ImagePullOptions.VerifyCachedImage = false`
-opts out; `Never` cannot verify and is refused with per-pull credentials. `TryGet`, `List` and a
-pull with the store's own client read the cache as they always did, as does `docker` in the shell
-(one `DockerHost` per tenant, with a store or a client per tenant if their credentials differ).
+opts out; `Never` cannot verify and is refused with per-pull credentials.
+
+The other way round, a pull with the store's own client, and `docker` in the shell (`run`, `images`),
+are not served what only a pull with credentials of its own fetched: `docker run` pulls such an image
+with the store's client, and with `PullPolicy.Never` answers `No such image`. A host whose `docker`
+sessions run private images gives the store's `RegistryClient` the credentials (a store per tenant
+where they differ). `TryGet` and `List` are the host's own view of the cache, and show everything.
 
 ## `docker` in the shell
 
@@ -107,7 +111,7 @@ that the host owns and configures with `DockerOptions`; disposing the host stops
 ```csharp
 await using var docker = new DockerHost(new DockerOptions
 {
-    AllowedImages = ["alpine:*", "python:3.*"],    // glob on the name as typed, short or canonical; empty = none
+    AllowedImages = ["alpine:*", "python:3.*"],    // patterns; empty = none (see below)
     MaxContainers = 2,                             // machines at once; more is exit 125
     MemoryMiB = 1024,                              // per container; -m may lower it
     Network = null,                                // none; NetworkOptions to allow hosts (--network none narrows)
@@ -118,6 +122,18 @@ await bash.ExecAsync("""
     docker run --rm -v /work:/src -w /src python:3.13-alpine python3 main.py > /work/out.txt
     """);
 ```
+
+A pattern in `AllowedImages` is read as a reference is, `[registry/]repository[:tag][@digest]`, and
+`*` stays within its part:
+
+| Pattern | Allows |
+|---|---|
+| `alpine:*`, `python:3.*` | those tags of the Docker Hub image, however a script spells it (`docker.io/library/alpine:3.22`) |
+| `acme/*` | every repository and tag of `acme` on Docker Hub, and of no other registry |
+| `ghcr.io/acme/*`, `*.example.com/app:*` | another registry's images: its host has to be in the pattern |
+| `alpine` | `alpine:latest` |
+| `alpine@sha256:…` | that image. A pattern open to every tag (`alpine:*`) also allows any digest; `alpine:3.*` allows none, since a digest names any image of the repository |
+| `*` | any image of any registry |
 
 | Command | |
 |---|---|

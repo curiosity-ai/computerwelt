@@ -77,8 +77,9 @@ public sealed record ImagePullOptions
 /// (<see cref="ImagePullOptions.Credentials"/> or <see cref="ImagePullOptions.Client"/>), and such
 /// a pull re-resolves the reference at the registry before it is handed a cached image, so an
 /// image one tenant's credentials pulled reaches another only once the registry has shown that
-/// one the same manifest. <see cref="TryGet"/>, <see cref="List"/> and a pull with the store's
-/// own client read the cache as it is.
+/// one the same manifest. A pull with the store's own client, and the shell's <c>docker</c>
+/// command, are not served what only a pull with credentials of its own fetched.
+/// <see cref="TryGet"/> and <see cref="List()"/> are the host's view: the cache as it is.
 /// </para>
 /// </remarks>
 public sealed class ImageStore : IDisposable
@@ -265,6 +266,8 @@ public sealed class ImageStore : IDisposable
         await StoreBlobAsync(digest, body, cancellationToken).ConfigureAwait(false);
         await RecordFetchAsync(digest, r, scoped, cancellationToken).ConfigureAwait(false);
         (string configDigest, List<ImageLayer> layers) = ParseManifest(r, body);
+        // What the layers may still bring, all of them together: a manifest may declare no sizes.
+        long left = RootFileSystemLimits.MaxTotalBytes;
         foreach (string blob in layers.Select(l => l.Digest).Prepend(configDigest))
         {
             // A cached blob is reused only for a repository it was fetched from. Digests are not
@@ -274,8 +277,9 @@ public sealed class ImageStore : IDisposable
             long total = layers.FirstOrDefault(l => l.Digest == blob)?.Size ?? 0;
             // A layer takes at most the size its manifest declared (when it declared one; else the
             // most an image may hold), the config at most what a config needs.
-            long max = blob == configDigest ? MaxConfigBytes : Math.Min(total > 0 ? total : long.MaxValue, RootFileSystemLimits.MaxTotalBytes);
-            await DownloadAsync(client, r, blob, total, max, progress, cancellationToken).ConfigureAwait(false);
+            long max = blob == configDigest ? MaxConfigBytes : Math.Min(total > 0 ? total : long.MaxValue, left);
+            long received = await DownloadAsync(client, r, blob, total, max, progress, cancellationToken).ConfigureAwait(false);
+            if (blob != configDigest) left -= received;
             await RecordFetchAsync(blob, r, scoped, cancellationToken).ConfigureAwait(false);
         }
         await WriteRefAsync(r, digest, scoped, cancellationToken).ConfigureAwait(false);
@@ -288,8 +292,17 @@ public sealed class ImageStore : IDisposable
     /// <summary>The cached image for <paramref name="reference"/>, or null when the cache does not hold it whole.</summary>
     public ContainerImage? TryGet(string reference) => TryLoad(ImageReference.Parse(reference));
 
+    /// <summary>
+    /// The same for whoever pulls with the store's own client: null also when only a pull with
+    /// credentials or a client of its own fetched it, since the registry has not shown it to this one.
+    /// </summary>
+    internal ContainerImage? TryGetOwn(ImageReference reference) => TryLoad(reference, credentialed: false);
+
     /// <summary>The images whose tags the cache has resolved, with every blob present.</summary>
-    public IReadOnlyList<ContainerImage> List()
+    public IReadOnlyList<ContainerImage> List() => List(credentialed: true);
+
+    /// <summary>The same, without what only a pull with credentials of its own fetched when <paramref name="credentialed"/> is false.</summary>
+    internal IReadOnlyList<ContainerImage> List(bool credentialed)
     {
         string refs = Path.Combine(Directory, "refs");
         var result = new List<ContainerImage>();
@@ -301,6 +314,7 @@ public sealed class ImageStore : IDisposable
                 JsonNode? node = JsonNode.Parse(File.ReadAllText(file));
                 string? name = node?["reference"]?.GetValue<string>();
                 string? digest = node?["manifest"]?.GetValue<string>();
+                if (!credentialed && node?["credentialed"]?.GetValue<bool>() == true) continue;
                 if (name is null || digest is null || !ImageReference.IsDigest(digest) || !HasBlob(digest)) continue;
                 ContainerImage image = Load(ImageReference.Parse(name), digest);
                 if (image.Layers.All(l => HasBlob(l.Digest))) result.Add(image);
@@ -490,7 +504,10 @@ public sealed class ImageStore : IDisposable
         throw new ImagePullException($"{r.ToShortString()}: no image for {Platform} (the image has {(seen.Count == 0 ? "none" : string.Join(", ", seen.Distinct()))}); the guest runs aarch64 Linux");
     }
 
-    static (string Config, List<ImageLayer> Layers) ParseManifest(ImageReference r, byte[] body)
+    /// <summary>The most layers an image may have: Docker's own limit is 127, and each is a request, a file and a pass over the tree.</summary>
+    internal const int MaxLayers = 128;
+
+    (string Config, List<ImageLayer> Layers) ParseManifest(ImageReference r, byte[] body)
     {
         using JsonDocument doc = JsonDocument.Parse(body);
         JsonElement root = doc.RootElement;
@@ -500,7 +517,9 @@ public sealed class ImageStore : IDisposable
             throw new ImagePullException($"{r}: the manifest has no config or no layers");
         string configDigest = config.GetProperty("digest").GetString() ?? "";
         if (!ImageReference.IsDigest(configDigest)) throw new ImagePullException($"{r}: the config digest '{configDigest}' is not sha256");
+        if (layers.GetArrayLength() > MaxLayers) throw new ImagePullException($"{r}: the manifest has {layers.GetArrayLength()} layers (at most {MaxLayers})");
         var list = new List<ImageLayer>();
+        long declared = 0;
         foreach (JsonElement l in layers.EnumerateArray())
         {
             string d = l.GetProperty("digest").GetString() ?? "";
@@ -508,7 +527,14 @@ public sealed class ImageStore : IDisposable
             if (!ImageReference.IsDigest(d)) throw new ImagePullException($"{r}: layer digest '{d}' is not sha256");
             if (mt.Contains("nondistributable", StringComparison.Ordinal) || mt.Contains("foreign", StringComparison.Ordinal))
                 throw new ImagePullException($"{r}: layer {d} is a foreign layer ({mt}), which is not supported");
-            list.Add(new ImageLayer(d, mt, l.TryGetProperty("size", out JsonElement s) ? s.GetInt64() : 0));
+            long size = 0;
+            if (l.TryGetProperty("size", out JsonElement s) && (!s.TryGetInt64(out size) || size < 0))
+                throw new ImagePullException($"{r}: layer {d} has a size of {s}");
+            // Compressed, so no more than what they unpack to, which the same limit bounds.
+            if (size > RootFileSystemLimits.MaxTotalBytes - declared)
+                throw new ImagePullException($"{r}: the manifest's layers are more than the {RootFileSystemLimits.MaxTotalBytes} bytes an image may hold");
+            declared += size;
+            list.Add(new ImageLayer(d, mt, size));
         }
         return (configDigest, list);
     }
@@ -516,19 +542,21 @@ public sealed class ImageStore : IDisposable
     /// <summary>The largest image config taken.</summary>
     const long MaxConfigBytes = 16 << 20;
 
-    async Task DownloadAsync(RegistryClient client, ImageReference r, string digest, long total, long max, IProgress<PullProgress>? progress, CancellationToken ct)
+    async Task<long> DownloadAsync(RegistryClient client, ImageReference r, string digest, long total, long max, IProgress<PullProgress>? progress, CancellationToken ct)
     {
         string path = BlobPath(digest);
         System.IO.Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         string tmp = path + "." + Guid.NewGuid().ToString("N")[..8] + ".partial";
         try
         {
+            long received;
             await using (var file = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None, 1 << 16, FileOptions.Asynchronous))
             {
                 IProgress<long>? p = progress is null ? null : new SyncProgress<long>(n => progress.Report(new PullProgress(digest, n, total)));
-                await client.DownloadBlobAsync(r, digest, file, p, ct, max).ConfigureAwait(false);
+                received = await client.DownloadBlobAsync(r, digest, file, p, ct, max).ConfigureAwait(false);
             }
             File.Move(tmp, path, overwrite: true);
+            return received;
         }
         finally
         {
@@ -545,7 +573,9 @@ public sealed class ImageStore : IDisposable
 
     async Task WriteRefAsync(ImageReference r, string digest, bool credentialed, CancellationToken ct)
     {
-        if (r.Tag is null) return;
+        // name:tag@digest is the digest's image; the registry was not asked what the tag is now, so
+        // it says nothing about the tag for a later pull of name:tag.
+        if (r.Tag is null || r.Digest is not null) return;
         var node = new JsonObject
         {
             ["reference"] = r.ToString(),

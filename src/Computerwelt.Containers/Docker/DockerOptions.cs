@@ -13,9 +13,14 @@ public sealed record DockerOptions
     public ImageStore? ImageStore { get; init; }
 
     /// <summary>
-    /// The images a script may run or pull, as patterns matched against the reference as typed and
-    /// in its short and canonical forms (<c>python:3.14-slim</c>, <c>docker.io/library/python:3.14-slim</c>);
-    /// <c>*</c> matches any run of characters. Empty by default: no image at all, until the host names some.
+    /// The images a script may run or pull, as patterns read the way a reference is
+    /// (<c>[registry/]repository[:tag][@digest]</c>), with <c>*</c> for any run of characters within
+    /// one of those parts. A pattern without a registry names Docker Hub's images
+    /// (<c>python:3.*</c>, <c>acme/*</c>); another registry's need its host in the pattern
+    /// (<c>ghcr.io/acme/*</c>, <c>*.example.com/app:*</c>). Without a tag it is <c>latest</c>, or any
+    /// tag when the name ends in <c>*</c>. A reference by digest takes a pattern that names the
+    /// digest or allows every tag. <c>*</c> alone allows any image of any registry. Empty by
+    /// default: no image at all, until the host names some.
     /// </summary>
     public IReadOnlyList<string> AllowedImages { get; init; } = [];
 

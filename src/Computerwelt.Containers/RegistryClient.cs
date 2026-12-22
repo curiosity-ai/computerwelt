@@ -105,7 +105,9 @@ public sealed class RegistryClient : IDisposable
     /// over a client of its own whose handler (<see cref="CreateHttpHandler"/>) enforces
     /// <see cref="RegistryOptions.TrustedCertificateAuthorities"/>. A client given here keeps its
     /// own certificate validation: a host's own authorities are trusted only through a handler
-    /// <see cref="CreateHttpHandler"/> made.
+    /// <see cref="CreateHttpHandler"/> made. Its handler should keep no cookies
+    /// (<see cref="SocketsHttpHandler.UseCookies"/> false, as <see cref="CreateHttpHandler"/> has it)
+    /// when clients of several tenants share it.
     /// </summary>
     public RegistryClient(RegistryOptions options, HttpClient? http = null)
     {
@@ -153,7 +155,9 @@ public sealed class RegistryClient : IDisposable
 
     static SocketsHttpHandler CreateHandler(RegistryOptions.Resolved resolved)
     {
-        var handler = new SocketsHttpHandler { AutomaticDecompression = DecompressionMethods.None };
+        // No cookies: the clients of several tenants share this handler (WithCredentials), and a
+        // session cookie one's request was answered with must not go out with another's.
+        var handler = new SocketsHttpHandler { AutomaticDecompression = DecompressionMethods.None, UseCookies = false };
         if (resolved.Roots.Count > 0)
         {
             Dictionary<string, X509Certificate2Collection> roots = resolved.Roots;
@@ -282,8 +286,8 @@ public sealed class RegistryClient : IDisposable
             var m = new HttpRequestMessage(HttpMethod.Get, uri);
             foreach (string t in ManifestMediaTypes) m.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(t));
             return m;
-        }, cancellationToken).ConfigureAwait(false);
-        byte[] body = await ReadBoundedAsync(response.Content, MaxManifestBytes, $"{image.Registry}/{image.Repository}: a manifest", cancellationToken).ConfigureAwait(false);
+        }, cancellationToken, bufferAs: $"{image.Registry}/{image.Repository}: a manifest").ConfigureAwait(false);
+        byte[] body = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
         string digest = "sha256:" + Convert.ToHexStringLower(SHA256.HashData(body));
         if (ImageReference.IsDigest(reference) && reference != digest)
             throw new ImagePullException($"{image.Registry}/{image.Repository}@{reference}: the registry sent a manifest whose digest is {digest}");
@@ -306,7 +310,7 @@ public sealed class RegistryClient : IDisposable
         if (!ImageReference.IsDigest(digest)) throw new ImagePullException($"'{digest}' is not a sha256 digest");
         Endpoint endpoint = Resolve(image);
         Uri uri = new(endpoint.Url($"blobs/{digest}"));
-        using HttpResponseMessage response = await SendAsync(image, endpoint, () => new HttpRequestMessage(HttpMethod.Get, uri), cancellationToken, HttpCompletionOption.ResponseHeadersRead).ConfigureAwait(false);
+        using HttpResponseMessage response = await SendAsync(image, endpoint, () => new HttpRequestMessage(HttpMethod.Get, uri), cancellationToken).ConfigureAwait(false);
         await using Stream body = await response.Content.ReadAsStreamAsync(cancellationToken).ConfigureAwait(false);
         return await CopyVerifiedAsync(body, destination, digest, $"{image.Registry}/{image.Repository}@{digest}", progress, cancellationToken, maxBytes).ConfigureAwait(false);
     }
@@ -314,20 +318,32 @@ public sealed class RegistryClient : IDisposable
     /// <summary>The largest manifest, index or token answer taken (the distribution spec's manifests are at most 4 MiB).</summary>
     public const int MaxManifestBytes = 4 << 20;
 
-    /// <summary>A response body of at most <paramref name="max"/> bytes, refused as soon as it is longer.</summary>
+    // Of a small answer's body: HttpClient's own timeout ends once its headers are read.
+    static readonly TimeSpan SmallBodyTimeout = TimeSpan.FromMinutes(5);
+
+    /// <summary>A response body of at most <paramref name="max"/> bytes, refused as soon as it is longer (or takes minutes).</summary>
     internal static async Task<byte[]> ReadBoundedAsync(HttpContent content, int max, string what, CancellationToken ct)
     {
         if (content.Headers.ContentLength is long declared && declared > max)
             throw new ImagePullException($"{what} of {declared} bytes is larger than {max}");
-        await using Stream body = await content.ReadAsStreamAsync(ct).ConfigureAwait(false);
-        using var buffer = new MemoryStream();
-        byte[] chunk = new byte[1 << 16];
-        for (int n; (n = await body.ReadAsync(chunk, ct).ConfigureAwait(false)) > 0;)
+        using CancellationTokenSource timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(SmallBodyTimeout);
+        try
         {
-            if (buffer.Length + n > max) throw new ImagePullException($"{what} is larger than {max} bytes");
-            buffer.Write(chunk, 0, n);
+            await using Stream body = await content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+            using var buffer = new MemoryStream();
+            byte[] chunk = new byte[1 << 16];
+            for (int n; (n = await body.ReadAsync(chunk, timeout.Token).ConfigureAwait(false)) > 0;)
+            {
+                if (buffer.Length + n > max) throw new ImagePullException($"{what} is larger than {max} bytes");
+                buffer.Write(chunk, 0, n);
+            }
+            return buffer.ToArray();
         }
-        return buffer.ToArray();
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw new ImagePullException($"{what} was not received within {SmallBodyTimeout.TotalMinutes:0} minutes");
+        }
     }
 
     internal static async Task<long> CopyVerifiedAsync(Stream body, Stream destination, string digest, string what, IProgress<long>? progress, CancellationToken cancellationToken, long maxBytes = long.MaxValue)
@@ -348,7 +364,12 @@ public sealed class RegistryClient : IDisposable
         return total;
     }
 
-    async Task<HttpResponseMessage> SendAsync(ImageReference image, Endpoint endpoint, Func<HttpRequestMessage> make, CancellationToken ct, HttpCompletionOption completion = HttpCompletionOption.ResponseContentRead)
+    /// <summary>
+    /// Sends a request, authenticating when challenged and trying again when the connection fails. The
+    /// answer's body is not read: HttpClient would buffer all of it, whatever its length. With
+    /// <paramref name="bufferAs"/> (what to call it in an error) it is, up to <see cref="MaxManifestBytes"/>.
+    /// </summary>
+    async Task<HttpResponseMessage> SendAsync(ImageReference image, Endpoint endpoint, Func<HttpRequestMessage> make, CancellationToken ct, string? bufferAs = null)
     {
         string key = endpoint.AuthKey;
         for (int attempt = 0; ; attempt++)
@@ -363,13 +384,20 @@ public sealed class RegistryClient : IDisposable
                 lock (_authLock) _auth[key] = cached;
             }
             if (cached is not null) request.Headers.Authorization = cached;
-            HttpResponseMessage response;
+            HttpResponseMessage? response = null;
             try
             {
-                response = await _http.SendAsync(request, completion, ct).ConfigureAwait(false);
+                response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+                if (bufferAs is not null && response.IsSuccessStatusCode)
+                {
+                    var read = new ByteArrayContent(await ReadBoundedAsync(response.Content, MaxManifestBytes, bufferAs, ct).ConfigureAwait(false));
+                    read.Headers.ContentType = response.Content.Headers.ContentType;
+                    response.Content = read;
+                }
             }
-            catch (HttpRequestException e) when (attempt < 2 && !IsUntrustedCertificate(e))
+            catch (Exception e) when (attempt < 2 && e is (HttpRequestException or IOException) && !IsUntrustedCertificate(e))
             {
+                response?.Dispose();
                 await Task.Delay(500 * (attempt + 1), ct).ConfigureAwait(false);
                 continue;
             }
@@ -433,7 +461,7 @@ public sealed class RegistryClient : IDisposable
         using var request = new HttpRequestMessage(HttpMethod.Get, builder.Uri);
         if (creds is not null)
             request.Headers.Authorization = new AuthenticationHeaderValue("Basic", Convert.ToBase64String(Encoding.UTF8.GetBytes($"{creds.Username}:{creds.Password}")));
-        using HttpResponseMessage response = await _http.SendAsync(request, ct).ConfigureAwait(false);
+        using HttpResponseMessage response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
         if (!response.IsSuccessStatusCode)
             throw new ImagePullException($"{image}: the token service answered {(int)response.StatusCode} {response.StatusCode}");
         using JsonDocument doc = JsonDocument.Parse(await ReadBoundedAsync(response.Content, MaxManifestBytes, $"{image}: the token service's answer", ct).ConfigureAwait(false));

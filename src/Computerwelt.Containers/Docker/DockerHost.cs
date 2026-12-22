@@ -102,18 +102,42 @@ public sealed class DockerHost : IAsyncDisposable
         }
     }
 
-    /// <summary>Whether <paramref name="reference"/> is an image the host allows.</summary>
-    internal bool IsAllowed(string typed, ImageReference reference)
+    /// <summary>Whether <paramref name="reference"/> is an image the host allows (<see cref="DockerOptions.AllowedImages"/>).</summary>
+    internal bool IsAllowed(ImageReference reference) => Options.AllowedImages.Any(p => Matches(p.Trim(), reference));
+
+    /// <summary>
+    /// Whether <paramref name="pattern"/>, read the way <see cref="ImageReference.Parse"/> reads a
+    /// reference, names <paramref name="r"/>. Each part is matched against its own, so that a
+    /// wildcard for a repository or a tag never reaches another registry's.
+    /// </summary>
+    static bool Matches(string pattern, ImageReference r)
     {
-        string[] forms = [typed, reference.ToShortString(), reference.ToString()];
-        foreach (string pattern in Options.AllowedImages)
+        if (pattern == "*") return true;
+        string s = pattern;
+        string? digest = null, tag = null;
+        if (s.IndexOf('@') is >= 0 and int at) (s, digest) = (s[..at], s[(at + 1)..]);
+        if (s.LastIndexOf(':') is var colon && colon > s.LastIndexOf('/')) (s, tag) = (s[..colon], s[(colon + 1)..]);
+
+        string registry = ImageReference.DockerHub;
+        int slash = s.IndexOf('/');
+        if (slash > 0 && s[..slash] is var head && (head.Contains('.') || head.Contains(':') || head.Equals("localhost", StringComparison.OrdinalIgnoreCase)))
         {
-            foreach (string form in forms)
-            {
-                if (Glob(pattern, form)) return true;
-            }
+            registry = head.ToLowerInvariant();
+            if (registry is "index.docker.io" or "registry-1.docker.io") registry = ImageReference.DockerHub;
+            s = s[(slash + 1)..];
         }
-        return false;
+        if (!Glob(registry, r.Registry)) return false;
+
+        // On Docker Hub a name of one component is an official image (alpine is library/alpine).
+        string repository = registry == ImageReference.DockerHub && s != "*" && !s.Contains('/') ? "library/" + s : s;
+        if (!Glob(repository, r.Repository)) return false;
+
+        if (digest is not null) return r.Digest is not null && Glob(digest, r.Digest) && (tag is null || r.Tag is not null && Glob(tag, r.Tag));
+        // No tag is latest, as in a reference, unless the name ends in a wildcard: that takes any tag.
+        tag ??= s.EndsWith('*') ? "*" : "latest";
+        // A digest names any image of the repository whatever tag is written with it, so only a
+        // pattern open to every tag allows one it does not name.
+        return r.Digest is not null ? tag == "*" : Glob(tag, r.Tag ?? "latest");
     }
 
     static bool Glob(string pattern, string text)

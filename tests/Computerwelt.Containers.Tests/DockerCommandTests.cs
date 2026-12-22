@@ -108,7 +108,7 @@ public class DockerCommandTests
     public async Task The_allowlist_matches_the_name_as_typed_short_or_canonical()
     {
         await using DockerHost host = new(new DockerOptions { AllowedImages = ["alpine:*", "docker.io/library/python:3.1?", "ghcr.io/acme/*"] });
-        bool Allowed(string typed) => host.IsAllowed(typed, ImageReference.Parse(typed));
+        bool Allowed(string typed) => host.IsAllowed(ImageReference.Parse(typed));
         Assert.True(Allowed("alpine:3.22"));
         Assert.True(Allowed("docker.io/library/alpine:3.22"));
         Assert.True(Allowed("alpine")); // alpine:latest, in its short form
@@ -117,6 +117,63 @@ public class DockerCommandTests
         Assert.False(Allowed("ghcr.io/other/tool:1"));
         Assert.False(Allowed("python:3.12")); // '?' is not a wildcard: only '*' is
         Assert.False(Allowed("evil.example/alpine:3.22"));
+    }
+
+    [Theory]
+    // A pattern that names no registry means Docker Hub, as a reference that names none does.
+    [InlineData("*/tool:*", "evil.example/tool:1", false)]
+    [InlineData("*:3.22", "evil.example/alpine:3.22", false)]
+    [InlineData("acme/*", "evil.example/acme/tool:1", false)]
+    [InlineData("acme/*", "acme/tool:1", true)]
+    [InlineData("acme/*", "acme/a/b:1", true)]
+    // An official image's name does not reach a user's repository that starts with it.
+    [InlineData("alpine*", "alpine:3.22", true)]
+    [InlineData("alpine*", "alpine-evil/tool:1", false)]
+    // A registry in the pattern is that registry, whatever its case; its wildcard stays in the host.
+    [InlineData("ghcr.io/*", "ghcr.io/acme/tool:1", true)]
+    [InlineData("ghcr.io/*", "GHCR.IO/acme/tool:1", true)]
+    [InlineData("GHCR.io/acme/*", "ghcr.io/acme/tool:1", true)]
+    [InlineData("*.example.com/app:*", "r.example.com/app:1", true)]
+    [InlineData("*.example.com/app:*", "evil.example/x.example.com/app:1", false)]
+    [InlineData("*.example.com/app:*", "r.example.com:5000/app:1", false)]
+    [InlineData("index.docker.io/library/alpine:*", "alpine:3.22", true)]
+    // A tag's wildcard stays in the tag: a digest names any image of the repository.
+    [InlineData("alpine:3.*", "alpine:3.22", true)]
+    [InlineData("alpine:3.*", "alpine:3.1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", false)]
+    [InlineData("alpine:*", "alpine:3.1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true)]
+    [InlineData("alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", true)]
+    [InlineData("alpine@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "alpine:3.22", false)]
+    // No tag is latest, as in a reference.
+    [InlineData("alpine", "alpine", true)]
+    [InlineData("alpine", "alpine:3.22", false)]
+    [InlineData("*", "evil.example/anything:1", true)]
+    public async Task An_allowlist_pattern_is_read_as_a_reference(string pattern, string typed, bool allowed)
+    {
+        await using DockerHost host = new(new DockerOptions { AllowedImages = [pattern] });
+        Assert.Equal(allowed, host.IsAllowed(ImageReference.Parse(typed)));
+    }
+
+    [Fact]
+    public async Task An_image_a_tenant_s_credentials_pulled_is_not_run_or_listed_by_a_shell_without_them()
+    {
+        var registry = new FakeRegistry { Authority = "registry.test", Repository = "team/app", Mode = FakeRegistry.AuthMode.Basic, Users = { ["alice"] = "pw" } };
+        using var client = new RegistryClient(new HttpClient(registry));
+        using ImageStore store = new(Directory.CreateTempSubdirectory("docker-test-").FullName, client);
+        ContainerImage image = await store.PullAsync("registry.test/team/app:1", new ImagePullOptions { Credentials = _ => new RegistryCredentials("alice", "pw") });
+
+        (Bash bash, DockerHost host) = Shell(new DockerOptions { AllowedImages = ["registry.test/*"], ImageStore = store });
+        await using var _ = host;
+        foreach (string name in new[] { "registry.test/team/app:1", "registry.test/team/app@" + image.ManifestDigest })
+        {
+            ExecResult r = await bash.ExecAsync($"docker run --pull never {name} true");
+            Assert.Equal(125, r.ExitCode);
+            Assert.Contains("No such image", r.Stderr.ToString(), StringComparison.Ordinal);
+            // And with a pull: the store's own client is what the registry refuses.
+            r = await bash.ExecAsync($"docker run {name} true");
+            Assert.Equal(125, r.ExitCode);
+            Assert.Contains("Error response from daemon: registry.test/team/app", r.Stderr.ToString(), StringComparison.Ordinal);
+        }
+        Assert.DoesNotContain("registry.test", (await bash.ExecAsync("docker images")).Stdout.ToString(), StringComparison.Ordinal);
     }
 
     [Fact]
