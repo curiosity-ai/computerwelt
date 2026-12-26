@@ -1403,6 +1403,12 @@ is noise around what the JIT allocates, below). Left, and why:
 
 ### Hardening  (`JitHostTests`, `KernelValidationTests`, `BlockRequestTests`, `DisposeTests`, `HostBoundsTests`)
 
+- [x] `NetPolicyVerdict.AllowPublic`: a `Policy` could not ask for what `AllowedHosts`' `*` gets (`PublicOnly` was
+      internal), so a host whose own rules had a `*` answered `Allow`, and its guests reached private
+      networks: 10/8, 172.16/12, 192.168/16, 100.64/10, by address or by a name resolving there. `AllowPublic` is the
+      wildcard's answer given by the policy: a private destination is refused, a name is connected `PublicOnly`.
+      Verified: `AddressPolicyTests.APolicysAllowPublic_ReachesWhatTheWildcardReaches`, the network test classes (246)
+
 A review of the host's side of the guest's interfaces, and of the engine as far as it got:
 - Background JIT compiles run no guest code (`PrepareMethod`) and hold the mapping while they work.
 - A module's counts are bounded by the bytes left, and its locals by 4 Mi in all; a compile that
@@ -1430,6 +1436,15 @@ Open:
 
 ### Done
 
+- [x] A tag's cache entry was kept by the image's name alone, so what a mirror resolved a Docker Hub name to was
+      served to a pull of that name from Docker Hub (or another mirror) that trusted the cache. Entries are kept by
+      the source asked (API host, or mirror and path); an entry from before is a miss, and the manifest is fetched
+      once. Verifying a cached image asks with a `HEAD` first (`RegistryClient.GetManifestDigestAsync`) and serves the
+      cache when the digest matches: one HEAD against Docker Hub, which is not counted as a pull, instead of a
+      manifest GET per pull. Verified: `RegistryTests` (new: `Verifying_a_cached_image_asks_with_a_HEAD_and_still_
+      refuses_who_may_not_read_it`, `A_registry_that_names_no_digest_is_verified_with_the_manifest`,
+      `What_a_mirror_resolved_a_name_to_is_never_served_for_the_registry_itself`; the first and third fail before),
+      the Containers suite (189), and `alpine:3.22` from Docker Hub: the second verified pull is one HEAD
 - [x] `Container.Create(image)`: an OCI image pulled for `linux/arm64` (auth from the
       registry's challenge, digests checked), cached content-addressed, flattened into one
       read-only `IFileSystem`, and run as an overlayfs root (9p lowers, tmpfs upper) in fresh

@@ -502,11 +502,11 @@ public class AddressPolicyTests
     }
 
     /// <summary>Where a guest connection to <paramref name="dialled"/> (and, on port 80, a request naming <paramref name="hostHeader"/>) goes.</summary>
-    static async Task<NetEndpoint?> Where(string[] allowed, string dialled, int port, string? hostHeader = null, bool hostLoopback = false)
+    static async Task<NetEndpoint?> Where(string[] allowed, string dialled, int port, string? hostHeader = null, bool hostLoopback = false, Func<NetPolicyInfo, ValueTask<NetPolicyVerdict>>? policy = null)
     {
         var loop = new NetLoop(_ => { });
         var inner = new Recorder();
-        var b = new NetPolicyBackend(inner, new NetworkOptions { AllowedHosts = allowed, HostLoopback = hostLoopback }, loop, _ => { }, new NetStats());
+        var b = new NetPolicyBackend(inner, new NetworkOptions { AllowedHosts = allowed, HostLoopback = hostLoopback, Policy = policy }, loop, _ => { }, new NetStats());
         var ev = new ConnEvents();
         loop.Post(() =>
         {
@@ -530,6 +530,27 @@ public class AddressPolicyTests
         Assert.Null(await Where(["*"], "127.0.0.1", 8080, hostLoopback: true));
         Assert.Null(await Where(["*"], "93.184.215.14", 80, "10.0.2.2", hostLoopback: true));
         Assert.Null(await Where(["*"], "93.184.215.14", 80, "169.254.169.254"));
+    }
+
+    [Fact]
+    public async Task APolicysAllowPublic_ReachesWhatTheWildcardReaches()
+    {
+        // A host's own rules with a "*" of their own (a policy, not AllowedHosts) ask for the same reach.
+        Func<NetPolicyInfo, ValueTask<NetPolicyVerdict>> star = _ => ValueTask.FromResult(NetPolicyVerdict.AllowPublic);
+
+        Assert.Equal(new NetEndpoint("93.184.215.14", 22) { PublicOnly = true }, await Where([], "93.184.215.14", 22, policy: star));
+        Assert.Equal(new NetEndpoint("internal.example", 80) { PublicOnly = true }, await Where([], "93.184.215.14", 80, "internal.example", policy: star));
+        Assert.Null(await Where([], "192.168.1.10", 22, policy: star));
+        Assert.Null(await Where([], "10.0.0.5", 6379, policy: star));
+        Assert.Null(await Where([], "93.184.215.14", 80, "172.17.0.1", policy: star));
+        Assert.Null(await Where([], "127.0.0.1", 8080, hostLoopback: true, policy: star));
+        Assert.Null(await Where([], "93.184.215.14", 80, "10.0.2.2", hostLoopback: true, policy: star));
+        Assert.Null(await Where([], "93.184.215.14", 80, "169.254.169.254", policy: star));
+
+        // Allow is the policy naming the host: a private address is reached, and nothing marks the name public.
+        Func<NetPolicyInfo, ValueTask<NetPolicyVerdict>> named = _ => ValueTask.FromResult(NetPolicyVerdict.Allow);
+        Assert.Equal(new NetEndpoint("192.168.1.10", 22), await Where([], "192.168.1.10", 22, policy: named));
+        Assert.Equal(new NetEndpoint("db.corp.example", 80), await Where([], "93.184.215.14", 80, "db.corp.example", policy: named));
     }
 
     [Fact]

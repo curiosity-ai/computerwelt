@@ -131,7 +131,10 @@ internal sealed partial class NetPolicyBackend : INetBackend
         if (_policy is null) return NetPolicyVerdict.Refuse;
         try
         {
-            return await _policy(info).ConfigureAwait(false);
+            NetPolicyVerdict v = await _policy(info).ConfigureAwait(false);
+            // AllowPublic is the wildcard's answer, given by the policy: the same reach, and no more.
+            if (v.Allowed && v.PublicOnly && v.Host is null && !WildcardReaches(info)) return NetPolicyVerdict.Refuse;
+            return v;
         }
         catch (Exception e)
         {
