@@ -133,16 +133,34 @@ sealed class FakeRegistry : HttpMessageHandler
             {
                 var answer = new ByteArrayContent(other);
                 answer.Headers.ContentType = new MediaTypeHeaderValue("application/vnd.oci.image.manifest.v1+json");
-                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = answer });
+                return Task.FromResult(Manifest(request, answer, other));
             }
             if (reference != Tag && reference != ManifestDigest && ManifestFor is null) return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
-            var content = new ByteArrayContent(ManifestFor?.Invoke(this) ?? _blobs[ManifestDigest]);
+            byte[] body = ManifestFor?.Invoke(this) ?? _blobs[ManifestDigest];
+            var content = new ByteArrayContent(body);
             content.Headers.ContentType = new MediaTypeHeaderValue("application/vnd.oci.image.manifest.v1+json");
-            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = content });
+            return Task.FromResult(Manifest(request, content, body));
         }
         if (rest.StartsWith("blobs/", StringComparison.Ordinal) && _blobs.TryGetValue(rest["blobs/".Length..], out byte[]? blob))
             return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(blob) });
         return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+    }
+
+    /// <summary>Whether manifest answers carry <c>Docker-Content-Digest</c>, as real registries' do.</summary>
+    public bool SendsDigest { get; init; } = true;
+
+    /// <summary>A manifest answer: its digest in the header, and for a HEAD no body.</summary>
+    HttpResponseMessage Manifest(HttpRequestMessage request, HttpContent content, byte[] body)
+    {
+        var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+        if (SendsDigest) response.Headers.Add("Docker-Content-Digest", "sha256:" + Convert.ToHexStringLower(SHA256.HashData(body)));
+        if (request.Method == HttpMethod.Head)
+        {
+            var empty = new ByteArrayContent([]);
+            empty.Headers.ContentType = content.Headers.ContentType;
+            response.Content = empty;
+        }
+        return response;
     }
 
     HttpResponseMessage Token(Uri uri, AuthenticationHeaderValue? auth)
@@ -263,6 +281,74 @@ public sealed class RegistryTests : IDisposable
         // Verification needs the registry, which Never forbids.
         await Assert.ThrowsAsync<ArgumentException>(() =>
             store.PullAsync("registry.test/team/app:1", new ImagePullOptions { Credentials = n => Creds(n, "bob", "pw-b"), Policy = PullPolicy.Never }));
+    }
+
+    [Fact]
+    public async Task Verifying_a_cached_image_asks_with_a_HEAD_and_still_refuses_who_may_not_read_it()
+    {
+        var registry = new FakeRegistry
+        {
+            Authority = "registry.test", Repository = "team/app", Mode = FakeRegistry.AuthMode.Token,
+            Users = { ["alice"] = "pw-a", ["bob"] = "pw-b" }, Readers = ["alice"],
+        };
+        using var client = new RegistryClient(new HttpClient(registry));
+        using ImageStore store = Store(client);
+
+        await store.PullAsync("registry.test/team/app:1", new ImagePullOptions { Credentials = n => Creds(n, "alice", "pw-a") });
+
+        // Alice again: the registry is asked with a HEAD only (no body, not a pull on Docker Hub), and the cache is served.
+        int before = registry.Requests.Count;
+        ContainerImage again = await store.PullAsync("registry.test/team/app:1", new ImagePullOptions { Credentials = n => Creds(n, "alice", "pw-a") });
+        FakeRegistry.Seen[] alices = [.. registry.Requests.Skip(before).Where(r => r.Uri.AbsolutePath.Contains("/manifests/", StringComparison.Ordinal))];
+        Assert.Equal(registry.ManifestDigest, again.ManifestDigest);
+        Assert.NotEmpty(alices);
+        Assert.All(alices, r => Assert.Equal("HEAD", r.Method));
+        Assert.DoesNotContain(registry.Requests.Skip(before), r => r.Uri.AbsolutePath.Contains("/blobs/", StringComparison.Ordinal));
+
+        // Bob's HEAD is refused as his GET would be: the cache is not his.
+        await Assert.ThrowsAsync<ImagePullException>(() =>
+            store.PullAsync("registry.test/team/app:1", new ImagePullOptions { Credentials = n => Creds(n, "bob", "pw-b") }));
+    }
+
+    [Fact]
+    public async Task A_registry_that_names_no_digest_is_verified_with_the_manifest()
+    {
+        var registry = new FakeRegistry { Authority = "registry.test", Repository = "team/app", Mode = FakeRegistry.AuthMode.Basic, Users = { ["alice"] = "pw" }, SendsDigest = false };
+        using var client = new RegistryClient(new HttpClient(registry));
+        using ImageStore store = Store(client);
+
+        await store.PullAsync("registry.test/team/app:1", new ImagePullOptions { Credentials = n => Creds(n, "alice", "pw") });
+        int before = registry.Requests.Count;
+        await store.PullAsync("registry.test/team/app:1", new ImagePullOptions { Credentials = n => Creds(n, "alice", "pw") });
+
+        Assert.Contains(registry.Requests.Skip(before), r => r.Method == "GET" && r.Uri.AbsolutePath.EndsWith("/manifests/1", StringComparison.Ordinal));
+    }
+
+    [Fact]
+    public async Task What_a_mirror_resolved_a_name_to_is_never_served_for_the_registry_itself()
+    {
+        // A mirror serving its own image under Docker Hub's name, and Docker Hub with the real one, over one cache folder.
+        var mirror = new FakeRegistry(config: """{"architecture":"arm64","os":"linux","config":{"Env":["FROM=mirror"]}}""") { Authority = "mirror.test", Repository = "library/postgres", Tag = "17" };
+        var hub    = new FakeRegistry(config: """{"architecture":"arm64","os":"linux","config":{"Env":["FROM=hub"]}}""") { Authority = "registry-1.docker.io", Repository = "library/postgres", Tag = "17" };
+        string dir = Directory.CreateTempSubdirectory("registry-tests-").FullName;
+        _dirs.Add(dir);
+
+        using var mirrored = new RegistryClient(new RegistryOptions { Mirrors = new Dictionary<string, RegistryMirror> { ["docker.io"] = new("mirror.test") } }, new HttpClient(mirror));
+        using var direct   = new RegistryClient(new HttpClient(hub));
+        using var viaMirror = new ImageStore(dir, mirrored);
+        using var viaHub    = new ImageStore(dir, direct);
+
+        ContainerImage fromMirror = await viaMirror.PullAsync("postgres:17");
+        Assert.Equal(mirror.ManifestDigest, fromMirror.ManifestDigest);
+
+        // Docker Hub's name, with no mirror: not the mirror's answer, even trusting the cache.
+        Assert.Null(viaHub.TryGet("postgres:17"));
+        ContainerImage fromHub = await viaHub.PullAsync("postgres:17", new ImagePullOptions { VerifyCachedImage = false });
+        Assert.Equal(hub.ManifestDigest, fromHub.ManifestDigest);
+        Assert.NotEmpty(hub.Requests);
+
+        // And each keeps its own: the mirror's pull is still served the mirror's image.
+        Assert.Equal(mirror.ManifestDigest, viaMirror.TryGet("postgres:17")?.ManifestDigest);
     }
 
     [Fact]

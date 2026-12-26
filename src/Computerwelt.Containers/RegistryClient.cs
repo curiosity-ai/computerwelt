@@ -297,6 +297,30 @@ public sealed class RegistryClient : IDisposable
         return (body, mediaType, digest);
     }
 
+    /// <summary>
+    /// The digest the registry names for <paramref name="reference"/>, asked without the manifest's body
+    /// (<c>HEAD</c>, which Docker Hub does not count as a pull), with this client's credentials: a
+    /// registry that refuses them refuses this as it would the manifest. Null when the answer names
+    /// no digest (<c>Docker-Content-Digest</c>), and the manifest has to be fetched to know it.
+    /// </summary>
+    public async Task<string?> GetManifestDigestAsync(ImageReference image, string reference, CancellationToken cancellationToken = default)
+    {
+        ArgumentNullException.ThrowIfNull(image);
+        Endpoint endpoint = Resolve(image);
+        Uri uri = new(endpoint.Url($"manifests/{reference}"));
+        using HttpResponseMessage response = await SendAsync(image, endpoint, () =>
+        {
+            var m = new HttpRequestMessage(HttpMethod.Head, uri);
+            foreach (string t in ManifestMediaTypes) m.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue(t));
+            return m;
+        }, cancellationToken).ConfigureAwait(false);
+        return response.Headers.TryGetValues("Docker-Content-Digest", out IEnumerable<string>? values)
+            && values.FirstOrDefault()?.Trim() is { } digest && ImageReference.IsDigest(digest) ? digest : null;
+    }
+
+    /// <summary>Where this client asks for <paramref name="image"/>: the registry's own host, or its mirror and path, and the repository there.</summary>
+    internal string SourceOf(ImageReference image) => Resolve(image).AuthKey;
+
     /// <summary>Downloads blob <paramref name="digest"/> into <paramref name="destination"/>, checking its digest; returns its length.</summary>
     /// <param name="image">The image whose repository holds the blob.</param>
     /// <param name="digest">The blob's digest.</param>

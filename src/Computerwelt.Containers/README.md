@@ -90,13 +90,21 @@ connections and a token cache of its own.
 The blob cache is shared; a registry's authorization is not. A pull that brings its own
 credentials (`ImagePullOptions.Credentials`, `ImagePullOptions.Client`, or the builder's
 `WithRegistryCredentials` / `WithRegistryClient`) is served a cached image only after the registry
-has resolved the reference again with them: `IfNotPresent` behaves as `Always`, so the manifest is
-fetched and checked, and the blobs already cached are not downloaded again. An image Alice's
+has resolved the reference again with them: `IfNotPresent` behaves as `Always`. The registry is asked
+first with a `HEAD` (no body; Docker Hub does not count it as a pull): when the digest it names is the
+one the cache took for that reference, the cached image is served, and otherwise (or when the answer
+names no digest) the manifest is fetched and checked; the blobs already cached are not downloaded again.
+A registry that refuses the credentials refuses the `HEAD` as it would the manifest. An image Alice's
 credentials pulled therefore reaches Bob only if the registry shows Bob the same manifest, and his
 pull never carries her tokens (each pull's client caches its own). The cached blobs are content
 addressed, and a registry that serves a manifest serves the blobs it lists to the same reader,
 so reusing them grants nothing the registry did not. `ImagePullOptions.VerifyCachedImage = false`
 opts out; `Never` cannot verify and is refused with per-pull credentials.
+
+A tag's entry under `refs/` is kept by the source a pull asked: the registry's API host, or the mirror
+and its path for a mirrored registry (`RegistryOptions.Mirrors`). What a mirror resolved
+`docker.io/library/postgres:17` to is the mirror's answer, so a pull of that name from Docker Hub itself
+never finds it, even one that trusts the cache.
 
 The other way round, a pull with the store's own client, and `docker` in the shell (`run`, `images`),
 are not served what only a pull with credentials of its own fetched: `docker run` pulls such an image
