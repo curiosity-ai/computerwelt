@@ -1403,6 +1403,12 @@ is noise around what the JIT allocates, below). Left, and why:
 
 ### Hardening  (`JitHostTests`, `KernelValidationTests`, `BlockRequestTests`, `DisposeTests`, `HostBoundsTests`)
 
+- [x] `NetPolicyVerdict.AllowPublic`: a `Policy` could not ask for what `AllowedHosts`' `*` gets (`PublicOnly` was
+      internal), so a host whose own rules had a `*` answered `Allow`, and its guests reached private
+      networks: 10/8, 172.16/12, 192.168/16, 100.64/10, by address or by a name resolving there. `AllowPublic` is the
+      wildcard's answer given by the policy: a private destination is refused, a name is connected `PublicOnly`.
+      Verified: `AddressPolicyTests.APolicysAllowPublic_ReachesWhatTheWildcardReaches`, the network test classes (246)
+
 A review of the host's side of the guest's interfaces, and of the engine as far as it got:
 - Background JIT compiles run no guest code (`PrepareMethod`) and hold the mapping while they work.
 - A module's counts are bounded by the bytes left, and its locals by 4 Mi in all; a compile that

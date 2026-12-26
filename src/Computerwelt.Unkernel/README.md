@@ -203,7 +203,9 @@ name with no other address is refused. `*` means the public internet: a private 
 (10/8, 172.16/12, 192.168/16, 100.64/10), and the gateway's loopback with `HostLoopback`,
 needs an entry that names it (the address, or a name or `*.domain` resolving to it) or the
 `Policy`, and a name allowed only by `*` that resolves to a private address is refused at
-connect (`NetEndpoint.PublicOnly`). A `Hosts` target or a `RouteTo` the host chose is
+connect (`NetEndpoint.PublicOnly`). A `Policy` whose own rules have a wildcard answers
+`NetPolicyVerdict.AllowPublic` for what only that wildcard allows, and gets exactly that reach;
+`Allow` is the policy naming the host. A `Hosts` target or a `RouteTo` the host chose is
 connected as given.
 
 Without HTTP interception, a name binds only a connection's first bytes (the first SNI, the
