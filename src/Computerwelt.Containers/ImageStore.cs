@@ -261,19 +261,30 @@ public sealed class ImageStore : IDisposable
         if (verify && policy == PullPolicy.Never)
             throw new ArgumentException("a cached image can be verified only by asking the registry, which the pull policy Never forbids; set VerifyCachedImage = false to serve the cache as it is", nameof(options));
 
-        // Verifying is resolving the reference at the registry with this pull's credentials:
-        // the cached blobs are still used, the manifest is what has to be shown again.
-        if (verify && policy == PullPolicy.IfNotPresent) policy = PullPolicy.Always;
-        // A pull with the store's own client is not served what only a credentialed pull fetched
-        // (unless it says to trust the cache): the registry may not show that image to it at all.
-        if (policy != PullPolicy.Always && TryLoad(r, credentialed: scoped || options.VerifyCachedImage == false) is { } cached) return cached;
-        if (policy == PullPolicy.Never) throw new ImagePullException($"{r.ToShortString()}: not in the image cache ({Directory}), and the pull policy is Never");
-
         using RegistryClient? own = options.Credentials is not null ? _client.WithCredentials(options.Credentials) : null;
         RegistryClient client = options.Client ?? own ?? _client;
         IProgress<PullProgress>? progress = options.Progress;
 
+        // Verifying is resolving the reference at the registry with this pull's credentials:
+        // the cached blobs are still used, the manifest is what has to be shown again. A HEAD
+        // shows it without a body (and, on Docker Hub, without counting as a pull): when the
+        // registry names the manifest the cache holds for this pull's source, that is served.
+        if (verify && policy == PullPolicy.IfNotPresent)
+        {
+            policy = PullPolicy.Always;
+            if (CachedManifest(r, client) is { } held
+                && await client.GetManifestDigestAsync(r, r.ManifestReference, cancellationToken).ConfigureAwait(false) == held
+                && TryLoad(r, client, credentialed: true) is { } shown)
+                return shown;
+        }
+        // A pull with the store's own client is not served what only a credentialed pull fetched
+        // (unless it says to trust the cache): the registry may not show that image to it at all.
+        if (policy != PullPolicy.Always && TryLoad(r, client, credentialed: scoped || options.VerifyCachedImage == false) is { } cached) return cached;
+        if (policy == PullPolicy.Never) throw new ImagePullException($"{r.ToShortString()}: not in the image cache ({Directory}), and the pull policy is Never");
+
         (byte[] body, string mediaType, string digest) = await client.GetManifestAsync(r, r.ManifestReference, cancellationToken).ConfigureAwait(false);
+        // What the tag names (an index, for a multi-platform image): what a HEAD of it answers later.
+        string named = digest;
         if (IsIndex(mediaType, body))
         {
             await StoreBlobAsync(digest, body, cancellationToken).ConfigureAwait(false);
@@ -302,7 +313,7 @@ public sealed class ImageStore : IDisposable
             if (blob != configDigest) left -= received;
             await RecordFetchAsync(blob, r, scoped, cancellationToken).ConfigureAwait(false);
         }
-        await WriteRefAsync(r, digest, scoped, cancellationToken).ConfigureAwait(false);
+        await WriteRefAsync(r, client, digest, named, scoped, cancellationToken).ConfigureAwait(false);
         return Load(r, digest);
     }
 
@@ -310,13 +321,13 @@ public sealed class ImageStore : IDisposable
     public RegistryClient Client => _client;
 
     /// <summary>The cached image for <paramref name="reference"/>, or null when the cache does not hold it whole.</summary>
-    public ContainerImage? TryGet(string reference) => TryLoad(ImageReference.Parse(reference));
+    public ContainerImage? TryGet(string reference) => TryLoad(ImageReference.Parse(reference), _client);
 
     /// <summary>
     /// The same for whoever pulls with the store's own client: null also when only a pull with
     /// credentials or a client of its own fetched it, since the registry has not shown it to this one.
     /// </summary>
-    internal ContainerImage? TryGetOwn(ImageReference reference) => TryLoad(reference, credentialed: false);
+    internal ContainerImage? TryGetOwn(ImageReference reference) => TryLoad(reference, _client, credentialed: false);
 
     /// <summary>The images whose tags the cache has resolved, with every blob present.</summary>
     public IReadOnlyList<ContainerImage> List() => List(credentialed: true);
@@ -486,12 +497,34 @@ public sealed class ImageStore : IDisposable
         }
     }
 
-    ContainerImage? TryLoad(ImageReference r, bool credentialed = true)
+    /// <summary>
+    /// The digest the registry named for <paramref name="r"/> when the cache took it, as
+    /// <paramref name="client"/> asks for it (the reference's own digest, or the tag's entry for that
+    /// client's source: an index's digest for a multi-platform image); null when none is held.
+    /// </summary>
+    string? CachedManifest(ImageReference r, RegistryClient client)
+    {
+        if (r.Digest is not null) return HasBlob(r.Digest) ? r.Digest : null;
+        string file = RefPath(r, client);
+        if (!File.Exists(file)) return null;
+        try
+        {
+            JsonNode? node = JsonNode.Parse(File.ReadAllText(file));
+            string? digest = node?["named"]?.GetValue<string>() ?? node?["manifest"]?.GetValue<string>();
+            return digest is not null && ImageReference.IsDigest(digest) && HasBlob(digest) ? digest : null;
+        }
+        catch (Exception e) when (e is JsonException or InvalidOperationException or FormatException)
+        {
+            return null;
+        }
+    }
+
+    ContainerImage? TryLoad(ImageReference r, RegistryClient client, bool credentialed = true)
     {
         string? digest = r.Digest;
         if (digest is null)
         {
-            string file = RefPath(r);
+            string file = RefPath(r, client);
             if (!File.Exists(file)) return null;
             try
             {
@@ -627,7 +660,7 @@ public sealed class ImageStore : IDisposable
         await WriteAtomicAsync(path, body, ct).ConfigureAwait(false);
     }
 
-    async Task WriteRefAsync(ImageReference r, string digest, bool credentialed, CancellationToken ct)
+    async Task WriteRefAsync(ImageReference r, RegistryClient client, string digest, string named, bool credentialed, CancellationToken ct)
     {
         // name:tag@digest is the digest's image; the registry was not asked what the tag is now, so
         // it says nothing about the tag for a later pull of name:tag.
@@ -636,19 +669,26 @@ public sealed class ImageStore : IDisposable
         {
             ["reference"] = r.ToString(),
             ["manifest"] = digest,
+            ["named"] = named,
             ["platform"] = Platform.ToString(),
             ["pulled"] = DateTimeOffset.UtcNow.ToString("O"),
             ["credentialed"] = credentialed,
         };
-        await WriteAtomicAsync(RefPath(r), System.Text.Encoding.UTF8.GetBytes(node.ToJsonString()), ct).ConfigureAwait(false);
+        await WriteAtomicAsync(RefPath(r, client), System.Text.Encoding.UTF8.GetBytes(node.ToJsonString()), ct).ConfigureAwait(false);
     }
 
-    string RefPath(ImageReference r)
+    /// <summary>
+    /// Where the tag's entry is kept: under the source <paramref name="client"/> asks for the image
+    /// (the registry's API host, or a mirror and its path), not under the name alone. What a mirror
+    /// resolved a Docker Hub name to is a mirror's answer, and never stands in for Docker Hub's.
+    /// </summary>
+    string RefPath(ImageReference r, RegistryClient client)
     {
-        string registry = r.Registry.Replace(':', '_');
+        string[] source = client.SourceOf(r).Split('/');
+        string registry = source[0].Replace(':', '_');
         string platform = Platform.ToString().Replace('/', '-');
         string refs = Path.GetFullPath(Path.Combine(Directory, "refs")) + Path.DirectorySeparatorChar;
-        string path = Path.GetFullPath(Path.Combine([refs, registry, .. r.Repository.Split('/'), $"{r.Tag ?? "latest"}@{platform}.json"]));
+        string path = Path.GetFullPath(Path.Combine([refs, registry, .. source[1..], $"{r.Tag ?? "latest"}@{platform}.json"]));
         // ImageReference.Parse admits no "." or ".." component; a reference made another way must
         // still land under refs/, never beside or above the store.
         if (!path.StartsWith(refs, StringComparison.Ordinal))

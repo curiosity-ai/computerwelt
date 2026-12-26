@@ -86,8 +86,18 @@ public readonly record struct NetPolicyVerdict(bool Allowed, string? Host = null
     /// <summary>Connect there instead (either may be null: kept).</summary>
     public static NetPolicyVerdict RouteTo(string? host, int? port = null) => new(true, host, port);
 
-    /// <summary>Allowed by the <c>*</c> wildcard alone: the connection may reach only public addresses (<see cref="NetEndpoint.PublicOnly"/>).</summary>
-    internal bool PublicOnly { get; init; }
+    /// <summary>
+    /// Allow, but to the public internet only: what <see cref="NetworkOptions.AllowedHosts"/>' <c>*</c>
+    /// means, for a policy whose own rules have a wildcard that names no host. A destination that is
+    /// a private address (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7, this host's gateway) is
+    /// refused here, as for <c>*</c>; a name is connected with <see cref="NetEndpoint.PublicOnly"/>,
+    /// so the backend refuses it if it resolves into a private network. A policy that wants a
+    /// private host reached names it and answers <see cref="Allow"/>.
+    /// </summary>
+    public static NetPolicyVerdict AllowPublic => new(true) { PublicOnly = true };
+
+    /// <summary>Allowed to the public internet only (<see cref="AllowPublic"/>, or the <c>*</c> wildcard alone): <see cref="NetEndpoint.PublicOnly"/>.</summary>
+    public bool PublicOnly { get; internal init; }
 
     /// <summary>true allows, false refuses.</summary>
     public static implicit operator NetPolicyVerdict(bool allowed) => new(allowed);
