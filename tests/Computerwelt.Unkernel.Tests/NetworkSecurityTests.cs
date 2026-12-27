@@ -688,11 +688,11 @@ public class CanonicalPathTests
     [InlineData("/caf%C3%A9", true)]
     [InlineData("/a%20b", true)]
     [InlineData("/a%3Bb", true)]
-    [InlineData("/%61dmin", false)]          // an encoded letter: /admin at the origin
-    [InlineData("/ADMIN%2D1", false)]
-    [InlineData("/%7euser", false)]
-    [InlineData("/%30", false)]
-    [InlineData("/%2e%2e/admin", false)]
+    [InlineData("/%61dmin", true)]           // an escaped ordinary character is forwarded as written
+    [InlineData("/ADMIN%2D1", true)]
+    [InlineData("/%7euser", true)]
+    [InlineData("/%30", true)]
+    [InlineData("/%2e%2e/admin", true)]
     [InlineData("/public/..;/admin", false)]
     [InlineData("/public/.;x/admin", false)]
     [InlineData("/public/;/admin", false)]
@@ -700,7 +700,7 @@ public class CanonicalPathTests
     [InlineData("/x/../admin", false)]
     [InlineData("/x//admin", false)]
     [InlineData("/x%2Fadmin", false)]
-    public void OnlyThePathTheOriginServes_IsCanonical(string path, bool canonical) =>
+    public void DotSegmentsAndEncodedSeparators_AreNotCanonical(string path, bool canonical) =>
         Assert.Equal(canonical, HeadParser.CanonicalPath(Encoding.ASCII.GetBytes(path)));
 }
 

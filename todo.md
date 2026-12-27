@@ -751,11 +751,10 @@ regenerated for one moved context line (`abi_version` is 7 now), with the same c
 - [ ] CONNECT (connectGuest: a raw stream to a TCP port on the guest's loopback) and the
       default-user probe of distro images (watchDefaultUser): the base shell is root's.
 - [ ] `ExecAsync` keeps its own tuned path rather than being built on `GuestSubprocess`.
-- [ ] A path with a percent-encoded unreserved character is refused with 400 (`HeadParser.CanonicalPath`, pinned by
-      `CanonicalPathTests`), so that the path a rule matches is the one the origin serves. Real clients send them: apt asks
-      for every Debian package whose version has a `~` as `%7e`, and `apt-get install wine` or an openssl update fails.
-      Decoding them (RFC 3986 6.2.2.2) before the dot-segment check, the rules and the upstream request would keep
-      the invariant and accept them. A decision on a security check: not changed.
+- [x] A path with a percent-encoded unreserved character is accepted and forwarded as written (it was refused with 400): apt
+      asks for every Debian package whose version has a `~` as `%7e`. Path rules compare the path as written, so
+      `/%61dmin` passes a rule for `/admin`: decided by the owner, who does not count it as a threat here. Encoded slashes,
+      backslashes and NUL, and plain dot segments (`..;` too), stay refused. Verified: `CanonicalPathTests`, `HttpInterceptionTests`; apt in Debian downloading a `~` package.
 - [ ] An interactive terminal in `Computerwelt.Cli` (it does not host the Linux sandbox yet).
 
 ### Mounts: left
@@ -3075,7 +3074,7 @@ be; the fixes by four agents in their own worktrees and by hand, merged and test
   - Network: TCP data past the advertised window is dropped (512 KiB backstop); at most 1024
     connections and 128 half-open; one address deny set for typed and resolved addresses
     (0/8 reached host loopback; `*` now means public addresses only, private ones must be named);
-    HTTP/2 HEADERS count against the queue budget; incremental sniffing; `/%61dmin` and
+    HTTP/2 HEADERS count against the queue budget; incremental sniffing;
     `/x/..;/admin` refused; 32 pipelined requests and 64 queued answers; 32 DNS lookups; TRACE
     refused under a secret rule; domain fronting documented.
 - Host files: `RealFileSystem` never sets set-user-ID or set-group-ID; the 9p server creates
