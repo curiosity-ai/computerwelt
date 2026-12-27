@@ -751,6 +751,11 @@ regenerated for one moved context line (`abi_version` is 7 now), with the same c
 - [ ] CONNECT (connectGuest: a raw stream to a TCP port on the guest's loopback) and the
       default-user probe of distro images (watchDefaultUser): the base shell is root's.
 - [ ] `ExecAsync` keeps its own tuned path rather than being built on `GuestSubprocess`.
+- [ ] A path with a percent-encoded unreserved character is refused with 400 (`HeadParser.CanonicalPath`, pinned by
+      `CanonicalPathTests`), so that the path a rule matches is the one the origin serves. Real clients send them: apt asks
+      for every Debian package whose version has a `~` as `%7e`, and `apt-get install wine` or an openssl update fails.
+      Decoding them (RFC 3986 6.2.2.2) before the dot-segment check, the rules and the upstream request would keep
+      the invariant and accept them. A decision on a security check: not changed.
 - [ ] An interactive terminal in `Computerwelt.Cli` (it does not host the Linux sandbox yet).
 
 ### Mounts: left
@@ -1552,6 +1557,9 @@ Open:
 - docker: `run -d` is bound by the shell's timeout and `MaxLifetime` from the start and always gives
   its machine back; `ConfigureContainer` is applied last (`--network none` still wins); at most 32
   volumes, anonymous ones under one limit; `MaxExitedContainers` (64).
+- [ ] A container's root is a chroot, not its mount namespace's root (`Container.EnterArgv`: `nsenter -r`), so a program that
+      calls `setns(CLONE_NEWNS)` lands in the machine's own root. Darling does (its `shellspawn` prefix), and cannot open
+      its prefix. With the container's root moved onto `/` in its namespace (`mount --move`, tried by hand on the machine) it works.
 - Containers: `--` before every command given to nsenter; copies, reads and writes run in the
   container's root; no volume through a symbolic link; passwd and group at most 1 MiB.
 - Secrets: `WithSecretEnvironmentVariable`; a snapshot's header names them without values and a
