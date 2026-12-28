@@ -194,7 +194,10 @@ public sealed record HttpRule
     /// <summary>Methods, exact and case-sensitive; null: any.</summary>
     public IReadOnlyList<string>? Methods { get; init; }
 
-    /// <summary>A path prefix (the path without its query). At most one of the three path conditions.</summary>
+    /// <summary>
+    /// A path prefix (the path without its query). At most one of the three path conditions. All three compare the path as
+    /// the guest wrote it: <c>/%61dmin</c>, which many servers read as <c>/admin</c>, does not match <c>/admin</c>.
+    /// </summary>
     public string? Path { get; init; }
 
     /// <summary>The exact path (without its query).</summary>

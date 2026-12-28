@@ -751,6 +751,10 @@ regenerated for one moved context line (`abi_version` is 7 now), with the same c
 - [ ] CONNECT (connectGuest: a raw stream to a TCP port on the guest's loopback) and the
       default-user probe of distro images (watchDefaultUser): the base shell is root's.
 - [ ] `ExecAsync` keeps its own tuned path rather than being built on `GuestSubprocess`.
+- [x] A path with a percent-encoded unreserved character is accepted and forwarded as written (it was refused with 400): apt
+      asks for every Debian package whose version has a `~` as `%7e`. Path rules compare the path as written, so
+      `/%61dmin` passes a rule for `/admin`: decided by the owner, who does not count it as a threat here. Encoded slashes,
+      backslashes and NUL, and plain dot segments (`..;` too), stay refused. Verified: `CanonicalPathTests`, `HttpInterceptionTests`; apt in Debian downloading a `~` package.
 - [ ] An interactive terminal in `Computerwelt.Cli` (it does not host the Linux sandbox yet).
 
 ### Mounts: left
@@ -1552,6 +1556,9 @@ Open:
 - docker: `run -d` is bound by the shell's timeout and `MaxLifetime` from the start and always gives
   its machine back; `ConfigureContainer` is applied last (`--network none` still wins); at most 32
   volumes, anonymous ones under one limit; `MaxExitedContainers` (64).
+- [ ] A container's root is a chroot, not its mount namespace's root (`Container.EnterArgv`: `nsenter -r`), so a program that
+      calls `setns(CLONE_NEWNS)` lands in the machine's own root. Darling does (its `shellspawn` prefix), and cannot open
+      its prefix. With the container's root moved onto `/` in its namespace (`mount --move`, tried by hand on the machine) it works.
 - Containers: `--` before every command given to nsenter; copies, reads and writes run in the
   container's root; no volume through a symbolic link; passwd and group at most 1 MiB.
 - Secrets: `WithSecretEnvironmentVariable`; a snapshot's header names them without values and a
@@ -3067,7 +3074,7 @@ be; the fixes by four agents in their own worktrees and by hand, merged and test
   - Network: TCP data past the advertised window is dropped (512 KiB backstop); at most 1024
     connections and 128 half-open; one address deny set for typed and resolved addresses
     (0/8 reached host loopback; `*` now means public addresses only, private ones must be named);
-    HTTP/2 HEADERS count against the queue budget; incremental sniffing; `/%61dmin` and
+    HTTP/2 HEADERS count against the queue budget; incremental sniffing;
     `/x/..;/admin` refused; 32 pipelined requests and 64 queued answers; 32 DNS lookups; TRACE
     refused under a secret rule; domain fronting documented.
 - Host files: `RealFileSystem` never sets set-user-ID or set-group-ID; the 9p server creates

@@ -6,8 +6,8 @@
 // Requests are parsed security first (RFC 9112 with no leniency): every
 // line ends in CRLF, there is no obs-fold, header names are tokens, values
 // hold no CR, LF, or NUL, framing is unambiguous, and the target is in a
-// canonical form so that path rules cannot be bypassed by dot segments or
-// encoded separators. The parser records offsets into the reader's buffer
+// canonical form so that path rules cannot be bypassed by plain dot segments
+// or encoded separators. The parser records offsets into the reader's buffer
 // and allocates nothing.
 
 using System.Text;
@@ -465,10 +465,11 @@ internal static class HeadParser
 
     /// <summary>
     /// Whether path is canonical: no dot segments, no empty segments, no
-    /// backslash, no percent-encoded '/', '\' or NUL, and no percent-encoded
-    /// unreserved character (RFC 3986 2.3: letters, digits, '-', '.', '_', '~',
-    /// which an origin decodes, so <c>/%61dmin</c> is <c>/admin</c> there), so
-    /// that the path the policy matches is the path the origin serves. A
+    /// backslash, and no percent-encoded '/', '\' or NUL. A percent-encoded
+    /// unreserved character (RFC 3986 2.3) is accepted and forwarded as it is
+    /// written, because real clients send them (apt asks for a <c>~</c> as
+    /// <c>%7e</c>). Rules match the path as written too, so <c>/%61dmin</c> does
+    /// not match a rule for <c>/admin</c>, which many origins serve for it. A
     /// segment's path parameters (after ';', which servers such as Tomcat strip)
     /// do not hide a dot or empty segment: <c>/x/..;/admin</c> is refused.
     /// </summary>
@@ -489,7 +490,7 @@ internal static class HeadParser
                 return false;
             }
             int v = (Hex(path[i + 1]) << 4) | Hex(path[i + 2]);
-            if (v is '/' or '\\' or 0 || IsUnreserved(v))
+            if (v is '/' or '\\' or 0)
             {
                 return false;
             }
@@ -521,9 +522,6 @@ internal static class HeadParser
         }
         return true;
     }
-
-    private static bool IsUnreserved(int c) =>
-        (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c is '-' or '.' or '_' or '~';
 
     private static bool IsHex(byte b) => (b >= '0' && b <= '9') || ((b | 0x20) >= 'a' && (b | 0x20) <= 'f');
 

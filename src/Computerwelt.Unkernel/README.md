@@ -284,12 +284,12 @@ and forwarded on a new upstream connection. Without it (the default) nothing cha
   `UpstreamRoots`. A failed validation is a `502`, never a fallback to plain bytes.
 - **Parsing** is strict HTTP/1.1, as gvx's: conflicting or duplicate framing
   (`Content-Length` with `Transfer-Encoding`, two lengths), bare LF, obs-fold, control
-  bytes, dot segments (`..;` included) and encoded slashes or unreserved characters
-  (`/%61dmin`) in the path, and an absolute target naming
+  bytes, dot segments (`..;` included) and encoded slashes in the path, and an absolute target naming
   another host are refused (`400`, `501`, `505`) and the connection is closed, so a
   request the proxy did not see can never be smuggled behind one it did. `Limits` bounds
   the request line (`414`), the header block and field count (`431`) and the time to a head
-  (`408`). Responses are relayed with their framing checked. ALPN offers `http/1.1` only
+  (`408`). Other escapes in a path are forwarded as written (apt sends `~` as `%7e`), and path rules compare
+  it as written: `/%61dmin` does not match a rule for `/admin`. Responses are relayed with their framing checked. ALPN offers `http/1.1` only
   unless `Http2` is set (below); a WebSocket upgrade is decided like any request, then
   relayed raw. A sniffed `Host` or SNI that is itself an address (`127.0.0.1`, `127.1`,
   `2130706433`) is held to the stack's address rules, so a name never reaches what the
