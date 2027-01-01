@@ -1,4 +1,5 @@
 using System.Formats.Tar;
+using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Security.Cryptography;
 using System.Text;
@@ -8,8 +9,8 @@ namespace Computerwelt.Containers.Tests;
 
 /// <summary>
 /// An image's file contents are written to a file on disk and read through a memory mapping: the built image reads
-/// exactly as one built in memory, layers, whiteouts and hard links included, and its bytes do not count against the
-/// process's managed memory.
+/// exactly as one built in memory, layers, whiteouts and hard links included, and its bytes are not held in
+/// managed memory.
 /// </summary>
 [Collection(nameof(ImageContentOnDiskTests))]
 public class ImageContentOnDiskTests
@@ -144,24 +145,51 @@ public class ImageContentOnDiskTests
         return line[line.IndexOf('/')..^" (deleted)".Length];
     }
 
-    [MethodImpl(MethodImplOptions.NoInlining)]
+    /// <summary>
+    /// The bytes of every array the image or its store can reach. Counted by walking the objects, not as the growth of
+    /// the process's heap: what other tests left behind is released whenever it is, seconds later too.
+    /// </summary>
     static async Task<long> ManagedBytesHeldByAsync(ImageStore store)
     {
-        long before = Managed();
         IFileSystem root = await Image(store, big: true).GetRootFileSystemAsync();
-        long held = Managed() - before;
-        GC.KeepAlive(root);
-        return held;
+        return ArrayBytesReachableFrom(store, root);
     }
 
-    static long Managed()
+    static long ArrayBytesReachableFrom(params object[] roots)
     {
-        for (int i = 0; i < 3; i++)
+        long bytes = 0;
+        var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        var pending = new Stack<object>(roots);
+        while (pending.TryPop(out object? o))
         {
-            GC.Collect();
-            GC.WaitForPendingFinalizers();
+            // Reflection's own objects lead to the whole process.
+            if (o is string or Pointer or MemberInfo or Assembly or Module) continue;
+            Type type = o.GetType();
+            if (!type.IsValueType && !seen.Add(o)) continue;
+            if (o is Array array)
+            {
+                Type element = type.GetElementType()!;
+                if (element.IsPrimitive) bytes += Buffer.ByteLength(array);
+                else if (!element.IsPointer && !element.IsEnum)
+                {
+                    foreach (object? item in array)
+                    {
+                        if (item is not null) pending.Push(item);
+                    }
+                }
+                continue;
+            }
+            for (Type? t = type; t is not null; t = t.BaseType)
+            {
+                foreach (FieldInfo field in t.GetFields(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+                {
+                    Type f = field.FieldType;
+                    if (f.IsPrimitive || f.IsEnum || f.IsPointer || f.IsFunctionPointer || f.IsByRefLike) continue;
+                    if (field.GetValue(o) is { } value) pending.Push(value);
+                }
+            }
         }
-        return GC.GetTotalMemory(forceFullCollection: true);
+        return bytes;
     }
 
     [Fact]
@@ -170,18 +198,14 @@ public class ImageContentOnDiskTests
         using ImageStore onDisk = Store();
         using ImageStore inMemory = Store(inMemory: true);
 
-        // Allocated on first use: when this test runs first, that must not fall inside the measurement.
-        GC.KeepAlive(BigFile);
-
         long disk = await ManagedBytesHeldByAsync(onDisk);
         long memory = await ManagedBytesHeldByAsync(inMemory);
 
-        // Not all of it: what the first measurement left behind may be collected during the second.
-        Assert.True(memory > Big / 4 * 3, $"in memory: {memory / (1 << 20)} MiB held for a {Big >> 20} MiB image");
+        Assert.True(memory >= Big, $"in memory: {memory / (1 << 20)} MiB held for a {Big >> 20} MiB image");
         Assert.True(disk < 4 << 20, $"on disk: {disk / (1 << 20)} MiB held for a {Big >> 20} MiB image");
     }
 }
 
-/// <summary>The memory measured is the process's: nothing else may run beside it.</summary>
+/// <summary>These build images of 64 MiB: not beside the tests that boot machines.</summary>
 [CollectionDefinition(nameof(ImageContentOnDiskTests), DisableParallelization = true)]
 public class ImageContentOnDiskCollection;

@@ -776,9 +776,10 @@ each cannot tell the no-op rows apart); fork+exec is about a tenth slower.
 Left:
 
 - [ ] fork+exec: where the 10 % went (not looked into).
-- [x] `ImageContentOnDiskTests.A_built_image_holds_its_tree_in_memory_not_its_bytes` failed whenever it ran first in
-      its class: the test's own 64 MiB array was allocated inside the measurement ("on disk: 65 MiB held for a 64 MiB
-      image"). The test was wrong, not the store: an image on disk holds about 1 MiB.
+- [x] `ImageContentOnDiskTests.A_built_image_holds_its_tree_in_memory_not_its_bytes` failed by what else the
+      process held: it measured the whole heap, so its own 64 MiB array (when it ran first) and what earlier tests'
+      machines released seconds later both counted. It now counts the arrays the image and its store reach. The test
+      was wrong, not the store: an image on disk holds about 1 MiB.
 - [ ] `294f213` batching fragmented kwblk reads and writes (speed only).
 - [ ] Snapshot encoding version 2 (disk overlays inside the file): refused by version, with a message.
 - [ ] x86-64 programs run by the bundled kernel: nothing here tests them with a real x86-64 image, and
@@ -1621,7 +1622,7 @@ Open:
 - [ ] `DockerOptions` has no per-host registry credentials: a `DockerHost` pulls with its
       store's client, so tenants with different credentials need a store (or client) each.
 - [x] `ImageContentOnDiskTests.A_built_image_holds_its_tree_in_memory_not_its_bytes` failed now and
-      then: it depended on the order of the tests (its sample data was allocated while it measured).
+      then: it measured the whole process's heap, other tests' leavings included.
 
 ### Hardening  (`RegistryTests`, `ImageStoreMemoryTests`, `BootedContainerTests`, `DockerCommandTests`, `InstallerTests`)
 
