@@ -170,10 +170,14 @@ public class ImageContentOnDiskTests
         using ImageStore onDisk = Store();
         using ImageStore inMemory = Store(inMemory: true);
 
+        // Allocated on first use: when this test runs first, that must not fall inside the measurement.
+        GC.KeepAlive(BigFile);
+
         long disk = await ManagedBytesHeldByAsync(onDisk);
         long memory = await ManagedBytesHeldByAsync(inMemory);
 
-        Assert.True(memory > Big, $"in memory: {memory / (1 << 20)} MiB held for a {Big >> 20} MiB image");
+        // Not all of it: what the first measurement left behind may be collected during the second.
+        Assert.True(memory > Big / 4 * 3, $"in memory: {memory / (1 << 20)} MiB held for a {Big >> 20} MiB image");
         Assert.True(disk < 4 << 20, $"on disk: {disk / (1 << 20)} MiB held for a {Big >> 20} MiB image");
     }
 }
