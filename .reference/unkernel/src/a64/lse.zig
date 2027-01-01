@@ -88,6 +88,7 @@ pub fn compareSwap(s: c.St, inst: u32) c.Error!c.Exit {
 /// LD<op>/SWP: Rt = the old 1 << size bytes at [Xn|SP] (zero-extended),
 /// memory = op(old, Rs).
 pub fn ldOp(s: c.St, size: u2, op: Op, rs: u32, n: u32, t: u32) c.Error!c.Exit {
+    if (!c.checkSp(s, n)) return .trap;
     const va = c.xsp(s, n);
     if (!c.checkAlign(s, va, @as(u64, 1) << size)) return .trap;
     const v = c.xr(s, rs);
@@ -104,6 +105,7 @@ pub fn ldOp(s: c.St, size: u2, op: Op, rs: u32, n: u32, t: u32) c.Error!c.Exit {
 /// CAS: if the 1 << size bytes at [Xn|SP] equal Rs, store Rt there; Rs =
 /// the old value (zero-extended) either way.
 pub fn cas(s: c.St, size: u2, rs: u32, n: u32, t: u32) c.Error!c.Exit {
+    if (!c.checkSp(s, n)) return .trap;
     const va = c.xsp(s, n);
     if (!c.checkAlign(s, va, @as(u64, 1) << size)) return .trap;
     const cmp = c.xr(s, rs);
@@ -121,6 +123,7 @@ pub fn cas(s: c.St, size: u2, rs: u32, n: u32, t: u32) c.Error!c.Exit {
 /// CASP: two W (x = false) or X registers: if memory holds Rs:Rs+1 (Rs at
 /// the lower address), store Rt:Rt+1; Rs, Rs+1 = what memory held.
 pub fn casp(s: c.St, x: bool, rs: u32, n: u32, t: u32) c.Error!c.Exit {
+    if (!c.checkSp(s, n)) return .trap;
     const va = c.xsp(s, n);
     if (!c.checkAlign(s, va, if (x) 16 else 8)) return .trap;
     const s1 = c.xr(s, rs);

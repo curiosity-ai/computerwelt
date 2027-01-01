@@ -75,6 +75,9 @@ fn exception(s: c.St, inst: u32) c.Exit {
     };
 }
 
+/// CFINV (FEAT_FlagM): invert the carry flag.
+pub const cfinv_word: u32 = 0xd500_401f;
+
 fn system(s: c.St, inst: u32) c.Error!c.Exit {
     const l = c.bit(inst, 21);
     const op0 = c.bits(inst, 20, 19);
@@ -86,7 +89,11 @@ fn system(s: c.St, inst: u32) c.Error!c.Exit {
     if (op0 == 0) {
         // MSR (immediate) PSTATE fields (CRn = 4: EL0 may set none of them
         // in ARMv8.0, Linux leaves SCTLR_EL1.UMA clear), WFET/WFIT (CRn = 1),
-        // CFINV/XAFLAG/AXFLAG: not ARMv8.0 or not EL0.
+        // XAFLAG/AXFLAG (FEAT_FlagM2): not ARMv8.0 or not EL0.
+        if (inst == cfinv_word and c.has(s, .flagm)) { // CFINV
+            s.r.nzcv ^= c.C;
+            return .next;
+        }
         if (l or op1 != 3 or rt != 31) return c.ill(s, inst);
         switch (crn) {
             // Hints: every one is a NOP here, including WFE and WFI (Linux
@@ -138,7 +145,7 @@ fn system(s: c.St, inst: u32) c.Error!c.Exit {
         switch (v) {
             .tpidr_el0 => s.r.tpidr_el0 = x,
             .nzcv => s.r.nzcv = @as(u32, @truncate(x)) & 0xf000_0000,
-            .fpcr => s.r.fpcr = @as(u32, @truncate(x)) & c.FPCR_MASK,
+            .fpcr => s.r.fpcr = @as(u32, @truncate(x)) & c.fpcrMask(s),
             .fpsr => s.r.fpsr = @as(u32, @truncate(x)) & c.FPSR_MASK,
             else => return c.ill(s, inst), // read-only from EL0
         }
@@ -174,9 +181,11 @@ pub const midr: u64 = 0x000f_0000;
 pub const mpidr: u64 = 0x8000_0000;
 
 /// ID_AA64PFR0_EL1: EL0 and EL1 AArch64 only (Linux's safe values for the
-/// hidden fields), FP and AdvSIMD implemented without half precision (0),
-/// no SVE, no CSV2/CSV3, no DIT.
-pub const id_aa64pfr0: u64 = 0x11;
+/// hidden fields), FP and AdvSIMD implemented (0) or, while FP16 is on,
+/// with half precision (FP = AdvSIMD = 1), no SVE, no CSV2/CSV3, no DIT.
+pub fn idAa64pfr0(s: c.St) u64 {
+    return if (c.has(s, .fp16)) 0x11_0011 else 0x11;
+}
 /// ID_AA64DFR0_EL1: only the hidden DebugVer field at Linux's safe value 6.
 pub const id_aa64dfr0: u64 = 0x6;
 /// ID_AA64MMFR0_EL1: Linux's safe values for its hidden fields (TGRAN4_2,
@@ -187,7 +196,7 @@ pub const id_aa64mmfr0: u64 = 0x0000_0111_ff00_0000;
 /// follows common.implemented and kw_set_isa like AT_HWCAP does): AES 1
 /// (2 with PMULL; PMULL without AES cannot be expressed and shows 0), SHA1
 /// 1, SHA2 1 (2 with SHA512, which needs SHA2), CRC32 1, Atomic 2 (LSE),
-/// SHA3 1, DP 1 (DOTPROD). RDM, SM3/SM4, FHM, TS, RNDR are 0.
+/// SHA3 1, DP 1 (DOTPROD), TS 1 (FLAGM). RDM, SM3/SM4, FHM, RNDR are 0.
 pub fn idAa64isar0(s: c.St) u64 {
     var v: u64 = 0;
     if (c.has(s, .aes)) v |= @as(u64, if (c.has(s, .pmull)) 2 else 1) << 4;
@@ -197,6 +206,18 @@ pub fn idAa64isar0(s: c.St) u64 {
     if (c.has(s, .lse)) v |= 2 << 20;
     if (c.has(s, .sha3)) v |= 1 << 32;
     if (c.has(s, .dotprod)) v |= 1 << 44;
+    if (c.has(s, .flagm)) v |= 1 << 52;
+    return v;
+}
+
+/// ID_AA64ISAR1_EL1 for the enabled optional features: JSCVT 1, LRCPC 2
+/// (LDAPR and LDAPUR/STLUR; LDAPR runs also while it reads 0). DPB, APA,
+/// API, FCMA, GPA, GPI, FRINTTS, SB, SPECRES, BF16, DGH, I8MM, XS, LS64
+/// are 0.
+pub fn idAa64isar1(s: c.St) u64 {
+    var v: u64 = 0;
+    if (c.has(s, .jscvt)) v |= 1 << 12;
+    if (c.has(s, .lrcpc)) v |= 2 << 20;
     return v;
 }
 
@@ -208,10 +229,10 @@ pub fn idAa64isar0(s: c.St) u64 {
 /// MMFR1, MMFR2, ZFR0 are 0 in ARMv8.0 without the optional features.
 pub fn idReg(s: c.St, crm: u32, op2: u32) u64 {
     return switch ((crm << 3) | op2) {
-        (4 << 3) | 0 => id_aa64pfr0,
+        (4 << 3) | 0 => idAa64pfr0(s),
         (5 << 3) | 0 => id_aa64dfr0,
         (6 << 3) | 0 => idAa64isar0(s),
-        (6 << 3) | 1 => if (c.has(s, .jscvt)) 1 << 12 else 0, // ID_AA64ISAR1_EL1.JSCVT
+        (6 << 3) | 1 => idAa64isar1(s),
         (7 << 3) | 0 => id_aa64mmfr0,
         else => 0,
     };
@@ -223,10 +244,10 @@ const SysReg = enum { tpidr_el0, nzcv, fpcr, fpsr, tpidrro_el0, dczid_el0, ctr_e
 /// op2). Not here (ILLEGAL): DAIF (SCTLR_EL1.UMA = 0), CNTPCT_EL0 and the
 /// timers (Linux leaves EL0PCTEN, EL0VTEN, EL0PTEN clear), PMU and debug
 /// registers, CNTVCTSS_EL0 (FEAT_ECV), RNDR/RNDRRS (FEAT_RNG), SSBS, DIT,
-/// TCO, TPIDR2_EL0, and in the ID space CRm = 1 and CRm = 0 other than
-/// MIDR, MPIDR, REVIDR (Linux does not emulate them: SIGILL).
+/// TCO, TPIDR2_EL0, and in the ID space CRm = 1, CRm = 8..15 and CRm = 0
+/// other than MIDR, MPIDR, REVIDR (Linux does not emulate them: SIGILL).
 fn sysreg(op0: u32, op1: u32, crn: u32, crm: u32, op2: u32) ?SysReg {
-    if (op0 == 3 and op1 == 0 and crn == 0 and crm >= 2) return .id; // CRm = 2..7
+    if (op0 == 3 and op1 == 0 and crn == 0 and crm >= 2 and crm <= 7) return .id;
     return switch (enc(op0, op1, crn, crm, op2)) {
         enc(3, 3, 13, 0, 2) => .tpidr_el0,
         enc(3, 3, 13, 0, 3) => .tpidrro_el0,
@@ -265,9 +286,11 @@ fn sysOp(s: c.St, inst: u32, op1: u32, crn: u32, crm: u32, op2: u32, rt: u32) c.
 }
 
 /// DC ZVA: zero the aligned `zva_bytes` block that holds va, all or nothing.
+/// A fault reports va itself, not the block's start (as FAR_EL1 does); the
+/// block never crosses a page, so probing va covers it.
 pub fn dcZva(s: c.St, va: u64) c.Error!void {
+    try s.m.probe(va, .write);
     const base = va & ~(zva_bytes - 1);
-    try c.probeWrite(s, base, zva_bytes);
     var i: u64 = 0;
     while (i < zva_bytes) : (i += 8) try c.store(s, u64, base + i, 0);
 }

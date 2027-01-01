@@ -37,6 +37,51 @@ function fileStamp(fd: number): string {
 	return `size=${st.size} mtime=${st.mtimeNs}`;
 }
 
+/** How long a FileDisk waits for one holder of the sidecar's lock before it takes it for a dead process. */
+const SIDECAR_LOCK_MS = 5000;
+
+/** Which lock file is there now (a new one at the same path differs); undefined without one. */
+function lockId(lock: string): string | undefined {
+	const st = fs.statSync(lock, { bigint: true, throwIfNoEntry: false });
+	return st && `${st.ino} ${st.mtimeNs}`;
+}
+
+/**
+ * Create a lock file, waiting for its holder; returns what releases it. A
+ * lock that stays the same file for SIDECAR_LOCK_MS is stale. It is removed
+ * only under a lock of its own (`<lock>.lock`, taken in the same way) and if
+ * it is still that file, so a waiter never removes the lock of another
+ * waiter that took the stale one over first.
+ */
+function takeLock(lock: string): () => void {
+	let seen: string | undefined;
+	for (let t0 = performance.now(); ;) {
+		try {
+			fs.closeSync(fs.openSync(lock, "wx"));
+			const own = lockId(lock);
+			return () => {
+				if (lockId(lock) === own) fs.rmSync(lock, { force: true });
+			};
+		} catch (e) {
+			if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e;
+		}
+		const id = lockId(lock);
+		if (id !== seen) {
+			seen = id;
+			t0 = performance.now();
+		} else if (id !== undefined && performance.now() - t0 > SIDECAR_LOCK_MS) {
+			const release = takeLock(`${lock}.lock`);
+			try {
+				if (lockId(lock) === id) fs.rmSync(lock, { force: true });
+			} finally {
+				release();
+			}
+			continue;
+		}
+		Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 1);
+	}
+}
+
 /**
  * A disk image file, read and written in place (synchronous pread/pwrite).
  *
@@ -46,6 +91,16 @@ function fileStamp(fd: number): string {
  * image or after a snapshot stores the next generation there (synced)
  * before the data is written, in every process that opens the image. The
  * image's size and mtime (the stamp) catch writes by other programs.
+ *
+ * Two machines restored from one snapshot at the same time both find the
+ * image unwritten. The first to write it stores the next generation; from
+ * then on the other's writes and snapshots fail, since the sidecar no
+ * longer has the generation it knows. The same goes for an object that is
+ * kept open while another FileDisk of the image writes, even if that one is
+ * closed by then: it is refused for good, so open a new one.
+ *
+ * Storing a generation takes a lock file next to the sidecar, so the image's
+ * directory must be writable, even when the sidecar exists already.
  */
 export class FileDisk implements BlockDevice {
 	path: string;
@@ -69,13 +124,11 @@ export class FileDisk implements BlockDevice {
 		this.flags = F_FLUSH;
 		this.persistent = !readOnly;
 		if (!readOnly) {
-			try {
-				const j = JSON.parse(fs.readFileSync(this.sidecar, "utf8")) as { uid?: unknown; gen?: unknown };
-				if (typeof j?.uid === "string" && Number.isSafeInteger(j.gen)) {
-					this.uid = j.uid;
-					this.gen = j.gen as number;
-				}
-			} catch {} // none (never in a snapshot), or unreadable: a new uid at the next snapshot
+			const j = this.#readSidecar(); // none: a new uid at the next snapshot
+			if (j) {
+				this.uid = j.uid;
+				this.gen = j.gen;
+			}
 		}
 	}
 
@@ -84,13 +137,33 @@ export class FileDisk implements BlockDevice {
 		return `${this.path}.kwsnap`;
 	}
 
-	#writeSidecar(gen: number): void {
-		const fd = fs.openSync(this.sidecar, "w");
+	/** What the sidecar has; undefined without one (never in a snapshot), or if it is unreadable. */
+	#readSidecar(): { uid: string; gen: number } | undefined {
 		try {
-			fs.writeFileSync(fd, JSON.stringify({ uid: this.uid, gen }) + "\n");
-			fs.fdatasyncSync(fd);
+			const j = JSON.parse(fs.readFileSync(this.sidecar, "utf8")) as { uid?: unknown; gen?: unknown };
+			if (typeof j?.uid === "string" && Number.isSafeInteger(j.gen)) return { uid: j.uid, gen: j.gen as number };
+		} catch {}
+		return undefined;
+	}
+
+	/** Store a generation. Throws if another FileDisk of the image (another machine's) stored one that this one does not know. */
+	#writeSidecar(gen: number): void {
+		// Held for the check and the write, so that of two machines at one generation only one gets the next.
+		const release = takeLock(`${this.sidecar}.lock`);
+		try {
+			const now = this.#readSidecar();
+			if (now && (now.uid !== this.uid || now.gen !== this.gen))
+				throw new Error(`${this.path}: another machine has written this image or taken a snapshot of it since this one opened it`);
+			const fd = fs.openSync(this.sidecar, "w");
+			try {
+				fs.writeFileSync(fd, JSON.stringify({ uid: this.uid, gen }) + "\n");
+				this.gen = gen; // the sidecar has it, even if the sync fails: a retry must know it
+				fs.fdatasyncSync(fd);
+			} finally {
+				fs.closeSync(fd);
+			}
 		} finally {
-			fs.closeSync(fd);
+			release();
 		}
 	}
 
@@ -137,11 +210,14 @@ export class FileDisk implements BlockDevice {
 		if (this.#sealed) {
 			// A new generation, durable before the data it covers.
 			if (this.uid !== undefined) this.#writeSidecar(this.gen + 1);
-			this.gen++;
+			else this.gen++;
 			this.#sealed = false;
 		}
+		let covered = views.length > 1 ? fs.writevSync(this.fd, views, off) : 0;
 		for (const v of views) {
-			writeAt(this.fd, v, off);
+			const done = Math.min(covered, v.length);
+			covered -= done;
+			if (done < v.length) writeAt(this.fd, done ? v.subarray(done) : v, off + done);
 			off += v.length;
 		}
 	}
@@ -163,11 +239,18 @@ export class FileBase implements DiskBase {
 	size: number;
 	/** The path, size and mtime: a snapshot of an unwritten CowDisk over it checks them. */
 	identity: string;
+	#stamp: string;
 
 	constructor(path: string) {
 		this.fd = fs.openSync(path, "r");
 		this.size = sectors(fs.fstatSync(this.fd).size);
-		this.identity = `${path} ${fileStamp(this.fd)}`;
+		this.#stamp = fileStamp(this.fd);
+		this.identity = `${path} ${this.#stamp}`;
+	}
+
+	snapshotIdentity(): string {
+		if (fileStamp(this.fd) !== this.#stamp) throw new Error(`${this.identity}: the base image changed after it was opened`);
+		return this.identity;
 	}
 
 	read(off: number, len: number): Uint8Array {
@@ -176,8 +259,23 @@ export class FileBase implements DiskBase {
 		return buf;
 	}
 
+	readInto(off: number, views: Uint8Array[]): void {
+		readFd(this.fd, off, views);
+	}
+
 	close(): void {
 		fs.closeSync(this.fd);
+	}
+}
+
+/** A file-backed overlay owns the read-only file it opened. */
+export class FileCowDisk extends CowDisk {
+	constructor(path: string, log?: (msg: string) => void) {
+		super(new FileBase(path), { log });
+	}
+
+	close(): void {
+		(this.base as FileBase).close();
 	}
 }
 
@@ -194,7 +292,7 @@ export interface OpenDiskOptions {
  */
 export async function openDisk(spec: string, { snapshot = false, readOnly = false }: OpenDiskOptions = {}): Promise<BlockDevice> {
 	if (/^https?:\/\//.test(spec)) return readOnly ? new BaseDisk(await HttpBase.open(spec, { strict: true })) : new CowDisk(await HttpBase.open(spec));
-	if (snapshot && !readOnly) return new CowDisk(new FileBase(spec));
+	if (snapshot && !readOnly) return new FileCowDisk(spec);
 	return new FileDisk(spec, { readOnly });
 }
 

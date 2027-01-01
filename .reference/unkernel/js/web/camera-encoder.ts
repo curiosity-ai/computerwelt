@@ -39,7 +39,7 @@
 //   chunks). A key frame without SPS and PPS gets the last ones (or the
 //   avcC's) in front. Frames are dropped while the encoder holds more than
 //   two.
-// - Recovery (as core/va-enc.ts): an encoder error or a reclamation
+// - Recovery (as graphics/js/va-enc.ts): an encoder error or a reclamation
 //   (QuotaExceededError, also an encoder found closed) makes a new encoder
 //   at the next frame, a key frame first; a configuration that fails
 //   before its first chunk moves down the ladder; frames in the encoder

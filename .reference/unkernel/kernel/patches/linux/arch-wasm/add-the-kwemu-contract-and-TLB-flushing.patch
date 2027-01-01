@@ -1,0 +1,1090 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sun, 15 Nov 2026 10:16:09 +0000
+Subject: [PATCH] arch/wasm: add the kwemu contract and TLB flushing
+
+asm/kw_emu.h is the contract with kwemu, the software CPU that runs user
+mode (KW_ABI_VERSION, checked at boot), including what kwemu's decoded-code
+cache asks of the kernel. kwemu_stub.c stands in for it in a build without
+KWEMU=.
+
+mm/tlb.c sets up the struct kw_cpu of each CPU, whose translation cache is
+the TLB of the user page table loaded there. kw.cache= gives its size in
+MiB; the part that kwemu does not use yet is a CMA area lent to the page
+allocator.
+
+copy_to_user_page() (ptrace's POKETEXT, /proc/PID/mem) flushes the page as
+IC IVAU would, so kwemu runs the new code.
+
+On SMP, TLB flushes reach the CPUs in mm_cpumask by IPI and wait for them,
+except a CPU in lazy TLB mode, one yielding to its host or one in a JIT
+compile (kwemu's jit_busy), which flushes before it next runs user code.
+
+Signed-off-by: Pooya Parsa <pooya@pi0.io>
+---
+ arch/wasm/include/asm/cacheflush.h  |  22 ++
+ arch/wasm/include/asm/kw_emu.h      | 290 +++++++++++++++
+ arch/wasm/include/asm/kwcpu.h       |  34 ++
+ arch/wasm/include/asm/mmu_context.h |  33 ++
+ arch/wasm/include/asm/tlbflush.h    |  30 ++
+ arch/wasm/kernel/kwemu_stub.c       |  52 +++
+ arch/wasm/mm/tlb.c                  | 554 ++++++++++++++++++++++++++++
+ 7 files changed, 1015 insertions(+)
+ create mode 100644 arch/wasm/include/asm/cacheflush.h
+ create mode 100644 arch/wasm/include/asm/kw_emu.h
+ create mode 100644 arch/wasm/include/asm/kwcpu.h
+ create mode 100644 arch/wasm/include/asm/mmu_context.h
+ create mode 100644 arch/wasm/include/asm/tlbflush.h
+ create mode 100644 arch/wasm/kernel/kwemu_stub.c
+ create mode 100644 arch/wasm/mm/tlb.c
+
+diff --git a/arch/wasm/include/asm/cacheflush.h b/arch/wasm/include/asm/cacheflush.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/cacheflush.h
+@@ -0,0 +1,22 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_CACHEFLUSH_H
++#define _ASM_WASM_CACHEFLUSH_H
++
++struct vm_area_struct;
++struct page;
++
++/*
++ * There are no caches, but kwemu keeps decoded and compiled user code
++ * (kw_emu.h, Decoded-code cache), and sees the kernel's writes into it
++ * only after a flush of a page that maps it (mm/tlb.c). The kernel writes
++ * user code through copy_to_user_page(): ptrace's POKETEXT and
++ * /proc/PID/mem.
++ */
++void flush_icache_user_page(struct vm_area_struct *vma, struct page *page,
++			    unsigned long addr, int len);
++#define flush_icache_user_page flush_icache_user_page
++
++#include <asm-generic/cacheflush.h>
++
++#endif /* _ASM_WASM_CACHEFLUSH_H */
+diff --git a/arch/wasm/include/asm/kw_emu.h b/arch/wasm/include/asm/kw_emu.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/kw_emu.h
+@@ -0,0 +1,290 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++/*
++ * Contract between the wasm Linux kernel (arch side) and the guest CPU
++ * emulator ("kwemu", Zig, src/a64 on top of the MMU in src/emu). The
++ * emulator is a freestanding library with no allocator and no global
++ * mutable state: everything lives in the kernel-owned struct kw_cpu, and
++ * guest registers in a kernel-owned struct kw_regs (normally inside the
++ * task's pt_regs).
++ *
++ * Guest ISA: AArch64, A64 instruction set, ARMv8.0-A user mode (EL0),
++ * little-endian, with FP and AdvSIMD. No SVE, pointer authentication or
++ * MTE; the PAC and BTI encodings in the hint space run as NOPs. The crypto
++ * extensions, LSE atomics, SHA-512, SHA-3, JSCVT, the dot product, the
++ * RCpc loads and stores with an immediate offset, half-precision
++ * arithmetic and the flag manipulation instructions are optional features (KW_ISA_*, below), enabled only when
++ * this build implements them.
++ * .agents/a64.md lists which instructions are implemented; every other
++ * encoding raises KW_EV_ILLEGAL.
++ *
++ * Memory model: kernel and emulator share one wasm64 linear memory. A
++ * "physical address" is a linear-memory address minus cpu->phys_base.
++ * The emulator walks the kernel's user page tables itself, like hardware:
++ * the kernel writes PTEs and calls the flush hooks below.
++ *
++ * Page-table format (the RISC-V Sv48 layout, independent of the guest ISA:
++ * 4 KiB pages, 4 levels, 512 entries per level, 8-byte little-endian PTEs;
++ * user virtual addresses below 2^48, all four levels' index bits, with no
++ * sign-extended upper half):
++ *   bit 0 V, 1 R, 2 W, 3 X, 4 U, 5 G, 6 A, 7 D, bits 8-9 software,
++ *   bits 10..53 PPN (physical address >> 12).
++ * A valid PTE with R=W=X=0 points to the next level. Leaves are only
++ * honoured at the last level (no huge pages). User access needs U=1.
++ * The emulator never writes PTEs: an access with A=0, or a store with
++ * D=0, raises KW_EV_FAULT so the kernel can set the bits.
++ *
++ * Decoded-code cache: kw_run decodes guest code into blocks of up
++ * to 64 instructions inside one page (src/a64/tier.zig) and keeps them in
++ * struct kw_cpu, keyed by virtual pc and trusted only under the exec-TLB
++ * fill they were checked against. Every flush below (kw_flush_tlb_range()
++ * of a page that maps the code, kw_flush_tlb_all(), kw_set_pgd()) makes
++ * each block be checked again (same physical page, same instruction
++ * words) before it runs; kw_set_isa() and kw_host_reset() drop them all.
++ * So:
++ *  - Stores by this CPU's guest code into decoded code are tracked exactly
++ *    and take effect at the next instruction (self-modifying code needs no
++ *    flush), including stores through another virtual alias of the page.
++ *  - Code the kernel writes (or another CPU's guest writes) is seen after
++ *    a flush of a page that maps it on this CPU, or after IC IVAU of the
++ *    line by any guest on any CPU (+ ISB), as on hardware with
++ *    CTR_EL0.DIC = IDC = 0. A kernel that rewrites code in place must
++ *    therefore flush the page (it already must when it changes a mapping).
++ *  - Several CPUs: IC IVAU on one CPU is seen by every other CPU at its
++ *    next decoded-block boundary (at most 64 instructions later) or kw_run
++ *    entry, through a code epoch in kwemu's static data; no kernel action
++ *    is needed.
++ * Decoded blocks hold no state the kernel must save: a task's registers
++ * are in struct kw_regs whenever kw_run returns.
++ *
++ * Several CPUs: an SMP kernel gives each CPU its own struct
++ * kw_cpu, used only by that CPU's thread, on one shared memory. kwemu
++ * built with wasm atomics (zig build -Dkwemu-atomics) makes barriers (DMB,
++ * DSB) full barriers, exclusives and LSE atomics atomic, and IC IVAU
++ * visible to every CPU (above); without atomics everything assumes one CPU.
++ *
++ * jit_busy / flush_all: the window in which a CPU compiles JIT code and
++ * another CPU may skip waiting for its TLB flush. kwemu sets jit_busy while
++ * it compiles (with the JIT built in), a window in which it reads no guest
++ * memory or page table; a CPU that finds it set may set flush_all instead
++ * of waiting for this CPU's TLB flush, and kwemu then flushes its whole TLB
++ * when the compile ends, before it runs guest code again.
++ */
++#ifndef KW_EMU_H
++#define KW_EMU_H
++
++#ifdef __KERNEL__
++#include <linux/types.h>
++#else
++#include <stdint.h>
++#endif
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define KW_ABI_VERSION 10
++
++/*
++ * A64 register state of one task. Fixed layout (offsets in bytes): x[0..30]
++ * at 0, sp 248, pc 256, nzcv 264, fpcr 268, fpsr 272, tpidr_el0 280, and
++ * the 32 128-bit V registers at 288 (16-byte aligned; each is two
++ * little-endian 64-bit halves, low half first, i.e. the memory image of a
++ * little-endian __uint128_t). Register number 31 is SP or XZR depending on
++ * the instruction, as in the architecture; there is no x[31].
++ */
++struct kw_regs {
++	uint64_t x[31];
++	uint64_t sp;       /* SP_EL0 */
++	uint64_t pc;
++	uint32_t nzcv;     /* PSTATE.{N,Z,C,V} in bits 31..28 (as MRS NZCV
++			      reads them); the other bits are zero */
++	uint32_t fpcr;     /* FPCR as MSR/MRS see it */
++	uint32_t fpsr;     /* FPSR (cumulative exception flags, QC) */
++	uint32_t _pad;
++	uint64_t tpidr_el0;
++	uint64_t v[32][2] __attribute__((aligned(16)));
++} __attribute__((aligned(16)));
++
++enum kw_event_kind {
++	KW_EV_BUDGET = 0,      /* instruction budget used up (timer tick point) */
++	KW_EV_SYSCALL = 1,     /* SVC #imm (any imm); pc already past it; the
++				  number is in x8, the arguments in x0..x5 */
++	KW_EV_FAULT = 2,       /* page fault; pc at the faulting instruction */
++	KW_EV_ILLEGAL = 3,     /* unallocated or unimplemented encoding, UDF,
++				  HLT, HVC, SMC, a system register EL0 may not
++				  access; pc at it, ev.insn = the raw word */
++	KW_EV_BREAKPOINT = 4,  /* BRK #imm; pc at it, ev.insn = the raw word */
++	KW_EV_MISALIGNED = 5,  /* pc not 4-byte aligned (ev.addr = pc), an
++				  exclusive or acquire/release access that is
++				  not naturally aligned (ev.addr = the
++				  address), or a load or store with SP as its
++				  base while SP is not 16-byte aligned
++				  (ev.addr = SP); pc at the instruction */
++	KW_EV_INTERRUPT = 6,   /* *cpu->irq_pending became non-zero */
++};
++
++enum kw_access {
++	KW_ACCESS_READ = 0,
++	KW_ACCESS_WRITE = 1,
++	KW_ACCESS_EXEC = 2,
++};
++
++struct kw_event {
++	uint32_t kind;    /* enum kw_event_kind */
++	uint32_t access;  /* FAULT: enum kw_access; MISALIGNED: 1 if it is
++			     SP that is misaligned, else 0 */
++	uint64_t addr;    /* faulting guest virtual address (FAULT: any byte of
++			     the faulting page; MISALIGNED: the address;
++			     ILLEGAL/BREAKPOINT: the pc) */
++	uint64_t insn;    /* raw instruction, for KW_EV_ILLEGAL and
++			     KW_EV_BREAKPOINT */
++};
++
++/*
++ * Bytes the kernel reserves for a struct kw_cpu (8-byte aligned): TLBs, the
++ * decoded-block cache and its op arena, JIT bookkeeping. The kernel chooses
++ * the size, a multiple of 1 MiB from KW_CPU_SIZE (the smallest) to
++ * KW_CPU_SIZE_MAX: what is beyond KW_CPU_SIZE goes to the caches of
++ * decoded and compiled code (the block table, the op arena and the JIT's
++ * slots); the TLBs keep their size.
++ */
++#define KW_CPU_SIZE (9 * 1024 * 1024)
++#define KW_CPU_SIZE_MAX (24 * 1024 * 1024)
++
++/*
++ * Only the leading fields are public. The rest of the bytes (TLBs,
++ * exclusive monitor, caches) belong to the emulator.
++ */
++struct kw_cpu {
++	uint64_t phys_base;            /* linear address of physical address 0 */
++	uint64_t pgd;                  /* physical address of the root table */
++	const volatile uint32_t *irq_pending; /* polled at least every 64
++						 instructions; may be NULL */
++	uint64_t budget;               /* instructions kw_run may execute */
++	uint64_t icount;               /* total instructions executed (stats) */
++	struct kw_event ev;            /* details of the last event */
++	/* see "jit_busy / flush_all" above */
++	uint32_t jit_busy;             /* written by kwemu only */
++	uint32_t flush_all;            /* set by other CPUs, cleared by kwemu */
++	uint64_t cache_size;           /* the size the caches have now:
++					  KW_CPU_SIZE while they can grow,
++					  then kw_cpu_init's */
++	/* see "Lending the reserve" below */
++	uint32_t cache_hold;           /* written by the caller only */
++	uint32_t cache_ask;            /* set by kwemu, cleared by the caller */
++};
++
++/*
++ * Initialise the block of `size` bytes (see KW_CPU_SIZE). The caches of
++ * decoded and compiled code start with what KW_CPU_SIZE bytes hold and
++ * take all of it, once, when the guest keeps compiling code they have just
++ * dropped. Until then kwemu writes only the first KW_CPU_SIZE bytes and
++ * the last 64 KiB; it takes all at once if that holds no more compiled
++ * code (see cache_size).
++ *
++ * Lending the reserve: a caller may use the bytes kwemu does not write yet
++ * for something else. It sets cache_hold after kw_cpu_init, while
++ * cache_size is KW_CPU_SIZE; kwemu then sets cache_ask instead of taking
++ * the rest, at every compile that would. The caller frees the bytes (their
++ * content does not matter), clears cache_hold with a release store, from
++ * any CPU (kwemu reads it with acquire, so nothing the caller did with the
++ * bytes comes after kwemu's writes), and the next such compile takes them.
++ * If it cannot, the caches stay as they are.
++ */
++void kw_cpu_init(struct kw_cpu *cpu, uint64_t size);
++
++/*
++ * Run guest code from regs until an event. Returns enum kw_event_kind and
++ * fills cpu->ev. Never blocks, never re-enters the kernel.
++ * cpu->budget is decremented per retired instruction (SVC retires;
++ * faulting/illegal instructions do not) and cpu->icount advanced by the
++ * same amount; KW_EV_BUDGET when it reaches exactly 0 (returns at once if
++ * 0 on entry). *irq_pending is checked on entry and at the end of every
++ * decoded block, which is at least every 64 instructions and at every
++ * taken branch out of a block (a branch the decoder followed
++ * inside a page is not a check point). Every event leaves regs (incl. pc)
++ * exactly at an instruction boundary. Data accesses may be unaligned
++ * (SCTLR_EL1.A = 0), but SP must be 16-byte aligned where it is the base
++ * of a load or store (SCTLR_EL1.SA0 = 1; PRFM is exempt), or
++ * KW_EV_MISALIGNED is raised and nothing accessed. Entry is an exception
++ * return: like BR, BLR and RET it reads the top byte of regs->pc as zero
++ * when bit 55 is clear (TCR_EL1.TBI0 = 1, TBI1 = 0), so regs->pc is never
++ * tagged while guest code runs. Data addresses keep their top byte.
++ */
++uint32_t kw_run(struct kw_cpu *cpu, struct kw_regs *regs);
++
++/* Switch address space: sets cpu->pgd, drops the TLB and the exclusive monitor. */
++void kw_set_pgd(struct kw_cpu *cpu, uint64_t pgd);
++
++void kw_flush_tlb_all(struct kw_cpu *cpu);
++void kw_flush_tlb_range(struct kw_cpu *cpu, uint64_t start, uint64_t end);
++
++/*
++ * Clear the exclusive monitor (LDXR/STXR; call on every context switch /
++ * trap return, as exception entry and return clear it on hardware).
++ */
++void kw_clear_reservation(struct kw_cpu *cpu);
++
++uint32_t kw_abi_version(void);
++
++/*
++ * Optional ISA features beyond ARMv8.0-A with FP and AdvSIMD, one bit each
++ * (they map to the AT_HWCAP bits the kernel reports). Bits 13..63 are
++ * reserved. An instruction of a feature that is not implemented, or not
++ * enabled, raises KW_EV_ILLEGAL like any other unknown encoding.
++ * kw_isa_supported() says which ones this build implements.
++ */
++#define KW_ISA_AES	(1ULL << 0)	/* AESE, AESD, AESMC, AESIMC (HWCAP_AES) */
++#define KW_ISA_PMULL	(1ULL << 1)	/* PMULL/PMULL2 with 64-bit elements (HWCAP_PMULL) */
++#define KW_ISA_SHA1	(1ULL << 2)	/* SHA1C, SHA1P, SHA1M, SHA1H, SHA1SU0/1 (HWCAP_SHA1) */
++#define KW_ISA_SHA2	(1ULL << 3)	/* SHA256H, SHA256H2, SHA256SU0/1 (HWCAP_SHA2) */
++#define KW_ISA_CRC32	(1ULL << 4)	/* CRC32B/H/W/X, CRC32CB/H/W/X (HWCAP_CRC32) */
++#define KW_ISA_LSE	(1ULL << 5)	/* LSE atomics: CAS, CASP, SWP, LDADD, LDCLR,
++					   LDEOR, LDSET, LD{S,U}{MAX,MIN} (HWCAP_ATOMICS) */
++#define KW_ISA_SHA512	(1ULL << 6)	/* SHA512H, SHA512H2, SHA512SU0/1 (HWCAP_SHA512);
++					   needs KW_ISA_SHA2: kw_set_isa drops it without */
++#define KW_ISA_SHA3	(1ULL << 7)	/* EOR3, BCAX, RAX1, XAR (HWCAP_SHA3) */
++#define KW_ISA_JSCVT	(1ULL << 8)	/* FJCVTZS (HWCAP_JSCVT) */
++#define KW_ISA_DOTPROD	(1ULL << 9)	/* SDOT, UDOT, vector and by element (HWCAP_ASIMDDP) */
++#define KW_ISA_LRCPC	(1ULL << 10)	/* LDAPUR*, STLUR* (FEAT_LRCPC2; HWCAP_LRCPC and
++					   HWCAP_ILRCPC). LDAPR (FEAT_LRCPC) runs without it */
++#define KW_ISA_FP16	(1ULL << 11)	/* half-precision FP and AdvSIMD arithmetic, FPCR.FZ16
++					   (HWCAP_FPHP, HWCAP_ASIMDHP) */
++#define KW_ISA_FLAGM	(1ULL << 12)	/* CFINV, RMIF, SETF8, SETF16 (HWCAP_FLAGM) */
++
++/* The KW_ISA_* features this kwemu build implements. */
++uint64_t kw_isa_supported(void);
++
++/*
++ * Enable the features in `isa` that are implemented (isa &
++ * kw_isa_supported()) and disable all others; returns the enabled set.
++ * kw_cpu_init enables every implemented feature. Call it once at boot,
++ * after kw_cpu_init and before the first kw_run. The kernel advertises
++ * exactly the returned set to user space (AT_HWCAP).
++ */
++uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa);
++
++/*
++ * The host changed under a live struct kw_cpu: the kernel's memory was
++ * restored into a new module instance (a snapshot). Drop everything that
++ * belongs to the old instance (compiled code, if a JIT is built in) and
++ * all decoded code. Call it before the first kw_run on the new instance.
++ */
++void kw_host_reset(struct kw_cpu *cpu);
++
++/*
++ * Optional JIT tier (-Dkwemu-jit; not part of the ABI version): hot decoded
++ * blocks are compiled to wasm (src/a64/jit on the ISA-neutral core in
++ * src/emu/jitcore.zig). A library built with it imports these from wasm
++ * module "unkernel" (see src/emu/jitcore.zig for their contract):
++ *   uint32_t kw_host_jit_caps(void);
++ *   int32_t kw_host_jit_compile(const uint8_t *module, size_t len, uint32_t slot,
++ *                               uint32_t flags);
++ *   void kw_host_jit_free(uint32_t slot);
++ */
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* KW_EMU_H */
+diff --git a/arch/wasm/include/asm/kwcpu.h b/arch/wasm/include/asm/kwcpu.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/kwcpu.h
+@@ -0,0 +1,34 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * The kwemu software CPU of the running CPU (arch/wasm/mm/tlb.c), and the
++ * word of pending interrupts it polls (asm/irq.h).
++ */
++
++#ifndef _ASM_WASM_KWCPU_H
++#define _ASM_WASM_KWCPU_H
++
++#include <linux/smp.h>
++#include <asm/kw_emu.h>
++
++/* Bytes of each CPU's struct kw_cpu: what kw.cache= says, or its default (tlb.c). */
++extern unsigned long kw_cpu_size;
++/* A struct kw_cpu from memblock, not initialised; NULL without memory. */
++struct kw_cpu *kw_cpu_alloc(void);
++/* This CPU's kwemu set cache_ask (tlb.c, "Lending the reserve"). Interrupts are off. */
++void kw_cache_ask(struct kw_cpu *cpu);
++/* CPU 0's (setup_arch()). */
++void kw_cpu_alloc_boot(void);
++
++#ifdef CONFIG_SMP
++/* The other CPUs' come from kw_smp_init_cpus() (smp.c). */
++extern struct kw_cpu *kw_cpus[NR_CPUS];
++#define wasm_kw_cpu (kw_cpus[raw_smp_processor_id()])
++#define kw_cpu_of(cpu) (kw_cpus[cpu])
++/* A secondary CPU sets up its kwemu (tlb.c). */
++void kw_cpu_start(void);
++#else
++extern struct kw_cpu *wasm_kw_cpu;
++#define kw_cpu_of(cpu) wasm_kw_cpu
++#endif
++
++#endif /* _ASM_WASM_KWCPU_H */
+diff --git a/arch/wasm/include/asm/mmu_context.h b/arch/wasm/include/asm/mmu_context.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/mmu_context.h
+@@ -0,0 +1,33 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_MMU_CONTEXT_H
++#define _ASM_WASM_MMU_CONTEXT_H
++
++#include <linux/mm_types.h>
++#include <asm-generic/mm_hooks.h>
++
++void switch_mm(struct mm_struct *prev, struct mm_struct *next,
++	       struct task_struct *task);
++
++#define activate_mm activate_mm
++static inline void activate_mm(struct mm_struct *prev, struct mm_struct *next)
++{
++	switch_mm(prev, next, NULL);
++}
++
++#ifdef CONFIG_SMP
++#define enter_lazy_tlb enter_lazy_tlb
++void enter_lazy_tlb(struct mm_struct *mm, struct task_struct *tsk);
++#endif
++
++void kw_mm_release(struct mm_struct *mm);
++
++#define destroy_context destroy_context
++static inline void destroy_context(struct mm_struct *mm)
++{
++	kw_mm_release(mm);
++}
++
++#include <asm-generic/mmu_context.h>
++
++#endif /* _ASM_WASM_MMU_CONTEXT_H */
+diff --git a/arch/wasm/include/asm/tlbflush.h b/arch/wasm/include/asm/tlbflush.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/tlbflush.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_TLBFLUSH_H
++#define _ASM_WASM_TLBFLUSH_H
++
++#include <linux/mm_types.h>
++
++/*
++ * The only "TLB" is each CPU's kwemu translation cache, which belongs to
++ * the user address space loaded on that CPU (mm/tlb.c).
++ */
++void flush_tlb_all(void);
++void flush_tlb_mm(struct mm_struct *mm);
++void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr);
++void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
++		     unsigned long end);
++
++/* wasm_yield() from task context; SMP: flushes do not wait for it (tlb.c). */
++#ifdef CONFIG_SMP
++void kw_yield_to_host(void);
++#else
++#define kw_yield_to_host() wasm_yield()
++#endif
++
++static inline void flush_tlb_kernel_range(unsigned long start,
++					  unsigned long end)
++{
++}
++
++#endif /* _ASM_WASM_TLBFLUSH_H */
+diff --git a/arch/wasm/kernel/kwemu_stub.c b/arch/wasm/kernel/kwemu_stub.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/kwemu_stub.c
+@@ -0,0 +1,52 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/* Placeholder kwemu (include/kw_emu.h) used when building without KWEMU=. */
++
++#include <linux/kernel.h>
++#include <linux/string.h>
++#include <asm/kw_emu.h>
++
++void kw_cpu_init(struct kw_cpu *cpu, uint64_t size)
++{
++	memset(cpu, 0, size);
++	cpu->cache_size = size;
++}
++
++uint32_t kw_run(struct kw_cpu *cpu, struct kw_regs *regs)
++{
++	cpu->ev.kind = KW_EV_ILLEGAL;
++	cpu->ev.insn = 0;
++	cpu->ev.addr = regs->pc;
++	return KW_EV_ILLEGAL;
++}
++
++void kw_set_pgd(struct kw_cpu *cpu, uint64_t pgd)
++{
++	cpu->pgd = pgd;
++}
++
++void kw_flush_tlb_all(struct kw_cpu *cpu) { }
++void kw_flush_tlb_range(struct kw_cpu *cpu, uint64_t start, uint64_t end) { }
++void kw_clear_reservation(struct kw_cpu *cpu) { }
++
++uint32_t kw_abi_version(void)
++{
++	return KW_ABI_VERSION;
++}
++
++uint64_t kw_isa_supported(void)
++{
++	return 0;
++}
++
++uint64_t kw_set_isa(struct kw_cpu *cpu, uint64_t isa)
++{
++	return 0;
++}
++
++void kw_host_reset(struct kw_cpu *cpu) { }
++
++u32 kw_debug_last_stop(struct kw_cpu *cpu, u64 *block)
++{
++	*block = 0;
++	return 0;
++}
+diff --git a/arch/wasm/mm/tlb.c b/arch/wasm/mm/tlb.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/mm/tlb.c
+@@ -0,0 +1,554 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * The kwemu software CPU: one per kernel CPU. Its translation cache plays
++ * the role of the TLB for the currently loaded user page table.
++ *
++ * SMP: each CPU's kwemu belongs to its own thread, so another CPU's TLB is
++ * flushed by an IPI to it (smp_call_function_many(), waiting for the
++ * answer), to the CPUs in the mm's mm_cpumask: those whose kwemu has that
++ * page table loaded (switch_mm() keeps it so), except those in lazy TLB
++ * mode, which flush when they use the mm again (below). Pages and page
++ * tables are freed only after such a flush (mmu_gather), and the software
++ * uaccess walk (fault.c) has no poll point between its walk and the end of
++ * its copy, so a CPU that is copying cannot answer before it is done.
++ * A PTE that only gains access needs no other CPU's flush
++ * (update_mmu_cache_range()). Nor is a CPU waited for while its kwemu
++ * compiles (kw_flush_later()).
++ */
++
++#include <linux/cma.h>
++#include <linux/init.h>
++#include <linux/memblock.h>
++#include <linux/mm.h>
++#include <linux/sched.h>
++#include <linux/smp.h>
++#include <linux/workqueue.h>
++#include <asm/cacheflush.h>
++#include <asm/hwcap.h>
++#include <asm/irq.h>
++#include <asm/kwcpu.h>
++#include <asm/mmu_context.h>
++#include <asm/tlbflush.h>
++#include <asm/wasm.h>
++
++/* 0 until kw_cpu_alloc_boot() when the command line has no kw.cache=. */
++unsigned long kw_cpu_size;
++
++/*
++ * kw.cache=MiB: the size of each CPU's struct kw_cpu, from KW_CPU_SIZE to
++ * KW_CPU_SIZE_MAX (the default: kw_cache_default()). kwemu's caches of
++ * decoded and compiled code start with what KW_CPU_SIZE holds and take
++ * what is beyond it when the guest keeps compiling code they dropped
++ * (kw_cpu_init()); until then the guest has it (kw_cache_lend()).
++ */
++static int __init kw_cache_param(char *arg)
++{
++	unsigned long mib;
++
++	if (!arg || kstrtoul(arg, 10, &mib) || mib < KW_CPU_SIZE >> 20 ||
++	    mib > KW_CPU_SIZE_MAX >> 20) {
++		pr_warn("kw.cache: ignoring '%s': not a size in MiB from %d to %d\n",
++			arg ?: "", KW_CPU_SIZE >> 20, KW_CPU_SIZE_MAX >> 20);
++		return 0;
++	}
++	kw_cpu_size = mib << 20;
++	return 0;
++}
++early_param("kw.cache", kw_cache_param);
++
++/*
++ * Without kw.cache=: KW_CPU_SIZE_MAX, since a CPU that never grows costs
++ * the guest one pageblock (kw_cache_lend()). Only movable pages can use
++ * what is lent, so where all CPUs' reserves together are more than an
++ * eighth of the free memory the default is KW_CPU_SIZE, and nothing grows.
++ */
++static unsigned long __init kw_cache_default(void)
++{
++	phys_addr_t free = memblock_phys_mem_size() - memblock_reserved_size();
++	int cpus = 1;
++
++#ifdef CONFIG_SMP
++	cpus = min_t(int, wasm_cpu_count(), nr_cpu_ids);
++#endif
++	if ((phys_addr_t)(KW_CPU_SIZE_MAX - KW_CPU_SIZE) * cpus > free / 8)
++		return KW_CPU_SIZE;
++	return KW_CPU_SIZE_MAX;
++}
++
++struct kw_cpu *__init kw_cpu_alloc(void)
++{
++	/* Whole pageblocks of it can be a CMA area (kw_cache_lend()). */
++	return memblock_alloc_raw(kw_cpu_size, CMA_MIN_ALIGNMENT_BYTES);
++}
++
++#ifdef CONFIG_SMP
++struct kw_cpu *kw_cpus[NR_CPUS];
++
++/* The mm whose page table this CPU's kwemu walks. */
++static DEFINE_PER_CPU(struct mm_struct *, kw_loaded_mm_pcpu);
++#define kw_loaded_mm (*this_cpu_ptr(&kw_loaded_mm_pcpu))
++#else
++struct kw_cpu *wasm_kw_cpu;
++
++/* The mm whose page table the emulator currently walks. */
++static struct mm_struct *kw_loaded_mm;
++#endif
++
++void __init kw_cpu_alloc_boot(void)
++{
++	struct kw_cpu *cpu;
++
++	if (!kw_cpu_size)
++		kw_cpu_size = kw_cache_default();
++	cpu = kw_cpu_alloc();
++	if (!cpu)
++		panic("no memory for kwemu's state (%lu MiB)", kw_cpu_size >> 20);
++#ifdef CONFIG_SMP
++	kw_cpus[0] = cpu;
++#else
++	wasm_kw_cpu = cpu;
++#endif
++}
++
++/*
++ * Lending the reserve (asm/kw_emu.h). Until a CPU's caches grow, kwemu
++ * writes only the first KW_CPU_SIZE bytes of its struct kw_cpu and the
++ * last KW_CACHE_KEPT. The whole pageblocks between are a CMA area per CPU,
++ * so the page allocator uses them for movable pages (page cache, anonymous
++ * memory) and MemTotal counts them. When a CPU's kwemu asks for its
++ * reserve, a work item takes the area, which migrates what is in it, and
++ * clears cache_hold with a release store. If a page cannot move, or the
++ * area is more than an eighth of the memory that is available (as in
++ * kw_cache_default(): the caches only save time), they stay as they are
++ * and a later request tries again.
++ */
++#define KW_CACHE_KEPT	(64 << 10)
++#define KW_CACHE_RETRY	HZ
++
++static struct cma *kw_cache_cma[NR_CPUS] __ro_after_init;
++static u64 kw_cache_next_try[NR_CPUS];
++static struct cpumask kw_cache_asked;
++
++static void kw_cache_take(struct work_struct *work)
++{
++	int cpu;
++
++	for_each_cpu(cpu, &kw_cache_asked) {
++		struct cma *cma = kw_cache_cma[cpu];
++		unsigned long pages = cma_get_size(cma) >> PAGE_SHIFT;
++
++		cpumask_clear_cpu(cpu, &kw_cache_asked);
++		if (!READ_ONCE(kw_cpu_of(cpu)->cache_hold))
++			continue;
++		if (si_mem_available() < (long)(8 * pages))
++			continue;
++		if (cma_alloc(cma, pages, 0, true))
++			smp_store_release(&kw_cpu_of(cpu)->cache_hold, 0);
++	}
++}
++static DECLARE_WORK(kw_cache_work, kw_cache_take);
++
++void kw_cache_ask(struct kw_cpu *cpu)
++{
++	int self = smp_processor_id();
++
++	cpu->cache_ask = 0;
++	if (time_before64(get_jiffies_64(), kw_cache_next_try[self]))
++		return;
++	kw_cache_next_try[self] = get_jiffies_64() + KW_CACHE_RETRY;
++	cpumask_set_cpu(self, &kw_cache_asked);
++	schedule_work(&kw_cache_work);
++}
++
++/* Before cma_init_reserved_areas() (a core_initcall) hands the areas out. */
++static void __init kw_cache_lend(void)
++{
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		phys_addr_t at = __pa(kw_cpu_of(cpu));
++		phys_addr_t base = ALIGN(at + KW_CPU_SIZE, CMA_MIN_ALIGNMENT_BYTES);
++		phys_addr_t end = ALIGN_DOWN(at + kw_cpu_size - KW_CACHE_KEPT,
++					     CMA_MIN_ALIGNMENT_BYTES);
++		char name[CMA_MAX_NAME];
++
++		if (end <= base)
++			continue;
++		snprintf(name, sizeof(name), "kwcache%d", cpu);
++		/* On an error (too many areas) the CPU keeps its reserve. */
++		if (cma_init_reserved_mem(base, end - base, pageblock_order, name,
++					  &kw_cache_cma[cpu]))
++			pr_warn("kw.cache: no CMA area for CPU%d, which keeps its reserve\n", cpu);
++	}
++}
++
++static int __init kw_cpu_setup(void)
++{
++	struct kw_cpu *cpu = wasm_kw_cpu;
++
++	if (kw_abi_version() != KW_ABI_VERSION)
++		panic("kwemu ABI version %u, kernel expects %u",
++		      kw_abi_version(), KW_ABI_VERSION);
++	kw_cpu_init(cpu, kw_cpu_size);
++	/* Every CPU's caches start alike: with all of it, or able to grow. */
++	if (cpu->cache_size < kw_cpu_size)
++		kw_cache_lend();
++	cpu->cache_hold = !!kw_cache_cma[0];
++	kw_isa_init(cpu);
++	cpu->phys_base = 0;
++	cpu->irq_pending = &wasm_host_irqs;
++	kw_set_pgd(cpu, __pa(swapper_pg_dir));
++	kw_loaded_mm = &init_mm;
++	return 0;
++}
++early_initcall(kw_cpu_setup);
++
++#ifdef CONFIG_SMP
++/* A secondary CPU sets up its kwemu (smp.c), with the ISA CPU 0 enabled. */
++void kw_cpu_start(void)
++{
++	struct kw_cpu *cpu = wasm_kw_cpu;
++
++	kw_cpu_init(cpu, kw_cpu_size);
++	cpu->cache_hold = !!kw_cache_cma[smp_processor_id()];
++	kw_set_isa(cpu, kw_isa_enabled());
++	cpu->phys_base = 0;
++	cpu->irq_pending = kw_irq_word_of(smp_processor_id());
++	kw_set_pgd(cpu, __pa(swapper_pg_dir));
++	kw_loaded_mm = &init_mm;
++}
++#endif
++
++#ifdef CONFIG_SMP
++/*
++ * Lazy TLB: running a kthread or idle, a CPU keeps the user mm it had
++ * (kw_loaded_mm, still in that mm's mm_cpumask) without using it. A flush
++ * does not wait for such a CPU (an idle one would have to wake its host
++ * thread): it marks the CPU stale instead, and the CPU flushes when it
++ * switches back to that mm (as x86 does). The pairing:
++ *   flusher:          stale = 1; smp_mb(); lazy?  skip : IPI
++ *   back to the mm:   lazy = 0;  smp_mb(); stale? flush
++ * so either the flusher sees the CPU in use and waits for it, or the CPU
++ * sees the mark. A lazy CPU runs no user code and does no uaccess walk
++ * (its task has no mm; kthread_use_mm() goes through switch_mm()), and
++ * kwemu walks the table only when it runs user code and caches no table
++ * entries, so page tables may be freed without its answer as well (x86
++ * still waits then, for its hardware's speculative walks). Switching to
++ * another mm drops everything anyway (kw_set_pgd()).
++ */
++static DEFINE_PER_CPU(int, kw_tlb_lazy);
++static DEFINE_PER_CPU(int, kw_tlb_stale);
++
++/*
++ * The callers' smp_mb__after_spinlock() (__schedule(), exit_mm(),
++ * kthread_unuse_mm()) orders this CPU's user stores before the mark, for
++ * kw_flush_later().
++ */
++void enter_lazy_tlb(struct mm_struct *mm, struct task_struct *tsk)
++{
++	if (mm != &init_mm)
++		this_cpu_write(kw_tlb_lazy, 1);
++}
++
++/*
++ * The yield to the host every 20 ms while the guest is busy (traps.c, irq.c).
++ * The host's event loop may take milliseconds there (on a secondary: the
++ * engine's finalizers and collections of freed JIT modules; on CPU 0 the
++ * devices too), and the CPU takes no interrupt meanwhile. It runs no user
++ * code and does no uaccess walk in it, so a flush need not wait for it: it
++ * counts as lazy (above) until it is back, and then flushes everything if a
++ * flusher marked it, before it runs user code again. A kthread may already
++ * be in lazy TLB mode; keep it so across the yield.
++ */
++void kw_yield_to_host(void)
++{
++	bool was_lazy = this_cpu_read(kw_tlb_lazy);
++
++	if (!was_lazy)
++		smp_store_release(this_cpu_ptr(&kw_tlb_lazy), 1);
++	wasm_yield();
++	if (!was_lazy) {
++		this_cpu_write(kw_tlb_lazy, 0);
++		smp_mb();
++		if (this_cpu_read(kw_tlb_stale)) {
++			this_cpu_write(kw_tlb_stale, 0);
++			kw_flush_tlb_all(wasm_kw_cpu);
++		}
++	}
++}
++#endif
++
++void switch_mm(struct mm_struct *prev, struct mm_struct *next,
++	       struct task_struct *task)
++{
++#ifdef CONFIG_SMP
++	if (next == kw_loaded_mm) {
++		if (this_cpu_read(kw_tlb_lazy)) {
++			this_cpu_write(kw_tlb_lazy, 0);
++			smp_mb();
++			if (this_cpu_read(kw_tlb_stale)) {
++				this_cpu_write(kw_tlb_stale, 0);
++				kw_flush_tlb_all(wasm_kw_cpu);
++			}
++		}
++		return;
++	}
++	/*
++	 * In the mask and in use before the page table is loaded: a flusher
++	 * either sees both and waits for this CPU, or changed the table before
++	 * the smp_mb() (which pairs with those of kw_flush_cpus() and
++	 * kw_flush_later()), so that this CPU's walks see the change;
++	 * kw_set_pgd() drops everything older. The previous mm is still
++	 * referenced (lazy TLB refcount), and nothing of it stays cached here.
++	 */
++	cpumask_set_cpu(smp_processor_id(), mm_cpumask(next));
++	this_cpu_write(kw_tlb_lazy, 0);
++	smp_mb();
++	this_cpu_write(kw_tlb_stale, 0);
++	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
++	cpumask_clear_cpu(smp_processor_id(), mm_cpumask(kw_loaded_mm));
++#else
++	if (next == kw_loaded_mm)
++		return;
++	kw_set_pgd(wasm_kw_cpu, __pa(next->pgd));
++#endif
++	kw_loaded_mm = next;
++}
++
++#ifdef CONFIG_SMP
++struct kw_flush {
++	struct mm_struct *mm;	/* NULL: every mm */
++	unsigned long start, end;	/* end 0: the whole mm */
++};
++
++static void kw_flush_local(void *info)
++{
++	const struct kw_flush *f = info;
++
++	if (f->mm && f->mm != kw_loaded_mm)
++		return;
++	if (f->end)
++		kw_flush_tlb_range(wasm_kw_cpu, f->start, f->end);
++	else
++		kw_flush_tlb_all(wasm_kw_cpu);
++}
++
++/*
++ * Whether @cpu may flush later instead of answering a flush now: it is in
++ * lazy TLB mode (above; kw_yield_to_host() too), or its kwemu is inside a
++ * JIT compile, a few hundred microseconds of host time in which the CPU
++ * takes no interrupt (kw_emu.h, "Flushes during a JIT compile"). In one, kwemu runs no user
++ * code and reads no user memory or page table, and at its end, if it sees
++ * flush_all, it flushes everything (as kw_flush_tlb_all()) before it runs
++ * user code again. The same pairing as for lazy TLB:
++ *   flusher:  flush_all = 1; smp_mb();      jit_busy (acquire)?  skip : IPI
++ *   kwemu:    jit_busy = 0;  full barrier;  flush_all (xchg 0)?  flush
++ * The acquires pair with kwemu's release store of jit_busy = 1 (and with
++ * kw_yield_to_host()'s of kw_tlb_lazy, or the barrier before
++ * enter_lazy_tlb()'s), so the user stores that CPU made before are visible
++ * here before the caller frees or reuses their pages (as csd_unlock() makes
++ * them when the CPU answers). A flush of a range becomes a flush of
++ * everything there.
++ */
++static bool kw_flush_later(int cpu)
++{
++	struct kw_cpu *k = kw_cpus[cpu];
++
++	if (READ_ONCE(per_cpu(kw_tlb_lazy, cpu))) {
++		WRITE_ONCE(per_cpu(kw_tlb_stale, cpu), 1);
++		smp_mb();
++		if (smp_load_acquire(&per_cpu(kw_tlb_lazy, cpu)))
++			return true;
++	}
++	if (READ_ONCE(k->jit_busy)) {
++		WRITE_ONCE(k->flush_all, 1);
++		smp_mb();
++		if (smp_load_acquire(&k->jit_busy))
++			return true;
++	}
++	return false;
++}
++
++/*
++ * Flush here and on every other CPU in @mask (every online CPU if NULL),
++ * waiting for those that cannot flush later.
++ */
++static void kw_flush_cpus(const struct cpumask *mask, struct kw_flush *f)
++{
++	int self = get_cpu(), cpu;
++	cpumask_t wait;
++
++	kw_flush_local(f);
++	/*
++	 * The caller's page table change before the read of the mask: pairs
++	 * with switch_mm(), which adds its CPU and then walks the table. The
++	 * acquire pairs with the removal of a CPU that used the mm before: its
++	 * user stores are visible here, as in kw_flush_later().
++	 */
++	smp_mb();
++	BUILD_BUG_ON(NR_CPUS > BITS_PER_LONG);
++	wait.bits[0] = smp_load_acquire(&(mask ?: cpu_online_mask)->bits[0]);
++	for_each_cpu(cpu, &wait) {
++		if (cpu == self || kw_flush_later(cpu))
++			__cpumask_clear_cpu(cpu, &wait);
++	}
++	if (!cpumask_empty(&wait))
++		smp_call_function_many(&wait, kw_flush_local, f, true);
++	put_cpu();
++}
++
++/* Flush here and on every other CPU that has @mm loaded. */
++static void kw_flush_mm(struct mm_struct *mm, unsigned long start,
++			unsigned long end)
++{
++	struct kw_flush f = { .mm = mm, .start = start, .end = end };
++
++	kw_flush_cpus(mm_cpumask(mm), &f);
++}
++
++/*
++ * Every CPU. One in lazy TLB mode need not answer either: it flushes when
++ * it takes its mm again, and another mm drops everything (kw_set_pgd()).
++ */
++void flush_tlb_all(void)
++{
++	struct kw_flush f = { };
++
++	kw_flush_cpus(NULL, &f);
++}
++
++void flush_tlb_mm(struct mm_struct *mm)
++{
++	kw_flush_mm(mm, 0, 0);
++}
++
++void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
++{
++	kw_flush_mm(vma->vm_mm, addr & PAGE_MASK, (addr & PAGE_MASK) + PAGE_SIZE);
++}
++
++void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
++		     unsigned long end)
++{
++	kw_flush_mm(vma->vm_mm, start, end);
++}
++
++/*
++ * A PTE that became present, writable, young or dirty with the same page
++ * (the cases that end here, and the spurious-fault flush) needs no other
++ * CPU's flush: kwemu caches only translations that allowed the access
++ * when they were filled, never a non-present or narrower entry that would
++ * hide the new one (separate read and write TLBs; a miss walks the table),
++ * so another CPU at worst walks again. Every change that removes access or
++ * moves the page flushes first (ptep_clear_flush(), flush_tlb_*()). The
++ * local flush only mirrors riscv's update_mmu_cache_range().
++ */
++void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
++			    unsigned long addr, pte_t *ptep, unsigned int nr)
++{
++	if (vma->vm_mm == kw_loaded_mm)
++		kw_flush_tlb_range(wasm_kw_cpu, addr,
++				   addr + (unsigned long)nr * PAGE_SIZE);
++}
++
++void kw_flush_tlb_fix_spurious_fault(struct vm_area_struct *vma,
++				     unsigned long addr)
++{
++	if (vma->vm_mm == kw_loaded_mm)
++		kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
++				   (addr & PAGE_MASK) + PAGE_SIZE);
++}
++
++/*
++ * The fault path's update (pgtable.h; generic: compare, then a plain store
++ * of @entry, built from an older read): keep a D bit set since.
++ */
++int ptep_set_access_flags(struct vm_area_struct *vma, unsigned long address,
++			  pte_t *ptep, pte_t entry, int dirty)
++{
++	unsigned long old = pte_val(READ_ONCE(*ptep)), new;
++
++	do {
++		new = pte_val(entry) | (old & _PAGE_DIRTY);
++		if (old == new)
++			return 0;
++	} while (!try_cmpxchg(&pte_val(*ptep), &old, new));
++	kw_flush_tlb_fix_spurious_fault(vma, address);
++	return 1;
++}
++#else
++void flush_tlb_all(void)
++{
++	kw_flush_tlb_all(wasm_kw_cpu);
++}
++
++void flush_tlb_mm(struct mm_struct *mm)
++{
++	if (mm == kw_loaded_mm)
++		kw_flush_tlb_all(wasm_kw_cpu);
++}
++
++void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
++{
++	if (vma->vm_mm == kw_loaded_mm)
++		kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
++				   (addr & PAGE_MASK) + PAGE_SIZE);
++}
++
++void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
++		     unsigned long end)
++{
++	if (vma->vm_mm == kw_loaded_mm)
++		kw_flush_tlb_range(wasm_kw_cpu, start, end);
++}
++
++void update_mmu_cache_range(struct vm_fault *vmf, struct vm_area_struct *vma,
++			    unsigned long addr, pte_t *ptep, unsigned int nr)
++{
++	if (vma->vm_mm == kw_loaded_mm)
++		kw_flush_tlb_range(wasm_kw_cpu, addr,
++				   addr + (unsigned long)nr * PAGE_SIZE);
++}
++#endif
++
++/*
++ * The kernel wrote user code (copy_to_user_page(): ptrace's POKETEXT,
++ * /proc/PID/mem), which kwemu does not track as it tracks its guest's own
++ * stores: a ptrace breakpoint must take effect, and its removal too, even
++ * in a block decoded or compiled before. A flush of the page makes every
++ * CPU check its blocks there against memory before running them again, as
++ * IC IVAU would. A write to a private mapping went to a page of this mm
++ * alone (a forced write broke COW), so flushing this mm's CPUs is enough,
++ * and nothing runs from a page that is not executable. A shared page may
++ * be code at any address of any mm: flush every CPU.
++ */
++void flush_icache_user_page(struct vm_area_struct *vma, struct page *page,
++			    unsigned long addr, int len)
++{
++	if (vma->vm_flags & VM_SHARED)
++		flush_tlb_all();
++	else if (vma->vm_flags & VM_EXEC)
++		flush_tlb_range(vma, addr & PAGE_MASK, PAGE_ALIGN(addr + len));
++}
++
++/* mm teardown: never leave the emulator pointing at a freed page table. */
++void kw_mm_release(struct mm_struct *mm)
++{
++#ifdef CONFIG_SMP
++	int self = get_cpu();
++
++	if (mm == kw_loaded_mm) {
++		kw_set_pgd(wasm_kw_cpu, __pa(swapper_pg_dir));
++		cpumask_clear_cpu(self, mm_cpumask(mm));
++		kw_loaded_mm = &init_mm;
++	}
++	/* Another CPU switches away before its lazy reference goes. */
++	WARN_ON_ONCE(cpumask_any(mm_cpumask(mm)) < nr_cpu_ids);
++	put_cpu();
++#else
++	if (mm == kw_loaded_mm) {
++		kw_set_pgd(wasm_kw_cpu, __pa(swapper_pg_dir));
++		kw_loaded_mm = &init_mm;
++	}
++#endif
++}

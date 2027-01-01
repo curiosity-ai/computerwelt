@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Wed, 23 Dec 2026 10:50:07 +0000
+Subject: [PATCH] net/packet: do not fall back to vmalloc for ring blocks with
+ flat vmalloc
+
+A packet ring's blocks come from __get_free_pages() without retries, then
+from vzalloc(), then from __get_free_pages() with retries. With
+VMALLOC_FLAT, vzalloc() is a kmalloc: its pages have no refcount and
+is_vmalloc_addr() is false for them. When memory is fragmented and a
+block comes from there, mmap() of the ring fails with EINVAL, as
+vm_insert_page() refuses such a page, and closing the socket passes the
+block to free_pages(), which drops a refcount that is zero and leaks it.
+
+Skip the vzalloc() with VMALLOC_FLAT. It could not find more than the
+retrying __get_free_pages() after it does: both need one contiguous
+block.
+
+Signed-off-by: Pooya Parsa <pooya@pi0.io>
+---
+ net/packet/af_packet.c | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/net/packet/af_packet.c b/net/packet/af_packet.c
+--- a/net/packet/af_packet.c
++++ b/net/packet/af_packet.c
+@@ -4523,10 +4523,16 @@ static char *alloc_one_pg_vec_page(unsigned long order)
+ 	if (buffer)
+ 		return buffer;
+ 
+-	/* __get_free_pages failed, fall back to vmalloc */
+-	buffer = vzalloc(array_size((1 << order), PAGE_SIZE));
+-	if (buffer)
+-		return buffer;
++	/*
++	 * __get_free_pages failed, fall back to vmalloc. A flat vmalloc is a
++	 * kmalloc: its pages have no refcount, so they cannot be mapped to
++	 * user space, and is_vmalloc_addr() does not tell them apart.
++	 */
++	if (!IS_ENABLED(CONFIG_VMALLOC_FLAT)) {
++		buffer = vzalloc(array_size((1 << order), PAGE_SIZE));
++		if (buffer)
++			return buffer;
++	}
+ 
+ 	/* vmalloc failed, lets dig into swap here */
+ 	gfp_flags &= ~__GFP_NORETRY;

@@ -54,6 +54,8 @@ import { F_DISCARD, F_FLUSH, F_WRITE_ZEROES, FlushTracker, type BlockDevice, typ
 import { isZeroBlock, kwsparseHeader } from "./kwsparse.ts";
 
 const BLOCK = 4096;
+// One kwblk request can describe 512 KiB spread across physical pages.
+const IO_BATCH = 512 * 1024;
 /** The extent size of a new disk. */
 export const OPFS_EXTENT = 8 * 1048576;
 const SLOT = 4096;
@@ -145,6 +147,12 @@ export interface OpfsFormat {
 export interface OpfsDiskStats {
 	reads: number;
 	writes: number;
+	/** Extent reads/writes and accumulated I/O time (excludes metadata and export reads). */
+	fileReads: number;
+	fileWrites: number;
+	readMs: number;
+	writeMs: number;
+	flushMs: number;
 	flushes: number;
 	/** flush() calls on extent files (by guest flushes, seals and closes of written handles). */
 	extentFlushes: number;
@@ -221,7 +229,7 @@ export function decodeHeader(bytes: Uint8Array): OpfsHeader | null {
 function readAll(f: OpfsSyncFile, buf: Uint8Array, at: number): number {
 	let n = 0;
 	while (n < buf.length) {
-		const k = f.read(buf.subarray(n), { at: at + n });
+		const k = f.read(n ? buf.subarray(n) : buf, { at: at + n });
 		if (k <= 0) break;
 		n += k;
 	}
@@ -251,7 +259,7 @@ export class OpfsDisk implements BlockDevice {
 	extent: number;
 	maxOpen: number;
 	flushes: FlushTracker = new FlushTracker();
-	stats: OpfsDiskStats = { reads: 0, writes: 0, flushes: 0, extentFlushes: 0, waits: 0, opens: 0, creates: 0, deletes: 0, evictions: 0, zeroBytes: 0, headerWrites: 0, errors: 0 };
+	stats: OpfsDiskStats = { reads: 0, writes: 0, fileReads: 0, fileWrites: 0, readMs: 0, writeMs: 0, flushMs: 0, flushes: 0, extentFlushes: 0, waits: 0, opens: 0, creates: 0, deletes: 0, evictions: 0, zeroBytes: 0, headerWrites: 0, errors: 0 };
 	/** Set by openDataDisk: why this disk is not the persistent one (never set on an attached OpfsDisk; for DiskState). */
 	notice?: string;
 	/** Set by openDataDisk: formatted from the template in this session. */
@@ -267,6 +275,14 @@ export class OpfsDisk implements BlockDevice {
 	#sizes = new Map<number, number>();
 	/** Extents written since their last flush. */
 	#dirty = new Set<number>();
+	/** Used only during a synchronous gather/scatter; never held by a queued transfer. */
+	#scratch?: Uint8Array<ArrayBuffer>;
+	/** One window for sequential fragmented reads; independent of the write scratch. */
+	#readAhead?: Uint8Array<ArrayBuffer>;
+	#readAheadExtent = -1;
+	#readAheadNext = -1;
+	#readAheadEnd = -1;
+	#readAheadStart = -1;
 	/** Extent -> the tail of the requests waiting on it (never rejects). */
 	#tails = new Map<number, Promise<void>>();
 	/** The next write starts a new generation. */
@@ -380,7 +396,8 @@ export class OpfsDisk implements BlockDevice {
 		const meta = this.#meta;
 		if (!meta) throw new Error(`${this.name}: closed`);
 		const next: OpfsHeader = { v: 1, ...h, seq: (this.header?.seq ?? 0) + 1, updated: Date.now() };
-		meta.write(encodeHeaderSlot(next), { at: (next.seq & 1) * SLOT });
+		if (meta.write(encodeHeaderSlot(next), { at: (next.seq & 1) * SLOT }) !== SLOT)
+			throw new Error(`${this.name}: short header write`);
 		meta.flush();
 		this.stats.headerWrites++;
 		this.header = next;
@@ -496,10 +513,17 @@ export class OpfsDisk implements BlockDevice {
 	}
 
 	#put(f: OpfsSyncFile, x: number, data: Uint8Array, at: number): void {
+		if (this.#readAheadExtent === x && at < this.#readAheadEnd && at + data.length > this.#readAheadStart)
+			this.#readAheadEnd = -1;
+		const start = performance.now();
 		const n = f.write(data, { at });
+		this.stats.fileWrites++;
+		this.stats.writeMs += performance.now() - start;
+		if (n > 0) {
+			if (at + n > (this.#sizes.get(x) ?? 0)) this.#sizes.set(x, at + n);
+			this.#dirty.add(x);
+		}
 		if (n !== data.length) throw new Error(`${this.name}: short write to extent ${x} (${n} of ${data.length} bytes)`);
-		if (at + n > (this.#sizes.get(x) ?? 0)) this.#sizes.set(x, at + n);
-		this.#dirty.add(x);
 	}
 
 	/** Bytes [at, at + n) of extent x read as zeros: written as zeros up to the file's length (beyond it they are zeros already). */
@@ -514,6 +538,7 @@ export class OpfsDisk implements BlockDevice {
 
 	/** Remove extent x's file (it reads as zeros then). */
 	async #drop(x: number): Promise<void> {
+		if (this.#readAheadExtent === x) this.#readAheadEnd = -1;
 		if (!this.#present.has(x)) return;
 		const f = this.#open.get(x);
 		if (f) {
@@ -534,13 +559,18 @@ export class OpfsDisk implements BlockDevice {
 
 	#flushDirty(): void {
 		for (const x of [...this.#dirty]) {
+			const start = performance.now();
 			this.#open.get(x)?.flush();
+			this.stats.flushMs += performance.now() - start;
 			this.stats.extentFlushes++;
 			this.#dirty.delete(x);
 		}
 	}
 
 	#closeExtents(): void {
+		this.#readAheadEnd = -1;
+		this.#readAheadNext = -1;
+		this.#readAhead = undefined;
 		for (const f of this.#open.values()) {
 			try { f.close(); } catch {}
 		}
@@ -549,32 +579,142 @@ export class OpfsDisk implements BlockDevice {
 
 	// --- block device --------------------------------------------------------
 
-	read(off: number, views: Uint8Array[]): MaybePromise<void> {
-		this.#check();
-		this.stats.reads++;
-		let waits: Promise<void>[] | null = null;
-		let o = off;
-		for (const v of views) {
-			for (const [x, at, s, e] of this.#pieces(o, v.length)) {
-				const sub = v.subarray(s, e);
-				const run = (f: OpfsSyncFile | null) => {
-					const n = f ? readAll(f, sub, at) : 0;
-					if (n < sub.length) sub.fill(0, n);
-				};
-				const r = this.#serial(x, () => {
-					const f = this.#file(x, false);
-					return f instanceof Promise ? f.then(run) : run(f);
-				});
-				if (r instanceof Promise) (waits ??= []).push(r);
+	#readInto(f: OpfsSyncFile | null, data: Uint8Array, at: number): void {
+		const start = performance.now();
+		const n = f ? readAll(f, data, at) : 0;
+		if (f) this.stats.fileReads++;
+		this.stats.readMs += performance.now() - start;
+		if (n < data.length) data.fill(0, n);
+	}
+
+	/** Read ahead after adjacent medium-sized reads; not for random sectors or full-sized requests. */
+	#sequentialRead(f: OpfsSyncFile, x: number, at: number, len: number): Uint8Array | undefined {
+		if (len < 64 * 1024 || len >= IO_BATCH) return;
+		const sequential = x === this.#readAheadExtent && at === this.#readAheadNext;
+		this.#readAheadNext = at + len;
+		if (x === this.#readAheadExtent && at >= this.#readAheadStart && at + len <= this.#readAheadEnd)
+			return this.#readAhead!.subarray(at - this.#readAheadStart, at - this.#readAheadStart + len);
+		this.#readAheadExtent = x;
+		this.#readAheadEnd = -1;
+		const size = Math.min(IO_BATCH, (this.#sizes.get(x) ?? 0) - at);
+		if (!sequential || size <= len) return;
+		const buf = this.#readAhead ??= new Uint8Array(IO_BATCH);
+		try {
+			this.#readInto(f, buf.subarray(0, size), at);
+		} catch {
+			return; // retry only the requested range, not the speculative read
+		}
+		this.#readAheadStart = at;
+		this.#readAheadEnd = at + size;
+		return buf.subarray(0, len);
+	}
+
+	/** One I/O per contiguous disk span, even when the guest pages are not contiguous. */
+	#transferSpan(x: number, at: number, views: Uint8Array[], len: number, write: boolean): MaybePromise<void> {
+		const single = views.length === 1 ? views[0] : undefined;
+		const gather = (buffer: Uint8Array) => {
+			let p = 0;
+			for (const v of views) { buffer.set(v, p); p += v.length; }
+			return buffer;
+		};
+		const scratch = () => (this.#scratch ??= new Uint8Array(IO_BATCH)).subarray(0, len);
+		// Write data must survive any wait, including a wait behind an earlier read.
+		const saved = write && !this.#ready(x, true)
+			? single?.slice() ?? gather(new Uint8Array(len)) : undefined;
+		const run = (f: OpfsSyncFile | null) => {
+			if (write) this.#put(f!, x, saved ?? single ?? gather(scratch()), at);
+			else if (single) this.#readInto(f, single, at);
+			else if (!f) for (const v of views) v.fill(0);
+			else {
+				const ahead = this.#sequentialRead(f, x, at, len);
+				const data = ahead ?? scratch();
+				if (!ahead) this.#readInto(f, data, at);
+				let p = 0;
+				for (const v of views) { v.set(data.subarray(p, p + v.length)); p += v.length; }
 			}
-			o += v.length;
+		};
+		return this.#serial(x, () => {
+			const f = this.#file(x, write);
+			return f instanceof Promise ? f.then(run) : run(f);
+		});
+	}
+
+	#transfer(off: number, views: Uint8Array[], write: boolean): MaybePromise<void> {
+		const single = views.length === 1 ? views[0] : undefined;
+		const x = Math.floor(off / this.extent), at = off - x * this.extent;
+		if (single && single.length <= this.extent - at) {
+			if (!single.length) return;
+			// Small I/O often has a single segment. Warm handles can use its original
+			// view directly, without allocating span state or copying the data.
+			if (!this.#tails.has(x)) {
+				const f = this.#open.get(x);
+				if (f) {
+					this.#open.delete(x);
+					this.#open.set(x, f);
+					try {
+						if (write) this.#put(f, x, single, at);
+						else this.#readInto(f, single, at);
+					} catch (e) {
+						if (write) this.#fail(e);
+						throw e;
+					}
+					return;
+				}
+				if (!write && !this.#present.has(x)) { single.fill(0); return; }
+			}
+		}
+		let waits: Promise<void>[] | undefined;
+		const submit = (x: number, at: number, parts: Uint8Array[], len: number) => {
+			const r = this.#transferSpan(x, at, parts, len, write);
+			if (r instanceof Promise) (waits ??= []).push(r);
+		};
+		try {
+			if (single && single.length <= this.extent - at) {
+				submit(x, at, views, single.length);
+			} else {
+				let start = off, pos = off, parts: Uint8Array[] = [];
+				const send = () => {
+					const x = Math.floor(start / this.extent);
+					submit(x, start - x * this.extent, parts, pos - start);
+					start = pos;
+					parts = [];
+				};
+				for (const v of views) {
+					for (let p = 0; p < v.length;) {
+						const len = Math.min(v.length - p, IO_BATCH - (pos - start), this.extent - pos % this.extent);
+						parts.push(len === v.length ? v : v.subarray(p, p + len));
+						pos += len;
+						p += len;
+						if (pos - start === IO_BATCH || pos % this.extent === 0) send();
+					}
+				}
+				if (parts.length) send();
+			}
+		} catch (e) {
+			if (!waits) {
+				if (write) this.#fail(e);
+				throw e;
+			}
+			waits.push(Promise.reject(e));
 		}
 		if (!waits) return;
 		this.stats.waits++;
-		return Promise.all(waits).then(noop);
+		// Do not release guest pages while another submitted piece may still access them.
+		return Promise.allSettled(waits).then((results) => {
+			for (const result of results) if (result.status === "rejected") {
+				if (write) this.#fail(result.reason);
+				throw result.reason;
+			}
+		});
 	}
 
-	write(off: number, views: Uint8Array[]): MaybePromise<unknown> {
+	read(off: number, views: Uint8Array[]): MaybePromise<void> {
+		this.#check();
+		this.stats.reads++;
+		return this.#transfer(off, views, false);
+	}
+
+	write(off: number, views: Uint8Array[]): MaybePromise<void> {
 		this.#check();
 		try {
 			this.#touch();
@@ -583,30 +723,7 @@ export class OpfsDisk implements BlockDevice {
 			throw e;
 		}
 		this.stats.writes++;
-		let waits: Promise<void>[] | null = null;
-		let o = off;
-		for (const v of views) {
-			for (const [x, at, s, e] of this.#pieces(o, v.length)) {
-				// A request that waits takes a copy: the guest's pages need not stay as they are.
-				const data = this.#ready(x, true) ? v.subarray(s, e) : v.slice(s, e);
-				const run = (f: OpfsSyncFile | null) => this.#put(f!, x, data, at);
-				let r: MaybePromise<void>;
-				try {
-					r = this.#serial(x, () => {
-						const f = this.#file(x, true);
-						return f instanceof Promise ? f.then(run) : run(f);
-					});
-				} catch (err) {
-					this.#fail(err);
-					throw err;
-				}
-				if (r instanceof Promise) (waits ??= []).push(r.catch((err: unknown) => { this.#fail(err); throw err; }));
-			}
-			o += v.length;
-		}
-		if (!waits) return;
-		this.stats.waits++;
-		return Promise.all(waits);
+		return this.#transfer(off, views, true);
 	}
 
 	discard(off: number, len: number): MaybePromise<unknown> {

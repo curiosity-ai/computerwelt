@@ -7,7 +7,12 @@
 //   node --test test/tailscale-crypto.test.ts
 import test from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import * as nc from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
 	blake2s,
 	chacha20poly1305Open,
@@ -27,6 +32,7 @@ import {
 	xchacha20poly1305Open,
 	xchacha20poly1305Seal,
 } from "../js/core/tailscale/crypto.ts";
+import { getTailscaleSimd, TAILSCALE_SIMD_SCRATCH_BYTES } from "../js/core/tailscale/simd.ts";
 
 const hex = (s: string): Uint8Array => new Uint8Array(Buffer.from(s.replace(/\s+/g, ""), "hex"));
 const toHex = (b: Uint8Array): string => Buffer.from(b).toString("hex");
@@ -418,4 +424,57 @@ test("equalBytes, concatBytes, randomBytes", () => {
 	assert.equal(big.length, 200000);
 	assert.ok(big.subarray(150000).some((x) => x !== 0));
 	assert.ok(!equalBytes(randomBytes(32), randomBytes(32)));
+});
+
+// --- Wasm SIMD module ---
+
+test("tailscale SIMD module loads, round trips, rejects tampering and oversized inputs", () => {
+	const simd = getTailscaleSimd();
+	assert.ok(simd, "the Tailscale SIMD module did not load");
+	assert.equal(simd.scratch.length, TAILSCALE_SIMD_SCRATCH_BYTES);
+	assert.equal(simd.scratch.byteOffset % 16, 0);
+	assert.notEqual(simd.scratch.byteOffset, 0);
+
+	const key = randomBytes(32);
+	const nonce = randomBytes(12);
+	const aad = randomBytes(17);
+	for (const ptLen of [0, 1, 15, 16, 63, 64, 255, 256, 1400]) {
+		const pt = randomBytes(ptLen);
+		simd.scratch.set(key, 0);
+		simd.scratch.set(nonce, 32);
+		simd.scratch.set(aad, 48);
+		simd.scratch.set(pt, 48 + aad.length);
+		assert.equal(simd.chacha20poly1305Seal(aad.length, ptLen), 1);
+		const sealed = simd.scratch.slice(48 + aad.length, 48 + aad.length + ptLen + 16);
+		assert.equal(toHex(sealed), toHex(nodeSeal(key, nonce, pt, aad)));
+		assert.equal(simd.chacha20poly1305Open(aad.length, ptLen), 1);
+		assert.deepEqual(simd.scratch.subarray(48 + aad.length, 48 + aad.length + ptLen), pt);
+		simd.scratch.set(sealed, 48 + aad.length);
+		simd.scratch[48 + aad.length + ptLen]! ^= 1;
+		assert.equal(simd.chacha20poly1305Open(aad.length, ptLen), 0);
+	}
+	assert.equal(simd.chacha20poly1305Seal(0, TAILSCALE_SIMD_SCRATCH_BYTES), 0);
+	assert.equal(simd.chacha20poly1305Open(0, TAILSCALE_SIMD_SCRATCH_BYTES), 0);
+});
+
+const root = fileURLToPath(new URL("..", import.meta.url));
+const zig = process.env.ZIG ?? "zig";
+const zigVersion = spawnSync(zig, ["version"], { encoding: "utf8" });
+const noZig = zigVersion.status !== 0 ? `no ${zig} on PATH` :
+	!zigVersion.stdout.startsWith("0.16.") ? `zig ${zigVersion.stdout.trim()}, not 0.16` : false;
+
+test("tailscale SIMD embedded module matches the build command in tailscale/simd.ts", { skip: noZig }, () => {
+	const source = readFileSync(path.join(root, "js/core/tailscale/simd.ts"), "utf8");
+	const command = source.match(/^\/\/ (zig build-exe (?:.*\\\n\/\/ )*.*)$/m)![1]!.replace(/\\\n\/\/ /g, " ").trim().split(/\s+/);
+	const embedded = Uint8Array.from(source.match(/new Uint8Array\(\[([^\]]*)\]\)/)![1]!.split(",").filter((s) => s.trim()).map(Number));
+	const dir = mkdtempSync(path.join(tmpdir(), "kw-ts-simd-"));
+	try {
+		const out = path.join(dir, "tailscale-simd.wasm");
+		const args = command.slice(1).map((a) => (a.startsWith("-femit-bin=") ? `-femit-bin=${out}` : a));
+		const r = spawnSync(zig, args, { cwd: root, encoding: "utf8" });
+		assert.equal(r.status, 0, r.stderr);
+		assert.deepEqual(new Uint8Array(readFileSync(out)), embedded);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

@@ -69,3 +69,95 @@ test("nudges: detached at once, except in SpiderMonkey (Firefox), whose collecti
 		else delete (globalThis as { navigator?: unknown }).navigator;
 	}
 });
+
+test("caps: WebKit chains through the v1 loop without cross-instance tail calls", () => {
+	const nav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+	const g = globalThis as { KW_JIT_TAIL?: string };
+	const pin = g.KW_JIT_TAIL;
+	const tail = process.env.KW_JIT_TAIL;
+	const v2 = process.env.KW_JIT_V2;
+	const chain = process.env.KW_JIT_CHAIN;
+	const memory = new WebAssembly.Memory({ initial: 1 });
+	const tailBit = 128, chainBit = 512;
+	const transfers = () => capsOf(memory) & (tailBit | chainBit);
+	const ua = (userAgent: string) => {
+		Object.defineProperty(globalThis, "navigator", { value: { userAgent }, configurable: true });
+	};
+
+	try {
+		delete g.KW_JIT_TAIL;
+		delete process.env.KW_JIT_TAIL;
+		delete process.env.KW_JIT_V2;
+		delete process.env.KW_JIT_CHAIN;
+
+		// Workers see the same UA as the page, including iPadOS in desktop mode.
+		for (const browser of ["Version/27.2", "CriOS/140", "FxiOS/142", "EdgiOS/140"]) {
+			for (const mobile of [false, true]) {
+				const platform = mobile ? "iPhone" : "Macintosh";
+				const token = mobile ? " Mobile/15E148" : "";
+				const userAgent = `Mozilla/5.0 (${platform}) AppleWebKit/605.1.15 ${browser}${token} Safari/605.1.15`;
+				ua(userAgent);
+				assert.equal(transfers(), mobile ? 0 : chainBit, userAgent);
+
+				for (const [mode, bits] of [["0", 0], ["1", tailBit | chainBit], ["loop", chainBit]] as const) {
+					g.KW_JIT_TAIL = mode;
+					assert.equal(transfers(), bits, `${userAgent} KW_JIT_TAIL=${mode}`);
+				}
+				delete g.KW_JIT_TAIL;
+			}
+		}
+
+		ua("Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 Version/27.2 Safari/605.1.15");
+		process.env.KW_JIT_V2 = "1";
+		assert.equal(transfers(), 0);
+		delete process.env.KW_JIT_V2;
+		process.env.KW_JIT_CHAIN = "0";
+		assert.equal(transfers(), 0);
+		delete process.env.KW_JIT_CHAIN;
+
+		ua("Mozilla/5.0 AppleWebKit/537.36 Chrome/140.0 Safari/537.36");
+		assert.equal(transfers(), tailBit | chainBit);
+		ua("Mozilla/5.0 Gecko/20100101 Firefox/143.0");
+		assert.equal(transfers(), tailBit | chainBit);
+	} finally {
+		if (nav) Object.defineProperty(globalThis, "navigator", nav);
+		else Reflect.deleteProperty(globalThis, "navigator");
+		if (pin === undefined) delete g.KW_JIT_TAIL;
+		else g.KW_JIT_TAIL = pin;
+		if (tail !== undefined) process.env.KW_JIT_TAIL = tail;
+		if (v2 === undefined) delete process.env.KW_JIT_V2;
+		else process.env.KW_JIT_V2 = v2;
+		if (chain === undefined) delete process.env.KW_JIT_CHAIN;
+		else process.env.KW_JIT_CHAIN = chain;
+	}
+});
+
+test("nudges: halving after an allocation failure at 2 GiB or 4 GiB stays positive", () => {
+	const g = globalThis as { ArrayBuffer: unknown };
+	const RealArrayBuffer = ArrayBuffer;
+	const origNow = performance.now;
+	for (const failAt of [2 ** 31, 2 ** 32]) {
+		let now = 1000;
+		const made: number[] = [];
+		performance.now = () => now;
+		g.ArrayBuffer = class {
+			constructor(n: number) {
+				made.push(n);
+				if (n < 0 || n >= failAt) throw new RangeError(`alloc failed: ${n}`);
+			}
+			transfer(): void {}
+		};
+		try {
+			const jit = new JitHost({ memory: () => new WebAssembly.Memory({ initial: 1 }), memory64: () => false, retainedNudge: 0 });
+			for (let i = 0; i < 10; i++) {
+				jit.compile(0, 0, 1);
+				now += 300;
+			}
+			assert.ok(made.every((n) => n > 0), `expected all nudge sizes > 0 for failAt=${failAt}, got ${JSON.stringify(made)}`);
+			assert.ok(made.includes(failAt / 2), `expected halving to ${failAt / 2}, got ${JSON.stringify(made)}`);
+		} finally {
+			g.ArrayBuffer = RealArrayBuffer;
+			performance.now = origNow;
+		}
+	}
+});

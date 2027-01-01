@@ -24,7 +24,7 @@ Signed-off-by: Pooya Parsa <pooya@pi0.io>
 diff --git a/mm/Kconfig b/mm/Kconfig
 --- a/mm/Kconfig
 +++ b/mm/Kconfig
-@@ -1033,6 +1033,13 @@ config ARCH_SUPPORTS_PUD_PFNMAP
+@@ -1028,6 +1028,13 @@ config ARCH_SUPPORTS_PUD_PFNMAP
  config ARCH_MODULE_NEEDS_WEAK_PER_CPU
         bool
  

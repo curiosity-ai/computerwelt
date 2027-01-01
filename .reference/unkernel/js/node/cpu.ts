@@ -14,9 +14,10 @@
 
 import { Worker } from "node:worker_threads";
 import type { CpuEndpoint, CpuInit, CpuMessage } from "../core/cpu.ts";
+import { workerExecArgv } from "./exec-argv.ts";
 
 export function spawnNodeCpu(init: CpuInit): CpuEndpoint {
-	const w = new Worker(new URL("./cpu-entry.ts", import.meta.url));
+	const w = new Worker(new URL("./cpu-entry.ts", import.meta.url), { name: `unkernel-cpu${init.cpu}`, ...workerExecArgv() });
 	// The CPU never keeps the process alive: CPU 0's exit ends the session.
 	w.unref();
 	w.postMessage(init);

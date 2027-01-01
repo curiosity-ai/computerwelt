@@ -18,5 +18,5 @@
     "skipLibCheck": true,
     "noEmit": true
   },
-  "include": ["js", "test/*.ts", "build.config.ts"]
+  "include": ["js", "graphics/js", "test/*.ts", "graphics/test/*.ts", "build.config.ts"]
 }

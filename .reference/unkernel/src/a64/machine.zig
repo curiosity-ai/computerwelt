@@ -44,18 +44,23 @@ pub const Machine = struct {
     next: u64 = 0,
     root: u64 = 0,
     cpu: *Cpu,
+    /// Bytes of `cpu` (kw_cpu_init's size).
+    cpu_size: usize,
     regs: Regs = .{},
 
     pub fn init(gpa: std.mem.Allocator) !Machine {
         return initSize(gpa, 2 << 20);
     }
     pub fn initSize(gpa: std.mem.Allocator, size: usize) !Machine {
+        return initCpuSize(gpa, size, kwemu.cpu_size);
+    }
+    pub fn initCpuSize(gpa: std.mem.Allocator, size: usize, cpu_size: usize) !Machine {
         const mem = try gpa.alignedAlloc(u8, .fromByteUnits(4096), size);
         @memset(mem, 0);
-        const cpu_mem = try gpa.alignedAlloc(u8, .fromByteUnits(8), kwemu.cpu_size);
+        const cpu_mem = try gpa.alignedAlloc(u8, .fromByteUnits(8), cpu_size);
         const cpu: *Cpu = @ptrCast(cpu_mem.ptr);
-        run_mod.cpuInit(cpu);
-        var m: Machine = .{ .gpa = gpa, .mem = mem, .cpu = cpu };
+        run_mod.cpuInit(cpu, cpu_size);
+        var m: Machine = .{ .gpa = gpa, .mem = mem, .cpu = cpu, .cpu_size = cpu_size };
         cpu.phys_base = @intFromPtr(mem.ptr) -% pa_base;
         m.root = m.frame();
         kwemu.setPgd(cpu, m.root);
@@ -65,7 +70,7 @@ pub const Machine = struct {
         m.cpu.resetCache(); // gives compiled code back to the JIT host
         m.gpa.free(m.mem);
         const p: [*]align(8) u8 = @ptrCast(m.cpu);
-        const sl: []align(8) u8 = p[0..kwemu.cpu_size];
+        const sl: []align(8) u8 = p[0..m.cpu_size];
         m.gpa.free(sl);
     }
     /// A fresh zeroed frame (bump allocator).
@@ -133,7 +138,7 @@ pub const Machine = struct {
     pub fn newCpu(m: *Machine) !*Cpu {
         const cpu_mem = try m.gpa.alignedAlloc(u8, .fromByteUnits(8), kwemu.cpu_size);
         const cpu: *Cpu = @ptrCast(cpu_mem.ptr);
-        run_mod.cpuInit(cpu);
+        run_mod.cpuInit(cpu, kwemu.cpu_size);
         if (jc.enabled) cpu.priv.jit.threshold = jc.never;
         cpu.phys_base = m.cpu.phys_base;
         kwemu.setPgd(cpu, m.root);

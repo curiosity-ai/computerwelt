@@ -6,6 +6,8 @@
 //! which these must match exactly, also in the exclusive monitor:
 //!
 //!   LDAR, STLR (B, H, W, X)          an aligned load / store
+//!   LDAPUR, STLUR (FEAT_LRCPC2:      the same at Xn|SP + imm9; the loads
+//!   B, H, W, X, SB, SH, SW)          also sign-extend (to X, or to W)
 //!   LDXR, LDAXR (B, H, W, X)         load, then open the monitor: Hart.resv
 //!                                    = va, Hart.resv_val = the value,
 //!                                    Priv.excl_size = bytes, excl_val2 = 0
@@ -57,6 +59,7 @@ const builtin = @import("builtin");
 const c = @import("../common.zig");
 const ops = @import("../ops.zig");
 const lse = @import("../lse.zig");
+const excl = @import("../excl.zig");
 const state = @import("../state.zig");
 const core = @import("../../cpu/core.zig");
 const kwemu = @import("../../emu/kwemu.zig");
@@ -79,6 +82,11 @@ pub const A = struct {
     n: u8,
     s: u8 = 31,
     op: lse.Op = .add,
+    /// LDAPUR/STLUR (FEAT_LRCPC2): the signed offset added to Xn|SP, and
+    /// how the load extends (excl.unscaled)
+    off: i16 = 0,
+    ext: excl.Ext = .zext,
+    rcpc2: bool = false,
 };
 
 /// Test builds: ops emitted inline (the kind test checks it grew).
@@ -113,6 +121,18 @@ pub fn decode(raw: u32) ?A {
     if (raw & 0xffff_ffe0 == 0xd50b_7420) return .{ .kind = .dczva, .size = 3, .t = t, .n = 31 }; // DC ZVA, Xt
     // LDAPR{B,H} (FEAT_LRCPC): as LDAR (lse.zig atomicOp).
     if (raw & 0x3fff_fc00 == 0x38bf_c000) return .{ .kind = .ldar, .size = size, .t = t, .n = n };
+    // LDAPUR*, STLUR* (FEAT_LRCPC2): size 011001 opc 0 imm9 00 Rn Rt, as
+    // LDAR/STLR at Xn|SP + imm9 (excl.unscaled).
+    if (raw & 0x3f20_0c00 == 0x1900_0000) {
+        const off: i16 = @as(i9, @bitCast(@as(u9, @truncate(raw >> 12))));
+        const ext: excl.Ext = switch ((raw >> 22) & 3) {
+            0 => return .{ .kind = .stlr, .size = size, .t = t, .n = n, .off = off, .rcpc2 = true },
+            1 => .zext,
+            2 => if (size < 3) .sext64 else return null,
+            else => if (size < 2) .sext32 else return null,
+        };
+        return .{ .kind = .ldar, .size = size, .t = t, .n = n, .off = off, .ext = ext, .rcpc2 = true };
+    }
     // Atomic memory operations: size 111 V 00 A R 1 Rs o3 opc 00 Rn Rt (V = 0)
     if (raw & 0x3f20_0c00 == 0x3820_0000) {
         const opc: u4 = @intCast((raw >> 12) & 7);
@@ -127,6 +147,7 @@ pub fn decode(raw: u32) ?A {
 pub fn enabled(e: *Emit, a: A) bool {
     return switch (a.kind) {
         .ldop, .cas => c.implemented & c.featureBit(.lse) != 0 and e.cpu().priv.a64.isa & c.featureBit(.lse) != 0,
+        .ldar, .stlr => !a.rcpc2 or c.implemented & c.featureBit(.lrcpc) != 0 and e.cpu().priv.a64.isa & c.featureBit(.lrcpc) != 0,
         else => true,
     };
 }
@@ -180,11 +201,16 @@ fn mask(size: u2) u64 {
     return if (size == 3) ~@as(u64, 0) else (@as(u64, 1) << (@as(u6, 8) << size)) - 1;
 }
 
-/// l_va = Xn|SP; hand back unless it is aligned to `bytes`; then the data
-/// TLB (write or read) over the access, the host address in l_host.
+/// l_va = Xn|SP (+ the LDAPUR/STLUR offset); hand back unless it is
+/// aligned to `bytes`; then the data TLB (write or read) over the access,
+/// the host address in l_host.
 fn address(e: *Emit, a: A, at: At, write: bool) void {
     const bytes = @as(u64, 1) << a.size;
     cm.get(e, a.n);
+    if (a.off != 0) {
+        e.k64(@bitCast(@as(i64, a.off)));
+        e.op(W.i64_add);
+    }
     e.set(cm.l_va);
     if (bytes > 1) {
         e.get(cm.l_va);
@@ -333,6 +359,15 @@ pub fn emit(e: *Emit, a: A, at: At) void {
             address(e, a, at, false);
             host(e);
             load(e, sz);
+            if (a.ext != .zext) {
+                // LDAPURS*: sign-extend to 64 bits (to 32 with the upper half zero)
+                e.set(l_old);
+                sext(e, l_old, sz);
+                if (a.ext == .sext32) {
+                    e.k64(0xffff_ffff);
+                    e.op(W.i64_and);
+                }
+            }
             cm.set(e, xs(a.t));
         },
         .stlr => {
@@ -508,7 +543,8 @@ pub fn emit(e: *Emit, a: A, at: At) void {
 // sometimes not (KW_EV_MISALIGNED), often the same address in a row; then
 // LDXR/LDAXR followed by an STXR/STLXR of the same or another size or
 // address (passes, fails), a plain STR into the monitored bytes in between,
-// CLREX, LDAR/STLR, LD<op>/SWP and CAS whose compare is made to pass by an
+// CLREX, LDAR/STLR, LDAPUR/STLUR at an offset of the address register
+// (every extension), LD<op>/SWP and CAS whose compare is made to pass by an
 // LDAR of the same location first; Rs and Rt now and then XZR, the address
 // register or each other. kindtest compares the exclusive monitor too.
 
@@ -528,6 +564,18 @@ fn ldaprW(size: u32, n: u32, t: u32) u32 {
 }
 fn stlrW(size: u32, n: u32, t: u32) u32 {
     return (size << 30) | 0x089f_fc00 | (n << 5) | t;
+}
+/// LDAPUR/STLUR (FEAT_LRCPC2): size 011001 opc 0 imm9 00 Rn Rt. An offset
+/// of a few doublewords either way, now and then any (mostly misaligned).
+fn rcpc2W(size: u32, r: std.Random, is_store: bool, n: u32, t: u32) u32 {
+    const opc: u32 = if (is_store) 0 else switch (r.uintLessThan(u32, 4)) {
+        0 => if (size < 3) 2 else 1, // LDAPURS* to X
+        1 => if (size < 2) 3 else 1, // LDAPURSB/SH to W
+        else => 1,
+    };
+    const off: i32 = if (r.uintLessThan(u32, 8) == 0) @as(i32, @intCast(r.uintLessThan(u32, 512))) - 256 else (@as(i32, @intCast(r.uintLessThan(u32, 9))) - 4) * 8;
+    const imm9: u32 = @as(u32, @bitCast(off)) & 0x1ff;
+    return (size << 30) | 0x1900_0000 | (opc << 22) | (imm9 << 12) | (n << 5) | t;
 }
 fn casW(size: u32, r: std.Random, s: u32, n: u32, t: u32) u32 {
     return (size << 30) | 0x08a0_7c00 | (r.uintLessThan(u32, 2) << 22) | (s << 16) | (r.uintLessThan(u32, 2) << 15) | (n << 5) | t;
@@ -609,15 +657,16 @@ fn genAtomic(r: std.Random, out: []u32, pc: u64) usize {
             i += 1;
         },
         4 => {
-            out[i] = switch (r.uintLessThan(u32, 3)) {
+            out[i] = switch (r.uintLessThan(u32, 4)) {
                 0 => 0xd50b_7420 | (if (r.uintLessThan(u32, 8) == 0) r.uintLessThan(u32, 32) else n), // dc zva, xN (any register now and then)
                 1 => ldaprW(size, n, dataReg(r)),
+                2 => rcpc2W(size, r, false, n, dataReg(r)), // ldapur*
                 else => ldarW(size, n, dataReg(r)),
             };
             i += 1;
         },
         5 => {
-            out[i] = stlrW(size, n, dataReg(r));
+            out[i] = if (r.boolean()) rcpc2W(size, r, true, n, dataReg(r)) else stlrW(size, n, dataReg(r)); // stlur, stlr
             i += 1;
         },
         6, 7 => {
@@ -671,6 +720,22 @@ test "a64 jit atomic: decode against the reference" {
     try std.testing.expect(decode(0xf8ff_c000) == null); // R = 1
     try std.testing.expect(decode(0xf83f_c000) == null); // A = 0
     try std.testing.expect(decode(0xfce0_0000) == null); // V = 1
+    // LDAPUR/STLUR (FEAT_LRCPC2), llvm-mc -mattr=+v8.4a
+    const ldapur = decode(0xd950_0041).?; // ldapur x1, [x2, #-256]
+    try std.testing.expect(ldapur.kind == .ldar and ldapur.size == 3 and ldapur.off == -256 and ldapur.ext == .zext and ldapur.rcpc2);
+    try std.testing.expect(decode(0x994f_f083).?.off == 255); // ldapur w3, [x4, #255]
+    try std.testing.expect(decode(0x1980_0107).?.ext == .sext64); // ldapursb x7, [x8]
+    try std.testing.expect(decode(0x59c0_0149).?.ext == .sext32); // ldapursh w9, [x10]
+    try std.testing.expect(decode(0x9980_418b).?.ext == .sext64); // ldapursw x11, [x12, #4]
+    const stlur = decode(0xd91f_81cd).?; // stlur x13, [x14, #-8]
+    try std.testing.expect(stlur.kind == .stlr and stlur.off == -8 and stlur.t == 13 and stlur.n == 14);
+    try std.testing.expect(decode(0x1900_33ef).?.n == 31); // stlurb w15, [sp, #3]
+    try std.testing.expect(decode(0x99c0_0000) == null); // size 10, opc 11
+    try std.testing.expect(decode(0xd980_0000) == null); // size 11, opc 10
+    try std.testing.expect(decode(0xd9c0_0000) == null); // size 11, opc 11
+    try std.testing.expect(decode(0xd940_0400) == null); // bits 11..10 != 00 (FEAT_LRCPC3)
+    try std.testing.expect(decode(0xd960_0000) == null); // bit 21 = 1
+    try std.testing.expect(decode(0xdd40_0000) == null); // V = 1 (FEAT_LRCPC3 SIMD&FP)
     try std.testing.expect(decode(0xc8e0_fc00).?.kind == .cas); // casal
     try std.testing.expect(decode(0xc8e0_fc00 & ~@as(u32, 0x7c00)) == null); // Rt2 != 31
 }

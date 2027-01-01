@@ -36,7 +36,7 @@ its context, which loads and never attaches: cilium/ebpf, in runc up to
 diff --git a/include/linux/bpf-cgroup-defs.h b/include/linux/bpf-cgroup-defs.h
 --- a/include/linux/bpf-cgroup-defs.h
 +++ b/include/linux/bpf-cgroup-defs.h
-@@ -78,6 +78,11 @@ struct cgroup_bpf {
+@@ -80,6 +80,11 @@ struct cgroup_bpf {
  	struct work_struct release_work;
  };
  
@@ -51,10 +51,10 @@ diff --git a/include/linux/bpf-cgroup-defs.h b/include/linux/bpf-cgroup-defs.h
 diff --git a/include/linux/bpf-cgroup.h b/include/linux/bpf-cgroup.h
 --- a/include/linux/bpf-cgroup.h
 +++ b/include/linux/bpf-cgroup.h
-@@ -502,7 +502,13 @@ static inline int bpf_percpu_cgroup_storage_update(struct bpf_map *map,
+@@ -525,7 +525,13 @@ static inline int cgroup_bpf_struct_ops_attach(struct bpf_map *map,
  #define BPF_CGROUP_RUN_PROG_UDP6_RECVMSG_LOCK(sk, uaddr, uaddrlen) ({ 0; })
  #define BPF_CGROUP_RUN_PROG_UNIX_RECVMSG_LOCK(sk, uaddr, uaddrlen) ({ 0; })
- #define BPF_CGROUP_RUN_PROG_SOCK_OPS(sock_ops) ({ 0; })
+ #define __BPF_CGROUP_RUN_PROG_SOCK_OPS(sock_ops) ({ 0; })
 +#ifdef CONFIG_BPF_CGDEV_ONLY
 +int cgdev_check_permission(short type, u32 major, u32 minor, short access);
 +#define BPF_CGROUP_RUN_PROG_DEVICE_CGROUP(atype, major, minor, access) \
@@ -80,7 +80,7 @@ diff --git a/include/linux/device_cgroup.h b/include/linux/device_cgroup.h
 diff --git a/kernel/bpf/Kconfig b/kernel/bpf/Kconfig
 --- a/kernel/bpf/Kconfig
 +++ b/kernel/bpf/Kconfig
-@@ -39,6 +39,21 @@ config BPF_SYSCALL
+@@ -43,6 +43,21 @@ config BPF_SYSCALL
  	  Enable the bpf() system call that allows to manipulate BPF programs
  	  and maps via file descriptors.
  
@@ -111,7 +111,7 @@ diff --git a/kernel/bpf/Makefile b/kernel/bpf/Makefile
  CFLAGS_core.o += -Wno-override-init $(cflags-nogcse-yy)
 +obj-$(CONFIG_BPF_CGDEV_ONLY) += cgdev.o
  
- obj-$(CONFIG_BPF_SYSCALL) += syscall.o verifier.o inode.o helpers.o tnum.o cnum.o log.o token.o liveness.o const_fold.o diagnostics.o
+ obj-$(CONFIG_BPF_SYSCALL) += syscall.o verifier.o inode.o helpers.o tnum.o cnum.o log.o token.o liveness.o const_fold.o diagnostics.o loops.o scev.o
  obj-$(CONFIG_BPF_SYSCALL) += bpf_iter.o map_iter.o task_iter.o prog_iter.o link_iter.o
 diff --git a/kernel/bpf/cgdev.c b/kernel/bpf/cgdev.c
 new file mode 100644

@@ -86,7 +86,7 @@ export interface JitStats {
 	compiled: number;
 	/** Compiled blocks currently installed (compiled - freed). */
 	live: number;
-	/** Most blocks installed at once (kwemu's pool has 1024 slots). */
+	/** Most blocks installed at once (kwemu's pool has 1024 slots per CPU, more with a larger code cache). */
 	maxLive: number;
 	/** Slots kwemu released (block overwritten, evicted or cache reset). */
 	freed: number;
@@ -228,31 +228,41 @@ export function jitFma(): boolean {
 const CAP_TAIL = 128;
 /** Regions in module format v2 (one function per cluster of members). */
 const CAP_V2 = 256;
-/** Compiled code enters the next compiled module itself (needs CAP_TAIL). */
+/** Compiled code looks up the next module. Without CAP_TAIL, v1 returns to the dispatch loop. */
 const CAP_CHAIN = 512;
 /** A module whose function is `return_call 0`: engines without tail calls do not validate it. */
 const TAIL_PROBE = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, 96, 0, 0, 3, 2, 1, 0, 10, 6, 1, 4, 0, 18, 0, 11]);
-/**
- * Whether tail calls pay on this engine (cap bit 7): it validates them, and
- * it is not JavaScriptCore on a phone or in Bun. Measured with
- * /jit-probe.html on 2026-12-01 (chaining on against off, Perl kernels):
- * Safari 27.2 on an M4 10-16% faster on five of six and none slower; Safari
- * 27.3 on an iPhone 2-11% faster on five but the regex kernel 13% slower
- * (a hop costs 7.5 ns there against 3.3 on the Mac), so phones stay off.
- */
-export function jitTail(): boolean {
-	const g = globalThis as { Bun?: unknown; navigator?: { userAgent?: string } };
-	const ua = g.navigator?.userAgent ?? "";
-	// KW_JIT_TAIL=1 or 0 (a host environment variable, or a global of the same name set before the boot:
-	// web/src/jit-probe.ts) answers instead of the engine test, to measure chaining on an engine.
-	const pin = (globalThis as { KW_JIT_TAIL?: string }).KW_JIT_TAIL ?? hostEnv("KW_JIT_TAIL");
-	if (pin === "0") return false;
-	if (pin !== "1" && (g.Bun !== undefined || (/AppleWebKit/.test(ua) && /Mobile\//.test(ua) && !/Chrome\/|Chromium\/|Edg\/|Firefox\//.test(ua)))) return false;
-	try {
-		return WebAssembly.validate(TAIL_PROBE);
-	} catch {
-		return false;
+/** How to transfer between compiled modules. KW_JIT_TAIL overrides the
+ * default before boot (0 disables chaining, 1 requests tail calls, loop
+ * requests the v1 dispatch loop). */
+export function jitTransfer(): "off" | "loop" | "tail" {
+	const g = globalThis as { Bun?: unknown; navigator?: { userAgent?: string }; KW_JIT_TAIL?: string };
+	const pin = g.KW_JIT_TAIL ?? hostEnv("KW_JIT_TAIL");
+	if (pin === "0") return "off";
+	if (pin === "loop") return "loop";
+
+	if (pin !== "1") {
+		if (g.Bun !== undefined) return "off";
+
+		// WebKit can validate tail calls yet reload the page on a cross-instance
+		// return_call_indirect (#211). On mobile, chaining with tail calls
+		// slowed the Perl regex probe by 13% on iPhone Safari 27.3 (2026-12-01).
+		const ua = g.navigator?.userAgent ?? "";
+		if (/AppleWebKit/.test(ua) && !/Chrome\/|Chromium\/|Edg\/|Firefox\//.test(ua)) {
+			return /Mobile\//.test(ua) ? "off" : "loop";
+		}
 	}
+
+	try {
+		return WebAssembly.validate(TAIL_PROBE) ? "tail" : "off";
+	} catch {
+		return "off";
+	}
+}
+
+/** Whether the host requests Wasm tail calls (cap bit 7). The v1 loop chains with this bit clear. */
+export function jitTail(): boolean {
+	return jitTransfer() === "tail";
 }
 /** An environment variable of the host process, where there is one (Node, Deno, Bun). */
 function hostEnv(name: string): string | undefined {
@@ -348,8 +358,8 @@ export class JitHost {
 	#simd: boolean | undefined;
 	/** Its relaxed multiply-adds are fused (asked like #simd). */
 	#fma: boolean | undefined;
-	/** The engine has cheap tail calls (asked once, like #simd). */
-	#tail: boolean | undefined;
+	/** Transfer method (asked once, like #simd). */
+	#transfer: ReturnType<typeof jitTransfer> | undefined;
 	/** The engine compiles wide multiply (asked once, like #simd). */
 	#wideMul: boolean | undefined;
 	#buf: number | undefined;
@@ -438,12 +448,15 @@ export class JitHost {
 		const shared = !(this.#opts.memory().buffer instanceof ArrayBuffer);
 		this.#simd ??= jitSimd();
 		this.#fma ??= this.#simd && jitFma();
-		this.#tail ??= jitTail();
+		this.#transfer ??= jitTransfer();
 		this.#wideMul ??= jitWideMul();
 		// Chaining between modules (kwemu.md) unless KW_JIT_CHAIN=0; module format v2 only with KW_JIT_V2=1.
-		const v2 = hostEnv("KW_JIT_V2") === "1", chain = this.#tail && hostEnv("KW_JIT_CHAIN") !== "0";
+		const v2 = hostEnv("KW_JIT_V2") === "1";
+		const tail = this.#transfer === "tail";
+		const chain = (tail || (!v2 && this.#transfer === "loop")) && hostEnv("KW_JIT_CHAIN") !== "0";
+
 		return CAP_AVAILABLE | (this.#opts.memory64() ? 0 : CAP_MEM32) | (shared ? CAP_SHARED : 0) | CAP_TABLE | (this.#simd ? CAP_SIMD : 0) |
-			(this.#fma ? CAP_FMA : 0) | (this.#tail ? CAP_TAIL : 0) | (v2 ? CAP_V2 : 0) | (chain ? CAP_CHAIN : 0) | (this.#wideMul ? CAP_WIDE_MUL : 0);
+			(this.#fma ? CAP_FMA : 0) | (tail ? CAP_TAIL : 0) | (v2 ? CAP_V2 : 0) | (chain ? CAP_CHAIN : 0) | (this.#wideMul ? CAP_WIDE_MUL : 0);
 	}
 
 	compile(ptr: bigint | number, len: bigint | number, slot: number, flags = 0): number {
@@ -576,7 +589,7 @@ export class JitHost {
 			this.stats.gcNudges++;
 		} catch {
 			// Out of address space (phones): try smaller next time.
-			if (this.#nudgeBytes > 1 << 20) this.#nudgeBytes >>= 1;
+			if (this.#nudgeBytes > 1 << 20) this.#nudgeBytes = Math.floor(this.#nudgeBytes / 2);
 		}
 	}
 

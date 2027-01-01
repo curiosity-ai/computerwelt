@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 15 Dec 2026 12:00:00 +0000
+Subject: [PATCH] fs: allow compat ABIs with four-byte u64 alignment in
+ FS_IOC_RESVSP
+
+struct space_resv_32 and compat_ioctl_preallocate() serve i386 tasks,
+whose struct space_resv aligns l_start and l_len to four bytes, but are
+built only on x86-64. Test CONFIG_COMPAT_FOR_U64_ALIGNMENT instead, here
+and in Landlock's list of these commands: on x86 it is set exactly when
+x86-64 has compat tasks, and arch/wasm, whose compat tasks are i386
+ones, now translates FS_IOC_RESVSP, FS_IOC_RESVSP64, FS_IOC_UNRESVSP,
+FS_IOC_UNRESVSP64 and FS_IOC_ZERO_RANGE, which were ENOTTY.
+---
+ fs/ioctl.c             | 4 ++--
+ include/linux/falloc.h | 2 +-
+ security/landlock/fs.c | 2 +-
+ 3 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/fs/ioctl.c b/fs/ioctl.c
+--- a/fs/ioctl.c
++++ b/fs/ioctl.c
+@@ -292,7 +292,7 @@ static int ioctl_preallocate(struct file *filp, int mode, void __user *argp)
+ }
+ 
+ /* on ia32 l_start is on a 32-bit boundary */
+-#if defined CONFIG_COMPAT && defined(CONFIG_X86_64)
++#ifdef CONFIG_COMPAT_FOR_U64_ALIGNMENT
+ /* just account for different alignment */
+ static int compat_ioctl_preallocate(struct file *file, int mode,
+ 				    struct space_resv_32 __user *argp)
+@@ -655,7 +655,7 @@ COMPAT_SYSCALL_DEFINE3(ioctl, unsigned int, fd, unsigned int, cmd,
+ 		error = ioctl_file_clone(fd_file(f), arg, 0, 0, 0);
+ 		break;
+ 
+-#if defined(CONFIG_X86_64)
++#ifdef CONFIG_COMPAT_FOR_U64_ALIGNMENT
+ 	/* these get messy on amd64 due to alignment differences */
+ 	case FS_IOC_RESVSP_32:
+ 	case FS_IOC_RESVSP64_32:
+diff --git a/include/linux/falloc.h b/include/linux/falloc.h
+--- a/include/linux/falloc.h
++++ b/include/linux/falloc.h
+@@ -40,7 +40,7 @@ struct space_resv {
+ 				 FALLOC_FL_WRITE_ZEROES)
+ 
+ /* on ia32 l_start is on a 32-bit boundary */
+-#if defined(CONFIG_X86_64)
++#ifdef CONFIG_COMPAT_FOR_U64_ALIGNMENT
+ struct space_resv_32 {
+ 	__s16		l_type;
+ 	__s16		l_whence;
+diff --git a/security/landlock/fs.c b/security/landlock/fs.c
+--- a/security/landlock/fs.c
++++ b/security/landlock/fs.c
+@@ -229,7 +229,7 @@ is_masked_device_ioctl_compat(const unsigned int cmd)
+ 	case FICLONE:
+ 		return true;
+ 
+-#if defined(CONFIG_X86_64)
++#ifdef CONFIG_COMPAT_FOR_U64_ALIGNMENT
+ 	/*
+ 	 * FS_IOC_RESVSP_32, FS_IOC_RESVSP64_32, FS_IOC_UNRESVSP_32,
+ 	 * FS_IOC_UNRESVSP64_32, FS_IOC_ZERO_RANGE_32: not blanket-permitted,

@@ -9,10 +9,11 @@
 
 const std = @import("std");
 const kw = @import("kw_h");
-const harness = @import("harness.zig");
+const harness = if (@import("harness_options").x64) @import("harness_x64.zig") else @import("harness.zig");
 
 extern "env" fn host_write(fd: i32, ptr: [*]const u8, len: usize) void;
 extern "env" fn host_now_ns() f64;
+extern "env" fn host_entropy(ptr: [*]u8, len: usize) u32;
 
 pub const panic = std.debug.FullPanic(struct {
     fn f(msg: []const u8, _: ?usize) noreturn {
@@ -28,6 +29,16 @@ fn hostWrite(fd: i32, bytes: []const u8) void {
 }
 fn nowNs() u64 {
     return @intFromFloat(@max(0, host_now_ns()));
+}
+
+fn entropy(bytes: []u8) bool {
+    return host_entropy(bytes.ptr, bytes.len) != 0;
+}
+
+fn makeHost() harness.Host {
+    var host: harness.Host = .{ .write = hostWrite, .now_ns = nowNs };
+    if (comptime @import("harness_options").x64) host.entropy = entropy;
+    return host;
 }
 
 var cpu_block: [kw.KW_CPU_SIZE]u8 align(8) = undefined;
@@ -58,7 +69,7 @@ export fn kwh_run(elf_len: usize, args_len: usize, flags: u32) i32 {
         argv[argc] = s;
         argc += 1;
     }
-    var m = harness.Machine.init(.{ .write = hostWrite, .now_ns = nowNs }, .{
+    var m = harness.Machine.init(makeHost(), .{
         .stats = flags & 1 != 0,
         .verbose = flags & 2 != 0,
         .ref = flags & 4 != 0,

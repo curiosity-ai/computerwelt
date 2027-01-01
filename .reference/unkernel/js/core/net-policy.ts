@@ -188,6 +188,51 @@ export function sniffHttp(b: Uint8Array): Sniffed | undefined {
 	return undefined;
 }
 
+/** [network, prefix length] of the IPv4 ranges that are not the public internet (RFC 6890 and RFC 1112). */
+const NOT_PUBLIC: ReadonlyArray<readonly [string, number]> = [
+	["0.0.0.0", 8],        // this network
+	["10.0.0.0", 8],       // private
+	["100.64.0.0", 10],    // shared address space (carrier-grade NAT)
+	["127.0.0.0", 8],      // loopback
+	["169.254.0.0", 16],   // link local, cloud instance metadata among it
+	["172.16.0.0", 12],    // private
+	["192.0.0.0", 24],     // IETF protocol assignments
+	["192.0.2.0", 24],     // documentation
+	["192.168.0.0", 16],   // private
+	["198.18.0.0", 15],    // benchmarking
+	["198.51.100.0", 24],  // documentation
+	["203.0.113.0", 24],   // documentation
+	["224.0.0.0", 4],      // multicast
+	["240.0.0.0", 4],      // reserved, and the broadcast address
+];
+
+/** A dotted quad in its canonical form (decimal, no leading zeros: other spellings are not read alike by every parser) as a number. */
+function ip4Number(s: string): number | undefined {
+	const m = /^(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})\.(0|[1-9]\d{0,2})$/.exec(s);
+	if (!m) return;
+	const b = m.slice(1).map(Number);
+	if (b.some((x) => x > 255)) return;
+	return ((b[0]! << 24) | (b[1]! << 16) | (b[2]! << 8) | b[3]!) >>> 0;
+}
+
+const NOT_PUBLIC_RANGES = NOT_PUBLIC.map(([net, bits]) => [ip4Number(net)!, bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0] as const);
+
+/**
+ * Whether `host` is an IPv4 address on the public internet: false for
+ * private, loopback, link-local (cloud metadata), shared, multicast,
+ * documentation and reserved ranges, and for anything that is not a dotted
+ * quad in canonical form (as NetStack writes it: no leading zeros). As a
+ * policy, `({ host }) => isPublicAddress(host)` keeps a guest on
+ * directBackend() off the host's own networks: `host` is the address the
+ * connection goes to there. Not with Wisp, whose addresses are placeholders
+ * in 198.18.0.0/15, nor with `connectByName` or a verdict that reroutes,
+ * since then the inner backend connects elsewhere.
+ */
+export function isPublicAddress(host: string): boolean {
+	const n = ip4Number(host);
+	return n !== undefined && NOT_PUBLIC_RANGES.every(([net, mask]) => ((n & mask) >>> 0) !== net);
+}
+
 /**
  * Wrap `inner` so that `policy` decides each guest TCP connection and UDP
  * flow: allow, refuse, or send it elsewhere. On the sniffed ports (443 as

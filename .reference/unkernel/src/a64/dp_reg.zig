@@ -24,7 +24,7 @@ pub fn exec(s: c.St, inst: u32) c.Error!c.Exit {
     }
     if (op2 & 8 != 0) return threeSource(s, inst);
     return switch (op2) {
-        0 => if (c.bits(inst, 15, 10) == 0) addSubCarry(s, inst) else c.ill(s, inst),
+        0 => if (c.bits(inst, 15, 10) == 0) addSubCarry(s, inst) else flagManip(s, inst),
         2 => condCompare(s, inst),
         4 => condSelect(s, inst),
         6 => if (c.bit(inst, 30)) oneSource(s, inst) else twoSource(s, inst),
@@ -87,6 +87,34 @@ fn addSubCarry(s: c.St, inst: u32) c.Exit {
     if (c.bit(inst, 29)) s.r.nzcv = res.nzcv;
     c.setR(s, sf, c.rd(inst), res.r);
     return .next;
+}
+
+/// RMIF, SETF8, SETF16 (FEAT_FlagM).
+fn flagManip(s: c.St, inst: u32) c.Exit {
+    if (!c.has(s, .flagm)) return c.ill(s, inst);
+    const x = c.xr(s, c.rn(inst));
+    if (inst & 0xffe0_7c10 == 0xba00_0400) { // RMIF: the flags of mask<3:0> = (Xn ROR imm6)<3:0>
+        const mask = c.bits(inst, 3, 0) << 28;
+        const v = @as(u32, @truncate(std.math.rotr(u64, x, c.bits(inst, 20, 15)))) << 28;
+        s.r.nzcv = (s.r.nzcv & ~mask) | (v & mask);
+        return .next;
+    }
+    if (inst & 0xffff_bc1f == 0x3a00_080d) { // SETF8, SETF16: N, Z and V of a narrow result, C stays
+        s.r.nzcv = setf(c.bit(inst, 14), x, s.r.nzcv);
+        return .next;
+    }
+    return c.ill(s, inst);
+}
+/// SETF8 / SETF16 (`h`): N = the value's top bit, Z = it is 0, V = the bit
+/// above it differs from N.
+fn setf(h: bool, x: u64, nzcv: u32) u32 {
+    const n: u5 = if (h) 15 else 7;
+    const w: u32 = @truncate(x);
+    var f = nzcv & c.C;
+    if ((w >> n) & 1 != 0) f |= c.N;
+    if (w << (31 - n) == 0) f |= c.Z;
+    if (((w >> n) ^ (w >> (n + 1))) & 1 != 0) f |= c.V;
+    return f;
 }
 
 /// CCMP, CCMN (register and immediate).

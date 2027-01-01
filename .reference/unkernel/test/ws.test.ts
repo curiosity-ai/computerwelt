@@ -11,7 +11,7 @@ import { createHash } from "node:crypto";
 import { createServer, connect as tcpConnect, type Server, type Socket } from "node:net";
 import { Duplex } from "node:stream";
 import type { GuestConnect } from "../js/core/http.ts";
-import { WebSocketHandshakeError, websocketOver, type GuestWebSocket } from "../js/core/ws.ts";
+import { WebSocketHandshakeError, websocketOver, type GuestWebSocket } from "../js/core/index.ts";
 
 const GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 

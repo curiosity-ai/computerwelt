@@ -13,8 +13,8 @@ built, is at <https://github.com/pithings/unkernel>.
 
 ## The kernel bundle (`unkernel.wasm`)
 
-- **Linux** 7.3, GPL-2.0 ([LICENSE](LICENSE) has the text). The source is
-  the stable tag from kernel.org plus [kernel/patches/linux](kernel/patches/linux),
+- **Linux** 7.4, GPL-2.0 ([LICENSE](LICENSE) has the text). The source is
+  its tag from kernel.org plus [kernel/patches/linux](kernel/patches/linux),
   whose `arch/wasm` grew from [linux-wasm](https://github.com/joelseverin/linux-wasm)
   by Joel Severin.
 - **BusyBox** 1.37.0, GPL-2.0: Alpine Linux's `busybox-static` package
@@ -25,9 +25,9 @@ built, is at <https://github.com/pithings/unkernel>.
 ## The guest GL renderer (`virgl.mjs`, `virgl.wasm`)
 
 [virglrenderer](https://gitlab.freedesktop.org/virgl/virglrenderer) 1.3.0
-with [gl/patches/virglrenderer](gl/patches/virglrenderer), compiled to wasm
+with [graphics/virgl/patches/virglrenderer](graphics/virgl/patches/virglrenderer), compiled to wasm
 by [Emscripten](https://emscripten.org/) 6.0.13 with unkernel's glue
-([gl/wasm](gl/wasm), GPL-2.0-or-later). The module as a whole is
+([graphics/virgl/wasm](graphics/virgl/wasm), GPL-2.0-or-later). The module as a whole is
 distributed under GPL-2.0-or-later; the parts below keep their own licenses.
 
 - **virglrenderer**, MIT, much of it derived from
@@ -96,9 +96,9 @@ SUCH DAMAGE.
 
 ## The guest Vulkan translator (`kwvk-naga.wasm`)
 
-unkernel's SPIR-V to WGSL translator ([vk/naga](vk/naga),
+unkernel's SPIR-V to WGSL translator ([graphics/kwvk/naga](graphics/kwvk/naga),
 GPL-2.0-or-later) compiled to wasm with the Rust crates locked in
-[vk/naga/Cargo.lock](vk/naga/Cargo.lock), which keep their own licenses;
+[graphics/kwvk/naga/Cargo.lock](graphics/kwvk/naga/Cargo.lock), which keep their own licenses;
 where a crate offers a choice, it is used under MIT.
 
 - **naga** (the gfx-rs/wgpu shader translator), MIT OR Apache-2.0:
@@ -115,7 +115,7 @@ where a crate offers a choice, it is used under MIT.
   zerocopy-derive, unicode-ident) run only at build time.
 
 The guest's Vulkan ICD (`libvulkan_kw.so`, in the kernel bundle's base) is
-unkernel's own ([vk/icd](vk/icd), GPL-2.0-or-later), built against the
+unkernel's own ([graphics/kwvk/icd](graphics/kwvk/icd), GPL-2.0-or-later), built against the
 Khronos Vulkan headers (Apache-2.0 OR MIT). It speaks wland's
 `wland_external_buffer_manager_v1` from an interface description written
 out by hand after wland's `protocol/wland-external-buffer-v1.xml`
@@ -138,3 +138,11 @@ among them [wland](https://github.com/pithings/wland) (MPL-2.0 AND MIT;
 source in that repository and its npm package),
 [wterm](https://wterm.dev/) (Apache-2.0), React (MIT) and the Geist fonts
 (SIL Open Font License 1.1).
+
+It also has unkernel's Windows test programs (`wine-programs.bin`,
+made by [guest/wine/programs.sh](guest/wine/programs.sh); sources in [test/wine/apps](test/wine/apps)), built with llvm-mingw, whose
+mingw-w64 and LLVM runtimes are linked in, and with them an example of
+[Dear ImGui](https://github.com/ocornut/imgui) 1.93.1 (MIT, Copyright (c)
+2014-2026 Omar Cornut; its license text is in that archive as
+`apps/LICENSE.imgui`). Wine (GE-Proton) and DXVK are not in the page: it
+fetches them from their own GitHub releases when an app needs them.

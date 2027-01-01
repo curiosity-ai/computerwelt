@@ -9,20 +9,57 @@ import assert from "node:assert/strict";
 import { createServer, type AddressInfo } from "node:net";
 import { createServer as createHttpServer } from "node:http";
 import dgram from "node:dgram";
-import { NetStack, UDP_IDLE_MS, ip4, ip4str, type NetBackend, type NetConnectionEvents, type NetDatagramEvents, type NetTunnel } from "../js/core/net.ts";
+import { NetStack, UDP_IDLE_MS, ip4, ip4str, offlineBackend, type NetBackend, type NetConnectionEvents, type NetDatagramEvents, type NetTunnel } from "../js/core/net.ts";
 import { fold, sum16 } from "../js/core/net-checksum.ts";
+import { Kernel } from "../js/core/kernel.ts";
+import { WasiHost } from "../js/core/wasi.ts";
 import { RemoteTunnel } from "../js/core/net-tunnel.ts";
 import { wispBackend } from "../js/core/net-wisp.ts";
 import { fetchRoutes } from "../js/core/net-fetch.ts";
+import { buildNet, coreDevices } from "../js/core/devices.ts";
 import { directBackend } from "../js/node/net.ts";
 import { acceptWebSocket } from "./ws-server.ts";
 import { GUEST, GUEST_MAC, collect, csum, echoTest, eth, ipv4, mkStack, parse, tcp, udp, until, withWisp } from "./net-helpers.ts";
 
 test("Internet checksum covers short and full-size packets at an odd offset", () => {
 	const bytes = Uint8Array.from({ length: 65537 }, (_, i) => (i * 73 + (i >>> 8)) & 255);
-	for (const len of [20, 512, 513, 1500, 65535, 65536]) {
+	// Every tail of the JavaScript loop and of the SIMD one (from 128 bytes).
+	for (const len of [...Array(160).keys(), 512, 513, 1500, 65535, 65536]) {
 		assert.equal(fold(sum16(bytes, 1, len, 271)), csum(bytes, 1, len, 271), `length ${len}`);
 	}
+});
+
+test("the kernel's receive and console input queues keep their order across compaction", () => {
+	const k = new Kernel({ module: new WebAssembly.Module(new Uint8Array([0, 0x61, 0x73, 0x6d, 1, 0, 0, 0])), write: () => {}, log: () => {} });
+	k.memory = new WebAssembly.Memory({ initial: 1 });
+	k.wasi = new WasiHost(k, { args: [], files: {} });
+	const drv = k.imports().unkernel as unknown as { wasm_driver_net_rx_len(): bigint; wasm_driver_net_recv(buf: bigint, max: bigint): bigint };
+	const frame = (i: number) => new Uint8Array([i & 255, i >> 8, 7]);
+	let sent = 0, got = 0, typed = 0, read = 0;
+	const recv = () => {
+		assert.equal(drv.wasm_driver_net_rx_len(), 3n);
+		assert.equal(drv.wasm_driver_net_recv(256n, 2n), 3n);
+		assert.deepEqual([...k.u8().subarray(256, 259)], [got & 255, got >> 8, 0], "frame order, cut to max");
+		got++;
+	};
+	const readInput = (n: number) => {
+		assert.equal(k.wasi!.stdinQueued(), typed - read);
+		const r = k.wasi!.readStdin(512, n);
+		for (let i = 0; i < r; i++) assert.equal(k.u8()[512 + i], (read + i) & 255, "input order");
+		read += r;
+	};
+	for (let round = 0; round < 5; round++) {
+		for (let i = 0; i < 150; i++) k.receiveFrame(frame(sent++));
+		for (let i = 0; i < 100; i++) recv();
+		for (let i = 0; i < 150; i++) k.sendInput(new Uint8Array([typed++ & 255, typed++ & 255, typed++ & 255]));
+		for (let i = 0; i < 80; i++) readInput(4); // ends inside a chunk
+	}
+	while (got < sent) recv();
+	while (read < typed) readInput(100);
+	assert.equal(drv.wasm_driver_net_rx_len(), 0n);
+	assert.equal(drv.wasm_driver_net_recv(256n, 2n), 0n);
+	assert.equal(k.wasi.stdinQueued(), 0);
+	assert.equal(k.wasi.readStdin(512, 4), 0);
 });
 
 test("ARP for the gateway, none for the guest's own address", () => {
@@ -81,6 +118,43 @@ test("DNS A query is answered from the backend, AAAA is empty, failures map to r
 	assert.deepEqual([...a.subarray(a.length - 4)], [93, 184, 215, 14]);
 	assert.equal(new DataView(byId[8]!.payload.buffer, byId[8]!.payload.byteOffset).getUint16(6), 0);
 	assert.equal(byId[9]!.payload[3]! & 15, 3);
+});
+
+test("offline backend: TCP is reset, names are NXDOMAIN, UDP and pings beyond the gateway get ICMP errors", async () => {
+	for (const backend of [offlineBackend(), buildNet({ kind: "net", backend: { kind: "offline" } }, coreDevices, { log() {} } as never)!]) {
+		const out: ReturnType<typeof parse>[] = [];
+		const stack = backend instanceof NetStack ? backend : new NetStack({ backend, hostLoopback: true });
+		stack.output = (f) => out.push(parse(f));
+		// DHCP still configures the guest.
+		const p = new Uint8Array(300);
+		p[0] = 1; p[1] = 1; p[2] = 6; p.set(GUEST_MAC, 28);
+		new DataView(p.buffer).setUint32(236, 0x63825363);
+		p.set([53, 1, 1, 255], 240);
+		stack.send(udp(68, 0xffffffff, 67, p, 0));
+		assert.equal(out.shift()!.payload[0], 2, "DHCP offer");
+		// TCP, to a host and to the gateway (the host's loopback where hostLoopback is set): RST.
+		for (const dst of ["93.184.215.14", "10.0.2.2"]) {
+			stack.send(tcp(40000, ip4(dst), 443, 100, 0, 2));
+			await until(() => out.length === 1);
+			const r = out.shift()!;
+			assert.equal(r.flags, 4 | 16, `RST to ${dst}`);
+			assert.equal(r.ack, 101);
+		}
+		// DNS: NXDOMAIN.
+		const name = [7, ...new TextEncoder().encode("example"), 3, ...new TextEncoder().encode("com"), 0];
+		stack.send(udp(5353, ip4("10.0.2.3"), 53, Uint8Array.from([0, 7, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, ...name, 0, 1, 0, 1])));
+		await until(() => out.length === 1);
+		assert.equal(out.shift()!.payload[3]! & 15, 3, "NXDOMAIN");
+		// UDP: port unreachable; a ping beyond the gateway: administratively prohibited; the gateway still answers.
+		stack.send(udp(1234, ip4("1.1.1.1"), 123, new Uint8Array(48)));
+		const icmp = Uint8Array.from([8, 0, 0, 0, 0, 1, 0, 1]);
+		new DataView(icmp.buffer).setUint16(2, csum(icmp, 0, icmp.length));
+		stack.send(ipv4(1, GUEST, ip4("1.1.1.1"), icmp));
+		stack.send(ipv4(1, GUEST, ip4("10.0.2.2"), icmp));
+		assert.deepEqual(out.map((r) => r.icmpType), [3, 3, 0]);
+		assert.equal(out[1]!.f[14 + 20 + 1], 13, "code 13: administratively prohibited");
+		stack.close();
+	}
 });
 
 test("ping the gateway; UDP elsewhere gets port unreachable without a backend udp()", () => {
@@ -454,6 +528,24 @@ test("TCP retransmits unacknowledged data after the RTO and respects the guest w
 	await until(() => out.length > 0, 2500);
 	assert.equal(out[0]!.seq, iss + 1, "go back N from snd_una");
 	out.splice(0);
+	stack.close();
+});
+
+test("TCP answers an empty segment from before the window (a keepalive or zero window probe), not an ordinary ACK", async () => {
+	const { stack, out } = mkStack({
+		connect(_, e) {
+			queueMicrotask(() => e.onConnect());
+			return { write() {}, end() {}, destroy() {}, pause() {}, resume() {}, buffered: 0 };
+		},
+	});
+	const dst = ip4("93.184.215.14");
+	stack.send(tcp(40006, dst, 80, 1, 0, 2, undefined, [2, 4, 0x05, 0xb4]));
+	await until(() => out.length === 1);
+	const rcv = out.shift()!.seq! + 1;
+	stack.send(tcp(40006, dst, 80, 2, rcv, 16));
+	assert.equal(out.length, 0);
+	stack.send(tcp(40006, dst, 80, 1, rcv, 16));
+	assert.deepEqual(out.splice(0).map((r) => [r.flags, r.seq, r.ack, r.payload.length]), [[16, rcv, 2, 0]]);
 	stack.close();
 });
 

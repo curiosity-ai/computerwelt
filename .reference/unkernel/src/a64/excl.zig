@@ -5,7 +5,10 @@
 //!
 //! Implemented (ARMv8.0): LDXR, LDAXR, STXR, STLXR (B, H, W, X), LDXP,
 //! LDAXP, STXP, STLXP (two W or two X registers), LDAR, STLR (B, H, W, X).
-//! CAS and CASP (FEAT_LSE) are lse.zig. ILLEGAL: LDLAR/STLLR (FEAT_LOR),
+//! CAS and CASP (FEAT_LSE) are lse.zig. Also here, from ldst.zig: LDAPUR,
+//! STLUR and their B/H/SB/SH/SW forms (FEAT_LRCPC2, `size 011001 opc 0
+//! imm9 00 Rn Rt`, `unscaled`), run as LDAR/STLR at Xn|SP + imm9, behind
+//! `.lrcpc`. ILLEGAL: LDLAR/STLLR (FEAT_LOR),
 //! and every encoding whose should-be-one fields (Rs, Rt2 where the
 //! instruction has none) are not 11111: the Arm ARM makes those
 //! CONSTRAINED UNPREDICTABLE and UNDEFINED is one of the permitted
@@ -80,6 +83,7 @@ pub fn exec(s: c.St, inst: u32) c.Error!c.Exit {
 /// LDXR/LDAXR: load 1 << size bytes, zero-extended into Xt (Wt), and open
 /// the monitor on them.
 pub fn loadExclusive(s: c.St, size: u2, n: u32, t: u32) c.Error!c.Exit {
+    if (!c.checkSp(s, n)) return .trap;
     const va = c.xsp(s, n);
     const bytes = @as(u32, 1) << size;
     if (!c.checkAlign(s, va, bytes)) return .trap;
@@ -92,6 +96,7 @@ pub fn loadExclusive(s: c.St, size: u2, n: u32, t: u32) c.Error!c.Exit {
 /// STXR/STLXR: store the low 1 << size bytes of Xt if the monitor holds
 /// exactly [va, va + size); Ws = 0 if stored, 1 if not. Closes the monitor.
 pub fn storeExclusive(s: c.St, size: u2, rs: u32, n: u32, t: u32) c.Error!c.Exit {
+    if (!c.checkSp(s, n)) return .trap;
     const va = c.xsp(s, n);
     const bytes = @as(u32, 1) << size;
     if (!c.checkAlign(s, va, bytes)) return .trap;
@@ -106,6 +111,7 @@ pub fn storeExclusive(s: c.St, size: u2, rs: u32, n: u32, t: u32) c.Error!c.Exit
 /// LDXP/LDAXP: two W (x = false) or X registers from [va, va + 8 or 16),
 /// aligned to the whole pair.
 pub fn loadExclusivePair(s: c.St, x: bool, n: u32, t: u32, t2: u32) c.Error!c.Exit {
+    if (!c.checkSp(s, n)) return .trap;
     const va = c.xsp(s, n);
     const bytes: u32 = if (x) 16 else 8;
     if (!c.checkAlign(s, va, bytes)) return .trap;
@@ -133,6 +139,7 @@ pub fn loadExclusivePair(s: c.St, x: bool, n: u32, t: u32, t2: u32) c.Error!c.Ex
 
 /// STXP/STLXP: store two W or X registers if the monitor holds the pair.
 pub fn storeExclusivePair(s: c.St, x: bool, rs: u32, n: u32, t: u32, t2: u32) c.Error!c.Exit {
+    if (!c.checkSp(s, n)) return .trap;
     const va = c.xsp(s, n);
     const bytes: u32 = if (x) 16 else 8;
     if (!c.checkAlign(s, va, bytes)) return .trap;
@@ -154,15 +161,62 @@ pub fn storeExclusivePair(s: c.St, x: bool, rs: u32, n: u32, t: u32, t2: u32) c.
 
 /// LDAR: an aligned load-acquire of 1 << size bytes.
 pub fn loadAcquire(s: c.St, size: u2, n: u32, t: u32) c.Error!c.Exit {
-    const va = c.xsp(s, n);
-    if (!c.checkAlign(s, va, @as(u64, 1) << size)) return .trap;
-    c.setX(s, t, try loadAtomic(s, size, va));
-    return .next;
+    if (!c.checkSp(s, n)) return .trap;
+    return loadAcquireAt(s, size, c.xsp(s, n), t, .zext);
 }
 
 /// STLR: an aligned store-release of the low 1 << size bytes of Xt.
 pub fn storeRelease(s: c.St, size: u2, n: u32, t: u32) c.Error!c.Exit {
-    const va = c.xsp(s, n);
+    if (!c.checkSp(s, n)) return .trap;
+    return storeReleaseAt(s, size, c.xsp(s, n), t);
+}
+
+/// How a load-acquire extends 1 << size bytes into Xt: zero-extended,
+/// sign-extended to 64 bits, or sign-extended to 32 bits with the upper
+/// half zero (the W forms of LDAPURSB/LDAPURSH).
+pub const Ext = enum(u2) { zext, sext64, sext32 };
+
+/// LDAPUR, LDAPURB/H, LDAPURSB/SH/SW, STLUR, STLURB/H (FEAT_LRCPC2):
+/// `size 011001 opc 0 imm9 00 Rn Rt` (ldst.zig routes bits 29..24 =
+/// 011001, bit 21 = 0, bits 11..10 = 00 here). opc 00 stores, 01 loads
+/// zero-extended, 10 sign-extended to X, 11 to W (only B and H; LDAPURSW
+/// is size 10, opc 10). The address is Xn|SP + SignExtend(imm9), aligned
+/// to the access (no FEAT_LSE2). RCpc acquire is weaker than LDAR's RCsc,
+/// so LDAR's and STLR's semantics are a correct implementation.
+pub fn unscaled(s: c.St, inst: u32) c.Error!c.Exit {
+    if (!c.has(s, .lrcpc)) return c.ill(s, inst);
+    const size: u2 = @intCast(c.bits(inst, 31, 30));
+    const opc = c.bits(inst, 23, 22);
+    const ext: Ext = switch (opc) {
+        0, 1 => .zext,
+        2 => if (size < 3) .sext64 else return c.ill(s, inst),
+        3 => if (size < 2) .sext32 else return c.ill(s, inst),
+        else => unreachable,
+    };
+    if (!c.checkSp(s, c.rn(inst))) return .trap;
+    if (opc == 0) return storeReleaseAt(s, size, unscaledVa(s, inst), c.rd(inst));
+    return loadAcquireAt(s, size, unscaledVa(s, inst), c.rd(inst), ext);
+}
+
+inline fn unscaledVa(s: c.St, inst: u32) u64 {
+    return c.xsp(s, c.rn(inst)) +% c.sextN(c.bits(inst, 20, 12), 9);
+}
+
+/// A load-acquire of 1 << size bytes at an aligned va into Xt, extended.
+pub fn loadAcquireAt(s: c.St, size: u2, va: u64, t: u32, ext: Ext) c.Error!c.Exit {
+    if (!c.checkAlign(s, va, @as(u64, 1) << size)) return .trap;
+    const raw = try loadAtomic(s, size, va);
+    const bitsz: u7 = @as(u7, 8) << size;
+    c.setX(s, t, switch (ext) {
+        .zext => raw,
+        .sext64 => c.sextN(raw, bitsz),
+        .sext32 => c.sextN(raw, bitsz) & 0xffff_ffff,
+    });
+    return .next;
+}
+
+/// A store-release of the low 1 << size bytes of Xt at an aligned va.
+pub fn storeReleaseAt(s: c.St, size: u2, va: u64, t: u32) c.Error!c.Exit {
     if (!c.checkAlign(s, va, @as(u64, 1) << size)) return .trap;
     const v = c.xr(s, t);
     switch (size) {

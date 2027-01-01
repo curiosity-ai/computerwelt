@@ -2,8 +2,9 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // NetStack backend for Node: real TCP and UDP sockets and the host resolver.
 //
-// The guest reaches whatever this machine can reach, as this process. Use
-// it with `new NetStack({ backend: directBackend(), hostLoopback: true })`
+// The guest reaches whatever this machine can reach, as this process;
+// policyBackend() with isPublicAddress() keeps it to the public internet.
+// Use it with `new NetStack({ backend: directBackend(), hostLoopback: true })`
 // to also let TCP and UDP to the gateway (10.0.2.2) reach 127.0.0.1.
 import net from "node:net";
 import dgram from "node:dgram";

@@ -79,6 +79,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <linux/vm_sockets.h>
+#include "kwconnect.h"
 
 /* The host's port; js/core/commands.ts has it as CMD_PORT. */
 #define KWCMD_PORT	1020
@@ -355,14 +356,13 @@ static void handle_input(void)
 
 static int run(int argc, char **argv)
 {
-	struct sockaddr_vm a = { .svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_HOST, .svm_port = KWCMD_PORT };
 	unsigned char start[20 + 4096];
 	struct winsize ws = { 0 };
 	unsigned int ttys = 0;
 	int fd;
 	size_t cwdlen;
 
-	fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	fd = kw_connect(VMADDR_CID_HOST, KWCMD_PORT);
 	/* Above 0-2, also where the caller closed one of them. */
 	if (fd >= 0 && fd < 3) {
 		s = fcntl(fd, F_DUPFD_CLOEXEC, 3);
@@ -370,7 +370,7 @@ static int run(int argc, char **argv)
 	} else {
 		s = fd;
 	}
-	if (s < 0 || connect(s, (struct sockaddr *)&a, sizeof(a)))
+	if (s < 0)
 		die(127, "the host does not provide this command (kwcmd: %s)", strerror(errno));
 	fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK);
 

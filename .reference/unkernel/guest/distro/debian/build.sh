@@ -9,7 +9,7 @@
 # runtime its init calls (/usr/lib/kw/: mounts, network by DHCP, welcome,
 # shutdown) come from the base's kw layer. No pre-overlay hook. The files
 # unkernel adds are in rootfs/, at their installed paths
-# (guest/lib/stage.sh: install_tree).
+# (tools/install-tree.sh).
 #
 #   /sbin/init                -> /usr/local/sbin/kw-init (bash; Debian's
 #                             /sbin is a link to /usr/sbin): the kw layer's
@@ -38,9 +38,11 @@
 #                             to IPv4 bridge networking; its runtime is
 #                             /usr/local/libexec/kw-docker-runtime (crun
 #                             without a device cgroup)
-#   /usr/local/libexec/kw-binfmt  binfmt_misc's interpreter for x86_64 and
-#                             i386 binaries (box64), which kw-init
-#                             registers; installs box64 on first use
+#   /lib64/ld-linux-x86-64.so.2, /lib/ld-linux.so.2  links to stand-in
+#                             loaders (/usr/lib/kw/x86/ld-ARCH): the first
+#                             dynamic x86 program installs libc6, libgcc-s1
+#                             and libstdc++6 of its architecture through
+#                             /usr/lib/kw/x86/install, which replace them
 #   /usr/lib/kw/wlandr        wland's relay, a release binary pinned in
 #                             pins.sh, which the kw layer's bin/wland starts
 #                             (Wayland apps as windows in the page)
@@ -207,6 +209,13 @@ printf '127.0.0.1\tlocalhost\n127.0.1.1\tunkernel\n::1\tlocalhost ip6-localhost 
 install_tree "$here/rootfs" "$stage"
 chmod 440 "$stage/etc/sudoers.d/kw-user"
 install_common "$stage"
+# x86 programs run on the kernel's x86 front end; a dynamic one finds a
+# stand-in at its loader's path until libc6 of its architecture replaces it
+# (/usr/lib/kw/x86/install). /lib64 is a link to usr/lib64, as on amd64.
+[ ! -e "$stage/lib64" ] && [ ! -e "$stage/usr/lib64" ] ||
+	{ echo "debian: expected no /lib64 and no /usr/lib64" >&2; exit 1; }
+ln -s usr/lib64 "$stage/lib64"
+install_x86_ld "$stage" x86_64:/usr/lib64/ld-linux-x86-64.so.2 i386:/usr/lib/ld-linux.so.2
 # wland's relay (pins.sh), for the kw layer's /usr/lib/kw/bin/wland: Wayland
 # apps as windows in the page. The layer has no /usr/lib/kw/wlandr, so this
 # one shows through its /usr/lib/kw in the merged root.
@@ -336,6 +345,21 @@ else
 	while read -r p; do rm -rf "${stage:?}/${p#./}"; done < "$distro_out/$gen.gone"
 	tar -xpf "$distro_out/$gen.pkgs.tar" -C "$stage" --no-same-owner
 	rm -f "$distro_out/$gen".{erofs,tar,id,uris,sums,pkgs.tar,gone}
+fi
+
+# --- fontconfig ----------------------------------------------------------------
+# Debian's libfontconfig reads all of conf.avail and then the links in conf.d
+# to the same files, in every process that loads fonts (Wine's most of all).
+# conf.d gets the files themselves and conf.avail none, as test/wine/setup.sh
+# does.
+fc="$stage/usr/share/fontconfig/conf.avail"
+if [ -d "$fc" ]; then
+	for f in "$stage"/etc/fonts/conf.d/*.conf; do
+		case $(readlink "$f") in
+		/usr/share/fontconfig/conf.avail/*) cp --remove-destination "$stage$(readlink "$f")" "$f" ;;
+		esac
+	done
+	rm -f "$fc"/*.conf
 fi
 
 # --- services ------------------------------------------------------------------

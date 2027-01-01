@@ -3,9 +3,11 @@
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 // unkernel CLI: boot the kernel under Node with the console on stdio.
 // Usage below (`unkernel --help`); exit codes: 0 power off, 1 halt (or boot
-// failure), 2 restart, 124 --timeout, 253 panic, 254 wasm trap, 255 fatal.
+// failure), 2 restart, 124 --timeout, 253 panic, 254 wasm trap, 255 fatal;
+// with --run, the program's status (128 + N for signal N), 125 if it could
+// not be started or the guest powered off before it ended.
 
-import { chmodSync, existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, readFileSync, renameSync, rmSync, statSync, truncateSync, writeFileSync } from "node:fs";
 import { writeFile } from "node:fs/promises";
 import * as nodeModule from "node:module";
 import { createServer, type Server, type Socket } from "node:net";
@@ -24,6 +26,7 @@ import type { MountsOption } from "./core/mounts.ts";
 import type { ProfileOptions } from "./core/profile.ts";
 import type { JitStats, KwemuStats } from "./core/jit.ts";
 import type { FetchDistroProgress } from "./node/distro-fetch.ts";
+import type { PtyEnd } from "./core/tty.ts";
 
 // Node's compile cache (V8's code cache and, from a checkout, the sources
 // with their types stripped), on before the SDK's modules load: they come in
@@ -35,7 +38,7 @@ nodeModule.enableCompileCache?.();
 const {
 	BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, FakeGattCentral, FakeSerialBackend, FakeUsbBackend, KernelInstance, VirtualLeController, fakeDemoPeripheral, NetStack, bundledBoot, cliCamera, cliSound, cliSoundIn, createImageFromKwsparse, createKernelOn,
 	decodeSnapshot, directBackend, distroFetcher, domCodeToLinux, encodeSnapshot, formatProfile, frameToPpm, isCheckout,
-	moduleIsMemory64, nodeFs, nodePlatform, openDisk, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
+	moduleIsMemory64, nodeFs, nodePlatform, openDisk, prestartNodeWorker, serveWasiPrograms, smpKernelFromBundle, symbolizeProfile, tailscaleArgs, wispBackend,
 } = await import("./node/cli-imports.ts");
 
 // Next to this file, like the Node entry's (this module is an entry too, so
@@ -46,17 +49,17 @@ const fetchDistro = distroFetcher(new URL("..", String(import.meta.url)));
 
 const USAGE = `Usage: unkernel [kernel.wasm | --kernel kernel.wasm] [--distro alpine|debian|none|FILE|URL]
        [--initrd none|NAME|file.cpio[.gz]] [--append "cmdline"] [--user NAME] [--aslr]
-       [--mem MiB] [--zram[=MiB] | --zswap[=MiB]] [--timeout seconds] [--input "text"] [--input-delay seconds]
+       [--mem MiB] [--zram[=MiB] | --zswap[=MiB]] [--code-cache MiB] [--timeout seconds] [--input "text"] [--input-delay seconds]
        [--size COLSxROWS] [--stats] [--profile FILE [--profile-hz N] [--profile-insns N] [--profile-root DIR]]
        [--disk image.ext4[:ro]|URL[:ro]]... [--snapshot]
-       [--data FILE [--data-template FILE.kwsparse.gz]]
+       [--data FILE [--data-template FILE.kwsparse.gz] [--data-size GiB]]
        [--no-net | --net-wisp URL] [--net-mtu N] [--no-jit] [--display[=WxH[@DPI]]] [--gpu]
        [--tailscale] [--tailscale-authkey KEY] [--tailscale-state FILE] [--tailscale-login-server URL]
        [--tailscale-hostname NAME] [--tailscale-accept-routes] [--tailscale-rewrite]
        [--tailscale-exit-node NAME]
        [--sound | --sound-wav FILE] [--sound-in | --sound-in-wav FILE] [--camera[=h264]] [--no-vsock] [--shm] [--serial] [--bluetooth] [--usb] [--worker[=shared|messages]] [--cpus N]
        [--mount HOSTDIR:GUESTPATH[:ro]]... [--forward HOSTPORT:GUESTPORT]... [--wasi]
-       [--restore FILE]
+       [--restore FILE] [--run "command" [--cwd GUESTDIR]]
 
 With no arguments it boots Alpine on the bundled kernel, interactive on this
 terminal; Ctrl-] quits. The bundled kernel (unkernel.wasm: vmlinux32.wasm with
@@ -99,6 +102,13 @@ sets kernel.randomize_va_space to 0, so a program gets the same addresses in
 every run. --aslr turns it on (Linux's default, 2), appending kw.aslr=1 to the
 command line.
 
+--code-cache sets the most kwemu's caches of decoded and compiled guest code
+may grow to in MiB per guest CPU, from 9 to 24 (the kernel's default, unless
+--mem is small for the CPUs), appending kw.cache=MiB to the command line.
+They start at 9, and a CPU that runs a compiler or another program with much
+hot code takes the rest; the memory is part of --mem, and the guest uses it
+until then. --code-cache 9 keeps them at 9.
+
 --kernel (or a positional path) replaces the kernel: a bundle, or a plain build
 (vendor/build/kernel/vmlinux32.wasm, or the wasm64 reference build
 vendor/build/kernel/vmlinux), which boots the base initramfs from
@@ -123,8 +133,10 @@ kwdata that the page keeps in IndexedDB; the base mounts it at /data) after the
 --distro and --disk disks: wda without them. If FILE does not exist it is
 created (sparse, 4 GiB) from the data disk template: --data-template, else the kernel's bundled
 one (custom section unkernel.datadisk), else vendor/build/disk/kwdata.kwsparse.gz
-(kernel/build.sh datadisk). An existing FILE is used in place, like --disk
-(--snapshot applies too).
+(kernel/build.sh datadisk). --data-size GiB (a whole number from 4 to 1024, with
+or without a G suffix) makes a new FILE that large instead; the guest grows /data
+to fill it at boot. An existing FILE is used in place, like --disk (--snapshot
+applies too), and keeps its size: grow it with truncate -s.
 
 Networking (a user-mode NAT of TCP and UDP over host sockets) is on by
 default: --no-net disables it, --net-mtu N sets the MTU handed out by DHCP.
@@ -284,6 +296,22 @@ the next block flush is logged; {fb=FILE} = write the display's frame to FILE
 as a PPM, with --display); handy for tests. Otherwise a piped stdin is
 the console input.
 
+--run "command" runs the command with /bin/sh -c in the guest once it has
+booted (through kwtty over vsock, as the console's user or --user's), then
+powers the machine off and exits with the command's status (128 + N when
+signal N ended it, 125 when it could not be started or the guest powered off
+before it ended; when the guest never answered, its console output is printed
+on stderr). Its output is all that
+reaches stdout: the console is not shown, and stdin goes to the command.
+When stdin and stdout are both terminals the command gets a pty (Ctrl-]
+quits, exit 130); otherwise it gets pipes, with its stdout and stderr on this
+process's stdout and stderr (closing one, as "| head" does, sends the
+command SIGPIPE: 141). SIGINT or SIGTERM to this process powers the guest
+off first (exit 130 or 143); a second one quits at once. It needs vsock and
+cannot be combined with --input. It starts in the user's home, or in --cwd GUESTDIR (an absolute
+guest path; one that cannot be entered is a failed start, 125), e.g.
+--mount .:/work --cwd /work --run "make test".
+
 Snapshots: {save=FILE} in --input saves the running machine to FILE and lets
 it run on, {suspend=FILE} saves it and stops it (exit 0, no clean shutdown;
 when FILE cannot be written, the machine runs on and FILE stays as it was),
@@ -308,7 +336,9 @@ The guest console (hvc0) gets the window size of stdout when it is a TTY, and
 follows its resizes; --size COLSxROWS sets a fixed size instead.
 
 Exit codes: 0 power off, 1 halt (kwtest on failure) or boot failure, 2 restart,
-124 --timeout, 253 kernel panic, 254 wasm trap, 255 host runtime error.`;
+124 --timeout, 253 kernel panic, 254 wasm trap, 255 host runtime error; with
+--run, the command's status, or 125 when it could not be started or the guest
+powered off before it ended.`;
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const root = path.resolve(here, "..");
@@ -317,6 +347,37 @@ const args = process.argv.slice(2);
 if (args.includes("--help") || args.includes("-h")) {
 	process.stdout.write(`${USAGE}\n`);
 	process.exit(0);
+}
+// Every option the usage lists: a misspelled or removed one is an error, not
+// a boot without it (`--smp 2` used to boot one CPU).
+const VALUE_OPTIONS = new Set(["kernel", "distro", "initrd", "append", "user", "mem", "timeout", "input", "input-delay", "size", "code-cache",
+	"profile", "profile-hz", "profile-insns", "profile-root", "disk", "data", "data-template", "net-wisp", "net-mtu",
+	"tailscale-authkey", "tailscale-state", "tailscale-login-server", "tailscale-hostname", "tailscale-exit-node",
+	"sound-wav", "sound-in-wav", "cpus", "mount", "forward", "restore"]);
+const FLAG_OPTIONS = new Set(["aslr", "stats", "snapshot", "no-net", "no-jit", "gpu", "tailscale", "tailscale-accept-routes",
+	"tailscale-rewrite", "sound", "sound-in", "no-vsock", "shm", "serial", "bluetooth", "usb", "wasi"]);
+// --name or --name=VALUE
+const EQ_OPTIONS = new Set(["display", "camera", "worker", "zram", "zswap"]);
+// Options with a value whose own check, further down, reports a missing one.
+const CHECKED_OPTIONS = new Set(["run", "cwd", "data-size"]);
+for (let i = positionalAt(args) ? 1 : 0; i < args.length; i++) {
+	const a = args[i]!;
+	const name = a.startsWith("--") ? a.slice(2) : undefined;
+	if (name !== undefined && CHECKED_OPTIONS.has(name)) {
+		i++;
+	} else if (name !== undefined && VALUE_OPTIONS.has(name)) {
+		if (i + 1 >= args.length) {
+			process.stderr.write(`[host] ${a} needs a value (unkernel --help)\n`);
+			process.exit(1);
+		}
+		i++;
+	} else if (name === undefined || !(FLAG_OPTIONS.has(name) || EQ_OPTIONS.has(name.replace(/=.*/s, "")))) {
+		process.stderr.write(`[host] unknown ${name === undefined ? "argument" : "option"} ${JSON.stringify(a)} (unkernel --help)\n`);
+		process.exit(1);
+	}
+}
+function positionalAt(a: readonly string[]): boolean {
+	return !!a[0] && !a[0].startsWith("--");
 }
 const opt = (name: string, def?: string): string | undefined => {
 	const i = args.indexOf(`--${name}`);
@@ -385,8 +446,29 @@ if (workerTransport && workerTransport !== "shared" && workerTransport !== "mess
 	process.stderr.write("[host] --worker=shared|messages\n");
 	process.exit(1);
 }
+// --run "command": /bin/sh -c in the guest; stdin and stdout are the command's.
+const runCmd = opt("run");
+if (args.includes("--run")) {
+	const why = !runCmd || runCmd.startsWith("--") ? "--run \"command\": a command for /bin/sh -c"
+		: flag("no-vsock") ? "--run needs vsock (kwtty runs the command); drop --no-vsock"
+		: scripted !== undefined ? "--run and --input both want the input; use one" : undefined;
+	if (why) {
+		process.stderr.write(`[host] ${why}\n`);
+		process.exit(1);
+	}
+}
+// --cwd GUESTDIR: --run's working directory (kwtty's chdir; a failure is a failed start).
+const runCwd = opt("cwd");
+if (args.includes("--cwd") && (!runCwd?.startsWith("/") || !runCmd)) {
+	process.stderr.write(`[host] ${!runCmd ? "--cwd needs --run (the console's shell is the guest init's)" : "--cwd GUESTDIR: an absolute path in the guest"}\n`);
+	process.exit(1);
+}
 
 const t0 = performance.now();
+const cliPlatform = nodePlatform(bundledKernelUrl);
+// Start the kernel worker before patching/compiling the Wasm module so worker
+// startup overlaps smpKernelFromBundle() and WebAssembly.compile().
+const prestarted = worker && existsSync(kernelPath) ? prestartNodeWorker() : undefined;
 let module: WebAssembly.Module;
 let kernelHasErofs = false;
 try {
@@ -437,6 +519,11 @@ const sizeFlag = (name: string): boolean | number | undefined => {
 	return v;
 };
 const zram = sizeFlag("zram"), zswap = sizeFlag("zswap");
+const codeCacheArg = opt("code-cache");
+if (flag("code-cache") && (!/^\d+$/.test(codeCacheArg ?? "") || Number(codeCacheArg) < 9 || Number(codeCacheArg) > 24)) {
+	process.stderr.write("[host] --code-cache MiB: a whole number from 9 to 24\n");
+	process.exit(1);
+}
 if (zram && zswap) {
 	process.stderr.write("[host] --zram and --zswap: choose one\n");
 	process.exit(1);
@@ -520,6 +607,16 @@ const addDisk = async (arg: string) => {
 const diskCount = () => (distro ? 1 : 0) + disks.length + diskSpecsOut.length;
 for (const spec of diskSpecs) await addDisk(spec);
 const dataPath = opt("data");
+const dataSizeArg = flag("data-size") ? opt("data-size") ?? "" : undefined;
+const dataGiB = dataSizeArg === undefined ? undefined : Number(/^(\d+)(?:G|GiB)?$/i.exec(dataSizeArg)?.[1] ?? NaN);
+if (dataGiB !== undefined && !(dataGiB >= 4 && dataGiB <= 1024)) {
+	process.stderr.write(`[host] --data-size: ${dataSizeArg || "(none)"} is not a whole number of GiB from 4 to 1024\n`);
+	process.exit(1);
+}
+if (dataGiB !== undefined && !dataPath) {
+	process.stderr.write("[host] --data-size needs --data FILE\n");
+	process.exit(1);
+}
 if (dataPath) {
 	if (!existsSync(dataPath)) {
 		const tplPath = opt("data-template") ?? (bundled.datadisk ? undefined : path.join(root, "vendor/build/disk/kwdata.kwsparse.gz"));
@@ -528,7 +625,11 @@ if (dataPath) {
 			process.exit(1);
 		}
 		const r = await createImageFromKwsparse(dataPath, tplPath ? readFileSync(tplPath) : bundled.datadisk!);
-		process.stderr.write(`[host] data disk: created ${dataPath} (${r.size / 1048576} MiB) from ${tplPath ? rel(tplPath) : "the bundled template"}\n`);
+		const size = dataGiB !== undefined ? Math.max(r.size, dataGiB * 2 ** 30) : r.size;
+		if (size > r.size) truncateSync(dataPath, size);
+		process.stderr.write(`[host] data disk: created ${dataPath} (${size / 1048576} MiB) from ${tplPath ? rel(tplPath) : "the bundled template"}\n`);
+	} else if (dataGiB !== undefined) {
+		process.stderr.write(`[host] --data-size: ${dataPath} exists and keeps its size (${statSync(dataPath).size / 1048576} MiB); grow it with truncate -s\n`);
 	}
 	await addDisk(dataPath);
 	process.stderr.write(`[host] data disk: ${dataPath} is /dev/wd${String.fromCharCode(96 + diskCount())}\n`);
@@ -637,8 +738,19 @@ if (forwards.length && flag("no-vsock")) {
 	process.stderr.write("[host] --forward needs vsock (kwtty connects in the guest); drop --no-vsock\n");
 	process.exit(1);
 }
+// The --run command's own pty when this is a terminal both ways, as ssh does.
+const runPty = !!runCmd && !!process.stdin.isTTY && !!process.stdout.isTTY;
+// With --run the console is not shown; its tail explains a failed start.
+let consoleTail = Buffer.alloc(0);
+const CONSOLE_TAIL_BYTES = 64 * 1024;
+/** How long --run waits for kwtty (the guest's boot, up to its network) and then for the power off. */
+const RUN_START_TIMEOUT_MS = 120000, RUN_POWEROFF_TIMEOUT_MS = 30000;
+// --run's status once the command ended (the exit code from then on), and why.
+let runStatus: number | undefined;
+let runReason = "";
+let kernelExited = false;
 
-const interactive = process.stdin.isTTY && !scripted;
+const interactive = process.stdin.isTTY && !scripted && !runCmd;
 let vm: KernelHandle;
 let vmReady!: (vm: KernelHandle) => void;
 const booted = new Promise<KernelHandle>((r) => (vmReady = r));
@@ -700,7 +812,11 @@ async function forward(sock: Socket, guestPort: number): Promise<void> {
 }
 try {
 	const common = {
-		kernel: module, initrd, cmdline, memoryMiB, zram, zswap, consoleSize, log, jit: !flag("no-jit"), aslr: flag("aslr"), cpus: smpCpus, onOutput: (bytes: Uint8Array) => process.stdout.write(bytes),
+		kernel: module, initrd, cmdline, memoryMiB, zram, zswap, consoleSize, log, jit: !flag("no-jit"), aslr: flag("aslr"), codeCacheMiB: codeCacheArg === undefined ? undefined : Number(codeCacheArg), cpus: smpCpus,
+		onOutput: runCmd ? (bytes: Uint8Array) => {
+			consoleTail = Buffer.concat([consoleTail, bytes]);
+			if (consoleTail.length > CONSOLE_TAIL_BYTES) consoleTail = consoleTail.subarray(-CONSOLE_TAIL_BYTES);
+		} : (bytes: Uint8Array) => process.stdout.write(bytes),
 		display: displaySize ?? (flag("display") || flag("gpu")),
 		gpu: flag("gpu"),
 		onDisplay: (m: DisplayMode | null) => log(m ? `[host] display: ${m.width}x${m.height}, stride ${m.stride}` : "[host] display: closed"),
@@ -719,12 +835,13 @@ try {
 		profile,
 		onTailscale,
 	};
-	vm = worker ? await createKernelOn(nodePlatform(bundledKernelUrl), {
+	// createKernelOn() starts one worker: it gets the one started above.
+	vm = worker ? await createKernelOn(prestarted ? { ...cliPlatform, spawnWorker: () => prestarted } : cliPlatform, {
 		...common, worker: true, disks: diskSpecsOut, net: netSpec,
 		shared: workerTransport === "messages" ? false : workerTransport === "shared" ? true : undefined,
 		transferRestore: true,
 	})
-		: await createKernelOn(nodePlatform(bundledKernelUrl), { ...common, disks, net: net ?? netSpec });
+		: await createKernelOn(cliPlatform, { ...common, disks, net: net ?? netSpec });
 	if (worker) log(`[host] kernel worker: input and frames by ${vm.transport === "shared" ? "shared memory" : "messages"}`);
 	if (vm.distro) log(`[host] distro: ${/^https?:/.test(vm.distro.name) ? vm.distro.name : rel(vm.distro.name)} is /dev/wda (${vm.distro.fs}, label ${vm.distro.label}, ${(vm.distro.size / 1048576).toFixed(1)} MiB, read-only)`);
 	if (flag("wasi")) serveWasiPrograms(vm.vsock!, { log });
@@ -738,7 +855,9 @@ const local = vm instanceof KernelInstance ? vm : undefined;
 
 if (!sizeOpt && process.stdout.isTTY) process.stdout.on("resize", () => vm.resize(process.stdout.columns, process.stdout.rows));
 
-if (interactive) {
+if (runCmd) {
+	void runProgram(runCmd);
+} else if (interactive) {
 	process.stdin.setRawMode(true);
 	process.stdin.on("data", (d: Buffer) => {
 		if (d.includes(0x1d)) {
@@ -765,6 +884,114 @@ if (interactive) {
 	});
 } else if (!process.stdin.isTTY) {
 	process.stdin.on("data", (d: Buffer) => vm.write(new Uint8Array(d)));
+}
+
+// --run: start the command once kwtty answers (spawn() retries while the
+// guest boots), connect it to stdio, then power off with its status.
+async function runProgram(cmd: string): Promise<void> {
+	const opts = { user: userArg, cwd: runCwd, timeout: RUN_START_TIMEOUT_MS };
+	// The first SIGINT or SIGTERM shuts the guest down (/data stays clean), the second quits at once.
+	let signalled = false;
+	for (const [sig, code] of [["SIGINT", 130], ["SIGTERM", 143]] as const) {
+		process.on(sig, () => {
+			if (signalled) return finish({ code, reason: `${sig} again`, kind: "stopped" });
+			signalled = true;
+			process.stderr.write(`[host] ${sig}: powering the guest off; again to quit at once\n`);
+			void powerOff(code, `--run: ${sig}`, false);
+		});
+	}
+	let end: PtyEnd;
+	try {
+		if (runPty) {
+			const pty = await vm.spawn("/bin/sh", ["-c", cmd], { ...opts, cols: consoleSize?.cols || undefined, rows: consoleSize?.rows || undefined }); // 0 (an unsized terminal): kwtty's default
+			process.stdin.setRawMode(true);
+			process.stdin.on("data", (d: Buffer) => {
+				if (d.includes(0x1d)) {
+					process.stderr.write("\n[host] Ctrl-] pressed, exiting\n");
+					finish({ code: 130, reason: "user quit", kind: "stopped" });
+				}
+				pty.write(new Uint8Array(d)).catch(() => {});
+			});
+			if (!sizeOpt) process.stdout.on("resize", () => pty.resize(process.stdout.columns, process.stdout.rows));
+			const out = copyTo(pty.output, process.stdout);
+			end = await pty.ended;
+			await out;
+		} else {
+			const p = await vm.spawn("/bin/sh", ["-c", cmd], { ...opts, pty: false });
+			const stdin = p.stdin.getWriter();
+			process.stdin.on("data", (d: Buffer) => {
+				process.stdin.pause();
+				stdin.write(new Uint8Array(d)).then(() => process.stdin.resume(), () => {});
+			});
+			process.stdin.on("end", () => void stdin.close().catch(() => {}));
+			// A closed stdout or stderr (`| head`) is SIGPIPE for the command, as in a pipeline: it ends with 141.
+			const broken = () => p.kill("SIGPIPE");
+			const outs = [copyTo(p.stdout, process.stdout, broken), copyTo(p.stderr, process.stderr, broken)];
+			end = await p.ended;
+			await Promise.all(outs);
+		}
+	} catch (e) {
+		if (kernelExited || runStatus !== undefined) return;
+		// Only a guest that never answered needs its console to explain why.
+		const tail = (e as { code?: string }).code === "ETIMEDOUT" ? consoleTail.toString("utf8") : "";
+		process.stderr.write(`[host] --run: ${(e as Error).message}\n` +
+			(tail ? `[host] the guest's console:\n${tail}${tail.endsWith("\n") ? "" : "\n"}` : ""));
+		return powerOff(125, "--run: the command could not be started");
+	}
+	if (kernelExited) return;
+	if (end.type === "exit") return powerOff(end.code, `--run: the command exited with ${end.code}`);
+	if (end.type === "signal") return powerOff(128 + end.signal, `--run: signal ${end.signal} ended the command`);
+	// Lost: the kernel exited under it (its exit code stands), or kwtty went away.
+	await Promise.race([vm.exited, new Promise((r) => setTimeout(r, 5000))]);
+	if (!kernelExited) return powerOff(125, "--run: the connection to the command was lost");
+}
+
+/**
+ * Copy a guest stream to stdout or stderr, with back-pressure; an error ends it
+ * quietly (`ended` reports it). Once `out` fails (EPIPE: its reader went away),
+ * the rest is discarded and `broken` is called.
+ */
+async function copyTo(rs: ReadableStream<Uint8Array>, out: NodeJS.WriteStream, broken?: () => void): Promise<void> {
+	const r = rs.getReader();
+	let failed = false;
+	out.on("error", () => (failed = true)); // stays: a later write to the closed stream must not throw either
+	try {
+		for (let c = await r.read(); !c.done && !failed; c = await r.read()) {
+			if (out.write(c.value)) continue;
+			await new Promise<void>((resolve) => {
+				const done = () => {
+					out.off("drain", done);
+					out.off("error", done);
+					resolve();
+				};
+				out.on("drain", done);
+				out.on("error", done);
+			});
+		}
+	} catch {
+		// the stream errors with the PtyError that `ended` rejects with
+	}
+	if (failed) {
+		broken?.();
+		await r.cancel().catch(() => {}); // discards the rest, so that `ended` still settles
+	}
+}
+
+// --run: power the guest off as root (its shutdown stops every process and
+// leaves /data clean), or sync and stop it if that takes too long; the
+// kernel's exit (vm.exited, below) then exits with `status`. The first call
+// counts: a command that the shutdown ends does not replace a signal's status.
+async function powerOff(status: number, reason: string, flush = true): Promise<void> {
+	if (runStatus !== undefined) return;
+	runStatus = status;
+	runReason = reason;
+	// stdout and stderr may be asynchronous pipes: let the command's output out first.
+	if (flush) await Promise.all([process.stdout, process.stderr].map((s) => new Promise((r) => s.write("", r))));
+	vm.exec("poweroff", [], { user: "root", timeout: 10000 }).catch(() => {}); // its session ends with the guest
+	setTimeout(() => {
+		log(`[host] --run: no power off within ${RUN_POWEROFF_TIMEOUT_MS / 1000} s; syncing and stopping the guest`);
+		void vm.sync({ timeout: 5000 }).finally(() => void vm.stop({ code: status, reason }));
+	}, RUN_POWEROFF_TIMEOUT_MS).unref();
 }
 
 // {save=FILE}, {suspend=FILE}: snapshot the running machine into FILE
@@ -807,8 +1034,8 @@ async function writeSnapshot(file: string, stop: boolean): Promise<void> {
 	}
 }
 
-// vm.sync() (the sync IRQ, as the page raises it) and log when every
-// persistent disk has completed a flush issued after the request.
+// vm.sync() (the sync IRQ, as the page raises it) and log when the guest's
+// sync, which flushes the disk of every writable file system, has completed.
 function requestSync(): void {
 	const t = performance.now();
 	process.stderr.write("\n[host] sync requested\n");
@@ -904,7 +1131,7 @@ function finish(res: ExitResult): void {
 }
 
 function finishNow(res: ExitResult): never {
-	if (interactive) process.stdin.setRawMode(false);
+	if (interactive || runPty) process.stdin.setRawMode(false);
 	sound.close(flag("stats") ? vm.stats().sound : undefined);
 	soundIn.close(flag("stats") ? vm.stats().soundIn : undefined);
 	camera.close(flag("stats") ? vm.stats().camera : undefined);
@@ -944,6 +1171,13 @@ if (timeout > 0) {
 	setTimeout(() => finish({ code: 124, reason: `timeout after ${timeout}s`, kind: "stopped" }), timeout * 1000);
 }
 vm.exited.then(async (res) => {
+	kernelExited = true;
 	await snapshotWrite; // a {save=FILE} may still be writing
-	finish(res);
+	// --run: a guest that powered off by itself first took the command with it, which is no success.
+	if (runCmd && runStatus === undefined && res.code === 0) {
+		return finish({ ...res, code: 125, reason: `${res.reason}; --run: the guest powered off before the command ended` });
+	}
+	// --run: the power off (or the stop after it) ends with the command's status; a panic or trap keeps its code.
+	finish(runStatus !== undefined && (res.code === 0 || res.code === runStatus)
+		? { ...res, code: runStatus, reason: `${res.reason}; ${runReason}` } : res);
 });

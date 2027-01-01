@@ -11,9 +11,12 @@
 //! extensions, B/H/S/D/Q registers, PRFM/PRFUM (no effect).
 //!
 //! Load/store exclusive and ordered (LDXR, STXR, LDAXR, STLXR, LDXP, STXP,
-//! LDAXP, STLXP, LDAR, STLR and the B/H forms) are excl.zig; the LSE
-//! atomics (LDADD and the other atomic memory operations, SWP; CAS and
-//! CASP through excl.zig) are lse.zig. ILLEGAL: LDAPUR (FEAT_LRCPC2), MTE tag
+//! LDAXP, STLXP, LDAR, STLR and the B/H forms) and the RCpc loads and
+//! stores with an unscaled offset (LDAPUR, STLUR and their B/H/SB/SH/SW
+//! forms, FEAT_LRCPC2) are excl.zig; the LSE atomics (LDADD and the other
+//! atomic memory operations, SWP; CAS and CASP through excl.zig) and LDAPR
+//! are lse.zig. ILLEGAL: the FEAT_LRCPC3 forms (LDAPUR/STLUR of SIMD&FP
+//! registers, LDIAPP/STILP, LDAPR/STLR with writeback), MTE tag
 //! loads/stores, LDRAA/LDRAB, LDLAR/STLLR.
 
 const std = @import("std");
@@ -23,6 +26,7 @@ const lse = @import("lse.zig");
 
 pub fn exec(s: c.St, inst: u32) c.Error!c.Exit {
     if (inst & 0x3f00_0000 == 0x0800_0000) return exclusive(s, inst);
+    if (inst & 0x3f20_0c00 == 0x1900_0000) return excl.unscaled(s, inst); // LDAPUR, STLUR (FEAT_LRCPC2)
     if (inst & 0x3b00_0000 == 0x1800_0000) return literal(s, inst);
     if (inst & 0x3800_0000 == 0x2800_0000) return pair(s, inst);
     if (inst & 0x3800_0000 == 0x3800_0000) return single(s, inst);
@@ -101,6 +105,7 @@ fn pair(s: c.St, inst: u32) c.Error!c.Exit {
     if (signed and (!load or idx == 0)) return c.ill(s, inst); // STGP (MTE), unallocated
     const off = c.sextN(c.bits(inst, 21, 15), 7) << scale;
     const n = c.rn(inst);
+    if (!c.checkSp(s, n)) return .trap;
     const base = c.xsp(s, n);
     const va = if (idx == 1) base else base +% off;
     const size = @as(u64, 1) << scale;
@@ -192,6 +197,7 @@ fn single(s: c.St, inst: u32) c.Error!c.Exit {
         },
         else => off = c.sextN(c.bits(inst, 20, 12), 9),
     }
+    if (kind != .prfm and !c.checkSp(s, n)) return .trap;
     const va = if (mode == .post) base else base +% off;
     const wb = mode == .pre or mode == .post;
     const t = c.rd(inst);

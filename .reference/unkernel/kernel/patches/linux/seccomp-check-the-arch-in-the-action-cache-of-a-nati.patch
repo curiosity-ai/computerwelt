@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Mon, 14 Dec 2026 09:21:17 +0000
+Subject: [PATCH] seccomp: check the arch in the action cache of a native-only
+ arch
+
+Without SECCOMP_ARCH_COMPAT, seccomp_cache_check_allow() looks a syscall
+up in the native bitmap whatever the arch in its seccomp_data, since such
+an architecture has no other. arch/wasm's x86 tasks (CONFIG_WASM_X86)
+report AUDIT_ARCH_X86_64 or AUDIT_ARCH_I386 without CONFIG_COMPAT's
+second bitmap; the bitmap was computed for SECCOMP_ARCH_NATIVE only.
+Return false for any other arch, so that the filters run.
+---
+ kernel/seccomp.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/seccomp.c b/kernel/seccomp.c
+--- a/kernel/seccomp.c
++++ b/kernel/seccomp.c
+@@ -373,7 +373,13 @@ static inline bool seccomp_cache_check_allow(const struct seccomp_filter *sfilte
+ 	const struct action_cache *cache = &sfilter->cache;
+ 
+ #ifndef SECCOMP_ARCH_COMPAT
+-	/* A native-only architecture doesn't need to check sd->arch. */
++	/*
++	 * A native-only architecture has one arch, unless its tasks may use
++	 * other syscall ABIs (arch/wasm's x86 tasks): the cache is the
++	 * native arch's.
++	 */
++	if (unlikely(sd->arch != SECCOMP_ARCH_NATIVE))
++		return false;
+ 	return seccomp_cache_check_allow_bitmap(cache->allow_native,
+ 						SECCOMP_ARCH_NATIVE_NR,
+ 						syscall_nr);

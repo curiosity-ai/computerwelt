@@ -51,7 +51,7 @@ diff --git a/kernel/panic.c b/kernel/panic.c
  #include <asm/sections.h>
  #include <kunit/test-bug.h>
  
-@@ -721,6 +722,8 @@ void vpanic(const char *fmt, va_list args)
+@@ -723,6 +724,8 @@ void vpanic(const char *fmt, va_list args)
  		panic_console_replay)
  		console_flush_on_panic(CONSOLE_REPLAY_ALL);
  

@@ -1169,9 +1169,9 @@ class Session {
 			checkName(name);
 			const path = join(f.path, name);
 			let file: FsFile;
-			let how = { read: true, write: true, append: false };
+			let how = { read: true, write: true, append: (flags & O_APPEND) !== 0 };
 			try {
-				file = await this.#open(f, state, this.#need("create")(path, mode & 0o7777), false);
+				file = await this.#open(f, state, this.#need("create")(path, mode & 0o7777, { append: how.append }), false);
 			} catch (e) {
 				// The guest sends Tlcreate for a name it believes missing; if it exists now (the host made
 				// it meanwhile), open(O_CREAT) without O_EXCL opens it, as on a local file system.
@@ -1287,7 +1287,11 @@ class Session {
 			if (valid & 1) attr.mode = mode & 0o7777;
 			if (valid & 2) attr.uid = uid;
 			if (valid & 4) attr.gid = gid;
-			if (valid & 8) attr.size = size;
+			if (valid & 8) {
+				// More than a file here can have, and a number would not be the one that was asked for.
+				if (size > Number.MAX_SAFE_INTEGER) throw new FsError("EFBIG");
+				attr.size = size;
+			}
 			if (valid & 16) attr.atimeMs = valid & 128 ? as * 1000 + an / 1e6 : Date.now();
 			if (valid & 32) attr.mtimeMs = valid & 256 ? ms * 1000 + mn / 1e6 : Date.now();
 			const file = fileOf(f);

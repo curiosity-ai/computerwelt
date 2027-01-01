@@ -8,9 +8,12 @@
 #
 # OUTDIR gets one <subject>.patch per commit (no number, so adding or
 # dropping a patch renames nothing) and `series`, the order to apply them
-# in. The patches carry no commit hash (--zero-commit), no git version
-# signature and no `index` lines (blob hashes, which change whenever an
-# earlier patch touches the same file); `git am` needs none of them.
+# in. A commit whose subject starts with "arch/wasm: " goes to the
+# subdirectory arch-wasm/, without that prefix in the file name; `series`
+# has the path from OUTDIR. The patches carry no commit hash
+# (--zero-commit), no git version signature and no `index` lines (blob
+# hashes, which change whenever an earlier patch touches the same file);
+# `git am` needs none of them.
 # Patches no longer in the series are removed. With --check nothing is
 # written: the exit status is 1 if OUTDIR differs from the export.
 set -euo pipefail
@@ -37,6 +40,10 @@ for f in "$tmp/raw"/*.patch; do
 	[ -e "$f" ] || break
 	name=$(basename "$f")
 	name=${name#[0-9][0-9][0-9][0-9]-}
+	if grep -m1 '^Subject: ' "$f" | grep -q '^Subject: \[PATCH\] arch/wasm: '; then
+		mkdir -p "$tmp/out/arch-wasm"
+		name=arch-wasm/${name#arch-wasm-}
+	fi
 	if [ -e "$tmp/out/$name" ]; then
 		echo "two patches would be named $name: reword one subject" >&2
 		exit 1
@@ -50,7 +57,7 @@ done
 if [ "$check" = 1 ]; then
 	mkdir -p "$tmp/cur"
 	if [ -d "$out" ]; then
-		cp "$out"/series "$out"/*.patch "$tmp/cur/" 2>/dev/null || true
+		(cd "$out" && find . \( -name series -o -name '*.patch' \) -exec cp --parents -t "$tmp/cur" {} +)
 	fi
 	if ! diff -r -q "$tmp/cur" "$tmp/out" >&2; then
 		echo "$out does not match $range: run $0 $tree $range $out" >&2
@@ -60,6 +67,7 @@ if [ "$check" = 1 ]; then
 fi
 
 mkdir -p "$out"
-rm -f "$out"/*.patch "$out"/series
-cp "$tmp/out"/* "$out/"
+rm -f "$out"/*.patch "$out"/*/*.patch "$out"/series
+find "$out" -mindepth 1 -type d -empty -delete
+cp -r "$tmp/out"/. "$out/"
 echo "$(wc -l <"$out/series") patches in $out"

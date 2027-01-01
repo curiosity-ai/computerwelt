@@ -11,9 +11,15 @@ export fn kwemu_test_compile_hook() void {
     jit_tests.compileHook();
 }
 
+/// Called by the JIT host before every compile: nonzero refuses it.
+export fn kwemu_test_compile_refuse() u32 {
+    return @intFromBool(jit_tests.compileRefuse());
+}
+
 test {
     _ = @import("a64/tier_tests.zig");
     _ = @import("a64/jit/emit.zig");
     _ = jit_tests;
+    _ = @import("emu/jit_isa_tests.zig");
     _ = @import("emu/kwemu.zig"); // kw_debug_cpu_of_jit_buf
 }

@@ -8,9 +8,10 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer, type AddressInfo } from "node:net";
+import { networkInterfaces } from "node:os";
 import tls from "node:tls";
 import { ip4, type NetBackend, type NetConnection, type NetConnectionEvents, type NetDatagramEvents } from "../js/core/net.ts";
-import { policyBackend, sniffHttp, sniffTls, type NetPolicyInfo, type NetPolicyVerdict } from "../js/core/net-policy.ts";
+import { isPublicAddress, policyBackend, sniffHttp, sniffTls, type NetPolicyInfo, type NetPolicyVerdict } from "../js/core/net-policy.ts";
 import { directBackend } from "../js/node/net.ts";
 import { mkStack, tcp, until, withWisp } from "./net-helpers.ts";
 
@@ -464,4 +465,40 @@ test("over Wisp: the policy sees the placeholder address, its looked-up name and
 		assert.deepEqual(joined(echoed), Buffer.from(h));
 		c.destroy();
 	});
+});
+
+test("isPublicAddress: public IPv4 only; private, loopback, link-local, shared, multicast, documentation and reserved ranges and anything else are not", () => {
+	for (const a of ["1.1.1.1", "8.8.8.8", "93.184.215.14", "100.63.255.255", "100.128.0.0", "172.15.255.255", "172.32.0.0", "192.169.0.0", "198.17.255.255", "198.20.0.0", "223.255.255.255"])
+		assert.equal(isPublicAddress(a), true, a);
+	for (const a of ["0.0.0.0", "10.0.2.2", "10.255.255.255", "100.64.0.1", "100.127.255.255", "127.0.0.1", "169.254.169.254", "172.16.0.1", "172.31.255.255",
+		"192.0.0.8", "192.0.2.1", "192.168.1.1", "198.18.0.7", "198.19.255.255", "198.51.100.1", "203.0.113.9", "224.0.0.251", "239.255.255.250", "240.0.0.1", "255.255.255.255"])
+		assert.equal(isPublicAddress(a), false, a);
+	for (const a of ["", "example.org", "1.2.3", "1.2.3.4.5", "256.1.1.1", "01.2.3.4x", "::1", "2606:4700::1111", "::ffff:127.0.0.1", " 8.8.8.8",
+		"012.0.0.1", "08.8.8.8", "1.1.1.01", "8.8.008.8", "00.0.0.0", "8.8.8.8\n", "１.1.1.1"])
+		assert.equal(isPublicAddress(a), false, JSON.stringify(a));
+});
+
+test("as a policy over the direct backend: a guest connection to the host's own network address is refused and never reaches the host", async () => {
+	const local = Object.values(networkInterfaces()).flat().find((i) => i && i.family === "IPv4" && !i.internal && !isPublicAddress(i.address))?.address;
+	const sockets: import("node:net").Socket[] = [];
+	const srv = createServer((s) => { sockets.push(s); s.on("error", () => {}); });
+	await new Promise<void>((r) => srv.listen(0, "0.0.0.0", r));
+	const port = (srv.address() as AddressInfo).port;
+	const { asked, policy } = recorder(({ host }) => isPublicAddress(host));
+	const pb = policyBackend(directBackend(), policy, { sniff: {} });
+	for (const host of ["127.0.0.1", ...(local ? [local] : [])]) {
+		const g = guest(pb, host, port);
+		await until(() => g.closeErr !== undefined);
+		assert.deepEqual(g.log, ["close"], `${host}: refused`);
+	}
+	assert.deepEqual(asked.map((a) => a.host), ["127.0.0.1", ...(local ? [local] : [])]);
+	await new Promise((r) => setTimeout(r, 50));
+	assert.equal(sockets.length, 0, "nothing reached the server");
+	// The same backend without the policy does reach it.
+	const open = guest(directBackend(), "127.0.0.1", port);
+	await until(() => open.log.includes("connect"));
+	await until(() => sockets.length === 1);
+	open.h.destroy();
+	pb.close();
+	srv.close();
 });

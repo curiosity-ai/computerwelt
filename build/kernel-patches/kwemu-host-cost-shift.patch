@@ -8,10 +8,11 @@ sweep on two guest CPUs (no-op build / cold csc): 2^18 26.2 / 41.0 s, 2^20 22.3 
 goes to 2^4, and the host answers kw_host_jit_compile with up to 5 (Computerwelt's
 JitHost answers 4, 2^20, while its compiles are slow).
 
-diff -ruN a/src/emu/jitcore.zig b/src/emu/jitcore.zig
+diff --git a/src/emu/jitcore.zig b/src/emu/jitcore.zig
+index 98cc321..83d1df0 100644
 --- a/src/emu/jitcore.zig
 +++ b/src/emu/jitcore.zig
-@@ -116,7 +116,9 @@
+@@ -149,7 +149,9 @@ pub const cap_fma: u32 = 64;
  /// shift (`costShift`): with a host that compiles 4x slower than an i7-10700K
  /// in Node 24 (about 45 us per KiB of module), 2^18 beat 2^17 by 7% on
  /// test/app-bench.mjs and 2^19 was worse again (2026-12-01).

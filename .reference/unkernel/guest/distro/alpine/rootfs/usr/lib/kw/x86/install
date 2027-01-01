@@ -1,0 +1,72 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+# install ARCH PROGRAM: the first use of a dynamically linked x86 program
+# (ARCH x86_64 or i386). The kernel runs x86 programs itself (kwemu's x86
+# front end), but such a program needs its own architecture's loader and
+# libraries; until they are there its loader path is the stand-in
+# /usr/lib/kw/x86/ld-ARCH (guest/src/kw-x86-ld.c), which runs this and then
+# the program again. As root with a network (a default route) it installs
+# musl, libgcc, libstdc++ and gcompat (glibc's library names on musl) of
+# that architecture into the root /usr/lib/kw-ARCH (apk --root --arch,
+# checked with that architecture's keys from alpine-keys, about 4 MB), lists
+# its library directories in musl's path file /etc/ld-musl-ARCH.path (when
+# there is none), and links the loader paths to its musl:
+# /lib/ld-musl-ARCH.so.1 and glibc's (/lib64/ld-linux-x86-64.so.2,
+# /lib/ld-linux.so.2; musl's loader runs a glibc program under any name,
+# gcompat's libc.so.6 and friends fill in, and gcompat's own loader is not
+# used, as it preloads the one /lib/libgcompat.so.0 for both ISAs). More:
+# apk add --root /usr/lib/kw-ARCH --arch APKARCH --keys-dir
+# /usr/share/apk/keys/APKARCH PKG (APKARCH x86_64 or x86). One install at a
+# time, as apk locks its database. Another user than root installs through
+# `sudo -n` (install --kw-install ARCH PROGRAM: only the install, as root).
+# Exits 0 once the loaders are real ones; otherwise says what is needed and
+# exits 126.
+
+# unkernel: install an x86 architecture's base libraries on first use.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+install=
+[ "$1" = --kw-install ] && { install=1; shift; }
+arch=$1 prog=$2
+case $arch in
+x86_64) apkarch=x86_64 glibc=/lib64/ld-linux-x86-64.so.2 ;;
+i386) apkarch=x86 glibc=/lib/ld-linux.so.2 ;;
+*) echo "${prog:-$0}: unknown architecture '$arch'" >&2; exit 126 ;;
+esac
+r=/usr/lib/kw-$arch musl=/lib/ld-musl-$arch.so.1 stub=/usr/lib/kw/x86/ld-$arch
+pkgs="musl libgcc libstdc++ gcompat"
+need() { [ ! -e $r/.kw-ready ] || cmp -s $musl $stub || cmp -s $glibc $stub; }
+if need && [ "$(id -u)" != 0 ]; then
+	sudo -n true 2>/dev/null && sudo -n /usr/lib/kw/x86/install --kw-install "$arch" "$prog"
+elif need && awk '$2 == "00000000" { f = 1 } END { exit !f }' /proc/net/route 2>/dev/null; then
+	exec 9>/run/kw-x86.lock && flock 9
+	if need; then
+		gray= reset=
+		[ -t 2 ] && gray='\033[90m' reset='\033[0m'
+		trap 'printf "$reset" >&2; exit 130' INT TERM
+		if [ ! -e $r/.kw-ready ]; then
+			printf "${gray}%s: %s program, apk add %s into %s\n" "$prog" $arch "$pkgs" $r >&2
+			init=
+			[ -d $r/lib/apk/db ] || init=--initdb
+			mkdir -p $r
+			apk add --root $r --arch $apkarch $init --no-scripts --no-cache \
+				--keys-dir /usr/share/apk/keys/$apkarch \
+				--repositories-file /etc/apk/repositories \
+				$pkgs </dev/null >&2 && : > $r/.kw-ready
+		fi
+		if [ -e $r/.kw-ready ]; then
+			[ -e /etc/ld-musl-$arch.path ] ||
+				printf '%s\n' $r/lib $r/usr/local/lib $r/usr/lib > /etc/ld-musl-$arch.path
+			mkdir -p ${glibc%/*}
+			ln -sfn $r/lib/ld-musl-$arch.so.1 $musl
+			ln -sfn $r/lib/ld-musl-$arch.so.1 $glibc
+		fi
+		printf "$reset" >&2
+		trap - INT TERM
+	fi
+	exec 9>&-
+fi
+need || exit 0
+[ -n "$install" ] && exit 126
+echo "$prog: $arch program, needs the $apkarch libraries ($pkgs) in $r: installed on first use by root or a sudo user, with a network" >&2
+exit 126

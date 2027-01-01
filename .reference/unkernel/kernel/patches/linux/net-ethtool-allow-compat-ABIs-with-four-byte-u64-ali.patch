@@ -1,0 +1,21 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 8 Dec 2026 15:22:01 +0800
+Subject: [PATCH] net: ethtool: allow compat ABIs with four-byte u64 alignment
+
+---
+ net/ethtool/ioctl.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/net/ethtool/ioctl.c b/net/ethtool/ioctl.c
+--- a/net/ethtool/ioctl.c
++++ b/net/ethtool/ioctl.c
+@@ -860,7 +860,7 @@ ethtool_rxnfc_copy_from_compat(struct ethtool_rxnfc *rxnfc,
+ 	 * fs.ring_cookie and at the end of fs, but nowhere else.
+ 	 * On non-x86, no conversion should be needed.
+ 	 */
+-	BUILD_BUG_ON(!IS_ENABLED(CONFIG_X86_64) &&
++	BUILD_BUG_ON(!IS_ENABLED(CONFIG_COMPAT_FOR_U64_ALIGNMENT) &&
+ 		     sizeof(struct compat_ethtool_rxnfc) !=
+ 		     sizeof(struct ethtool_rxnfc));
+ 	BUILD_BUG_ON(offsetof(struct compat_ethtool_rxnfc, fs.m_ext) +

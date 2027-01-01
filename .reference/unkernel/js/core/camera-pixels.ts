@@ -21,6 +21,8 @@
 //   of the stream's size, except the 4:2:0 ones, which take each plane's
 //   offset and stride (VideoFrame.copyTo()'s layout).
 
+import { deinterleaveUvSimd, interleaveUvSimd, rgbaTo420Simd, rgbaToYuyvSimd, yuv420ToYuyvSimd } from "./camera-simd.ts";
+
 /** The raw formats: the host writes the frame. */
 export type CameraPixelFormat = "I420" | "NV12" | "YUYV";
 /** The compressed formats: the source encodes, the guest copies the stream (kwcam offers each only where the source makes it). */
@@ -74,6 +76,7 @@ const vOf = (r: number, g: number, b: number) => ((112 * r - 94 * g - 18 * b + 1
 
 /** RGBA (width * 4 bytes a row) to YUYV. */
 export function rgbaToYuyv(src: ArrayLike<number>, width: number, height: number, out: Uint8Array): void {
+	if (rgbaToYuyvSimd(src, width, height, out)) return;
 	let o = 0;
 	for (let y = 0; y < height; y++) {
 		let i = y * width * 4;
@@ -101,6 +104,7 @@ export function rgbaToI420(src: ArrayLike<number>, width: number, height: number
 }
 
 function rgbaTo420(src: ArrayLike<number>, width: number, height: number, out: Uint8Array, planar: boolean): void {
+	if (rgbaTo420Simd(src, width, height, out, planar)) return;
 	const w4 = width * 4, n = width * height;
 	for (let y = 0; y < height; y++) {
 		let i = y * w4, o = y * width;
@@ -151,6 +155,7 @@ export function yuv420To(src: Uint8Array, layout: readonly PlaneLayout[], chroma
 		for (let y = 0; y < height; y++) out.set(src.subarray(yp.offset + y * yp.stride, yp.offset + y * yp.stride + width), y * width);
 		const n = width * height, cw = width >> 1, ch = height >> 1;
 		let uo = n, vo = n + (n >> 2);
+		if (chroma === "NV12" && deinterleaveUvSimd(src, up.offset, up.stride, out, uo, vo, cw, ch)) return;
 		for (let y = 0; y < ch; y++) {
 			if (chroma === "I420") {
 				out.set(src.subarray(up.offset + y * up.stride, up.offset + y * up.stride + cw), uo);
@@ -171,8 +176,9 @@ export function yuv420To(src: Uint8Array, layout: readonly PlaneLayout[], chroma
 	if (format === "NV12") {
 		for (let y = 0; y < height; y++) out.set(src.subarray(yp.offset + y * yp.stride, yp.offset + y * yp.stride + width), y * width);
 		let o = width * height;
-		const cw = width >> 1;
-		for (let y = 0; y < height >> 1; y++) {
+		const cw = width >> 1, ch = height >> 1;
+		if (chroma === "I420" && interleaveUvSimd(src, up.offset, up.stride, src, vp.offset, vp.stride, out, o, cw * 2, cw, ch)) return;
+		for (let y = 0; y < ch; y++) {
 			if (chroma === "NV12") {
 				out.set(src.subarray(up.offset + y * up.stride, up.offset + y * up.stride + width), o);
 				o += width;
@@ -186,6 +192,7 @@ export function yuv420To(src: Uint8Array, layout: readonly PlaneLayout[], chroma
 		}
 		return;
 	}
+	if (yuv420ToYuyvSimd(src, yp, up, vp, chroma === "NV12", width, height, out)) return;
 	let o = 0;
 	for (let y = 0; y < height; y++) {
 		let yi = yp.offset + y * yp.stride;

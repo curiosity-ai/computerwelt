@@ -70,8 +70,8 @@ before its frames.
 ---
  sound/drivers/Kconfig  |   9 +
  sound/drivers/Makefile |   2 +
- sound/drivers/kwsnd.c  | 548 +++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 559 insertions(+)
+ sound/drivers/kwsnd.c  | 550 +++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 561 insertions(+)
  create mode 100644 sound/drivers/kwsnd.c
 
 diff --git a/sound/drivers/Kconfig b/sound/drivers/Kconfig
@@ -116,7 +116,7 @@ diff --git a/sound/drivers/kwsnd.c b/sound/drivers/kwsnd.c
 new file mode 100644
 --- /dev/null
 +++ b/sound/drivers/kwsnd.c
-@@ -0,0 +1,548 @@
+@@ -0,0 +1,550 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwsnd: ALSA playback to, and capture from, the JavaScript host (unkernel).
@@ -400,8 +400,9 @@ new file mode 100644
 +	if (!s->running)
 +		goto stopped;
 +
-+	due = div_u64(ktime_to_ns(ktime_sub(now, s->base)) * runtime->rate,
-+		      NSEC_PER_SEC);
++	/* The products pass 64 bits after days of one stream. */
++	due = mul_u64_u32_div(ktime_to_ns(ktime_sub(now, s->base)),
++			      runtime->rate, NSEC_PER_SEC);
 +	want = due > s->played ? due - s->played : 0;
 +	if (want > s->burst) {
 +		/*
@@ -410,8 +411,9 @@ new file mode 100644
 +		 * so the queued frames still play at the normal pace.
 +		 */
 +		want = s->burst;
-+		s->base = ktime_sub_ns(now, div_u64((s->played + want) *
-+						    NSEC_PER_SEC, runtime->rate));
++		s->base = ktime_sub_ns(now, mul_u64_u32_div(s->played + want,
++							    NSEC_PER_SEC,
++							    runtime->rate));
 +	}
 +	if (want && s->capture) {
 +		u64 pos = s->pos0 + s->played;

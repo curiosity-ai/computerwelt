@@ -25,6 +25,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 #include <linux/vm_sockets.h>
+#include "kwconnect.h"
 
 static int fail(const char *what)
 {
@@ -116,16 +117,16 @@ int main(int argc, char **argv)
 	if (argc < 3)
 		return usage();
 	a.svm_port = strtoul(argv[2], NULL, 0);
-	s = socket(AF_VSOCK, SOCK_STREAM, 0);
-	if (s < 0)
-		return fail("socket");
 	if (!strcmp(argv[1], "connect")) {
-		a.svm_cid = argc > 3 ? strtoul(argv[3], NULL, 0) : VMADDR_CID_HOST;
-		if (connect(s, (struct sockaddr *)&a, sizeof(a)))
+		s = kw_connect(argc > 3 ? strtoul(argv[3], NULL, 0) : VMADDR_CID_HOST, a.svm_port);
+		if (s < 0)
 			return fail("connect");
 	} else if (!strcmp(argv[1], "listen")) {
 		int c;
 
+		s = socket(AF_VSOCK, SOCK_STREAM, 0);
+		if (s < 0)
+			return fail("socket");
 		a.svm_cid = VMADDR_CID_ANY;
 		if (bind(s, (struct sockaddr *)&a, sizeof(a)))
 			return fail("bind");

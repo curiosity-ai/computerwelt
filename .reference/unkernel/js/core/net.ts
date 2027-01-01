@@ -123,6 +123,28 @@ export interface NetBackend {
 	close?(): void;
 }
 
+/** A refused connection: onClose with an error, asynchronously. */
+export function refusedConnection(ev: NetConnectionEvents, why: string): NetConnection {
+	let dead = false;
+	queueMicrotask(() => { if (!dead) ev.onClose(new Error(why)); });
+	return { write() {}, end() {}, destroy() { dead = true; }, pause() {}, resume() {}, buffered: 0 };
+}
+
+/**
+ * A backend that reaches nothing: the guest keeps its network device (DHCP,
+ * the gateway's and resolver's addresses answer), but every TCP connection
+ * is reset, every name is NXDOMAIN, and UDP and echo requests beyond the
+ * gateway get ICMP errors (NetStack, as for a backend without udp and ping).
+ * For a machine that must not reach the network, such as a snapshot that was
+ * taken with one, which has to be restored with a network device.
+ */
+export function offlineBackend(): NetBackend {
+	return {
+		connect: (_addr, ev) => refusedConnection(ev, "connection refused (offline)"),
+		lookup: () => Promise.reject(Object.assign(new Error("offline"), { code: "ENOTFOUND" })),
+	};
+}
+
 /**
  * A layer-3 tunnel beside the backend (e.g. a Tailscale node, loaded only
  * when asked for): IPv4 packets from the guest to destinations it routes
@@ -548,6 +570,8 @@ class TcpConn implements TcpEndpoint {
 				this.handle!.end();
 			}
 			needAck = true;
+		} else if (seqLt(seq, this.rcvNxt)) {
+			needAck = true; // a keepalive or a zero window probe: the guest counts it as lost without an answer
 		}
 		const before = this.sndNxt;
 		this.flush();

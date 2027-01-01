@@ -123,7 +123,7 @@ diff --git a/fs/ext4/super.c b/fs/ext4/super.c
  #include <linux/freezer.h>
  #include <linux/fsnotify.h>
  #include <linux/fs_context.h>
-@@ -3874,6 +3875,9 @@ static int ext4_lazyinit_thread(void *arg)
+@@ -3950,6 +3951,9 @@ static int ext4_lazyinit_thread(void *arg)
  	while (true) {
  		bool next_wakeup_initialized = false;
  
@@ -144,7 +144,7 @@ diff --git a/fs/jbd2/journal.c b/fs/jbd2/journal.c
  #include <linux/poison.h>
  #include <linux/proc_fs.h>
  #include <linux/seq_file.h>
-@@ -156,10 +157,11 @@ static void commit_timeout(struct timer_list *t)
+@@ -157,10 +158,11 @@ static void commit_timeout(struct timer_list *t)
   *    known as checkpointing, and this thread is responsible for that job.
   */
  
@@ -157,7 +157,7 @@ diff --git a/fs/jbd2/journal.c b/fs/jbd2/journal.c
  
  	/*
  	 * Set up an interval timer which can be used to trigger a commit wakeup
-@@ -181,15 +183,30 @@ static int kjournald2(void *arg)
+@@ -182,15 +184,30 @@ static int kjournald2(void *arg)
  	 */
  	memalloc_nofs_save();
  
@@ -287,7 +287,7 @@ diff --git a/kernel/kthread.c b/kernel/kthread.c
  #include <linux/completion.h>
  #include <linux/err.h>
  #include <linux/cgroup.h>
-@@ -784,6 +785,8 @@ int kthread_stop_put(struct task_struct *k)
+@@ -783,6 +784,8 @@ int kthread_stop_put(struct task_struct *k)
  }
  EXPORT_SYMBOL(kthread_stop_put);
  
@@ -296,7 +296,7 @@ diff --git a/kernel/kthread.c b/kernel/kthread.c
  int kthreadd(void *unused)
  {
  	static const char comm[TASK_COMM_LEN] = "kthreadd";
-@@ -799,7 +802,14 @@ int kthreadd(void *unused)
+@@ -798,7 +801,14 @@ int kthreadd(void *unused)
  
  	kthread_affine_node();
  
@@ -311,7 +311,7 @@ diff --git a/kernel/kthread.c b/kernel/kthread.c
  		set_current_state(TASK_INTERRUPTIBLE);
  		if (list_empty(&kthread_create_list))
  			schedule();
-@@ -998,6 +1008,7 @@ int kthread_worker_fn(void *worker_ptr)
+@@ -996,6 +1006,7 @@ int kthread_worker_fn(void *worker_ptr)
  		set_freezable();
  
  repeat:
@@ -322,14 +322,14 @@ diff --git a/kernel/kthread.c b/kernel/kthread.c
 diff --git a/kernel/rcu/tree.c b/kernel/rcu/tree.c
 --- a/kernel/rcu/tree.c
 +++ b/kernel/rcu/tree.c
-@@ -64,6 +64,7 @@
+@@ -65,6 +65,7 @@
  #include <linux/mm.h>
  #include <linux/kasan.h>
  #include <linux/context_tracking.h>
 +#include <linux/kw_park.h>
- #include "../time/tick-internal.h"
  
  #include "tree.h"
+ #include "rcu.h"
 @@ -2299,21 +2300,33 @@ static noinline void rcu_gp_cleanup(void)
  }
  
@@ -396,7 +396,7 @@ diff --git a/kernel/sched/psi.c b/kernel/sched/psi.c
  #include "sched.h"
  
  static int psi_bug __read_mostly;
-@@ -735,24 +736,34 @@ static void psi_rtpoll_work(struct psi_group *group)
+@@ -730,24 +731,34 @@ static void psi_rtpoll_work(struct psi_group *group)
  	mutex_unlock(&group->rtpoll_trigger_lock);
  }
  
@@ -447,8 +447,8 @@ diff --git a/kernel/smpboot.c b/kernel/smpboot.c
  #include <linux/smpboot.h>
  
  #include "smpboot.h"
-@@ -105,6 +106,7 @@ static int smpboot_thread_fn(void *data)
- 	struct smp_hotplug_thread *ht = td->ht;
+@@ -106,6 +107,7 @@ static int smpboot_thread_fn(void *data)
+ 	bool should_run;
  
  	while (1) {
 +		kw_park_point(smpboot_thread_fn, data);
@@ -466,7 +466,7 @@ diff --git a/kernel/workqueue.c b/kernel/workqueue.c
  #include <linux/hardirq.h>
  #include <linux/mempolicy.h>
  #include <linux/freezer.h>
-@@ -3510,6 +3511,8 @@ static int worker_thread(void *__worker)
+@@ -3626,6 +3627,8 @@ static int worker_thread(void *__worker)
  	/* tell the scheduler that this is a workqueue worker */
  	set_pf_worker(true);
  woke_up:
@@ -475,7 +475,7 @@ diff --git a/kernel/workqueue.c b/kernel/workqueue.c
  	raw_spin_lock_irq(&pool->lock);
  
  	/* am I supposed to die? */
-@@ -3667,6 +3670,7 @@ static int rescuer_thread(void *__rescuer)
+@@ -3784,6 +3787,7 @@ static int rescuer_thread(void *__rescuer)
  	 */
  	set_pf_worker(true);
  repeat:
@@ -494,7 +494,7 @@ diff --git a/mm/compaction.c b/mm/compaction.c
  #include <linux/freezer.h>
  #include <linux/page_owner.h>
  #include <linux/psi.h>
-@@ -3191,11 +3192,11 @@ void wakeup_kcompactd(pg_data_t *pgdat, int order, int highest_zoneidx)
+@@ -3191,20 +3192,32 @@ void wakeup_kcompactd(pg_data_t *pgdat, int order, int highest_zoneidx)
   * The background compaction daemon, started as a kernel thread
   * from the init process.
   */
@@ -506,9 +506,8 @@ diff --git a/mm/compaction.c b/mm/compaction.c
 -	long default_timeout = msecs_to_jiffies(HPAGE_FRAG_CHECK_INTERVAL_MSEC);
 -	long timeout = default_timeout;
  
- 	current->flags |= PF_KCOMPACTD;
  	set_freezable();
-@@ -3203,9 +3204,21 @@ static int kcompactd(void *p)
+ 
  	pgdat->kcompactd_max_order = 0;
  	pgdat->kcompactd_highest_zoneidx = pgdat->nr_zones - 1;
  
@@ -530,7 +529,7 @@ diff --git a/mm/compaction.c b/mm/compaction.c
  		/*
  		 * Avoid the unnecessary wakeup for proactive compaction
  		 * when it is disabled.
-@@ -3214,7 +3227,8 @@ static int kcompactd(void *p)
+@@ -3213,7 +3226,8 @@ static int kcompactd(void *p)
  			timeout = MAX_SCHEDULE_TIMEOUT;
  		trace_mm_compaction_kcompactd_sleep(pgdat->node_id);
  		if (wait_event_freezable_timeout(pgdat->kcompactd_wait,
@@ -540,7 +539,7 @@ diff --git a/mm/compaction.c b/mm/compaction.c
  			!pgdat->proactive_compact_trigger) {
  
  			psi_memstall_enter(&pflags);
-@@ -3231,6 +3245,9 @@ static int kcompactd(void *p)
+@@ -3230,6 +3244,9 @@ static int kcompactd(void *p)
  			continue;
  		}
  
@@ -561,7 +560,7 @@ diff --git a/mm/oom_kill.c b/mm/oom_kill.c
  #include <linux/init.h>
  #include <linux/mmu_notifier.h>
  #include <linux/cred.h>
-@@ -638,7 +639,9 @@ static int oom_reaper(void *unused)
+@@ -631,7 +632,9 @@ static int oom_reaper(void *unused)
  	while (true) {
  		struct task_struct *tsk = NULL;
  
@@ -583,7 +582,7 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
  #include <linux/freezer.h>
  #include <linux/memcontrol.h>
  #include <linux/migrate.h>
-@@ -7499,10 +7500,10 @@ static void kswapd_try_to_sleep(pg_data_t *pgdat, int alloc_order, int reclaim_o
+@@ -7646,10 +7647,10 @@ static void kswapd_try_to_sleep(pg_data_t *pgdat, int alloc_order, int reclaim_o
   * If there are applications that are active memory-allocators
   * (most normal use), this basically shouldn't matter.
   */
@@ -596,7 +595,7 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
  	pg_data_t *pgdat = (pg_data_t *)p;
  	struct task_struct *tsk = current;
  
-@@ -7524,9 +7525,21 @@ static int kswapd(void *p)
+@@ -7671,9 +7672,21 @@ static int kswapd(void *p)
  	WRITE_ONCE(pgdat->kswapd_order, 0);
  	WRITE_ONCE(pgdat->kswapd_highest_zoneidx, MAX_NR_ZONES);
  	atomic_set(&pgdat->nr_writeback_throttled, 0);
@@ -618,7 +617,7 @@ diff --git a/mm/vmscan.c b/mm/vmscan.c
  		alloc_order = reclaim_order = READ_ONCE(pgdat->kswapd_order);
  		highest_zoneidx = kswapd_highest_zoneidx(pgdat,
  							highest_zoneidx);
-@@ -7534,6 +7547,8 @@ static int kswapd(void *p)
+@@ -7681,6 +7694,8 @@ static int kswapd(void *p)
  kswapd_try_sleep:
  		kswapd_try_to_sleep(pgdat, alloc_order, reclaim_order,
  					highest_zoneidx);

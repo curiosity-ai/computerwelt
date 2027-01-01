@@ -21,12 +21,29 @@ A refused packet stays first in a queue, with everything sent after it,
 and a work item retries after the IRQ, so nothing is dropped; data
 packets are bounded by the host's credit anyway. Received packets are
 copied into skbs and handed to virtio_transport_recv_pkt() from a work
-item; when an skb cannot be allocated the packet stays with the host and
-is retried 10 ms later. The host keeps each packet within rx_max (an
-order-3 linear skb), and a nonlinear outgoing payload goes through a
-64 KiB bounce buffer. No SEQPACKET, no datagrams.
+item. The host keeps each packet within rx_max (an order-3 linear skb),
+and a nonlinear outgoing payload goes through a 64 KiB bounce buffer. No
+SEQPACKET, no datagrams.
 
-RX work is queued on system_percpu_wq (Linux 7.3 deprecates system_wq).
+The receive work never waits for memory: host file systems (9p) run over
+this device, so whoever is to free memory, such as a process the OOM
+killer chose, may itself wait for a packet. Its skbs are GFP_ATOMIC, made
+of smaller pages when there is no free order-3 run (through a second
+bounce buffer), and virtio_transport_recv_pkt() runs with PF_MEMALLOC for
+its small allocations. When there is no skb at all the packet stays with
+the host and is retried 10 ms later.
+
+Receiving, and sending what waits in the queue, run as the items of two
+kthread_workers of their own (kwvsock-rx, kwvsock-tx), so that a queued
+send does not wait while the receive work sleeps; each yields to the
+other between batches. With more than one CPU they are SCHED_FIFO at the
+priority of threaded interrupt handlers (sched_set_fifo()): they preempt
+tasks of the default policy and real-time tasks of a lower priority. A
+SCHED_FIFO task at their priority or above, or a SCHED_RR task above it,
+that never sleeps on their CPU then stops vsock traffic until it sleeps.
+On one CPU they keep the default policy: a default-policy reader that a
+SCHED_FIFO thread wakes gets no wakeup preemption check and would wait
+for the slice of the busy task that the thread interrupted.
 
 A restored snapshot runs on a new host instance, which knows none of the
 guest's vsock connections, except those it took over from the snapshot
@@ -36,13 +53,13 @@ live migration, unless the host keeps it: the notifier asks the host
 about each established connection (wasm_driver_vsock_keep()). Listening
 sockets stay, so new connections work.
 
-On SMP its work items run on CPU 0, where the host's imports answer, and
+On SMP its workers run on CPU 0, where the host's imports answer, and
 another CPU's packets wait in the tx queue.
 ---
  net/vmw_vsock/Kconfig   |  13 ++
  net/vmw_vsock/Makefile  |   1 +
- net/vmw_vsock/kwvsock.c | 359 ++++++++++++++++++++++++++++++++++++++++
- 3 files changed, 373 insertions(+)
+ net/vmw_vsock/kwvsock.c | 463 ++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 477 insertions(+)
  create mode 100644 net/vmw_vsock/kwvsock.c
 
 diff --git a/net/vmw_vsock/Kconfig b/net/vmw_vsock/Kconfig
@@ -83,7 +100,7 @@ diff --git a/net/vmw_vsock/kwvsock.c b/net/vmw_vsock/kwvsock.c
 new file mode 100644
 --- /dev/null
 +++ b/net/vmw_vsock/kwvsock.c
-@@ -0,0 +1,359 @@
+@@ -0,0 +1,463 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwvsock: an AF_VSOCK transport to the JavaScript host (unkernel).
@@ -115,9 +132,11 @@ new file mode 100644
 + * and in the idle loop. The handler schedules a work item, which takes each
 + * packet with wasm_driver_vsock_rx_len() and wasm_driver_vsock_recv() into a
 + * fresh skb and hands it to virtio_transport_recv_pkt() in process context.
-+ * A packet whose skb cannot be allocated stays with the host and is retried
++ * It never waits for memory, since the memory may only come back with the
++ * help of a packet that waits here (host file systems run over this device):
++ * a packet whose skb cannot be allocated stays with the host and is retried
 + * a little later. The host keeps each packet within the size given at init,
-+ * so every skb is linear and below PAGE_ALLOC_COSTLY_ORDER.
++ * for a linear skb of at most PAGE_ALLOC_COSTLY_ORDER.
 + *
 + * After a snapshot is restored into a new host instance, the host has none
 + * of the old connections except those it took over from the snapshot (a
@@ -132,13 +151,14 @@ new file mode 100644
 +
 +#include <linux/init.h>
 +#include <linux/interrupt.h>
++#include <linux/kthread.h>
 +#include <linux/kw_park.h>
 +#include <linux/module.h>
 +#include <linux/notifier.h>
++#include <linux/sched/mm.h>
 +#include <linux/skbuff.h>
 +#include <linux/slab.h>
 +#include <linux/virtio_vsock.h>
-+#include <linux/workqueue.h>
 +#include <asm/irq.h>
 +#include <asm/wasm.h>
 +
@@ -148,8 +168,11 @@ new file mode 100644
 +/* Largest packet (header and payload) the host may queue for the guest. */
 +#define KWVSOCK_RX_MAX		SKB_WITH_OVERHEAD(PAGE_SIZE << PAGE_ALLOC_COSTLY_ORDER)
 +
-+/* Packets taken per run of the receive work item before it yields. */
-+#define KWVSOCK_RX_BATCH	64
++/*
++ * Packets a work item moves per run; with more left it requeues itself.
++ * Each run ends with a yield to the other kwvsock thread if that one waits.
++ */
++#define KWVSOCK_BATCH		64
 +
 +/* Host imports, module "unkernel" (js/core/vsock.ts). None of them suspends. */
 +/*
@@ -183,22 +206,32 @@ new file mode 100644
 +
 +struct kwvsock {
 +	struct sk_buff_head tx_queue;	/* packets the host has not taken yet */
-+	struct work_struct tx_work;
-+	struct delayed_work rx_work;
++	/*
++	 * Receiving and the queued sends run on threads of their own, with
++	 * more than one CPU SCHED_FIFO at the priority of threaded interrupt
++	 * handlers (sched_set_fifo()): they preempt the default policy's
++	 * tasks and real-time tasks of a lower priority. Two threads, so that
++	 * a send does not wait while the receive work sleeps (lock_sock()).
++	 */
++	struct kthread_worker *rx_worker, *tx_worker;
++	struct kthread_work tx_work;
++	struct kthread_delayed_work rx_work;
 +	void *tx_bounce;		/* a nonlinear packet's payload, made linear */
++	void *rx_bounce;		/* a packet on its way into a nonlinear skb */
 +	unsigned long rx_dropped;	/* malformed packets from the host */
 +};
 +
 +static struct kwvsock kwvsock;
 +
 +/*
-+ * SMP: the host's imports answer on CPU 0 alone, so the work items run
-+ * there, and another CPU's packets wait in tx_queue for tx_work.
++ * SMP: the host's imports answer on CPU 0 alone, so the workers run there,
++ * and another CPU's packets wait in tx_queue for tx_work.
 + */
 +#ifdef CONFIG_SMP
 +#define KWVSOCK_CPU	0
++#define kwvsock_worker(name)	kthread_run_worker_on_cpu(KWVSOCK_CPU, 0, name "/%u")
 +#else
-+#define KWVSOCK_CPU	WORK_CPU_UNBOUND
++#define kwvsock_worker(name)	kthread_run_worker(0, name)
 +#endif
 +
 +static u32 kwvsock_get_local_cid(void)
@@ -225,16 +258,29 @@ new file mode 100644
 +	return true;
 +}
 +
-+static void kwvsock_tx_work(struct work_struct *work)
++static void kwvsock_tx_work(struct kthread_work *work)
 +{
-+	struct sk_buff *skb;
++	int n;
 +
-+	while ((skb = virtio_vsock_skb_dequeue(&kwvsock.tx_queue))) {
++	for (n = 0; n < KWVSOCK_BATCH; n++) {
++		struct sk_buff *skb = virtio_vsock_skb_dequeue(&kwvsock.tx_queue);
++
++		if (!skb)
++			break;
 +		if (!kwvsock_xmit(skb)) {
 +			virtio_vsock_skb_queue_head(&kwvsock.tx_queue, skb);
 +			break;	/* until the host raises WASM_IRQ_VSOCK */
 +		}
 +	}
++	/* More may be queued: go on in a fresh item (the thread may park between). */
++	if (n == KWVSOCK_BATCH)
++		kthread_queue_work(kwvsock.tx_worker, &kwvsock.tx_work);
++	/*
++	 * Equal SCHED_FIFO threads take no turns: let a waiting receive go
++	 * first, also before an item that other CPUs queued meanwhile.
++	 */
++	if (task_is_running(kwvsock.rx_worker->task))
++		yield();
 +}
 +
 +static int kwvsock_send_pkt(struct sk_buff *skb, struct net *net)
@@ -250,7 +296,7 @@ new file mode 100644
 +#ifdef CONFIG_SMP
 +	if (smp_processor_id()) {
 +		virtio_vsock_skb_queue_tail(&kwvsock.tx_queue, skb);
-+		queue_work_on(KWVSOCK_CPU, system_percpu_wq, &kwvsock.tx_work);
++		kthread_queue_work(kwvsock.tx_worker, &kwvsock.tx_work);
 +		return len;
 +	}
 +#endif
@@ -328,31 +374,65 @@ new file mode 100644
 +	.send_pkt = kwvsock_send_pkt,
 +};
 +
-+static void kwvsock_rx_work(struct work_struct *work)
++/*
++ * An skb for a packet of @len bytes, without waiting for memory: a task that
++ * holds memory, or that the OOM killer chose, may itself wait for a packet
++ * behind this one (a page of a host file system). GFP_ATOMIC may use the part
++ * of the reserves that is there for this. Without a free run of pages for a
++ * linear skb the payload goes into whatever pages there are.
++ */
++static struct sk_buff *kwvsock_rx_alloc(u32 len)
 +{
++	gfp_t gfp = GFP_ATOMIC | __GFP_NOWARN;
++	struct sk_buff *skb = virtio_vsock_alloc_linear_skb(len, gfp);
++
++	if (!skb && len > SKB_WITH_OVERHEAD(PAGE_SIZE))
++		skb = __virtio_vsock_alloc_skb_with_frags(VIRTIO_VSOCK_SKB_HEADROOM,
++							  len - VIRTIO_VSOCK_SKB_HEADROOM, gfp);
++	return skb;
++}
++
++/* Take the host's next packet, of @len bytes, into @skb: header and payload. */
++static void kwvsock_rx_copy(struct sk_buff *skb, u32 len)
++{
++	if (!skb_is_nonlinear(skb)) {
++		/* The header lands in the headroom, the payload at skb->data. */
++		wasm_driver_vsock_recv(skb->head, len);
++		return;
++	}
++	wasm_driver_vsock_recv(kwvsock.rx_bounce, len);
++	memcpy(skb->head, kwvsock.rx_bounce, VIRTIO_VSOCK_SKB_HEADROOM);
++	/* skb_store_bits() goes by the length, which is set again later. */
++	skb->len = skb->data_len;
++	skb_store_bits(skb, 0, kwvsock.rx_bounce + VIRTIO_VSOCK_SKB_HEADROOM, skb->data_len);
++	skb->len = 0;
++}
++
++static void kwvsock_rx_work(struct kthread_work *work)
++{
++	unsigned int noreclaim;
 +	int n;
 +
-+	for (n = 0; n < KWVSOCK_RX_BATCH; n++) {
++	for (n = 0; n < KWVSOCK_BATCH; n++) {
 +		u32 len = wasm_driver_vsock_rx_len(), payload;
 +		struct virtio_vsock_hdr *hdr;
 +		struct sk_buff *skb;
 +
 +		if (!len)
-+			return;
++			break;
 +		if (len < sizeof(*hdr) || len > KWVSOCK_RX_MAX) {
 +			wasm_driver_vsock_recv(NULL, 0);
 +			kwvsock.rx_dropped++;
 +			continue;
 +		}
-+		skb = virtio_vsock_alloc_linear_skb(len, GFP_KERNEL);
++		skb = kwvsock_rx_alloc(len);
 +		if (!skb) {
 +			/* The host keeps the packet: try again a little later. */
-+			queue_delayed_work_on(KWVSOCK_CPU, system_percpu_wq,
-+					      &kwvsock.rx_work, msecs_to_jiffies(10));
-+			return;
++			kthread_queue_delayed_work(kwvsock.rx_worker, &kwvsock.rx_work,
++						   msecs_to_jiffies(10));
++			break;
 +		}
-+		/* The header lands in the headroom, the payload at skb->data. */
-+		wasm_driver_vsock_recv(skb->head, len);
++		kwvsock_rx_copy(skb, len);
 +		hdr = virtio_vsock_hdr(skb);
 +		payload = le32_to_cpu(hdr->len);
 +		if (payload != len - sizeof(*hdr)) {
@@ -363,18 +443,28 @@ new file mode 100644
 +		if (payload)
 +			virtio_vsock_skb_put(skb, payload);
 +		virtio_transport_deliver_tap_pkt(skb);
-+		/* NULL: global mode, as virtio-vsock (no local-mode namespaces). */
++		/*
++		 * NULL: global mode, as virtio-vsock (no local-mode namespaces).
++		 * The few small allocations below (an answer, a connection's
++		 * socket) must not wait for memory either.
++		 */
++		noreclaim = memalloc_noreclaim_save();
 +		virtio_transport_recv_pkt(&kwvsock_transport, skb, NULL);
++		memalloc_noreclaim_restore(noreclaim);
 +	}
-+	/* More may be queued: let other work run first. */
-+	mod_delayed_work_on(KWVSOCK_CPU, system_percpu_wq, &kwvsock.rx_work, 0);
++	/* More may be queued: go on in a fresh item (the thread may park between). */
++	if (n == KWVSOCK_BATCH)
++		kthread_mod_delayed_work(kwvsock.rx_worker, &kwvsock.rx_work, 0);
++	/* Equal SCHED_FIFO threads take no turns: let a waiting send go first. */
++	if (task_is_running(kwvsock.tx_worker->task))
++		yield();
 +}
 +
 +static irqreturn_t kwvsock_irq(int irq, void *dev_id)
 +{
-+	mod_delayed_work_on(KWVSOCK_CPU, system_percpu_wq, &kwvsock.rx_work, 0);
++	kthread_mod_delayed_work(kwvsock.rx_worker, &kwvsock.rx_work, 0);
 +	if (!skb_queue_empty_lockless(&kwvsock.tx_queue))
-+		queue_work_on(KWVSOCK_CPU, system_percpu_wq, &kwvsock.tx_work);
++		kthread_queue_work(kwvsock.tx_worker, &kwvsock.tx_work);
 +	return IRQ_HANDLED;
 +}
 +
@@ -418,27 +508,58 @@ new file mode 100644
 +	}
 +
 +	skb_queue_head_init(&kwvsock.tx_queue);
-+	INIT_WORK(&kwvsock.tx_work, kwvsock_tx_work);
-+	INIT_DELAYED_WORK(&kwvsock.rx_work, kwvsock_rx_work);
++	kthread_init_work(&kwvsock.tx_work, kwvsock_tx_work);
++	kthread_init_delayed_work(&kwvsock.rx_work, kwvsock_rx_work);
 +	kwvsock.tx_bounce = kvmalloc(VIRTIO_VSOCK_MAX_PKT_BUF_SIZE, GFP_KERNEL);
-+	if (!kwvsock.tx_bounce)
-+		return -ENOMEM;
++	kwvsock.rx_bounce = kvmalloc(KWVSOCK_RX_MAX, GFP_KERNEL);
++	err = -ENOMEM;
++	if (!kwvsock.tx_bounce || !kwvsock.rx_bounce)
++		goto err_free;
++	kwvsock.rx_worker = kwvsock_worker("kwvsock-rx");
++	if (IS_ERR(kwvsock.rx_worker)) {
++		err = PTR_ERR(kwvsock.rx_worker);
++		goto err_free;
++	}
++	kwvsock.tx_worker = kwvsock_worker("kwvsock-tx");
++	if (IS_ERR(kwvsock.tx_worker)) {
++		err = PTR_ERR(kwvsock.tx_worker);
++		goto err_rx_worker;
++	}
++	/*
++	 * Not on one CPU: a default-policy reader that a SCHED_FIFO thread
++	 * wakes gets no wakeup preemption check, so it waits there until the
++	 * slice of the busy task the thread interrupted ends. The other CPUs
++	 * come up after boot: ask how many there can be, not how many run.
++	 */
++	if (num_possible_cpus() > 1) {
++		sched_set_fifo(kwvsock.rx_worker->task);
++		sched_set_fifo(kwvsock.tx_worker->task);
++	}
 +
 +	err = request_irq(WASM_IRQ_VSOCK, kwvsock_irq, 0, "kwvsock", &kwvsock);
 +	if (err)
-+		goto err_free;
++		goto err_workers;
 +	err = vsock_core_register(&kwvsock_transport.transport, VSOCK_TRANSPORT_F_G2H);
 +	if (err)
 +		goto err_irq;
 +	kw_park_register_restore_notifier(&kwvsock_restore_nb);
 +	pr_info("kwvsock: host vsock, guest CID %u\n", KWVSOCK_GUEST_CID);
 +	/* Packets may have been queued before the handler existed. */
-+	queue_delayed_work_on(KWVSOCK_CPU, system_percpu_wq, &kwvsock.rx_work, 0);
++	kthread_queue_delayed_work(kwvsock.rx_worker, &kwvsock.rx_work, 0);
 +	return 0;
 +
 +err_irq:
 +	free_irq(WASM_IRQ_VSOCK, &kwvsock);
++	/* The IRQ may have queued them, and rx_work may have armed its retry. */
++	kthread_cancel_delayed_work_sync(&kwvsock.rx_work);
++	kthread_cancel_work_sync(&kwvsock.tx_work);
++	skb_queue_purge(&kwvsock.tx_queue);
++err_workers:
++	kthread_destroy_worker(kwvsock.tx_worker);
++err_rx_worker:
++	kthread_destroy_worker(kwvsock.rx_worker);
 +err_free:
++	kvfree(kwvsock.rx_bounce);
 +	kvfree(kwvsock.tx_bounce);
 +	return err;
 +}

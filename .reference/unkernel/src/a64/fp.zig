@@ -6,12 +6,13 @@
 //! compare, conditional select, and FP immediate (FMOV).
 //!
 //! Everything of ARMv8.0 is implemented for single and double precision,
-//! plus FCVT to and from half precision. The arithmetic and all Arm rules
-//! (NaNs, FPCR.FZ/DN/AHP/RMode, flags) are fparith.zig. ILLEGAL: half
-//! precision arithmetic and moves (ftype 11: FEAT_FP16), FRINT32/64[ZX]
-//! (FEAT_FRINTTS), BFCVT (FEAT_BF16) and every
-//! unallocated encoding. A scalar result zeroes the rest of the V
-//! register; FPSR is updated once, at the end.
+//! plus FCVT to and from half precision, and every form for half precision
+//! (ftype 11) behind the FP16 feature (FEAT_FP16). The arithmetic and all
+//! Arm rules (NaNs, FPCR.FZ/FZ16/DN/AHP/RMode, flags) are fparith.zig.
+//! ILLEGAL: the half precision forms while FP16 is off, FRINT32/64[ZX]
+//! (FEAT_FRINTTS), BFCVT (FEAT_BF16) and every unallocated encoding. A
+//! scalar result zeroes the rest of the V register; FPSR is updated once,
+//! at the end.
 
 const std = @import("std");
 const c = @import("common.zig");
@@ -36,6 +37,25 @@ pub fn exec(s: c.St, inst: u32) c.Error!c.Exit {
 }
 
 // ---- operands ------------------------------------------------------------------
+
+/// The operand format of ftype: single (00), double (01) or, with FEAT_FP16,
+/// half (11).
+const Ft = enum { s, d, h };
+fn ftOf(s: c.St, ftype: u32) ?Ft {
+    return switch (ftype) {
+        0 => .s,
+        1 => .d,
+        3 => if (c.has(s, .fp16)) .h else null,
+        else => null, // 10 unallocated (BFloat16 only in BFCVT)
+    };
+}
+fn Bits(comptime f: Ft) type {
+    return switch (f) {
+        .s => u32,
+        .d => u64,
+        .h => u16,
+    };
+}
 
 /// The scalar FP register n in format B (the low bits of Vn).
 inline fn get(comptime B: type, s: c.St, n: u32) B {
@@ -74,6 +94,10 @@ fn intConv(s: c.St, inst: u32) c.Error!c.Exit {
             0b0_00_00 => if (to_gpr) c.setX(s, d, c.vs(s, n)) else c.setVs(s, d, c.wr(s, n)),
             0b1_01_00 => if (to_gpr) c.setX(s, d, c.vd(s, n)) else c.setVd(s, d, c.xr(s, n)),
             0b1_10_01 => if (to_gpr) c.setX(s, d, c.lane(u64, c.vq(s, n), 1)) else c.setVq(s, d, c.setLane(u64, c.vq(s, d), 1, c.xr(s, n))),
+            0b0_11_00, 0b1_11_00 => { // Wd/Xd from Hn (zero-extended), Hd from Wn/Xn
+                if (!c.has(s, .fp16)) return c.ill(s, inst);
+                if (to_gpr) c.setX(s, d, c.vh(s, n)) else c.setVh(s, d, @truncate(c.xr(s, n)));
+            },
             0b0_01_11 => {
                 if (!to_gpr or !c.has(s, .jscvt)) return c.ill(s, inst);
                 var fl: u32 = 0;
@@ -82,11 +106,11 @@ fn intConv(s: c.St, inst: u32) c.Error!c.Exit {
                 s.r.nzcv = if (r.exact) c.Z else 0;
                 raise(s, fl);
             },
-            else => return c.ill(s, inst), // half precision (FEAT_FP16), unallocated
+            else => return c.ill(s, inst), // unallocated
         }
         return .next;
     }
-    if (ftype > 1) return c.ill(s, inst); // 10 unallocated, 11 FEAT_FP16
+    const ft = ftOf(s, ftype) orelse return c.ill(s, inst);
     switch (opcode) {
         0, 1 => { // FCVT[NPMZ][SU]: rmode is the rounding
             const rnd: fa.Rounding = switch (rm) {
@@ -95,15 +119,15 @@ fn intConv(s: c.St, inst: u32) c.Error!c.Exit {
                 2 => .neginf,
                 else => .zero,
             };
-            toInt(s, ftype, sf, d, n, 0, opcode == 1, rnd);
+            toInt(s, ft, sf, d, n, 0, opcode == 1, rnd);
         },
         2, 3 => { // SCVTF, UCVTF
             if (rm != 0) return c.ill(s, inst);
-            fromInt(s, ftype, sf, d, n, 0, opcode == 3);
+            fromInt(s, ft, sf, d, n, 0, opcode == 3);
         },
         4, 5 => { // FCVTA[SU]
             if (rm != 0) return c.ill(s, inst);
-            toInt(s, ftype, sf, d, n, 0, opcode == 5, .tieaway);
+            toInt(s, ft, sf, d, n, 0, opcode == 5, .tieaway);
         },
         else => unreachable,
     }
@@ -117,41 +141,39 @@ fn fixedConv(s: c.St, inst: u32) c.Error!c.Exit {
     const ftype = c.bits(inst, 23, 22);
     const scale = c.bits(inst, 15, 10);
     if (!sf and scale < 32) return c.ill(s, inst); // more fraction bits than a W register has
-    if (ftype > 1) return c.ill(s, inst); // 10 unallocated, 11 FEAT_FP16
+    const ft = ftOf(s, ftype) orelse return c.ill(s, inst);
     const fbits = 64 - scale;
     const d = c.rd(inst);
     const n = c.rn(inst);
     const unsigned = c.bit(inst, 16);
     switch (c.bits(inst, 20, 16)) {
-        0b00_010, 0b00_011 => fromInt(s, ftype, sf, d, n, fbits, unsigned), // SCVTF, UCVTF
-        0b11_000, 0b11_001 => toInt(s, ftype, sf, d, n, fbits, unsigned, .zero), // FCVTZS, FCVTZU
+        0b00_010, 0b00_011 => fromInt(s, ft, sf, d, n, fbits, unsigned), // SCVTF, UCVTF
+        0b11_000, 0b11_001 => toInt(s, ft, sf, d, n, fbits, unsigned, .zero), // FCVTZS, FCVTZU
         else => return c.ill(s, inst),
     }
     return .next;
 }
 
-/// FCVT*[SU], FCVTZ[SU] (fixed point): Sn or Dn to Wd or Xd.
-fn toInt(s: c.St, ftype: u32, sf: bool, d: u32, n: u32, fbits: u32, unsigned: bool, rnd: fa.Rounding) void {
+/// FCVT*[SU], FCVTZ[SU] (fixed point): Hn, Sn or Dn to Wd or Xd.
+fn toInt(s: c.St, ft: Ft, sf: bool, d: u32, n: u32, fbits: u32, unsigned: bool, rnd: fa.Rounding) void {
     var fl: u32 = 0;
     const size: u7 = if (sf) 64 else 32;
-    const r = if (ftype == 0)
-        fa.toFixed(u32, get(u32, s, n), fbits, unsigned, size, rnd, fpcr(s), &fl)
-    else
-        fa.toFixed(u64, get(u64, s, n), fbits, unsigned, size, rnd, fpcr(s), &fl);
+    const r = switch (ft) {
+        inline else => |f| fa.toFixed(Bits(f), get(Bits(f), s, n), fbits, unsigned, size, rnd, fpcr(s), &fl),
+    };
     c.setX(s, d, r); // zero-extended from 32 bits for Wd
     raise(s, fl);
 }
 
-/// SCVTF, UCVTF (integer and fixed point): Wn or Xn (/ 2^fbits) to Sd or
-/// Dd, rounded as FPCR says.
-fn fromInt(s: c.St, ftype: u32, sf: bool, d: u32, n: u32, fbits: u32, unsigned: bool) void {
+/// SCVTF, UCVTF (integer and fixed point): Wn or Xn (/ 2^fbits) to Hd, Sd
+/// or Dd, rounded as FPCR says.
+fn fromInt(s: c.St, ft: Ft, sf: bool, d: u32, n: u32, fbits: u32, unsigned: bool) void {
     var fl: u32 = 0;
     const size: u7 = if (sf) 64 else 32;
     const v = c.xr(s, n);
-    if (ftype == 0)
-        put(u32, s, d, fa.fromFixed(u32, v, size, fbits, unsigned, rmode(s), fpcr(s), &fl))
-    else
-        put(u64, s, d, fa.fromFixed(u64, v, size, fbits, unsigned, rmode(s), fpcr(s), &fl));
+    switch (ft) {
+        inline else => |f| put(Bits(f), s, d, fa.fromFixed(Bits(f), v, size, fbits, unsigned, rmode(s), fpcr(s), &fl)),
+    }
     raise(s, fl);
 }
 
@@ -182,10 +204,8 @@ fn dp1(s: c.St, inst: u32) c.Error!c.Exit {
         raise(s, fl);
         return .next;
     }
-    return switch (ftype) {
-        0 => dp1T(u32, s, inst, opcode, d, n),
-        1 => dp1T(u64, s, inst, opcode, d, n),
-        else => c.ill(s, inst), // 10 unallocated, 11 FEAT_FP16
+    return switch (ftOf(s, ftype) orelse return c.ill(s, inst)) {
+        inline else => |f| dp1T(Bits(f), s, inst, opcode, d, n),
     };
 }
 
@@ -223,10 +243,8 @@ fn compare(s: c.St, inst: u32) c.Error!c.Exit {
     const n = c.rn(inst);
     const m = c.rm(inst);
     var fl: u32 = 0;
-    s.r.nzcv = switch (c.bits(inst, 23, 22)) {
-        0 => fa.compare(u32, get(u32, s, n), if (zero) 0 else get(u32, s, m), signal, fpcr(s), &fl),
-        1 => fa.compare(u64, get(u64, s, n), if (zero) 0 else get(u64, s, m), signal, fpcr(s), &fl),
-        else => return c.ill(s, inst),
+    s.r.nzcv = switch (ftOf(s, c.bits(inst, 23, 22)) orelse return c.ill(s, inst)) {
+        inline else => |f| fa.compare(Bits(f), get(Bits(f), s, n), if (zero) 0 else get(Bits(f), s, m), signal, fpcr(s), &fl),
     };
     raise(s, fl);
     return .next;
@@ -235,8 +253,7 @@ fn compare(s: c.St, inst: u32) c.Error!c.Exit {
 /// FP conditional compare: FCCMP, FCCMPE
 /// (`M 0 S 11110 ftype 1 Rm cond 01 Rn op nzcv`).
 fn condCompare(s: c.St, inst: u32) c.Error!c.Exit {
-    const ftype = c.bits(inst, 23, 22);
-    if (ftype > 1) return c.ill(s, inst);
+    const ft = ftOf(s, c.bits(inst, 23, 22)) orelse return c.ill(s, inst);
     if (!c.condHolds(s.r.nzcv, @intCast(c.bits(inst, 15, 12)))) {
         s.r.nzcv = c.bits(inst, 3, 0) << 28;
         return .next;
@@ -245,10 +262,9 @@ fn condCompare(s: c.St, inst: u32) c.Error!c.Exit {
     const n = c.rn(inst);
     const m = c.rm(inst);
     var fl: u32 = 0;
-    s.r.nzcv = if (ftype == 0)
-        fa.compare(u32, get(u32, s, n), get(u32, s, m), signal, fpcr(s), &fl)
-    else
-        fa.compare(u64, get(u64, s, n), get(u64, s, m), signal, fpcr(s), &fl);
+    s.r.nzcv = switch (ft) {
+        inline else => |f| fa.compare(Bits(f), get(Bits(f), s, n), get(Bits(f), s, m), signal, fpcr(s), &fl),
+    };
     raise(s, fl);
     return .next;
 }
@@ -257,10 +273,11 @@ fn condCompare(s: c.St, inst: u32) c.Error!c.Exit {
 
 /// FP conditional select: FCSEL (`M 0 S 11110 ftype 1 Rm cond 11 Rn Rd`).
 fn condSelect(s: c.St, inst: u32) c.Error!c.Exit {
-    const ftype = c.bits(inst, 23, 22);
-    if (ftype > 1) return c.ill(s, inst);
+    const ft = ftOf(s, c.bits(inst, 23, 22)) orelse return c.ill(s, inst);
     const src = if (c.condHolds(s.r.nzcv, @intCast(c.bits(inst, 15, 12)))) c.rn(inst) else c.rm(inst);
-    if (ftype == 0) put(u32, s, c.rd(inst), get(u32, s, src)) else put(u64, s, c.rd(inst), get(u64, s, src));
+    switch (ft) {
+        inline else => |f| put(Bits(f), s, c.rd(inst), get(Bits(f), s, src)),
+    }
     return .next;
 }
 
@@ -268,10 +285,8 @@ fn condSelect(s: c.St, inst: u32) c.Error!c.Exit {
 fn imm(s: c.St, inst: u32) c.Error!c.Exit {
     if (c.bits(inst, 9, 5) != 0) return c.ill(s, inst);
     const imm8: u8 = @intCast(c.bits(inst, 20, 13));
-    switch (c.bits(inst, 23, 22)) {
-        0 => put(u32, s, c.rd(inst), fa.expandImm(u32, imm8)),
-        1 => put(u64, s, c.rd(inst), fa.expandImm(u64, imm8)),
-        else => return c.ill(s, inst),
+    switch (ftOf(s, c.bits(inst, 23, 22)) orelse return c.ill(s, inst)) {
+        inline else => |f| put(Bits(f), s, c.rd(inst), fa.expandImm(Bits(f), imm8)),
     }
     return .next;
 }
@@ -283,10 +298,8 @@ fn imm(s: c.St, inst: u32) c.Error!c.Exit {
 fn dp2(s: c.St, inst: u32) c.Error!c.Exit {
     const opcode = c.bits(inst, 15, 12);
     if (opcode > 8) return c.ill(s, inst);
-    return switch (c.bits(inst, 23, 22)) {
-        0 => dp2T(u32, s, inst, opcode),
-        1 => dp2T(u64, s, inst, opcode),
-        else => c.ill(s, inst),
+    return switch (ftOf(s, c.bits(inst, 23, 22)) orelse return c.ill(s, inst)) {
+        inline else => |f| dp2T(Bits(f), s, inst, opcode),
     };
 }
 
@@ -315,10 +328,8 @@ fn dp2T(comptime B: type, s: c.St, inst: u32, opcode: u32) c.Exit {
 /// FP data-processing (3 source): FMADD, FMSUB, FNMADD, FNMSUB
 /// (`M 0 S 11111 ftype o1 Rm o0 Ra Rn Rd`).
 fn dp3(s: c.St, inst: u32) c.Error!c.Exit {
-    return switch (c.bits(inst, 23, 22)) {
-        0 => dp3T(u32, s, inst),
-        1 => dp3T(u64, s, inst),
-        else => c.ill(s, inst),
+    return switch (ftOf(s, c.bits(inst, 23, 22)) orelse return c.ill(s, inst)) {
+        inline else => |f| dp3T(Bits(f), s, inst),
     };
 }
 
@@ -344,9 +355,8 @@ test "a64 fp: encodings outside ARMv8.0 FP stay ILLEGAL, results zero the V regi
     var m = try mach.Machine.init(t.allocator);
     defer m.deinit();
     for ([_]u32{
-        0x1ee22800, // fadd h0, h0, h2 (FEAT_FP16)
-        0x1ee04000, // fmov h0, h0 (FEAT_FP16)
-        0x1ee20000, // scvtf h0, w0 (FEAT_FP16)
+        0x1ee0a800, // dp2 opcode 1010, ftype 11
+        0x1ec00000, // fixed point, ftype 11, rmode 00 opcode 000
         0x1e7f0000, // reserved neighbour of FJCVTZS
         0x1e284000, // frint32z s0, s0 (FEAT_FRINTTS)
         0x1e634000, // bfcvt h0, s0 (FEAT_BF16)
@@ -379,6 +389,27 @@ test "a64 fp: encodings outside ARMv8.0 FP stay ILLEGAL, results zero the V regi
     _ = m.run(1);
     try t.expectEqual(@as(u128, 0x7fc0_0000), m.regs.v[0]);
     try t.expectEqual(c.FPSR_IOC, m.regs.fpsr);
+    // half precision (FP16): the quiet NaN, the rest zero; ILLEGAL while FP16 is off
+    m.regs.v[1] = std.math.maxInt(u128);
+    m.regs.v[2] = 0x4000; // 2.0
+    m.regs.fpcr = 0;
+    m.regs.fpsr = 0;
+    m.code(0x13000, &.{0x1ee22820}); // fadd h0, h1, h2
+    _ = m.run(1);
+    try t.expectEqual(@as(u128, 0xffff), m.regs.v[0]);
+    try t.expectEqual(@as(u32, 0), m.regs.fpsr);
+    _ = @import("run.zig").setIsa(m.cpu, c.implemented & ~c.featureBit(.fp16));
+    for ([_]u32{
+        0x1ee22800, // fadd h0, h0, h2
+        0x1ee04000, // fmov h0, h0
+        0x1ee20000, // scvtf h0, w0
+        0x1ee60000, // fmov w0, h0
+        0x1ee01000, // fmov h0, #2.0
+        0x1ee22000, // fcmp h0, h2
+    }) |w| {
+        m.code(0x14000, &.{w});
+        try t.expectEqual(@as(u32, mach.EV_ILLEGAL), m.run(10));
+    }
 }
 
 test "a64 jit: FJCVTZS modulo result, exact flag and cumulative exceptions" {

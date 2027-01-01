@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 15 Dec 2026 12:00:00 +0000
+Subject: [PATCH] drm: allow compat ABIs with four-byte u64 alignment
+
+drm_ioc32.c translates struct drm_mode_fb_cmd2 (DRM_IOCTL_MODE_ADDFB2)
+and struct drm_update_draw for 32-bit tasks only when CONFIG_X86 is set.
+Their compat layouts differ from the native ones because i386 aligns u64
+to four bytes, which is what CONFIG_COMPAT_FOR_U64_ALIGNMENT says: test
+that instead. On x86 the two agree (drm_ioc32.c is built only with
+CONFIG_COMPAT); arch/wasm, whose compat tasks are i386 ones, now gets the
+translations, without which an i386 ADDFB2 reads modifier[] four bytes
+off.
+---
+ drivers/gpu/drm/drm_ioc32.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/drm_ioc32.c b/drivers/gpu/drm/drm_ioc32.c
+--- a/drivers/gpu/drm/drm_ioc32.c
++++ b/drivers/gpu/drm/drm_ioc32.c
+@@ -223,7 +223,7 @@ static int compat_drm_getstats(struct file *file, unsigned int cmd,
+ 	return 0;
+ }
+ 
+-#if defined(CONFIG_X86)
++#if defined(CONFIG_COMPAT_FOR_U64_ALIGNMENT)
+ typedef struct drm_update_draw32 {
+ 	drm_drawable_t handle;
+ 	unsigned int type;
+@@ -286,7 +286,7 @@ static int compat_drm_wait_vblank(struct file *file, unsigned int cmd,
+ 	return err;
+ }
+ 
+-#if defined(CONFIG_X86)
++#if defined(CONFIG_COMPAT_FOR_U64_ALIGNMENT)
+ typedef struct drm_mode_fb_cmd232 {
+ 	u32 fb_id;
+ 	u32 width;
+@@ -337,11 +337,11 @@ static struct {
+ 	DRM_IOCTL32_DEF(DRM_IOCTL_GET_CLIENT, compat_drm_getclient),
+ 	DRM_IOCTL32_DEF(DRM_IOCTL_GET_STATS, compat_drm_getstats),
+ 	DRM_IOCTL32_DEF(DRM_IOCTL_SET_UNIQUE, compat_drm_setunique),
+-#if defined(CONFIG_X86)
++#if defined(CONFIG_COMPAT_FOR_U64_ALIGNMENT)
+ 	DRM_IOCTL32_DEF(DRM_IOCTL_UPDATE_DRAW, compat_drm_update_draw),
+ #endif
+ 	DRM_IOCTL32_DEF(DRM_IOCTL_WAIT_VBLANK, compat_drm_wait_vblank),
+-#if defined(CONFIG_X86)
++#if defined(CONFIG_COMPAT_FOR_U64_ALIGNMENT)
+ 	DRM_IOCTL32_DEF(DRM_IOCTL_MODE_ADDFB2, compat_drm_mode_addfb2),
+ #endif
+ };

@@ -6,7 +6,8 @@
  * uses (a_ll/a_sc = LDAXR/STLXR, a_cas, a_swap, a_fetch_add), LDXR/STXR of
  * every size, 128-bit CAS by LDAXP/STLXP, the monitor rules qemu and kwemu
  * share (STXR fails without LDXR, after CLREX, on another address), LDAR/
- * STLR, NZCV/FPCR/FPSR/TPIDR_EL0 round trips, CNTVCT_EL0, DC ZVA over a
+ * STLR, LDAPR, LDAPUR/STLUR (FEAT_LRCPC2) of every size and extension,
+ * NZCV/FPCR/FPSR/TPIDR_EL0 round trips, CNTVCT_EL0, DC ZVA over a
  * buffer, and new code made visible by DC CVAU + IC IVAU.
  *
  * Self-checking (exit status 1 on a failed CHECK) and prints only what is
@@ -136,8 +137,12 @@ static void musl_patterns(void) {
 #define STL(sfx, reg, p, v) __asm__ volatile("stlr" sfx " %" reg "1, [%0]" : : "r"(p), "r"((u64)(v)) : "memory")
 /* LDAPR (FEAT_LRCPC), which kwemu runs as LDAR without advertising it */
 #define LDAP(sfx, reg, p) ({ u64 _v; __asm__ volatile(".arch_extension rcpc\n\tldapr" sfx " %" reg "0, [%1]" : "=&r"(_v) : "r"(p) : "memory"); _v; })
+/* LDAPUR and STLUR (FEAT_LRCPC2, ARMv8.4; LLVM has no .arch_extension for them) */
+#define LDAPU(insn, reg, p, off) ({ u64 _v; __asm__ volatile(".arch armv8.4-a\n\t" insn " %" reg "0, [%1, #" #off "]" : "=&r"(_v) : "r"(p) : "memory"); _v; })
+#define STLU(insn, reg, p, off, v) __asm__ volatile(".arch armv8.4-a\n\t" insn " %" reg "1, [%0, #" #off "]" : : "r"(p), "r"((u64)(v)) : "memory")
 
 static u64 mem[8] __attribute__((aligned(64)));
+static u64 big[64] __attribute__((aligned(64)));
 
 static void sizes(void) {
     u8 *b = (u8 *)mem;
@@ -196,6 +201,34 @@ static void sizes(void) {
                      : "=&r"(p4) : "r"(0xfedcba9876543210ull) : "memory");
     printf("ldapr                            %llx %llx %llx %llx %llx\n", (unsigned long long)p0, (unsigned long long)p1,
            (unsigned long long)p2, (unsigned long long)p3, (unsigned long long)p4);
+    /* LDAPUR*: every size, zero- and sign-extended (to X and to W), at
+     * negative and positive offsets; mem[5] = 0xdeadbeefcafef00d */
+    u8 *e = b + 48;
+    u64 u[12] = {
+        LDAPU("ldapurb", "w", e, -1), LDAPU("ldapursb", "x", e, -1), LDAPU("ldapursb", "w", e, -1),
+        LDAPU("ldapurh", "w", e, -2), LDAPU("ldapursh", "x", e, -2), LDAPU("ldapursh", "w", e, -2),
+        LDAPU("ldapur", "w", e, -4), LDAPU("ldapursw", "x", e, -4), LDAPU("ldapur", "x", e, -8),
+        LDAPU("ldapursb", "x", e, -7), LDAPU("ldapursh", "w", e, 2), LDAPU("ldapur", "x", e, 8),
+    };
+    printf("ldapur                          ");
+    for (int i = 0; i < 12; i++) printf(" %llx", (unsigned long long)u[i]);
+    printf("\n");
+    /* STLUR*: every size, the offset extremes (-256, 255), XZR, an SP base */
+    u8 *g = (u8 *)big + 256;
+    STLU("stlurb", "w", g, -1, 0x1ab);
+    STLU("stlurh", "w", g, 2, 0x2cdef);
+    STLU("stlur", "w", g, 4, 0x3456789ab);
+    STLU("stlur", "x", g, 248, 0xfedcba9876543210ull);
+    STLU("stlurb", "w", g, 255, 0x1cd);
+    STLU("stlur", "x", g, -256, 0x0f1e2d3c4b5a6978ull);
+    big[26] = big[40] = ~0ull;
+    __asm__ volatile(".arch armv8.4-a\n\tstlur xzr, [%0, #64]\n\tstlurh wzr, [%0, #-48]" : : "r"(g) : "memory");
+    u64 x0 = LDAPU("ldapur", "x", g, -256), x1 = LDAPU("ldapur", "x", g, 248), x2;
+    __asm__ volatile(".arch armv8.4-a\n\tsub sp, sp, #32\n\tstlur %1, [sp, #8]\n\tldapursw %0, [sp, #12]\n\tadd sp, sp, #32"
+                     : "=&r"(x2) : "r"(0x8000000112345678ull) : "memory");
+    printf("stlur                            %llx %llx %llx %llx %llx %llx %llx %llx %llx\n", (unsigned long long)big[0],
+           (unsigned long long)big[26], (unsigned long long)big[31], (unsigned long long)big[32], (unsigned long long)big[40],
+           (unsigned long long)big[63], (unsigned long long)x0, (unsigned long long)x1, (unsigned long long)x2);
 }
 
 /* ---- pairs ---------------------------------------------------------------------- */

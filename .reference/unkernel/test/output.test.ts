@@ -32,3 +32,14 @@ test("the backlog keeps the last MiB of output in order, and copies small chunks
 	// A chunk costs some 230 bytes of heap besides its bytes, and a first read of many is slow.
 	assert.ok(chunks.length < 1000, `${chunks.length} chunks for ${kept.length} bytes`);
 });
+
+test("a cancelled stream takes no more output; listeners still get it", async () => {
+	const out = new ConsoleOutput();
+	let heard = 0;
+	out.listen(() => heard++);
+	out.emit(Uint8Array.of(1));
+	await out.stream.cancel();
+	out.emit(Uint8Array.of(2));
+	assert.equal(heard, 2);
+	out.close();
+});

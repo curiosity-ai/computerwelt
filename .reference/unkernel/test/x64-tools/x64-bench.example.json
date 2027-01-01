@@ -1,0 +1,14 @@
+{
+  "_license": "SPDX-License-Identifier: MIT",
+  "_copyright": "Copyright (C) 2026 Jeremy Su",
+  "rounds": 5,
+  "variants": [
+    { "name": "decoded", "mode": "decoded", "prefix": "zig-out" },
+    { "name": "chain", "mode": "jit", "prefix": "zig-out", "jit": { "chain": true, "v2": false, "tail": true, "simd": true } },
+    { "name": "v2-chain", "mode": "jit", "prefix": "zig-out", "jit": { "chain": true, "v2": true, "tail": true, "simd": true } }
+  ],
+  "workloads": [
+    { "name": "x64-fib", "elf": "zig-out/guest/x64/kbench.elf", "args": ["fib", "30"] },
+    { "name": "i386-sha", "elf": "zig-out/guest/i386/kbench.elf", "args": ["sha", "1"] }
+  ]
+}

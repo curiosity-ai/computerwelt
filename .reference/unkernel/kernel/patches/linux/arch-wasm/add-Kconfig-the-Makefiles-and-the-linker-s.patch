@@ -1,0 +1,481 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sun, 15 Nov 2026 10:16:09 +0000
+Subject: [PATCH] arch/wasm: add Kconfig, the Makefiles and the linker script
+
+arch/wasm is for a kernel compiled to one wasm64 (memory64) module with
+clang and linked with wasm-ld, whose user mode is unmodified arm64
+(AArch64) Linux ELF, run by kwemu, a software CPU linked into the kernel
+(KWEMU=libkwemu.a). hvc_wasm is the console. The same tree builds a UP
+kernel and an SMP one (CONFIG_SMP, kw_smp.config: one instance of the
+module per CPU, each in its own host thread, on one shared memory).
+
+Based on Joel Severin's linux-wasm port ("wasm: Add support for Wasm
+(WebAssembly)" and "wasm: hvc: Add Wasm console support", WIP v4,
+joelseverin/linux branch wasm-7.0). The arch/wasm patches keep that port's
+build integration, low-level headers (atomics, barriers, cmpxchg, string),
+linker script, boot and setup skeleton and hvc console, and leave out its
+NOMMU, Wasm-binfmt, SMP and wasm32 parts.
+
+This patch is the first of them: Kconfig, the Makefiles, the linker script
+and the asm offsets. The patches after it add one area each; the
+architecture builds once all of them are applied.
+
+KW_ATOMICS=1 builds with the wasm atomics feature; KW_SHARED_MEMORY=1,
+implied by SMP, also links against a shared imported memory.
+
+Co-developed-by: Joel Severin <joel.severin@icemanor.se>
+Signed-off-by: Pooya Parsa <pooya@pi0.io>
+---
+ arch/wasm/Kbuild               |   1 +
+ arch/wasm/Kconfig              | 120 +++++++++++++++++++++++++++++++++
+ arch/wasm/Kconfig.debug        |   1 +
+ arch/wasm/Makefile             |  64 ++++++++++++++++++
+ arch/wasm/include/asm/Kbuild   |  11 +++
+ arch/wasm/kernel/Makefile      |  31 +++++++++
+ arch/wasm/kernel/asm-offsets.c |  20 ++++++
+ arch/wasm/kernel/vmlinux.lds.S | 110 ++++++++++++++++++++++++++++++
+ arch/wasm/lib/Makefile         |   4 ++
+ arch/wasm/mm/Makefile          |   6 ++
+ scripts/Makefile.clang         |   1 +
+ 11 files changed, 369 insertions(+)
+ create mode 100644 arch/wasm/Kbuild
+ create mode 100644 arch/wasm/Kconfig
+ create mode 100644 arch/wasm/Kconfig.debug
+ create mode 100644 arch/wasm/Makefile
+ create mode 100644 arch/wasm/include/asm/Kbuild
+ create mode 100644 arch/wasm/kernel/Makefile
+ create mode 100644 arch/wasm/kernel/asm-offsets.c
+ create mode 100644 arch/wasm/kernel/vmlinux.lds.S
+ create mode 100644 arch/wasm/lib/Makefile
+ create mode 100644 arch/wasm/mm/Makefile
+
+diff --git a/arch/wasm/Kbuild b/arch/wasm/Kbuild
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/Kbuild
+@@ -0,0 +1 @@
++# SPDX-License-Identifier: GPL-2.0-only
+diff --git a/arch/wasm/Kconfig b/arch/wasm/Kconfig
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/Kconfig
+@@ -0,0 +1,120 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++menu "Wasm-specific options"
++
++#
++# Execution model (unkernel): the kernel is a single Wasm instance running
++# on one host thread. Kernel tasks are separate Wasm stacks switched with JSPI
++# (JavaScript Promise Integration). User mode is not Wasm: unmodified arm64
++# (AArch64) Linux ELF programs run on a software CPU ("kwemu", see
++# include/kw_emu.h in the unkernel repository) that walks the kernel's
++# Sv48-format page tables.
++#
++
++config WASM
++	bool
++	default y
++	select ARCH_NO_PREEMPT
++	# arm64 user ABI: clone(flags, newsp, ptid, tls, ctid), as on arm64.
++	# arm64's other ABI selects are for compat (AArch32) or BTI/GNU
++	# property notes, which this port does not have.
++	select CLONE_BACKWARDS
++	# seccomp filters see AUDIT_ARCH_AARCH64 and arm64's syscall numbers.
++	select HAVE_ARCH_SECCOMP_FILTER
++	# ptrace's regsets (arm64's), PTRACE_GET_SYSCALL_INFO, /proc/PID/syscall
++	select HAVE_ARCH_TRACEHOOK
++	select HAVE_VIRT_CPU_ACCOUNTING_GEN
++	select HAVE_CONTEXT_TRACKING_USER
++
++	select THREAD_INFO_IN_TASK
++	select GENERIC_CPU_DEVICES
++	select GENERIC_ENTRY
++	select GENERIC_IRQ_SHOW
++	select GENERIC_CLOCKEVENTS
++	select GENERIC_SCHED_CLOCK
++	select HAVE_SYSCALL_TRACEPOINTS
++	select ARCH_HAVE_PANIC_NOTIFY
++	select ARCH_USE_BUILTIN_BSWAP
++	select ARCH_HAS_UBSAN
++	select ARCH_HAS_SYSCALL_WRAPPER
++	select ARCH_WANT_DEFAULT_TOPDOWN_MMAP_LAYOUT
++	select ARCH_HAS_PTE_SPECIAL
++	select HAVE_PAGE_SIZE_4KB
++	select VMALLOC_FLAT
++	select CMA
++	select HAVE_ARCH_MMAP_RND_BITS
++	select LOCK_MM_AND_FIND_VMA
++	select GENERIC_SMP_IDLE_THREAD if SMP
++	select ARCH_USE_QUEUED_RWLOCKS if SMP
++	select ARCH_TASKS_STAY_ON_CPU if SMP
++
++# arm64 ELF userspace runs on the kwemu software CPU with real page tables
++# (fork, mmap, copy-on-write). The original linux-wasm NOMMU mode (programs
++# as Wasm modules) is not supported by this port.
++config MMU
++	def_bool y
++
++# One instance of the kernel module per CPU, each on its own host thread
++# (a worker), all on one shared memory (KW_SHARED_MEMORY in the arch
++# Makefile). A task's wasm stack lives in the thread that started it, so
++# a task stays on that CPU (ARCH_TASKS_STAY_ON_CPU) except where it can
++# start again on a fresh stack: a user task on its way to user mode, a
++# kthread at a restart point. Interrupts and IPIs are bits in a word per CPU,
++# polled at user slice ends, in idle, when interrupts are enabled and in
++# cpu_relax(). Host devices stay on CPU 0.
++config SMP
++	bool "Symmetric multi-processing (experimental)"
++	help
++	  Build a kernel that runs on as many CPUs as the host offers
++	  (wasm_cpu_count(), at most NR_CPUS). Needs a host that starts one
++	  worker per CPU and kwemu built with atomics
++	  (zig build -Dkwemu-atomics=true). Parking and snapshots
++	  (KW_PARK) work on SMP too; a snapshot restores only with the
++	  CPU count it was saved with.
++
++# Parking every task on demand (arch/wasm/kernel/park.c, linux/kw_park.h),
++# and the snapshots built on it (kernel.md, Parking).
++config KW_PARK
++	def_bool y
++
++config 64BIT
++	def_bool y
++
++config HZ
++	int
++	default 100
++
++config NR_CPUS
++	int "Maximum number of CPUs (2-32)" if SMP
++	range 2 32 if SMP
++	default 16 if SMP
++	default 1
++
++config GENERIC_CSUM
++	def_bool y
++
++config GENERIC_HWEIGHT
++	def_bool y
++
++config ARCH_HAVE_PANIC_NOTIFY
++	bool
++
++config KERNEL_START
++	hex "Kernel load address"
++	default "0x00010000"
++	help
++	  Address to load the kernel at. It is useful to leave a small area
++	  at the beginning of the memory to avoid dangling NULL pointers
++	  wreaking too much havoc.
++
++config ARCH_MMAP_RND_BITS_MIN
++	default 18
++
++config ARCH_MMAP_RND_BITS_MAX
++	default 24
++
++config PGTABLE_LEVELS
++	int
++	default 4
++
++endmenu
+diff --git a/arch/wasm/Kconfig.debug b/arch/wasm/Kconfig.debug
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/Kconfig.debug
+@@ -0,0 +1 @@
++# SPDX-License-Identifier: GPL-2.0-only
+diff --git a/arch/wasm/Makefile b/arch/wasm/Makefile
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/Makefile
+@@ -0,0 +1,64 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++KBUILD_DEFCONFIG := kw_defconfig
++
++# User mode is arm64.
++UTS_MACHINE := aarch64
++
++KCFLAGS += -nostdlib -fno-builtin
++KCFLAGS += -march=wasm64
++KAFLAGS += -march=wasm64
++KBUILD_LDFLAGS += -mwasm64
++
++# An SMP kernel (CONFIG_SMP) always links against a shared memory.
++ifeq ($(CONFIG_SMP),y)
++KW_SHARED_MEMORY := 1
++endif
++
++# Experimental (SMP groundwork; the kernel stays UP): KW_ATOMICS=1 builds
++# with the wasm atomics feature, so the __atomic_* builtins behind
++# atomic.h, cmpxchg.h and barrier.h become real atomic instructions.
++# KW_SHARED_MEMORY=1 (implies KW_ATOMICS=1) also links vmlinux against a
++# shared imported memory: every data segment becomes passive and
++# __wasm_init_memory (the start function) initialises them once. kwemu
++# (KWEMU=) must be built with atomics too (zig build -Dkwemu-atomics=true).
++ifeq ($(KW_SHARED_MEMORY),1)
++KW_ATOMICS := 1
++LDFLAGS_vmlinux += --shared-memory
++endif
++ifeq ($(KW_ATOMICS),1)
++KCFLAGS += -matomics -mbulk-memory
++KAFLAGS += -matomics -mbulk-memory
++endif
++
++# The module exports only what the host reads (unkernel's js/core): the
++# entry points and the function table, which kwemu's JIT fills, and the
++# addresses of wasm_host_irqs, linux_banner, _end and kw_prof. The rest
++# depends on the build: the other CPUs' entry points (SMP), the flag that
++# guards the data segments of a shared memory, and the counters of a kwemu
++# built with stats. kw_abi_version is for the build tools, which read the
++# number it returns from the module.
++LDFLAGS_vmlinux += --export-table
++LDFLAGS_vmlinux += --export=_start --export=ret_from_fork --export=kw_resume
++LDFLAGS_vmlinux += --export=wasm_host_irqs --export=linux_banner
++LDFLAGS_vmlinux += --export=_end --export=kw_prof
++LDFLAGS_vmlinux += --export-if-defined=kw_secondary_entry
++LDFLAGS_vmlinux += --export-if-defined=kw_secondary_resume
++LDFLAGS_vmlinux += --export-if-defined=__wasm_init_memory_flag
++LDFLAGS_vmlinux += --export-if-defined=kw_abi_version
++LDFLAGS_vmlinux += --export-if-defined=kw_debug_stats
++LDFLAGS_vmlinux += --export-if-defined=kw_debug_cpu_of_jit_buf
++
++core-y += arch/wasm/kernel/
++core-y += arch/wasm/mm/
++libs-y += arch/wasm/lib/
++
++# Prebuilt guest CPU emulator (wasm64 static library or relocatable object
++# from unkernel's `zig build`: zig-out/lib/libkwemu.a or kwemu.o).
++ifneq ($(KWEMU),)
++libs-y += $(KWEMU)
++endif
++
++define archhelp
++	echo  '* vmlinux        - Standard Wasm kernel (KWEMU=/path/libkwemu.a)'
++endef
+diff --git a/arch/wasm/include/asm/Kbuild b/arch/wasm/include/asm/Kbuild
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/Kbuild
+@@ -0,0 +1,11 @@
++# SPDX-License-Identifier: GPL-2.0-only
++syscall-y += syscall_table_64.h
++
++generic-y += asm-offsets.h
++generic-y += extable.h
++generic-y += kvm_para.h
++generic-y += qrwlock.h
++generic-y += spinlock_types.h
++generic-y += tlb.h
++generic-y += user.h
++generic-y += vmlinux.lds.h
+diff --git a/arch/wasm/kernel/Makefile b/arch/wasm/kernel/Makefile
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/Makefile
+@@ -0,0 +1,31 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++extra-y += vmlinux.lds
++
++obj-y += cpu.o
++obj-y += entry.o
++obj-y += head.o
++obj-y += irq.o
++obj-y += irqflags.o
++obj-$(CONFIG_KW_PARK) += park.o
++obj-y += process.o
++obj-y += prof.o
++obj-y += ptrace.o
++obj-y += random.o
++obj-y += reboot.o
++obj-y += setup.o
++obj-$(CONFIG_SMP) += smp.o wait.o
++obj-y += signal.o
++obj-y += sync.o
++obj-y += sys.o
++obj-y += syscall_table.o
++obj-y += time.o
++obj-y += traps.o
++obj-y += wasi.o
++
++# The kwemu guest CPU: linked from the unkernel Zig build when KWEMU= is
++# given (path to libkwemu.a or kwemu.o), otherwise a stub that cannot run
++# user code.
++ifeq ($(KWEMU),)
++obj-y += kwemu_stub.o
++endif
+diff --git a/arch/wasm/kernel/asm-offsets.c b/arch/wasm/kernel/asm-offsets.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/asm-offsets.c
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#define COMPILE_OFFSETS
++
++#include <linux/sched.h>
++#include <linux/kbuild.h>
++#include <asm/thread_info.h>
++#include <asm/ptrace.h>
++#include <asm/processor.h>
++
++void asm_offsets(void);
++
++void asm_offsets(void)
++{
++	DEFINE(_WASM_PAGE_SIZE, WASM_PAGE_SIZE);
++	OFFSET(TASK_STRUCT_STACK, task_struct, stack);
++	/* Kernel C stack starts below pt_regs at the top of the stack area. */
++	DEFINE(THREAD_STACK_START,
++	       ALIGN_DOWN(THREAD_SIZE - sizeof(struct pt_regs), STACK_ALIGN));
++}
+diff --git a/arch/wasm/kernel/vmlinux.lds.S b/arch/wasm/kernel/vmlinux.lds.S
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/vmlinux.lds.S
+@@ -0,0 +1,110 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <asm/asm-offsets.h>
++
++#include <asm/vmlinux.lds.h>
++#include <asm/thread_info.h>
++#include <asm/cache.h>
++#include <asm/page.h>
++
++/*
++ * The rudimentary linker script support in wasm-ld does not permit a section to
++ * be aligned directly. This workaround overcomes that limitation by immediately
++ * aligning the dot at the start of each section instead. Otherwise, it's
++ * functionally identical to the code in asm-generic/vmlinux.lds.h.
++ */
++#undef FW_LOADER_BUILT_IN_DATA
++#define FW_LOADER_BUILT_IN_DATA						\
++	. = ALIGN(8);							\
++	.builtin_fw : AT(ADDR(.builtin_fw) - LOAD_OFFSET) {		\
++		BOUNDED_SECTION_PRE_LABEL(.builtin_fw, _builtin_fw, __start, __end) \
++	}
++
++/*
++ * wasm-ld defines a symbol of the script only if an object refers to it or
++ * the module exports it, and an expression of the script can then not use
++ * one that is neither: nothing refers to __start_init_stack, so the end of
++ * the initial stack is taken from init_stack, which head.S uses. Otherwise
++ * identical to the code in asm-generic/vmlinux.lds.h.
++ */
++#undef INIT_TASK_DATA
++#define INIT_TASK_DATA(align)						\
++	. = ALIGN(align);						\
++	__start_init_stack = .;						\
++	init_thread_union = .;						\
++	init_stack = .;							\
++	KEEP(*(.data..init_thread_info))				\
++	. = init_stack + THREAD_SIZE;					\
++	__end_init_stack = .;
++
++/*
++ * Linker scripts in wasm-ld currently does not support alignment sorting.
++ */
++#define SORT_BY_ALIGNMENT(files) files
++
++SECTIONS
++{
++	/* To refer to addres 0 in assembly, but as a relocation. */
++	zeroptr = 0;
++
++	. = CONFIG_KERNEL_START;
++
++	__init_begin = .;
++	HEAD_TEXT_SECTION
++	INIT_TEXT_SECTION(PAGE_SIZE)
++	INIT_DATA_SECTION(16)
++	PERCPU_SECTION(L1_CACHE_BYTES)
++	__init_end = .;
++
++	.text : {
++		_text = .;
++		_stext = .;
++		TEXT_TEXT
++		SCHED_TEXT
++		LOCK_TEXT
++		KPROBES_TEXT
++		ENTRY_TEXT
++		IRQENTRY_TEXT
++		SOFTIRQENTRY_TEXT
++		_etext = .;
++	}
++
++	_sdata = .;
++	RO_DATA(PAGE_SIZE)
++	RW_DATA(L1_CACHE_BYTES, PAGE_SIZE, THREAD_SIZE)
++	/*
++	 * CPU 0's word of pending interrupts and its padding (irq.c). A section
++	 * that no rule here places goes behind _end, into memory that
++	 * setup_arch() gives to the page allocator.
++	 */
++	. = ALIGN(128);
++	.data..kw_irq0 : AT(ADDR(.data..kw_irq0) - LOAD_OFFSET) {
++		*(.data..kw_irq0)
++	}
++	_edata = .;
++
++	EXCEPTION_TABLE(16)
++
++	BSS_SECTION(0, 0, 0)
++	_end = .;
++
++	/*
++	 * Not MODINFO, an (INFO) output section, which wasm-ld cannot make: a
++	 * kernel without modules has no use for the modinfo of built-in code.
++	 */
++	/DISCARD/ : { *(.modinfo) }
++/*
++	Not supported by wasm-ld linker script hack:
++	STABS_DEBUG
++	DWARF_DEBUG
++	ELF_DETAILS
++*/
++
++	DISCARDS		// must be the last
++}
++
++/*
++ * Due to the way linker scripts are implemented in wasm-ld, any symbol-alias
++ * assignments have to happen after the symbol has been placed into the output.
++ */
++jiffies = jiffies_64;
+diff --git a/arch/wasm/lib/Makefile b/arch/wasm/lib/Makefile
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/lib/Makefile
+@@ -0,0 +1,4 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++lib-y += delay.o
++lib-y += multi3.o
+diff --git a/arch/wasm/mm/Makefile b/arch/wasm/mm/Makefile
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/mm/Makefile
+@@ -0,0 +1,6 @@
++# SPDX-License-Identifier: GPL-2.0-only
++
++obj-y += init.o
++obj-y += fault.o
++obj-y += sigpage.o
++obj-y += tlb.o
+diff --git a/scripts/Makefile.clang b/scripts/Makefile.clang
+--- a/scripts/Makefile.clang
++++ b/scripts/Makefile.clang
+@@ -11,6 +11,7 @@ CLANG_TARGET_FLAGS_powerpc	:= powerpc64le-linux-gnu
+ CLANG_TARGET_FLAGS_riscv	:= riscv64-linux-gnu
+ CLANG_TARGET_FLAGS_s390		:= s390x-linux-gnu
+ CLANG_TARGET_FLAGS_sparc	:= sparc64-linux-gnu
++CLANG_TARGET_FLAGS_wasm		:= wasm-linux-musl
+ CLANG_TARGET_FLAGS_x86		:= x86_64-linux-gnu
+ # This is only for i386 UM builds, which need the 32-bit target not -m32
+ CLANG_TARGET_FLAGS_i386		:= i386-linux-gnu

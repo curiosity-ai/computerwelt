@@ -49,7 +49,7 @@ does not take.
 diff --git a/Documentation/userspace-api/ioctl/ioctl-number.rst b/Documentation/userspace-api/ioctl/ioctl-number.rst
 --- a/Documentation/userspace-api/ioctl/ioctl-number.rst
 +++ b/Documentation/userspace-api/ioctl/ioctl-number.rst
-@@ -386,6 +386,7 @@ Code  Seq#    Include File                                             Comments
+@@ -387,6 +387,7 @@ Code  Seq#    Include File                                             Comments
                                                                         <mailto:linux-hyperv@vger.kernel.org>
  0xBA  00-0F  uapi/linux/liveupdate.h                                   Pasha Tatashin
                                                                         <mailto:pasha.tatashin@soleen.com>
@@ -60,7 +60,7 @@ diff --git a/Documentation/userspace-api/ioctl/ioctl-number.rst b/Documentation/
 diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
 --- a/drivers/misc/Kconfig
 +++ b/drivers/misc/Kconfig
-@@ -581,6 +581,17 @@ source "drivers/misc/bcm-vk/Kconfig"
+@@ -596,6 +596,17 @@ source "drivers/misc/bcm-vk/Kconfig"
  source "drivers/misc/cardreader/Kconfig"
  source "drivers/misc/uacce/Kconfig"
  source "drivers/misc/pvpanic/Kconfig"
@@ -81,10 +81,10 @@ diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
 diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
 --- a/drivers/misc/Makefile
 +++ b/drivers/misc/Makefile
-@@ -71,3 +71,4 @@ obj-y				+= keba/
- obj-y				+= amd-sbi/
+@@ -72,3 +72,4 @@ obj-y				+= amd-sbi/
  obj-$(CONFIG_MISC_RP1)		+= rp1/
  obj-$(CONFIG_INTEL_SSEI)	+= issei/
+ obj-$(CONFIG_TC9564_PCI)	+= tc9564-pci.o
 +obj-$(CONFIG_KWSHM)		+= kwshm.o
 diff --git a/drivers/misc/kwshm.c b/drivers/misc/kwshm.c
 new file mode 100644

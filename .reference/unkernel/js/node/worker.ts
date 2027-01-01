@@ -12,9 +12,10 @@
 
 import { Worker } from "node:worker_threads";
 import type { WorkerEndpoint } from "../core/worker-protocol.ts";
+import { workerExecArgv } from "./exec-argv.ts";
 
 export function spawnNodeWorker(): WorkerEndpoint {
-	const w = new Worker(new URL("./worker-entry.ts", import.meta.url));
+	const w = new Worker(new URL("./worker-entry.ts", import.meta.url), { name: "unkernel", ...workerExecArgv() });
 	return {
 		post: (msg, transfer) => w.postMessage(msg, transfer),
 		listen(h) {
@@ -23,5 +24,34 @@ export function spawnNodeWorker(): WorkerEndpoint {
 			w.on("exit", h.exit);
 		},
 		terminate: () => void w.terminate(),
+	};
+}
+
+/**
+ * spawnNodeWorker() ahead of its listener: what the worker reports before
+ * listen(), such as a failed start (an "error" event nobody listens to
+ * would end the process), is kept and passed on then.
+ */
+export function prestartNodeWorker(): WorkerEndpoint {
+	type Handlers = Parameters<WorkerEndpoint["listen"]>[0];
+	const worker = spawnNodeWorker();
+	const early: Array<(h: Handlers) => void> = [];
+	let handlers: Handlers | undefined;
+	const pass = (event: (h: Handlers) => void) => {
+		if (handlers) event(handlers);
+		else early.push(event);
+	};
+	worker.listen({
+		message: (msg) => pass((h) => h.message(msg)),
+		error: (err) => pass((h) => h.error(err)),
+		exit: () => pass((h) => h.exit()),
+	});
+	return {
+		...worker,
+		// Not from inside listen(): the caller expects events later, as from a new worker.
+		listen: (h) => queueMicrotask(() => {
+			handlers = h;
+			for (const event of early.splice(0)) event(h);
+		}),
 	};
 }

@@ -182,7 +182,7 @@ diff --git a/kernel/kthread.c b/kernel/kthread.c
 diff --git a/kernel/workqueue.c b/kernel/workqueue.c
 --- a/kernel/workqueue.c
 +++ b/kernel/workqueue.c
-@@ -3575,7 +3575,14 @@ static int worker_thread(void *__worker)
+@@ -3691,7 +3691,14 @@ static int worker_thread(void *__worker)
  	worker_enter_idle(worker);
  	__set_current_state(TASK_IDLE);
  	raw_spin_unlock_irq(&pool->lock);
@@ -197,7 +197,7 @@ diff --git a/kernel/workqueue.c b/kernel/workqueue.c
  	goto woke_up;
  }
  
-@@ -3695,6 +3702,23 @@ static int rescuer_thread(void *__rescuer)
+@@ -3812,6 +3819,23 @@ static int rescuer_thread(void *__rescuer)
  		__set_current_state(TASK_RUNNING);
  		list_del_init(&pwq->mayday_node);
  

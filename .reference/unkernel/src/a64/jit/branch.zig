@@ -24,6 +24,8 @@
 //!    exist), budget, charge, loop (in a region: the member's own loop); a
 //!    conditional one only on the taken path, then it leaves to b.end_pc
 //!    (in a region: `memberTail`);
+//!  - mov_sp writes SP and goes on, or is handed back before it if SP
+//!    would be misaligned (tier.zig, SP alignment);
 //!  - b_f emits nothing, bl_f and bl set x30, blr sets x30 after reading
 //!    its target (BLR X30 jumps to the old x30).
 //! Conditions come from alu.zig's NZCV model, only through `alu.cond(e,
@@ -50,7 +52,7 @@ const W = jc.W;
 const alu = @import("alu.zig");
 
 pub const kinds = [_]ops.H{
-    .bcond_x, .cbz_x, .tbz_x, .b_f, .bl_f, .bcond, .cbz, .tbz, .b, .bl, .br, .blr, .goto,
+    .bcond_x, .cbz_x, .tbz_x, .b_f, .bl_f, .bcond, .cbz, .tbz, .b, .bl, .br, .blr, .goto, .mov_sp,
 };
 
 /// This family's part of the module's emission state (`e.x.branch`).
@@ -58,7 +60,7 @@ pub const Ext = struct {};
 
 pub fn supported(o: Op) bool {
     return switch (o.h) {
-        .bcond_x, .cbz_x, .tbz_x, .b_f, .bl_f, .bcond, .cbz, .tbz, .b, .bl, .br, .blr, .goto => true,
+        .bcond_x, .cbz_x, .tbz_x, .b_f, .bl_f, .bcond, .cbz, .tbz, .b, .bl, .br, .blr, .goto, .mov_sp => true,
         else => false,
     };
 }
@@ -71,6 +73,7 @@ pub fn usage(o: Op) Use {
         .bl_f, .bl => cm.wr(30),
         .br => cm.rd(o.b),
         .blr => cm.rd(o.b).with(cm.wr(30)),
+        .mov_sp => cm.rd(o.b).with(cm.wr(ops.sp)),
         else => unreachable,
     };
 }
@@ -131,7 +134,61 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 e.open(W.@"if", W.void_t);
                 e.backEdge(at.b);
                 e.close();
-                e.exit(at.b.end_pc, jc.code_done);
+                if (e.rg) |rg| {
+                    if (rg.memberAt(at.b.end_pc)) |t| {
+                        e.toMember(rg, t);
+                    } else {
+                        e.exit(at.b.end_pc, jc.code_done);
+                    }
+                } else {
+                    e.exit(at.b.end_pc, jc.code_done);
+                }
+            } else if (e.rg) |rg| {
+                const t_taken = rg.memberAt(o.imm);
+                const t_fall = rg.memberAt(at.b.end_pc);
+                if (t_taken == null and t_fall == null) {
+                    jit.sync(e);
+                    e.k64(o.imm);
+                    e.k64(at.b.end_pc);
+                    taken(e, o);
+                    e.op(W.select);
+                    e.set(cm.l_npc);
+                    e.k64(jc.code_done);
+                    e.set(cm.l_code);
+                } else if (t_taken != null and t_fall != null) {
+                    // Put the immediately-next member (cur + 1) on the fall-through
+                    // arm so V8 lowers its forward `br` to a zero-instruction fall-through.
+                    const pos_cur: usize = if (e.v2) rg.pos[rg.cur] else rg.cur;
+                    const pos_tk: usize = if (e.v2) rg.pos[t_taken.?] else t_taken.?;
+                    const same_cl_tk = !e.v2 or rg.cl[t_taken.?] == rg.cl[rg.cur];
+                    if (same_cl_tk and pos_tk == pos_cur + 1) {
+                        taken(e, o);
+                        e.op(W.i32_eqz);
+                        e.open(W.@"if", W.void_t);
+                        e.toMember(rg, t_fall.?);
+                        e.close();
+                        e.toMember(rg, t_taken.?);
+                    } else {
+                        taken(e, o);
+                        e.open(W.@"if", W.void_t);
+                        e.toMember(rg, t_taken.?);
+                        e.close();
+                        e.toMember(rg, t_fall.?);
+                    }
+                } else if (t_taken) |t| {
+                    taken(e, o);
+                    e.open(W.@"if", W.void_t);
+                    e.toMember(rg, t);
+                    e.close();
+                    e.exit(at.b.end_pc, jc.code_done);
+                } else {
+                    taken(e, o);
+                    e.op(W.i32_eqz);
+                    e.open(W.@"if", W.void_t);
+                    e.toMember(rg, t_fall.?);
+                    e.close();
+                    e.exit(o.imm, jc.code_done);
+                }
             } else {
                 jit.sync(e);
                 e.k64(o.imm);
@@ -153,7 +210,54 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
                 e.k64(at.b.end_pc);
                 cm.set(e, 30);
             }
-            if (at.self_loop) e.backEdge(at.b) else e.exit(o.imm, jc.code_done);
+            if (o.h == .goto and o.a != 0) {
+                // The instruction before it may have left SP misaligned:
+                // no compiled code runs then (tier.zig, SP alignment).
+                std.debug.assert(at.k < jc.code_done); // (`decode`)
+                const u = e.use.?.*;
+                if ((u.read | u.write) >> ops.sp & 1 != 0) cm.get(e, ops.sp) else {
+                    e.get(jc.l_x);
+                    e.addr();
+                    e.mem(W.i64_load, 3, cm.off(ops.sp));
+                }
+                e.op(W.i32_wrap);
+                e.k32(15);
+                e.op(W.i32_and);
+                e.open(W.@"if", W.void_t);
+                e.handBack(at.k, at.pc);
+                e.close();
+            }
+            if (at.self_loop) {
+                e.backEdge(at.b);
+            } else if (e.rg) |rg| {
+                if (rg.memberAt(o.imm)) |t| e.toMember(rg, t) else e.exit(o.imm, jc.code_done);
+            } else {
+                e.exit(o.imm, jc.code_done);
+            }
+        },
+        .mov_sp => {
+            // SP = (b + imm) & (~0 >> d); one that misaligns SP is handed
+            // back before it writes: no compiled code runs then.
+            cm.get(e, o.b);
+            if (o.imm != 0) {
+                e.k64(o.imm);
+                e.op(W.i64_add);
+            }
+            if (o.d != 0) {
+                e.k64(~@as(u64, 0) >> @intCast(o.d));
+                e.op(W.i64_and);
+            }
+            e.tee(cm.l_t);
+            e.k64(15);
+            e.op(W.i64_and);
+            e.k64(0);
+            e.op(W.i64_ne);
+            e.hintUnlikely();
+            e.open(W.@"if", W.void_t);
+            e.handBack(at.k, at.pc);
+            e.close();
+            e.get(cm.l_t);
+            cm.set(e, ops.sp);
         },
         .br, .blr => {
             jit.sync(e);
@@ -228,18 +332,38 @@ pub fn clusterEdges(o: Op, b: *const Block) Edges {
     };
 }
 
-/// After member b's terminator `last` (which set l_npc): continue at the
-/// members it may reach (an indirect one compares with every member).
-pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) void {
+/// Whether block `tb` starts immediately after a BL or BLR (a plausible RET
+/// return site). Page-start blocks (offset 0) return true conservatively.
+fn isCallReturnSite(tb: *const Block) bool {
+    if (tb.pc & 0xfff == 0) return true;
+    const prev = kwemu.Cpu.hostRead(u32, tb.host - 4);
+    return (prev & 0xfc00_0000 == 0x9400_0000) or (prev & 0xffff_fc1f == 0xd63f_0000);
+}
+
+/// After member b's terminator `last`: handle indirect jumps (comparing l_npc
+/// with every member; RET only compares with call return sites) and report
+/// whether `branch.emit` already left on every path (so `emitMember` can omit
+/// the trailing `region_out` + `brExit`).
+pub fn memberTail(e: *Emit, rg: *Region, b: *const Block, last: Op) bool {
     switch (last.h) {
-        .b, .bl, .goto => if (rg.memberAt(last.imm)) |t| e.toMember(rg, t),
+        .b, .bl, .goto => return last.imm == b.pc or rg.memberAt(last.imm) != null,
         .bcond, .cbz, .tbz => {
-            for ([_]u64{ last.imm, b.end_pc }) |pt| {
-                if (rg.memberAt(pt)) |t| e.targetIf(rg, t);
-            }
+            if (last.imm == b.pc) return rg.memberAt(b.end_pc) != null;
+            return rg.memberAt(last.imm) != null and rg.memberAt(b.end_pc) != null;
         },
-        .br, .blr => for (0..rg.n) |t| e.targetIf(rg, t),
-        else => {},
+        .br => {
+            if (last.d != 0) {
+                for (0..rg.n) |t| if (isCallReturnSite(rg.block(t))) e.targetIf(rg, t);
+            } else {
+                for (0..rg.n) |t| e.targetIf(rg, t);
+            }
+            return false;
+        },
+        .blr => {
+            for (0..rg.n) |t| e.targetIf(rg, t);
+            return false;
+        },
+        else => return false,
     }
 }
 
@@ -306,6 +430,25 @@ test "a64 jit branch: goto (blocks cut at max_block instructions)" {
             return 1;
         }
     }.g, .{ .words = 150 });
+}
+test "a64 jit branch: mov_sp" {
+    try kt.kind(.mov_sp, struct {
+        fn g(r: std.Random, out: []u32, pc: u64) usize {
+            _ = pc;
+            // ADD/SUB (immediate) into SP, from SP or a base off by 0..15
+            const n: u32 = switch (r.uintLessThan(u32, 4)) {
+                0 => 31,
+                1 => kt.anyReg(r),
+                else => 20 + r.uintLessThan(u32, 3),
+            };
+            const imm: u32 = if (r.uintLessThan(u32, 3) != 0) 16 * r.uintLessThan(u32, 8) else r.uintLessThan(u32, 4096);
+            out[0] = 0x1100_001f | (if (r.uintLessThan(u32, 8) != 0) @as(u32, 1) << 31 else 0) | (r.uintLessThan(u32, 2) << 30) |
+                (@as(u32, @intFromBool(r.uintLessThan(u32, 8) == 0)) << 22) | (imm << 10) | (n << 5);
+            out[1] = 0xf940_03e0 | (r.uintLessThan(u32, 4) << 10) | kt.dst(r); // ldr xd, [sp, #..]
+            out[2] = 0xf100_001f | (r.uintLessThan(u32, 16) << 10) | (kt.anyReg(r) << 5); // cmp: flags live across a hand-back
+            return 3;
+        }
+    }.g, .{ .words = 36 });
 }
 
 // ---- encodings (tests) ----------------------------------------------------------------
@@ -535,9 +678,8 @@ const Pair = struct {
 /// Whether some module of m's CPU holds a region of several members.
 fn regionFormed(m: *Machine) bool {
     if (!jc.enabled) return false;
-    const st = &m.cpu.priv.jit;
-    for (st.owner, st.members) |o, ms| {
-        if (o != 0 and ms[1] != 0) return true;
+    for (jc.pool(m.cpu)) |e| {
+        if (e.owner != 0 and e.members[1] != 0) return true;
     }
     return false;
 }
@@ -757,13 +899,12 @@ const guest_loop: Loop = .{ .p0 = &(.{ movz(3, 3), encCbz(true, false, 9, 0x1000
 /// code copied into a module that is not its home).
 fn guestAt(m: *Machine, pc: u64) bool {
     if (!jc.enabled) return false;
-    const st = &m.cpu.priv.jit;
-    for (&m.cpu.priv.blocks, 0..) |*b, i| {
+    for (m.cpu.blocks(), 0..) |*b, i| {
         if (b.pc != pc or b.jx.st < jc.compiled) continue;
         const home = b.jx.st & 0xffff;
-        for (st.owner, st.members, 0..) |o, ms, s| {
-            if (o == 0 or s == home) continue;
-            for (ms) |x| if (x == i + 1) return true;
+        for (jc.pool(m.cpu), 0..) |e, s| {
+            if (e.owner == 0 or s == home) continue;
+            for (e.members) |x| if (x == i + 1) return true;
         }
     }
     return false;

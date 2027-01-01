@@ -340,8 +340,34 @@ static void known(void) {
     check("ld1r.4s", out, want, 16);
 }
 
+/* Loads into V registers whose bytes straddle a page end: compiled code reads
+ * them through both pages and runs on (jitcore.zig `tlbCheckSplit`). The
+ * second page is written first, so that the harness, which hands out frames
+ * in the order of the first touch, does not put it behind the first one, and
+ * the pointer is hidden from the compiler, so that no address is a constant. */
+static u8 pages[2 * 4096] __attribute__((aligned(4096)));
+static void straddles(void) {
+    u8 out[112], want[112];
+    for (unsigned i = sizeof pages; i-- > 0;) pages[i] = (u8)(i * 7 + (i >> 8));
+    for (unsigned before = 1; before < 32; before += 6) {
+        u8 *p = pages + 4096 - before;
+        __asm__ volatile("" : "+r"(p));
+        __asm__ volatile("ldr q0, [%0]\n\tldp q1, q2, [%0]\n\tld1 {v3.2d, v4.2d}, [%0]\n\tldr d5, [%0]\n\tldr s6, [%0]\n\t"
+                         "st1 {v0.16b, v1.16b, v2.16b, v3.16b}, [%1]\n\tst1 {v4.16b, v5.16b, v6.16b}, [%2]"
+                         :: "r"(p), "r"(out), "r"(out + 64) : "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6");
+        memset(want, 0, sizeof want);
+        memcpy(want, p, 16);
+        memcpy(want + 16, p, 32);
+        memcpy(want + 48, p, 32);
+        memcpy(want + 80, p, 8);
+        memcpy(want + 96, p, 4);
+        check("straddle", out, want, sizeof want);
+    }
+}
+
 int main(void) {
     known();
+    straddles();
     permutes();
     tables();
     copies();

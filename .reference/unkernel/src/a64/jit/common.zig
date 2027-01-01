@@ -29,9 +29,10 @@ const W = jc.W;
 //            between exits (lazy flags), the epilogue stores it
 //   13..20   l_t + 0..7: scratch of one op's code (any family; never live
 //            from one op to the next)
-//   21..28   l_alu + 0..7: alu.zig's (lazy flags)
-//   29..32   l_br + 0..3: branch.zig's
-//   33..36   l_mem + 0..3: mem.zig's
+//   21..24   l_alu + 0..3: alu.zig's (lazy flags)
+//   25..28   l_hoist + 0..3: mem.zig's loop-invariant hoisted host pointers
+//   29..30   l_br + 0..1: branch.zig's
+//   31..36   l_mem + 0..5: mem.zig's (l_host + 5 cached base host pointers)
 //   37..68   X0..X30, SP (slot s: 37 + s)
 //   69       TPIDR_EL0
 //   70       l_vtmp: with SIMD, the lane value `set` puts into a V register
@@ -41,46 +42,78 @@ const W = jc.W;
 //   with SIMD: i64 up to 78, then v128 and i32 locals:
 //   79..110  V0..V31 (v128)
 //   111..118 l_q + 0..7: v128 scratch of one op's code
-//   119..134 l_w + 0..15: i32 scratch of one op's code
+//   119..121 l_fpk + 0..2: v128 constants of FP level 1 (emit.zig `fpEntry`)
+//   122..137 l_w + 0..15: i32 scratch of one op's code
+//   138..146 l_iv + 0..8: with SIMD, i64 again: mem.zig's page windows of a
+//            self-loop (their addends and pass count, `ivPlan`) and its TLB
+//            fill request at the exit (`fillExit`)
 //
 // A module declares locals only up to the highest one its code uses
 // (emit.zig, `locals`), so they are in the order of how often a block
 // needs them; with SIMD a group of a later type makes the earlier groups
 // full.
 
-pub const l_npc: u32 = 4;
-pub const l_code: u32 = 5;
-pub const l_va: u32 = 6;
-pub const l_e: u32 = 7;
-pub const l_region: u32 = 8;
-pub const l_nzcv: u32 = 12;
-pub const l_t: u32 = 13;
+pub const l_a32: u32 = 4;
+pub const n_a32 = 2;
+pub const l_x32: u32 = l_a32;
+pub const l_e32: u32 = l_a32 + 1;
+
+pub const l_npc: u32 = l_a32 + n_a32;
+pub const l_code: u32 = l_npc + 1;
+pub const l_va: u32 = l_npc + 2;
+pub const l_e: u32 = l_npc + 3;
+pub const l_region: u32 = l_npc + 4;
+pub const l_nzcv: u32 = l_region + jc.n_region_locals;
+pub const l_t: u32 = l_nzcv + 1;
 pub const n_t = 8;
-pub const l_alu: u32 = 21;
-pub const n_alu = 8;
-pub const l_br: u32 = 29;
-pub const n_br = 4;
-pub const l_mem: u32 = 33;
-pub const n_mem = 4;
-const l_xbase: u32 = 37;
-const l_tpidr: u32 = 69;
-pub const l_vtmp: u32 = 70;
-pub const l_u: u32 = 71;
+pub const l_alu: u32 = l_t + n_t;
+pub const n_alu = 4;
+pub const l_hoist: u32 = l_alu + n_alu;
+pub const n_hoist = 4;
+pub const l_br: u32 = l_hoist + n_hoist;
+pub const n_br = 2;
+pub const l_mem: u32 = l_br + n_br;
+pub const n_mem = 6;
+const l_xbase: u32 = l_mem + n_mem;
+const l_tpidr: u32 = l_xbase + 32;
+pub const l_vtmp: u32 = l_tpidr + 1;
+pub const l_u: u32 = l_vtmp + 1;
 pub const n_u = 8;
 pub const l_vbase: u32 = l_u + n_u;
 /// One past the last local without SIMD.
 pub const n_locals: u32 = l_vbase + 64;
 /// With SIMD: v128 scratch, i32 scratch (each held only within one op),
-/// and one past the last local.
+/// and one past them.
 pub const l_q: u32 = l_vbase + 32;
 pub const n_q = 8;
-pub const l_w: u32 = l_q + n_q;
+/// The constants of vec.zig `noFlagMask` (a v128.const takes 18 bytes): zero
+/// (never written: a local starts as zero), then, set where a member that
+/// needs them starts, the smallest magnitude with a biased exponent of 2 and
+/// infinity, .4s.
+pub const l_fpk: u32 = l_q + n_q;
+/// The FP check segments of vec.zig (`segBefore`): the least factor and the
+/// greatest result so far, then the V registers to put back.
+pub const l_seg: u32 = l_fpk + 3;
+pub const n_seg = 2 + 20;
+pub const l_w: u32 = l_seg + n_seg;
 pub const n_w = 16;
 pub const n_locals_simd: u32 = l_w + n_w;
+/// With SIMD, a fourth group (i64): only a self-loop with page windows, or a
+/// module with an FP check segment that writes X registers, declares it
+/// (emit.zig `locals`).
+pub const l_iv: u32 = n_locals_simd;
+pub const n_iv = 9 + n_segx;
+/// The X registers that an FP check segment may have to put back.
+pub const l_segx: u32 = l_iv + 9;
+pub const n_segx = 6;
+/// mem.zig's TLB fill request at the exit (size | write << 8 | vector load
+/// << 9 | ninsn << 16) and its address.
+pub const l_fill: u32 = l_iv + 7;
+pub const l_fill_va: u32 = l_iv + 8;
 
 comptime {
     std.debug.assert(l_region + jc.n_region_locals == l_nzcv);
-    std.debug.assert(l_t + n_t == l_alu and l_alu + n_alu == l_br and l_br + n_br == l_mem and l_mem + n_mem == l_xbase);
+    std.debug.assert(l_t + n_t == l_alu and l_alu + n_alu == l_hoist and l_hoist + n_hoist == l_br and l_br + n_br == l_mem and l_mem + n_mem == l_xbase);
     std.debug.assert(l_xbase + 32 == l_tpidr);
 }
 
@@ -162,20 +195,27 @@ pub fn setVq(e: *Emit, n: u8, q: bool) void {
     if (q) setV(e, n) else setV64(e, n);
 }
 
+pub fn xAddr(e: *Emit) void {
+    if (e.mem32) {
+        e.get(l_x32);
+    } else {
+        e.get(jc.l_x);
+        e.addr();
+    }
+}
+
 /// Load / store V register n from / to struct kw_regs (both halves; one
 /// v128 access with SIMD).
 pub fn loadV(e: *Emit, n: u8) void {
     const lo: u8 = ops.v0_slot + 2 * n;
     if (e.simd) {
-        e.get(jc.l_x);
-        e.addr();
+        xAddr(e);
         e.vop(S.v128_load);
         e.uleb(3);
         e.uleb(off(lo));
         e.set(vloc(n));
     } else for (0..2) |h| {
-        e.get(jc.l_x);
-        e.addr();
+        xAddr(e);
         e.mem(W.i64_load, 3, off(lo + @as(u8, @intCast(h))));
         e.set(local(lo + @as(u8, @intCast(h))));
     }
@@ -183,15 +223,13 @@ pub fn loadV(e: *Emit, n: u8) void {
 pub fn storeV(e: *Emit, n: u8) void {
     const lo: u8 = ops.v0_slot + 2 * n;
     if (e.simd) {
-        e.get(jc.l_x);
-        e.addr();
+        xAddr(e);
         e.get(vloc(n));
         e.vop(S.v128_store);
         e.uleb(3);
         e.uleb(off(lo));
     } else for (0..2) |h| {
-        e.get(jc.l_x);
-        e.addr();
+        xAddr(e);
         e.get(local(lo + @as(u8, @intCast(h))));
         e.mem(W.i64_store, 3, off(lo + @as(u8, @intCast(h))));
     }
@@ -224,6 +262,10 @@ pub const S = struct {
     pub const i32x4_replace_lane = 0x1c;
     pub const i64x2_extract_lane = 0x1d;
     pub const i64x2_replace_lane = 0x1e;
+    pub const f32x4_extract_lane = 0x1f;
+    pub const f32x4_replace_lane = 0x20;
+    pub const f64x2_extract_lane = 0x21;
+    pub const f64x2_replace_lane = 0x22;
     pub const i8x16_eq = 0x23;
     pub const i8x16_ne = 0x24;
     pub const i8x16_lt_s = 0x25;
@@ -276,6 +318,7 @@ pub const S = struct {
     pub const i8x16_sub = 0x71;
     pub const i16x8_shl = 0x8b;
     pub const i32x4_all_true = 0xa3;
+    pub const i32x4_bitmask = 0xa4;
     pub const i32x4_extend_low_i16x8_u = 0xa9;
     pub const i32x4_extend_high_i16x8_u = 0xaa;
     pub const i32x4_shl = 0xab;
@@ -284,6 +327,7 @@ pub const S = struct {
     pub const i32x4_add = 0xae;
     pub const i32x4_sub = 0xb1;
     pub const i64x2_all_true = 0xc3;
+    pub const i64x2_bitmask = 0xc4;
     pub const i64x2_shl = 0xcb;
     pub const i64x2_shr_u = 0xcd;
     pub const i64x2_add = 0xce;

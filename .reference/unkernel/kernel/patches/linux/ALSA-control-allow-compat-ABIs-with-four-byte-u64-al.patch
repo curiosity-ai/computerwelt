@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 15 Dec 2026 12:00:00 +0000
+Subject: [PATCH] ALSA: control: allow compat ABIs with four-byte u64 alignment
+
+struct snd_ctl_elem_value32 leaves out integer64 on x86-64 so that its
+value union keeps i386's four-byte alignment (708 bytes in all). Every
+compat ABI with four-byte u64 alignment needs the same, which is what
+CONFIG_COMPAT_FOR_U64_ALIGNMENT says: test it instead of CONFIG_X86_64.
+On x86 the two agree in this compat-only code; on arch/wasm, whose compat
+tasks are i386 ones, the struct was 712 bytes and i386's
+SNDRV_CTL_IOCTL_ELEM_READ and _WRITE were ENOTTY.
+---
+ sound/core/control_compat.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/sound/core/control_compat.c b/sound/core/control_compat.c
+--- a/sound/core/control_compat.c
++++ b/sound/core/control_compat.c
+@@ -143,7 +143,7 @@ struct snd_ctl_elem_value32 {
+         union {
+ 		s32 integer[128];
+ 		unsigned char data[512];
+-#ifndef CONFIG_X86_64
++#ifndef CONFIG_COMPAT_FOR_U64_ALIGNMENT
+ 		s64 integer64[64];
+ #endif
+         } value;

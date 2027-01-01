@@ -91,7 +91,10 @@
 #   KWEMU_SMP=path the same for the SMP kernel, built with -Dkwemu-atomics=true
 #                  (default: vendor/build/kwemu-smp/lib/libkwemu.a, rebuilt on every run).
 #                  Libraries given here count as built from this checkout with the
-#                  default options (the build id hashes the sources, not the library)
+#                  default options (the build id hashes the sources, not the library).
+#                  A kernel configured without CONFIG_WASM_X86 gets its default library
+#                  built with -Dkwemu-x86=false, under the same prefix with -nox86
+#                  (zig-out's becomes vendor/build/kwemu-nox86)
 #   KWEMU_JIT=0    build those libraries without the JIT tier (-Dkwemu-jit=false; the
 #                  kernel then imports no unkernel.kw_host_jit_*; ignored with KWEMU=).
 #                  Default 1
@@ -106,22 +109,22 @@
 #                  then PATH); `lower` redoes only that step on existing vmlinux files
 set -euo pipefail
 
-. "$(dirname "$0")/tools/env.sh"   # root, vendor, build, zig, pins, real_bin, ...
+. "$(dirname "$0")/../tools/env.sh"   # root, vendor, build, zig, pins, real_bin, ...
 jobs="${JOBS:-$(nproc)}"
 what="${1:-all}"
 use_real_host_tools
 
-# Kernel base: Linux v7.3.8 from kernel.org, fetched by exact commit (shallow).
+# Kernel base: Linux v7.4 from kernel.org, fetched by exact commit (shallow).
 # arch/wasm is based on Joel Severin's linux-wasm (joelseverin/linux, branch
 # wasm-7.0); see .agents/kernel.md.
 LINUX_REPO="${LINUX_REPO:-https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git}"
-LINUX_BASE=5c986616994475d0e5f56f22dfddd2fadcd2c07b
+LINUX_BASE=87b69755cfd30f028f8f8822a7f1ea88036f7d88
 LLVM_REPO=https://github.com/llvm/llvm-project.git
 LLVM_TAG=llvmorg-22.1.8
 LLVM_COMMIT=ca7933e47d3a3451d81e72ac174dcb5aa28b59d1
-BINARYEN_VERSION=133
-BINARYEN_SHA256_x86_64=2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489
-BINARYEN_SHA256_aarch64=89c07ea56faf38d0fbecf36ca8ec0721756716185f265b568e133d427f299bf8
+BINARYEN_VERSION=134.a
+BINARYEN_SHA256_x86_64=1d36402f83ccef82f7d53ed5cc4a1f55b73b4e9e141e469397cdcdc33d46f6dd
+BINARYEN_SHA256_aarch64=9dee1c7735f4aaff2a18bd62b6087147f49dff66e709de436ffa7560a208c4df
 
 ksrc="${KSRC:-$vendor/src/linux-wasm-kernel}"
 kout="${KOUT:-$build/kernel}"
@@ -249,9 +252,11 @@ kwemu_jit_flag() {
 	if [ "${KWEMU_JIT:-1}" = 0 ]; then echo -Dkwemu-jit=false; else echo -Dkwemu-jit=true; fi
 }
 
-# kwemu_obj up|smp: the kwemu library to link into that kernel (empty for
-# the stub). The SMP kernel's is built with atomics (kernel.md, SMP), into
-# its own prefix, as a stats library is, so zig-out keeps the normal one.
+# kwemu_obj up|smp CONFIG: the kwemu library to link into that kernel (empty
+# for the stub). The SMP kernel's is built with atomics (kernel.md, SMP), into
+# its own prefix, as a stats library is, so zig-out keeps the normal one. A
+# kernel whose CONFIG has no CONFIG_WASM_X86 gets one without the x86 front
+# end (-Dkwemu-x86=false), in a prefix of its own too.
 kwemu_obj() {
 	local prefix="$root/zig-out" flags=() k="${KWEMU:-}"
 	if [ "$1" = smp ]; then
@@ -261,6 +266,11 @@ kwemu_obj() {
 	elif [ "${KWEMU_STATS:-0}" = 1 ]; then
 		prefix="$build/kwemu-stats"
 		flags=(-Dkwemu-stats=true)
+	fi
+	if ! grep -q '^CONFIG_WASM_X86=y' "$2"; then
+		[ "$prefix" = "$root/zig-out" ] && prefix="$build/kwemu"
+		prefix="$prefix-nox86"
+		flags+=(-Dkwemu-x86=false)
 	fi
 	if [ "$k" = none ]; then
 		echo ""
@@ -308,7 +318,7 @@ kernel_stamps() {
 			git -C "$ksrc" --no-optional-locks diff --binary HEAD
 			(cd "$ksrc" && git --no-optional-locks ls-files -z -o --exclude-standard | xargs -0r sha256sum)
 			digest_files "$root" src include build.zig build.zig.zon kernel/patches/llvm kernel/tools/fake-llvm
-			echo "zig $("${zig:-zig}" version 2>/dev/null) jit ${KWEMU_JIT:-1} stats ${KWEMU_STATS:-0}"
+			echo "zig $("$zig" version 2>/dev/null || echo "$ZIG_VERSION") jit ${KWEMU_JIT:-1} stats ${KWEMU_STATS:-0}"
 		} | sha256sum | cut -c1-12
 	)"
 	when="$({
@@ -364,10 +374,9 @@ build_kernel() {
 		build_toolchain
 	prepare_kernel_tree
 	kernel_stamps
-	kwemu="$(kwemu_obj "$variant")" || exit 1
 	local make_cmd=(make -C "$ksrc" O="$out" ARCH=wasm
 		LLVM="$root/kernel/tools/fake-llvm/" REAL_LLVM="$toolchain/"
-		CROSS_COMPILE=wasm64-unknown-unknown- HOSTCC=gcc KWEMU="$kwemu")
+		CROSS_COMPILE=wasm64-unknown-unknown- HOSTCC=gcc)
 	# The wrapper (python3) and Kbuild find clang/wasm-ld through REAL_LLVM.
 	mkdir -p "$out"
 	# (Re)configure when there is no .config or a fragment changed since, and
@@ -380,7 +389,9 @@ build_kernel() {
 		"${make_cmd[@]}" "${frags[@]}"
 		check_config "$out" "${frags[@]}" || exit 1
 	fi
-	"${make_cmd[@]}" -j"$jobs" vmlinux
+	# The library follows the configuration (CONFIG_WASM_X86).
+	kwemu="$(kwemu_obj "$variant" "$out/.config")" || exit 1
+	"${make_cmd[@]}" KWEMU="$kwemu" -j"$jobs" vmlinux
 	echo "kernel ($variant): $out/vmlinux"
 	lower_kernel "$out"
 }
@@ -403,15 +414,17 @@ fetch_binaryen() {
 }
 
 find_wasm_opt() {
-	local w
+	local w ver
 	for w in "${WASM_OPT:-}" "$vendor/toolchain/binaryen/bin/wasm-opt" "$(command -v wasm-opt || true)"; do
 		[ -n "$w" ] && [ -x "$w" ] || continue
-		# Older releases cannot lower table64 (call_indirect with an i64 index).
-		if [[ "$("$w" --help 2>/dev/null)" == *--table64-lowering* ]]; then
+		# Older releases cannot lower table64, and Binaryen <= 133 drops
+		# atomic.fence in --precompute (-O2), breaking barriers made of it.
+		ver="$("$w" --version 2>/dev/null | sed -n 's/.*version \([0-9][0-9]*\).*/\1/p')"
+		if [ "${ver:-0}" -ge 134 ] && [[ "$("$w" --help 2>/dev/null)" == *--table64-lowering* ]]; then
 			echo "$w"
 			return
 		fi
-		echo "warning: $w ($("$w" --version 2>/dev/null)) has no --table64-lowering; too old" >&2
+		echo "warning: $w ($("$w" --version 2>/dev/null)) is < 134 or has no --table64-lowering; too old" >&2
 	done
 }
 
@@ -436,13 +449,15 @@ lower_kernel() {
 		fi
 		return 1
 	fi
-	# -g keeps the name section (function names in traps and stack dumps).
+	# Keep function names for traps and profiles, but discard DWARF: the
+	# stats library contains line programs Binaryen cannot parse. The original
+	# memory64 kernel retains that information for tools that understand it.
 	# In current Binaryen --table64-lowering is an alias of --memory64-lowering
 	# (which lowers both); giving both is harmless (identical output) and also
 	# covers releases where they were separate passes. -O2 then optimizes
 	# the lowered module (about 4% smaller and as much faster on shell
 	# commands; -O3 was no faster).
-	"$wasm_opt" "$k/vmlinux" -g --memory64-lowering --table64-lowering -O2 -o "$k/vmlinux32.wasm.tmp"
+	"$wasm_opt" "$k/vmlinux" -g --strip-dwarf --memory64-lowering --table64-lowering -O2 -o "$k/vmlinux32.wasm.tmp"
 	mv "$k/vmlinux32.wasm.tmp" "$k/vmlinux32.wasm"
 	echo "kernel (32-bit memory): $k/vmlinux32.wasm ($("$wasm_opt" --version))"
 }

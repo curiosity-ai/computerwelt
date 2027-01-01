@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 # /etc/inittab of the Alpine image (busybox init, the minirootfs's
 # /sbin/init): the kw layer's rc, welcome and net (/usr/lib/kw/, from the
-# base), the qemu-user binfmt formats, the console's login shell on hvc0
+# base), the qemu-user binfmt formats (riscv64, arm), the console's login shell on hvc0
 # (kwtty login: the user "user", or kw.user= on the kernel command line)
 # and kwtty serve (respawned), the layer's shutdown at poweroff and reboot.
 

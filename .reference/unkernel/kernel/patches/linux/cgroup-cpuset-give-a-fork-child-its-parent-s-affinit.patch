@@ -28,7 +28,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 diff --git a/kernel/cgroup/cpuset.c b/kernel/cgroup/cpuset.c
 --- a/kernel/cgroup/cpuset.c
 +++ b/kernel/cgroup/cpuset.c
-@@ -4004,7 +4004,12 @@ static void cpuset_fork(struct task_struct *task)
+@@ -3854,7 +3854,12 @@ static void cpuset_fork(struct task_struct *task)
  		if (cs == &top_cpuset)
  			return;
  

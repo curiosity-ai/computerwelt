@@ -1,0 +1,893 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sun, 15 Nov 2026 10:16:09 +0000
+Subject: [PATCH] arch/wasm: add interrupts, idle and time
+
+The timer is a one-shot deadline on the host's monotonic clock, which also
+drives sched_clock. Nothing arrives asynchronously: the timer, the host's
+interrupts (bits in wasm_host_irqs, one per device) and the host yield
+(every 20 ms) are checked when a slice of user mode ends and in idle, and
+__cond_resched() polls them every 128 calls. irq_work runs from the tick.
+
+WASM_IRQ_SYNC: the host asks for ksys_sync() (a browser tab may go away),
+from a work item that then flushes the device of every writable filesystem;
+requests coalesce. The work item reports each sync's start and end to the
+host (wasm_sync_begin, wasm_sync_end).
+
+On SMP the timer is a per-CPU clockevent, and each CPU has a word of
+pending interrupts. IPIs are bits in the target's word (CPU 0's is
+wasm_host_irqs), followed by memory.atomic.notify. A CPU takes them at user
+slice ends, in idle, when interrupts are enabled and in cpu_relax(). The
+words are 128 bytes apart: JavaScriptCore runs a wasm atomic load as a
+read-modify-write, and two CPUs on one 128-byte line of Apple's cores took
+it from each other at every block.
+
+Co-developed-by: Joel Severin <joel.severin@icemanor.se>
+Signed-off-by: Pooya Parsa <pooya@pi0.io>
+---
+ arch/wasm/include/asm/irq.h      |  62 +++++
+ arch/wasm/include/asm/irq_work.h |  15 ++
+ arch/wasm/include/asm/irqflags.h |  98 ++++++++
+ arch/wasm/include/asm/time.h     |  25 ++
+ arch/wasm/kernel/irq.c           | 396 +++++++++++++++++++++++++++++++
+ arch/wasm/kernel/irqflags.c      |  10 +
+ arch/wasm/kernel/sync.c          |  75 ++++++
+ arch/wasm/kernel/time.c          | 127 ++++++++++
+ 8 files changed, 808 insertions(+)
+ create mode 100644 arch/wasm/include/asm/irq.h
+ create mode 100644 arch/wasm/include/asm/irq_work.h
+ create mode 100644 arch/wasm/include/asm/irqflags.h
+ create mode 100644 arch/wasm/include/asm/time.h
+ create mode 100644 arch/wasm/kernel/irq.c
+ create mode 100644 arch/wasm/kernel/irqflags.c
+ create mode 100644 arch/wasm/kernel/sync.c
+ create mode 100644 arch/wasm/kernel/time.c
+
+diff --git a/arch/wasm/include/asm/irq.h b/arch/wasm/include/asm/irq.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/irq.h
+@@ -0,0 +1,62 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_IRQ_H
++#define _ASM_WASM_IRQ_H
++
++#define NR_IRQS 32
++
++#define WASM_IRQ_TIMER			0	/* kernel-internal clockevent */
++#define WASM_IRQ_CONSOLE		1	/* host: console input pending */
++#define WASM_IRQ_NET			2	/* host: network frames queued */
++#define WASM_IRQ_BLOCK			3	/* host: kwblk completions */
++#define WASM_IRQ_SYNC			4	/* host: write back all filesystems */
++#define WASM_IRQ_INPUT			5	/* host: kwinput events queued */
++#define WASM_IRQ_VSOCK			6	/* host: kwvsock packets queued, or room again */
++#define WASM_IRQ_SHM			7	/* host: kwshm requests queued */
++#define WASM_IRQ_SNAPSHOT		8	/* host: park every task, then wasm_snapshot_point() */
++#define WASM_IRQ_PROFILE		9	/* host: take a time sample (prof.c), set in every CPU's word */
++#define WASM_IRQ_VIRTIO			10	/* host: kwvirtio used buffers or a config change */
++#define WASM_IRQ_DROP_CACHES		11	/* host: with WASM_IRQ_SNAPSHOT, drop the caches first (park.c) */
++#define WASM_IRQ_SERIAL			12	/* host: a kwserial port has events (data, room, signals, errors) */
++#define WASM_IRQ_USB			13	/* host: kwusb transfers completed, or a port changed */
++#define WASM_IRQ_BT			14	/* host: kwbt packets received, room to send, or a controller attached or detached */
++
++/*
++ * SMP: inter-processor interrupts are bits of the target CPU's pending word
++ * (CPU 0's is wasm_host_irqs, where the host sets the device bits above;
++ * the others' are kw_irq_words[]), set atomically by the sender, which then
++ * wakes the target (memory.atomic.notify).
++ */
++#define KW_IPI_RESCHEDULE		24
++#define KW_IPI_CALL_FUNC		25
++#define KW_IPI_STOP			26
++/* No handler: ends a blocking wait for a lock or a csd (wait.c). */
++#define KW_IPI_KICK			27
++#define KW_IPI_MASK			(15U << KW_IPI_RESCHEDULE)
++
++#include <asm-generic/irq.h>
++
++#ifndef __ASSEMBLER__
++#include <linux/types.h>
++
++struct pt_regs;
++
++/* Run pending timer/host interrupts if irqs are enabled in @regs' context. */
++bool wasm_poll_irqs(struct pt_regs *regs);
++/* Nanoseconds until the next timer expiry, -1 if none. */
++long long wasm_timer_timeout(void);
++/* Periodic yield to the host event loop (irq.c, traps.c). */
++bool kw_yield_due(u64 now);
++u64 kw_yield_now(void);
++
++#ifdef CONFIG_SMP
++/* @cpu's word of pending interrupts. */
++u32 *kw_irq_word_of(int cpu);
++/* Set @bits in @cpu's word and wake it (any context, any CPU). */
++void kw_irq_raise(int cpu, u32 bits);
++/* smp.c: run the IPIs in @bits (in interrupt context). */
++void kw_handle_ipis(u32 bits);
++#endif
++#endif
++
++#endif /* _ASM_WASM_IRQ_H */
+diff --git a/arch/wasm/include/asm/irq_work.h b/arch/wasm/include/asm/irq_work.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/irq_work.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_IRQ_WORK_H
++#define _ASM_WASM_IRQ_WORK_H
++
++/*
++ * There is no self-IPI to raise: queued irq_work runs from the timer tick
++ * (irq_work_tick()), and NO_HZ keeps the tick while some is pending.
++ */
++static inline bool arch_irq_work_has_interrupt(void)
++{
++	return false;
++}
++
++#endif /* _ASM_WASM_IRQ_WORK_H */
+diff --git a/arch/wasm/include/asm/irqflags.h b/arch/wasm/include/asm/irqflags.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/irqflags.h
+@@ -0,0 +1,98 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_IRQFLAGS_H
++#define _ASM_WASM_IRQFLAGS_H
++
++/*
++ * "Interrupts" (timer expiry, host events, IPIs) are only taken at
++ * well-defined poll points, so the irq state is just a flag.
++ */
++#define ARCH_IRQ_DISABLED	0
++#define ARCH_IRQ_ENABLED	1
++
++#ifndef __ASSEMBLER__
++#ifndef CONFIG_SMP
++/* Uniprocessor: the flag is in memory, and nothing polls on enable. */
++extern unsigned long wasm_irq_flags;
++
++#define arch_local_save_flags arch_local_save_flags
++static inline unsigned long arch_local_save_flags(void)
++{
++	return *(volatile unsigned long *)&wasm_irq_flags;
++}
++
++#define arch_local_irq_restore arch_local_irq_restore
++static inline void arch_local_irq_restore(unsigned long flags)
++{
++	*(volatile unsigned long *)&wasm_irq_flags = flags;
++}
++#else
++#include <asm/asm.h>
++
++/*
++ * SMP: the flag is a wasm global of the CPU's instance (entry.S), and so is
++ * the address of the CPU's word of pending interrupts (asm/irq.h). Another
++ * CPU waiting for an IPI to be handled (a TLB shootdown, a function call)
++ * needs this CPU to poll, so enabling interrupts delivers what is pending,
++ * as hardware would (kw_irq_enable_pending(), irq.c).
++ */
++__ASM_DECL(kw_irq_flags, "i32")
++__ASM_DECL(kw_irq_word, iLONG)
++
++#define arch_local_save_flags arch_local_save_flags
++static __always_inline unsigned long arch_local_save_flags(void)
++{
++	unsigned int flags;
++
++	__asm__ volatile("global.get kw_irq_flags\n\t"
++			 "local.set %0" : "=r"(flags));
++	return flags;
++}
++
++static __always_inline void kw_irq_flags_set(unsigned long flags)
++{
++	__asm__ volatile("local.get %0\n\t"
++			 "global.set kw_irq_flags" : : "r"((unsigned int)flags) : "memory");
++}
++
++/* This CPU's word of pending interrupts and IPIs (non-zero: something to take). */
++static __always_inline unsigned int kw_irq_pending(void)
++{
++	const volatile unsigned int *word;
++
++	__asm__ volatile("global.get kw_irq_word\n\t"
++			 "local.set %0" : "=r"(word));
++	return *word;
++}
++
++void kw_irq_enable_pending(void);
++
++#define arch_local_irq_restore arch_local_irq_restore
++static __always_inline void arch_local_irq_restore(unsigned long flags)
++{
++	if (flags == ARCH_IRQ_ENABLED && unlikely(kw_irq_pending()))
++		kw_irq_enable_pending();
++	else
++		kw_irq_flags_set(flags);
++}
++
++#define arch_local_irq_save arch_local_irq_save
++static __always_inline unsigned long arch_local_irq_save(void)
++{
++	unsigned long flags = arch_local_save_flags();
++
++	kw_irq_flags_set(ARCH_IRQ_DISABLED);
++	return flags;
++}
++
++#define arch_local_irq_disable arch_local_irq_disable
++static __always_inline void arch_local_irq_disable(void)
++{
++	kw_irq_flags_set(ARCH_IRQ_DISABLED);
++}
++#endif /* CONFIG_SMP */
++#endif /* __ASSEMBLER__ */
++
++#include <asm-generic/irqflags.h>
++
++#endif /* _ASM_WASM_IRQFLAGS_H */
+diff --git a/arch/wasm/include/asm/time.h b/arch/wasm/include/asm/time.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/time.h
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_TIME_H
++#define _ASM_WASM_TIME_H
++
++#include <linux/percpu.h>
++
++/* Why the running user slice is to be cut anew (traps.c): */
++#define KW_RECUT_TIMER	1	/* the clockevent was programmed (time.c) */
++#define KW_RECUT_GAP	2	/* the CPU waited idle, blocked or yielded to the host (irq.c, wait.c) */
++DECLARE_PER_CPU(u8, kw_slice_recut);
++
++#ifdef CONFIG_SMP
++
++/* Expiry (monotonic ns) of this CPU's one-shot clockevent, or -1. */
++DECLARE_PER_CPU(long long, kw_timer_expiry);
++#define wasm_timer_expiry (*this_cpu_ptr(&kw_timer_expiry))
++/* A secondary CPU starts its clockevent (smp.c). */
++void kw_timer_start_cpu(void);
++#else
++/* Expiry (monotonic ns) of the one-shot clockevent, or -1. */
++extern long long wasm_timer_expiry;
++#endif
++
++#endif /* _ASM_WASM_TIME_H */
+diff --git a/arch/wasm/kernel/irq.c b/arch/wasm/kernel/irq.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/irq.c
+@@ -0,0 +1,396 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Interrupts. There is no asynchronous delivery: pending "interrupts" (the
++ * clockevent expiring, host events such as console input) are polled when
++ * user mode traps back into the kernel, in the idle loop and in
++ * cond_resched(). On SMP each CPU has a word of pending bits (CPU 0's is
++ * wasm_host_irqs, which also gets the host's device bits), IPIs among them,
++ * and a CPU also polls it when interrupts are enabled and in cpu_relax()
++ * (but not its timer: wait.c, kw_spin_timer()).
++ */
++
++#include <linux/irq.h>
++#include <linux/irqchip.h>
++#include <linux/irq-entry-common.h>
++#include <linux/hardirq.h>
++#include <linux/interrupt.h>
++#include <linux/sched.h>
++#include <linux/atomic.h>
++#include <linux/export.h>
++#include <asm/irq.h>
++#include <asm/irq_regs.h>
++#include <asm/kwprof.h>
++#include <asm/park.h>
++#include <asm/smp.h>
++#include <asm/time.h>
++#include <asm/tlbflush.h>
++#include <asm/wasm.h>
++
++/*
++ * Written by the host (any time the kernel is suspended; on SMP with an
++ * atomic OR, since other CPUs set IPI bits in it too).
++ *
++ * Each CPU's word has 128 bytes to itself (KW_IRQ_WORD_ALIGN): compiled
++ * user code polls its word with an atomic load, which JavaScriptCore runs
++ * as a read-modify-write, so CPUs whose words share a cache line (128
++ * bytes on Apple's cores) would take it from each other at every block.
++ */
++#define KW_IRQ_WORD_ALIGN	128
++u32 wasm_host_irqs __aligned(KW_IRQ_WORD_ALIGN) __section(".data..kw_irq0");
++static u8 kw_irq0_pad[KW_IRQ_WORD_ALIGN - sizeof(u32)] __used __section(".data..kw_irq0");
++
++#ifdef CONFIG_SMP
++/* The other CPUs' words (index 0 is unused: CPU 0's is wasm_host_irqs). */
++static struct {
++	u32 pending;
++} __aligned(KW_IRQ_WORD_ALIGN) kw_irq_words[NR_CPUS];
++
++u32 *kw_irq_word_of(int cpu)
++{
++	return cpu ? &kw_irq_words[cpu].pending : &wasm_host_irqs;
++}
++
++void kw_irq_raise(int cpu, u32 bits)
++{
++	u32 *word = kw_irq_word_of(cpu);
++
++	atomic_or(bits, (atomic_t *)word);
++	/* Ends an idle wait: memory.atomic.wait32 there, Atomics.waitAsync on CPU 0. */
++	__builtin_wasm_memory_atomic_notify((int *)word, ~0U);
++}
++
++/*
++ * A restored snapshot, on CPU 0 before the others start again: what their
++ * words held (a kick at most: a CPU held at the snapshot point takes no
++ * other IPI) belonged to the old session. The host clears CPU 0's.
++ */
++void kw_irq_words_reset(void)
++{
++	int cpu;
++
++	for (cpu = 1; cpu < NR_CPUS; cpu++)
++		WRITE_ONCE(kw_irq_words[cpu].pending, 0);
++}
++
++static u32 *kw_this_irq_word(void)
++{
++	u32 *word;
++
++	__asm__ volatile("global.get kw_irq_word\n\t"
++			 "local.set %0" : "=r"(word));
++	return word;
++}
++#endif
++
++static void wasm_irq_noop(struct irq_data *data)
++{
++}
++
++/*
++ * A host interrupt taken before its driver had a handler (a snapshot the
++ * host asked for while the kernel boots) is only marked pending in its
++ * irq_desc; request_irq() and enable_irq() then call this to raise it
++ * again, on CPU 0 where the host's bits are taken, so it is not lost.
++ */
++static int wasm_irq_retrigger(struct irq_data *data)
++{
++#ifdef CONFIG_SMP
++	kw_irq_raise(0, BIT(data->irq));
++#else
++	WRITE_ONCE(wasm_host_irqs, READ_ONCE(wasm_host_irqs) | BIT(data->irq));
++#endif
++	return 1;
++}
++
++static struct irq_chip wasm_irq_chip = {
++	.name		= "wasm",
++	.irq_mask	= wasm_irq_noop,
++	.irq_unmask	= wasm_irq_noop,
++	.irq_retrigger	= wasm_irq_retrigger,
++	.flags		= IRQCHIP_SKIP_SET_WAKE,
++};
++
++void __init init_IRQ(void)
++{
++	int irq;
++
++	for (irq = 0; irq < NR_IRQS; ++irq)
++		irq_set_chip_and_handler(irq, &wasm_irq_chip, handle_simple_irq);
++#ifdef CONFIG_SMP
++	/* Each CPU has its own clockevent (time.c). */
++	irq_set_percpu_devid(WASM_IRQ_TIMER);
++	irq_set_chip_and_handler(WASM_IRQ_TIMER, &wasm_irq_chip,
++				 handle_percpu_devid_irq);
++#endif
++}
++
++long long wasm_timer_timeout(void)
++{
++	long long expiry = READ_ONCE(wasm_timer_expiry);
++	long long now;
++
++	if (expiry < 0)
++		return -1;
++	now = wasm_cpu_clock_get_monotonic();
++	return now >= expiry ? 0 : expiry - now;
++}
++
++static u32 wasm_pending_irqs(void)
++{
++#ifdef CONFIG_SMP
++	u32 *word = kw_this_irq_word();
++	u32 pending = READ_ONCE(*word);
++
++	if (pending)
++		pending = xchg(word, 0);
++#else
++	u32 pending = READ_ONCE(wasm_host_irqs);
++
++	if (pending)
++		WRITE_ONCE(wasm_host_irqs, 0);
++#endif
++	if (wasm_timer_timeout() == 0) {
++		WRITE_ONCE(wasm_timer_expiry, -1);
++		pending |= 1U << WASM_IRQ_TIMER;
++	}
++	return pending;
++}
++
++/* Caller did irqentry_enter*(): we are "in the interrupt" with irqs off. */
++/* True if anything was pending. */
++bool wasm_poll_irqs(struct pt_regs *regs)
++{
++	struct pt_regs *old_regs;
++	u32 pending = wasm_pending_irqs();
++	int irq;
++
++	if (!pending)
++		return false;
++
++	irq_enter_rcu();
++	old_regs = set_irq_regs(regs);
++#ifdef CONFIG_SMP
++	if (pending & KW_IPI_MASK)
++		kw_handle_ipis(pending & KW_IPI_MASK);
++	pending &= ~KW_IPI_MASK;
++#endif
++	if (pending & BIT(WASM_IRQ_PROFILE)) {
++		kw_prof_tick(regs);
++		pending &= ~BIT(WASM_IRQ_PROFILE);
++	}
++	for (irq = 0; pending; irq++, pending >>= 1)
++		if (pending & 1)
++			generic_handle_irq(irq);
++	set_irq_regs(old_regs);
++	irq_exit_rcu();
++	return true;
++}
++
++/* Let the host event loop breathe at least this often while the guest is busy. */
++#define KW_YIELD_NS		(20 * NSEC_PER_MSEC)
++
++#ifdef CONFIG_SMP
++static DEFINE_PER_CPU(u64, kw_last_yield_ns_pcpu);
++#define kw_last_yield_ns (*this_cpu_ptr(&kw_last_yield_ns_pcpu))
++#else
++static u64 kw_last_yield_ns;
++#endif
++
++bool kw_yield_due(u64 now)
++{
++	return now - kw_last_yield_ns >= KW_YIELD_NS;
++}
++
++u64 kw_yield_now(void)
++{
++	u64 now;
++
++	kw_yield_to_host();
++	/* It may have taken milliseconds. */
++	__this_cpu_or(kw_slice_recut, KW_RECUT_GAP);
++	now = wasm_cpu_clock_get_monotonic();
++	kw_last_yield_ns = now;
++	return now;
++}
++
++/* Calls of cond_resched() per poll: reading the clock is a host call. */
++#define KW_RESCHED_POLL		128
++
++static DEFINE_PER_CPU(unsigned int, kw_resched_calls);
++
++static bool kw_irq_due_at(u64 now)
++{
++	long long expiry;
++
++#ifdef CONFIG_SMP
++	if (kw_irq_pending())
++		return true;
++#else
++	if (READ_ONCE(wasm_host_irqs))
++		return true;
++#endif
++	expiry = READ_ONCE(wasm_timer_expiry);
++	return expiry >= 0 && (long long)now >= expiry;
++}
++
++/* Out of line, so that a call that does not poll does not clear a pt_regs. */
++static noinline void kw_resched_take_irqs(void)
++{
++	struct pt_regs regs = { .kernel = 1, .irqflags = ARCH_IRQ_ENABLED,
++				.cause = PT_CAUSE_NONE };
++	irqentry_state_t state;
++
++	/* The handlers expect interrupts off. */
++	raw_local_irq_disable();
++	state = irqentry_enter(&regs);
++	wasm_poll_irqs(&regs);
++	irqentry_exit(&regs, state);
++	raw_local_irq_enable();
++}
++
++/*
++ * __cond_resched(), before it looks at need_resched: take what is pending,
++ * as an interrupt arriving here, and yield to the host at most every
++ * KW_YIELD_NS (on UP and on CPU 0 of SMP). A loop that stays in the kernel
++ * would otherwise never see the tick that sets need_resched, so that its
++ * cond_resched() never let another task run; and without shared memory
++ * (worker mode with messages), console input, vsock and block completions
++ * reach the guest only when the kernel yields. Direct reclaim is such a
++ * loop: once the OOM killer has a victim, the allocator retries until the
++ * victim has exited, and a GFP_NOFS stall retries until another task's
++ * GFP_KERNEL allocation triggers the OOM killer.
++ */
++void kw_cond_resched_poll(void)
++{
++	u64 now;
++	bool yield;
++
++	if (likely(raw_cpu_inc_return(kw_resched_calls) % KW_RESCHED_POLL) ||
++	    irqs_disabled() || in_interrupt())
++		return;
++
++	now = wasm_cpu_clock_get_monotonic();
++	yield = kw_yield_due(now);
++#ifdef CONFIG_SMP
++	if (kw_irq_due_at(now))
++		kw_resched_take_irqs();
++	if (yield && smp_processor_id() == 0) {
++		now = kw_yield_now();
++		if (kw_irq_due_at(now))
++			kw_resched_take_irqs();
++	}
++#else
++	if (yield)
++		now = kw_yield_now();
++	if (kw_irq_due_at(now))
++		kw_resched_take_irqs();
++#endif
++}
++
++/*
++ * CPU 0 has nothing to run: sleep in the host until @timeout (ns, -1: none)
++ * or a host event. Once init runs, the first long enough idle brings up
++ * the other CPUs instead (kw_smp_idle()).
++ */
++static void kw_idle(long long timeout)
++{
++	if (kw_smp_idle(timeout))
++		return;
++	wasm_idle(timeout);
++}
++
++/* Called with interrupts disabled; the generic idle loop re-enables them. */
++void arch_cpu_idle(void)
++{
++	struct pt_regs regs = { .kernel = 1, .irqflags = ARCH_IRQ_ENABLED,
++				.cause = PT_CAUSE_NONE };
++	irqentry_state_t state;
++	long long timeout = wasm_timer_timeout();
++
++	/*
++	 * Every other task is parked (park.c). Nothing is runnable, and with
++	 * interrupts off nothing can become so: this is the consistent point.
++	 * SMP: once CPU 0 holds every other CPU here (park.c, the rendezvous).
++	 */
++	if (unlikely(READ_ONCE(kw_park_final))) {
++		/* A park cycle; the tick may stay programmed across it. */
++		__this_cpu_or(kw_slice_recut, KW_RECUT_GAP);
++#ifdef CONFIG_SMP
++		if (kw_park_rendezvous())
++			return;
++		/* Held for a while, perhaps: the timer may be due by now. */
++		timeout = wasm_timer_timeout();
++		if (timeout < 0 || timeout > KW_PARK_POLL_NS)
++			timeout = KW_PARK_POLL_NS;
++#else
++		state = irqentry_enter(&regs);
++		kw_park_idle();
++		irqentry_exit(&regs, state);
++		return;
++#endif
++	}
++
++#ifdef CONFIG_SMP
++	/* Stacks of tasks that moved away: dropped before this CPU sleeps. */
++	kw_stack_drain();
++	if (!kw_irq_pending() && timeout != 0) {
++		__this_cpu_or(kw_slice_recut, KW_RECUT_GAP);
++		if (smp_processor_id() == 0)
++			kw_idle(timeout);	/* the host's devices may wake it too */
++		else
++			/* Until an IPI (kw_irq_raise()) or the timer; no JSPI needed. */
++			__builtin_wasm_memory_atomic_wait32((int *)kw_this_irq_word(),
++							    0, timeout);
++	}
++#else
++	if (!READ_ONCE(wasm_host_irqs) && timeout != 0) {
++		__this_cpu_or(kw_slice_recut, KW_RECUT_GAP);
++		kw_idle(timeout);
++	}
++#endif
++
++	state = irqentry_enter(&regs);
++	wasm_poll_irqs(&regs);
++	irqentry_exit(&regs, state);
++}
++
++#ifdef CONFIG_SMP
++/*
++ * arch_local_irq_restore() is enabling interrupts and something is pending:
++ * take it first, as an interrupt arriving right after the enable, with
++ * interrupts still off while the handlers run.
++ */
++void kw_irq_enable_pending(void)
++{
++	struct pt_regs regs = { .kernel = 1, .irqflags = ARCH_IRQ_ENABLED,
++				.cause = PT_CAUSE_NONE };
++	irqentry_state_t state;
++
++	do {
++		state = irqentry_enter(&regs);
++		wasm_poll_irqs(&regs);
++		irqentry_exit(&regs, state);
++	} while (kw_irq_pending());
++	kw_irq_flags_set(ARCH_IRQ_ENABLED);
++}
++
++void kw_cpu_relax(void)
++{
++	unsigned int pending = kw_irq_pending();
++
++	if (likely(!pending))
++		return;
++	if (arch_local_save_flags() == ARCH_IRQ_ENABLED) {
++		kw_irq_flags_set(ARCH_IRQ_DISABLED);
++		kw_irq_enable_pending();
++	} else if (pending & BIT(KW_IPI_STOP)) {
++		/*
++		 * A panic elsewhere, or the session ended on another CPU (its
++		 * host raises this on CPU 0): the CPU this one spins for may
++		 * never answer. Stop, so that CPU 0's host can take the exit.
++		 */
++		kw_handle_ipis(BIT(KW_IPI_STOP));
++	}
++}
++EXPORT_SYMBOL(kw_cpu_relax);
++#endif
+diff --git a/arch/wasm/kernel/irqflags.c b/arch/wasm/kernel/irqflags.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/irqflags.c
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <linux/export.h>
++#include <asm/irqflags.h>
++
++#ifndef CONFIG_SMP
++/* Boot with interrupts disabled. (SMP: a wasm global per CPU, entry.S.) */
++unsigned long wasm_irq_flags = ARCH_IRQ_DISABLED;
++EXPORT_SYMBOL(wasm_irq_flags);
++#endif
+diff --git a/arch/wasm/kernel/sync.c b/arch/wasm/kernel/sync.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/sync.c
+@@ -0,0 +1,75 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Host-requested sync. The host sets WASM_IRQ_SYNC in wasm_host_irqs when it
++ * may lose the session soon (a browser tab being hidden or closed). The
++ * handler runs in interrupt context, so it only queues the work, which does
++ * what sync(2) does (write back every filesystem, commit the journals) and
++ * then flushes the device of every writable one, since ksys_sync() flushes
++ * only what a filesystem's ->sync_fs() does. The work tells the host when
++ * each sync begins and ends (on CPU 0, whose host serves the disks), and the
++ * host waits for the end of one that began after its request: a device flush
++ * does not say the sync has written back, since the guest also flushes for
++ * other reasons. Requests that arrive before the work runs coalesce into one
++ * sync; one that arrives while it runs queues it once more.
++ */
++
++#include <linux/blkdev.h>
++#include <linux/fs.h>
++#include <linux/init.h>
++#include <linux/interrupt.h>
++#include <linux/syscalls.h>
++#include <linux/workqueue.h>
++#include <asm/irq.h>
++#include <asm/wasm.h>
++
++void wasm_sync_begin(void) __unkernel_import(wasm_sync_begin);
++void wasm_sync_end(void) __unkernel_import(wasm_sync_end);
++
++static long wasm_sync_began(void *unused)
++{
++	wasm_sync_begin();
++	return 0;
++}
++
++static long wasm_sync_ended(void *unused)
++{
++	wasm_sync_end();
++	return 0;
++}
++
++static void wasm_sync_tell_host(long (*fn)(void *))
++{
++#ifdef CONFIG_SMP
++	kw_host_call(fn, NULL);
++#else
++	fn(NULL);
++#endif
++}
++
++static void wasm_sync_flush_sb(struct super_block *sb, void *unused)
++{
++	if (sb->s_bdev && !sb_rdonly(sb))
++		blkdev_issue_flush(sb->s_bdev);
++}
++
++static void wasm_sync_work_fn(struct work_struct *work)
++{
++	wasm_sync_tell_host(wasm_sync_began);
++	ksys_sync();
++	iterate_supers(wasm_sync_flush_sb, NULL);
++	wasm_sync_tell_host(wasm_sync_ended);
++}
++
++static DECLARE_WORK(wasm_sync_work, wasm_sync_work_fn);
++
++static irqreturn_t wasm_sync_irq(int irq, void *dev_id)
++{
++	queue_work(system_dfl_wq, &wasm_sync_work);
++	return IRQ_HANDLED;
++}
++
++static int __init wasm_sync_init(void)
++{
++	return request_irq(WASM_IRQ_SYNC, wasm_sync_irq, 0, "sync", NULL);
++}
++device_initcall(wasm_sync_init);
+diff --git a/arch/wasm/kernel/time.c b/arch/wasm/kernel/time.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/time.c
+@@ -0,0 +1,127 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <linux/clocksource.h>
++#include <linux/clockchips.h>
++#include <linux/interrupt.h>
++#include <linux/timekeeping.h>
++#include <linux/sched_clock.h>
++
++#include <asm/irq.h>
++#include <asm/smp.h>
++#include <asm/time.h>
++#include <asm/wasm.h>
++
++#ifdef CONFIG_SMP
++DEFINE_PER_CPU(long long, kw_timer_expiry) = -1;
++#else
++long long wasm_timer_expiry = -1;
++#endif
++
++static u64 wasm_clocksource_read(struct clocksource *cs)
++{
++	return wasm_cpu_clock_get_monotonic();
++}
++
++static u64 notrace wasm_sched_clock_read(void)
++{
++	return wasm_cpu_clock_get_monotonic();
++}
++
++static struct clocksource wasm_clocksource = {
++	.name	= "wasm_clock",
++	.flags	= CLOCK_SOURCE_IS_CONTINUOUS,
++	.rating	= 300,
++	.read	= wasm_clocksource_read,
++	.mask	= CLOCKSOURCE_MASK(64),
++};
++
++static int wasm_clockevent_set_next_event(unsigned long delta,
++					  struct clock_event_device *dev)
++{
++	__this_cpu_or(kw_slice_recut, KW_RECUT_TIMER);
++	WRITE_ONCE(wasm_timer_expiry,
++		   (long long)wasm_cpu_clock_get_monotonic() + delta);
++	return 0;
++}
++
++static int wasm_clockevent_shutdown(struct clock_event_device *dev)
++{
++	WRITE_ONCE(wasm_timer_expiry, -1);
++	return 0;
++}
++
++#define WASM_CLOCKEVENT_INIT {						\
++	.name			= "wasm_timer",				\
++	.features		= CLOCK_EVT_FEAT_ONESHOT,		\
++	.rating			= 300,					\
++	.set_next_event		= wasm_clockevent_set_next_event,	\
++	.set_state_shutdown	= wasm_clockevent_shutdown,		\
++	.set_state_oneshot_stopped = wasm_clockevent_shutdown,		\
++}
++
++static irqreturn_t wasm_timer_interrupt(int irq, void *dev_id)
++{
++	struct clock_event_device *ce = dev_id;
++
++	ce->event_handler(ce);
++	kw_smp_tick();
++	return IRQ_HANDLED;
++}
++
++void read_persistent_clock64(struct timespec64 *ts)
++{
++	u64 ns = wasm_clock_get_realtime();
++
++	ts->tv_sec = div_u64(ns, NSEC_PER_SEC);
++	ts->tv_nsec = ns - ts->tv_sec * NSEC_PER_SEC;
++}
++
++#ifdef CONFIG_SMP
++/*
++ * One clockevent per CPU, each with its own expiry, checked by that CPU
++ * against the host clock (wasm_timer_timeout(), irq.c); IRQ 0 is a per-CPU
++ * interrupt.
++ */
++static DEFINE_PER_CPU(struct clock_event_device, wasm_clockevent) = WASM_CLOCKEVENT_INIT;
++
++/* On the CPU itself: the boot CPU from time_init(), the others from smp.c. */
++void kw_timer_start_cpu(void)
++{
++	struct clock_event_device *ce = this_cpu_ptr(&wasm_clockevent);
++
++	ce->cpumask = cpumask_of(smp_processor_id());
++	ce->irq = WASM_IRQ_TIMER;
++	clockevents_config_and_register(ce, NSEC_PER_SEC, 1000, ULONG_MAX);
++	enable_percpu_irq(WASM_IRQ_TIMER, IRQ_TYPE_NONE);
++}
++
++void __init time_init(void)
++{
++	sched_clock_register(wasm_sched_clock_read, 64, NSEC_PER_SEC);
++	if (clocksource_register_khz(&wasm_clocksource, 1000000))
++		panic("wasm: cannot register clocksource");
++
++	if (request_percpu_irq(WASM_IRQ_TIMER, wasm_timer_interrupt,
++			       "wasm-timer", &wasm_clockevent))
++		panic("wasm: cannot request timer irq");
++	kw_timer_start_cpu();
++}
++#else
++static struct clock_event_device wasm_clockevent = WASM_CLOCKEVENT_INIT;
++
++void __init time_init(void)
++{
++	sched_clock_register(wasm_sched_clock_read, 64, NSEC_PER_SEC);
++	if (clocksource_register_khz(&wasm_clocksource, 1000000))
++		panic("wasm: cannot register clocksource");
++
++	if (request_irq(WASM_IRQ_TIMER, wasm_timer_interrupt, IRQF_TIMER,
++			"wasm-timer", &wasm_clockevent))
++		panic("wasm: cannot request timer irq");
++
++	wasm_clockevent.cpumask = cpumask_of(0);
++	wasm_clockevent.irq = WASM_IRQ_TIMER;
++	clockevents_config_and_register(&wasm_clockevent, NSEC_PER_SEC, 1000,
++					ULONG_MAX);
++}
++#endif

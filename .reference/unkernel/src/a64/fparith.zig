@@ -65,7 +65,7 @@
 //!    Inf or NaN encodings: NaN converts to zero with IOC, Inf and
 //!    overflow to the largest value with IOC).
 //!
-//! Not here: FP16 arithmetic, FRINT32/64, BF16, FEAT_RPRES.
+//! Not here: FRINT32/64, BF16, FEAT_RPRES.
 
 const std = @import("std");
 const c = @import("common.zig");
@@ -184,12 +184,21 @@ pub inline fn neg(comptime B: type, a: B) B {
     return a ^ P(B).sign;
 }
 
+/// Whether results of format B are flushed to zero: FPCR.FZ16 for halves,
+/// FPCR.FZ for single and double.
+inline fn fzOut(comptime B: type, fpcr: u32) bool {
+    return fpcr & (if (B == u16) c.FPCR_FZ16 else c.FPCR_FZ) != 0;
+}
+
 /// The FZ part of FPUnpack: a single or double denormal reads as a zero of
-/// the same sign under FPCR.FZ and raises IDC. Halves are not flushed.
+/// the same sign under FPCR.FZ and raises IDC; a half denormal under
+/// FPCR.FZ16, without IDC (FPUnpackBase raises no Input Denormal for
+/// halves). FP to FP conversions (FPUnpackCV) do not flush halves and do not
+/// call this for them.
 inline fn flushIn(comptime B: type, x: B, fpcr: u32, fl: *u32) B {
-    if (B == u16 or fpcr & c.FPCR_FZ == 0) return x;
+    if (!fzOut(B, fpcr)) return x;
     if (x & (P(B).inf) == 0 and x & P(B).mmask != 0) {
-        fl.* |= IDC;
+        if (B != u16) fl.* |= IDC;
         return x & P(B).sign;
     }
     return x;
@@ -261,7 +270,7 @@ fn tiny(comptime B: type, comptime op: Op, r: B, f: *u32, x: B, y: B, z: B, fpcr
         break :blk run(B, op, x, y, z, fpu.RTZ, &g) & ~P(B).sign < P(B).min_normal;
     } else mag != 0 or f.* & fpu.NX != 0; // a non-zero exact value
     if (!was_tiny) return r;
-    if (fpcr & c.FPCR_FZ != 0) {
+    if (fzOut(B, fpcr)) {
         f.* = fpu.UF; // flushed: UFC, never IXC
         return r & P(B).sign;
     }
@@ -334,10 +343,17 @@ pub fn sqrt(comptime B: type, a: B, fpcr: u32, fl: *u32) B {
 
 // ---- min / max -----------------------------------------------------------------
 
-/// x > y for non-NaN values (-0 == +0).
+/// x > y for non-NaN values (-0 == +0). Halves compare as integers (f16
+/// compares are compiler-rt calls on wasm).
 inline fn gtv(comptime B: type, x: B, y: B) bool {
+    if (B == u16) return ordKey(x) > ordKey(y);
     const H = fpu.Fmt(B).H;
     return @as(H, @bitCast(x)) > @as(H, @bitCast(y));
+}
+/// A half's value order as an integer (both zeros 0).
+inline fn ordKey(x: u16) i32 {
+    const mag: i32 = x & 0x7fff;
+    return if (x >> 15 != 0) -mag else mag;
 }
 
 /// FPMax: NaNs propagate; of two zeros +0 wins.
@@ -502,7 +518,7 @@ pub fn recipEstimate(comptime B: type, a: B, fpcr: u32, fl: *u32) B {
         };
         return sb | (if (to_inf) p.inf else p.inf - 1);
     }
-    if (fpcr & c.FPCR_FZ != 0 and e >= 2 * p.bias - 1) { // the result would be denormal
+    if (fzOut(B, fpcr) and e >= 2 * p.bias - 1) { // the result would be denormal
         fl.* |= UFC;
         return sb;
     }
@@ -685,7 +701,7 @@ pub fn convert(comptime To: type, comptime From: type, a: From, rnd: Rounding, f
     const from_ahp = From == u16 and ahp;
     const to_ahp = To == u16 and ahp;
     const pt = P(To);
-    const x = flushIn(From, a, fpcr, fl);
+    const x = if (From == u16) a else flushIn(From, a, fpcr, fl); // FPUnpackCV ignores FZ16
     const sb: To = if (signOf(From, x)) pt.sign else 0;
     if (!from_ahp and isNaN(From, x)) {
         if (isSnan(From, x) or to_ahp) fl.* |= IOC;
@@ -763,8 +779,8 @@ pub fn fromFixed(comptime B: type, v: u64, n: u7, fbits: u32, unsigned: bool, rn
     const lz: u32 = @clz(mag);
     const e: i32 = 63 - @as(i32, @intCast(lz)) - @as(i32, @intCast(fbits));
     const m = if (lz == 0) shrJam(mag, 1) else mag << @intCast(lz - 1);
-    const flush = B != u16 and fpcr & c.FPCR_FZ != 0;
-    return roundArm(B, s, e, m, rnd, flush, B == u16 and fpcr & c.FPCR_AHP != 0, fl);
+    // FPRound: FZ16 for halves, AHP ignored (only FP to FP conversions use it)
+    return roundArm(B, s, e, m, rnd, fzOut(B, fpcr), false, fl);
 }
 
 /// VFPExpandImm: the FMOV immediate imm8 (sign, 3-bit exponent, 4-bit
@@ -991,10 +1007,10 @@ test "a64 fparith: every primitive over random operands and FPCR values (safety 
     const rnds = [_]Rounding{ .tieeven, .posinf, .neginf, .zero, .tieaway };
     var sink: u64 = 0;
     for (0..60_000) |_| {
-        const fc: u32 = @as(u32, r.uintLessThan(u32, 32)) << c.FPCR_RMODE_SHIFT;
+        const fc: u32 = @as(u32, r.uintLessThan(u32, 32)) << c.FPCR_RMODE_SHIFT | (if (r.boolean()) c.FPCR_FZ16 else 0);
         const rnd = rnds[r.uintLessThan(usize, rnds.len)];
         var fl: u32 = 0;
-        inline for (.{ u32, u64 }) |B| {
+        inline for (.{ u16, u32, u64 }) |B| {
             const a = rndFp(B, r);
             const b = rndFp(B, r);
             const d = rndFp(B, r);
@@ -1009,10 +1025,10 @@ test "a64 fparith: every primitive over random operands and FPCR values (safety 
             sink +%= toFixed(B, a, fb, r.boolean(), 64, rnd, fc, &fl) +% toFixed(B, a, fb % 33, r.boolean(), 32, rnd, fc, &fl);
             sink +%= fromFixed(B, r.int(u64), 64, fb, r.boolean(), rnd, fc, &fl);
             sink +%= fromFixed(B, r.int(u64), 32, fb % 33, r.boolean(), rnd, fc, &fl);
-            sink +%= convert(u16, B, a, rnd, fc, &fl) +% convert(B, u16, rndFp(u16, r), rnd, fc, &fl);
+            if (B != u16) sink +%= convert(u16, B, a, rnd, fc, &fl) +% convert(B, u16, rndFp(u16, r), rnd, fc, &fl);
             // integral round trips: an integral value converts back exactly
             const ri = roundInt(B, a, .zero, false, 0, &fl);
-            if (!isNaN(B, ri) and !isInf(B, ri) and abs(B, ri) < (@as(B, @intCast(P(B).bias + 52)) << P(B).mb)) {
+            if (!isNaN(B, ri) and !isInf(B, ri) and abs(B, ri) < (@as(B, @intCast(@min(P(B).bias + 52, P(B).emaxf))) << P(B).mb)) {
                 var f2: u32 = 0;
                 const iv = toFixed(B, ri, 0, false, 64, .zero, 0, &f2);
                 if (f2 == 0) try t.expectEqual(ri & ~@as(B, if (iv == 0) P(B).sign else 0), fromFixed(B, iv, 64, 0, false, .zero, 0, &f2));
@@ -1022,4 +1038,143 @@ test "a64 fparith: every primitive over random operands and FPCR values (safety 
         try t.expect(fl & ~@as(u32, 0x9f) == 0);
     }
     std.mem.doNotOptimizeAway(sink);
+}
+
+/// The exact value of a finite half.
+fn h128(x: u16) f128 {
+    return @floatCast(@as(f16, @bitCast(x)));
+}
+
+/// FPRound to half of a finite non-zero f128 (the reference for the half
+/// arithmetic below: f128 holds sums and products of halves exactly, and a
+/// rounded quotient or square root is never on a 12-bit value unless exact).
+fn roundRef(v: f128, rnd: Rounding, fpcr: u32, fl: *u32) u16 {
+    const b: u128 = @bitCast(v);
+    const ef: i32 = @intCast((b >> 112) & 0x7fff);
+    const sig: u128 = (b & ((@as(u128, 1) << 112) - 1)) | (@as(u128, 1) << 112);
+    const m: u64 = @as(u64, @intCast(sig >> 50)) | @intFromBool(sig & ((@as(u128, 1) << 50) - 1) != 0);
+    return roundArm(u16, b >> 127 != 0, ef - 16383, m, rnd, fzOut(u16, fpcr), false, fl);
+}
+
+test "a64 fparith: half precision arithmetic against an exact reference, FZ16" {
+    var prng = std.Random.DefaultPrng.init(0xf16);
+    const r = prng.random();
+    const rnds = [_]Rounding{ .tieeven, .posinf, .neginf, .zero };
+    for (0..200_000) |_| {
+        const ri = r.uintLessThan(u32, 4);
+        const fc: u32 = (ri << c.FPCR_RMODE_SHIFT) | (if (r.boolean()) c.FPCR_FZ16 else 0) |
+            (if (r.boolean()) c.FPCR_FZ | c.FPCR_AHP else 0); // FZ, AHP: no effect on halves
+        var ops: [3]u16 = undefined;
+        for (&ops) |*o| {
+            o.* = rndFp(u16, r);
+            // finite only: NaNs and infinities take the shared paths
+            if (o.* & 0x7c00 == 0x7c00) o.* &= 0xbfff;
+        }
+        const a = ops[0];
+        const b = ops[1];
+        const d = ops[2];
+        // the operands as the reference sees them (FZ16 flushes denormals)
+        const fa_ = flushIn(u16, a, fc, undefined);
+        const fb_ = flushIn(u16, b, fc, undefined);
+        const fd_ = flushIn(u16, d, fc, undefined);
+        const k = r.uintLessThan(u32, 6);
+        const exact: f128 = switch (k) {
+            0 => h128(fa_) + h128(fb_),
+            1 => h128(fa_) - h128(fb_),
+            2 => h128(fa_) * h128(fb_),
+            3 => if (isZero(u16, fb_)) continue else h128(fa_) / h128(fb_),
+            4 => if (signOf(u16, fa_) and !isZero(u16, fa_)) continue else @sqrt(h128(fa_)),
+            else => h128(fd_) + h128(fa_) * h128(fb_),
+        };
+        var fl: u32 = 0;
+        const got = switch (k) {
+            0 => add(u16, a, b, fc, &fl),
+            1 => sub(u16, a, b, fc, &fl),
+            2 => mul(u16, a, b, fc, &fl),
+            3 => div(u16, a, b, fc, &fl),
+            4 => sqrt(u16, a, fc, &fl),
+            else => mulAdd(u16, d, a, b, fc, &fl),
+        };
+        try t.expect(fl & IDC == 0); // FZ16 never raises IDC
+        if (exact == 0) {
+            if (k == 2 or k == 3 or k == 4) continue; // signed zero operands: the sign rules are fpu's
+            try t.expectEqual(@as(u16, 0), got & 0x7fff);
+            try t.expectEqual(@as(u32, 0), fl);
+            continue;
+        }
+        var rf: u32 = 0;
+        const want = roundRef(exact, rnds[ri], fc, &rf);
+        if (want != got or rf != fl) {
+            std.debug.print("op {} a {x} b {x} d {x} fpcr {x}: got {x} fl {x}, want {x} fl {x}\n", .{ k, a, b, d, fc, got, fl, want, rf });
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "a64 fparith: half precision rules (FZ16, AHP ignored, estimates)" {
+    var fl: u32 = 0;
+    // FZ16 flushes denormal inputs and tiny results without IDC; FZ does not touch halves
+    try t.expectEqual(@as(u16, 0x3c00), add(u16, 0x3c00, 0x0001, c.FPCR_FZ16, &fl));
+    try t.expectEqual(@as(u32, 0), fl);
+    try t.expectEqual(@as(u16, 0x3c00), add(u16, 0x3c00, 0x0001, c.FPCR_FZ, &fl)); // 1 + 2^-24: inexact
+    try t.expectEqual(IXC, fl);
+    fl = 0;
+    try t.expectEqual(@as(u16, 0x0001), mul(u16, 0x0400, 0x1400, c.FPCR_FZ, &fl)); // 2^-14 * 2^-10 = 2^-24
+    try t.expectEqual(@as(u32, 0), fl);
+    try t.expectEqual(@as(u16, 0), mul(u16, 0x0400, 0x1400, c.FPCR_FZ16, &fl));
+    try t.expectEqual(UFC, fl);
+    fl = 0;
+    try t.expectEqual(@as(u16, 0x8000), mul(u16, 0x8400, 0x3bff, c.FPCR_FZ16, &fl)); // rounds to -2^-14 but tiny before rounding
+    try t.expectEqual(UFC, fl);
+    fl = 0;
+    try t.expectEqual(@as(u16, 0x8400), mul(u16, 0x8400, 0x3bff, 0, &fl));
+    try t.expectEqual(UFC | IXC, fl);
+    fl = 0;
+    // overflow, AHP ignored by arithmetic
+    try t.expectEqual(@as(u16, 0x7c00), add(u16, 0x7bff, 0x7bff, c.FPCR_AHP, &fl));
+    try t.expectEqual(OFC | IXC, fl);
+    fl = 0;
+    try t.expectEqual(@as(u16, 0x7e00), sqrt(u16, 0xbc00, 0, &fl));
+    try t.expectEqual(IOC, fl);
+    fl = 0;
+    try t.expectEqual(@as(u16, 0x3da8), sqrt(u16, 0x4000, 0, &fl)); // sqrt(2) = 1.4142 -> 0x3da8
+    try t.expectEqual(IXC, fl);
+    fl = 0;
+    try t.expectEqual(@as(u16, 0x3da9), sqrt(u16, 0x4000, 1 << c.FPCR_RMODE_SHIFT, &fl));
+    // compares and min/max of halves without f16 host ops
+    try t.expect(cmpGt(u16, 0x3c00, 0xbc00, 0, &fl));
+    try t.expect(cmpEq(u16, 0x8000, 0, 0, &fl));
+    try t.expectEqual(@as(u16, 0x0000), max(u16, 0x8000, 0x0000, 0, &fl));
+    try t.expectEqual(@as(u16, 0xfbff), min(u16, 0xfbff, 0x7bff, 0, &fl));
+    try t.expectEqual(c.N, compare(u16, 0xc000, 0x3c00, false, 0, &fl));
+    // estimates: 1/1.0 and 1/sqrt(1.0) as halves, the overflow and FZ16 edges
+    fl = 0;
+    try t.expectEqual(@as(u16, 0x3bfc), recipEstimate(u16, 0x3c00, 0, &fl));
+    try t.expectEqual(@as(u16, 0x3bfc), rsqrtEstimate(u16, 0x3c00, 0, &fl));
+    try t.expectEqual(@as(u32, 0), fl);
+    try t.expectEqual(@as(u16, 0x7c00), recipEstimate(u16, 0x00ff, 0, &fl)); // below 2^-16
+    try t.expectEqual(OFC | IXC, fl);
+    fl = 0;
+    try t.expectEqual(@as(u16, 0), recipEstimate(u16, 0x7400, c.FPCR_FZ16, &fl)); // 2^14: denormal result flushed
+    try t.expectEqual(UFC, fl);
+    fl = 0;
+    try t.expectEqual(@as(u16, 0x7c00), recipEstimate(u16, 0x0001, c.FPCR_FZ16, &fl)); // flushed input: 1/0
+    try t.expectEqual(DZC, fl);
+    fl = 0;
+    try t.expectEqual(@as(u16, 0x7800), recpX(u16, 0x0001, 0, &fl));
+    try t.expectEqual(@as(u16, 0xc000), recpX(u16, 0xbc00, 0, &fl));
+    // conversions to and from integers: FZ16 and AHP rules
+    try t.expectEqual(@as(u64, 0), toFixed(u16, 0x03ff, 24, false, 32, .zero, c.FPCR_FZ16, &fl));
+    try t.expectEqual(@as(u64, 0x3ff), toFixed(u16, 0x03ff, 24, false, 32, .zero, 0, &fl));
+    try t.expectEqual(@as(u32, 0), fl);
+    try t.expectEqual(@as(u16, 0x7c00), fromFixed(u16, 65520, 32, 0, false, .tieeven, c.FPCR_AHP, &fl));
+    try t.expectEqual(OFC | IXC, fl);
+    fl = 0;
+    try t.expectEqual(@as(u16, 0), fromFixed(u16, 1, 32, 25, false, .tieeven, c.FPCR_FZ16, &fl));
+    try t.expectEqual(UFC, fl);
+    fl = 0;
+    // FP to FP conversions ignore FZ16
+    try t.expectEqual(f32b(0x1p-24), convert(u32, u16, 0x0001, .tieeven, c.FPCR_FZ16, &fl));
+    try t.expectEqual(@as(u16, 0x0001), convert(u16, u32, f32b(0x1p-24), .tieeven, c.FPCR_FZ16, &fl));
+    try t.expectEqual(@as(u32, 0), fl);
 }

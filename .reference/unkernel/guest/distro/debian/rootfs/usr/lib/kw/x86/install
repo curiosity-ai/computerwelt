@@ -1,0 +1,57 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
+# install ARCH PROGRAM: the first use of a dynamically linked x86 program
+# (ARCH x86_64 or i386). The kernel runs x86 programs itself (kwemu's x86
+# front end), but such a program needs its own architecture's loader and
+# libraries; until they are there its loader path is the stand-in
+# /usr/lib/kw/x86/ld-ARCH (guest/src/kw-x86-ld.c), which runs this and then
+# the program again. As root with a network (a default route) it adds the
+# Debian architecture (amd64 or i386), fetches its package lists when they
+# are missing (the image has arm64's only), and installs libc6, libgcc-s1
+# and libstdc++6 of it; libc6 replaces the stand-in at the loader path, and
+# apt keeps the arm64 libc6 at the same version (multiarch). More: apt-get
+# install NAME:amd64 (NAME:i386). One install at a time, as apt locks its
+# database. Another user than root installs through `sudo -n` (install
+# --kw-install ARCH PROGRAM: only the install, as root). Exits 0 once the
+# loader is a real one; otherwise says what is needed and exits 126.
+
+# unkernel: install an x86 architecture's base libraries on first use.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+install=
+[ "$1" = --kw-install ] && { install=1; shift; }
+arch=$1 prog=$2
+case $arch in
+x86_64) deb=amd64 ld=/usr/lib64/ld-linux-x86-64.so.2 ;;
+i386) deb=i386 ld=/usr/lib/ld-linux.so.2 ;;
+*) echo "${prog:-$0}: unknown architecture '$arch'" >&2; exit 126 ;;
+esac
+pkgs="libc6:$deb libgcc-s1:$deb libstdc++6:$deb"
+need() { cmp -s "$ld" /usr/lib/kw/x86/ld-$arch; }
+add() { apt-get install -y -q --no-install-recommends $pkgs; }
+if need && [ "$(id -u)" != 0 ]; then
+	sudo -n true 2>/dev/null && sudo -n /usr/lib/kw/x86/install --kw-install "$arch" "$prog"
+elif need && awk '$2 == "00000000" { f = 1 } END { exit !f }' /proc/net/route 2>/dev/null; then
+	exec 9>/run/kw-x86.lock && flock 9
+	if need; then
+		gray= reset=
+		[ -t 2 ] && gray='\033[90m' reset='\033[0m'
+		trap 'printf "$reset" >&2; exit 130' INT TERM
+		printf "${gray}%s: %s program, apt-get install %s\n" "$prog" $arch "$pkgs" >&2
+		# Not on the terminal's input: dpkg would eat what was typed ahead.
+		{
+			dpkg --print-foreign-architectures | grep -qx $deb || dpkg --add-architecture $deb
+			if ! ls /var/lib/apt/lists/*_binary-${deb}_Packages* >/dev/null 2>&1; then
+				apt-get update -q
+			fi
+			add || { apt-get update -q && add; }
+		} </dev/null >&2
+		printf "$reset" >&2
+		trap - INT TERM
+	fi
+	exec 9>&-
+fi
+need || exit 0
+[ -n "$install" ] && exit 126
+echo "$prog: $arch program, needs the $deb libraries ($pkgs): installed on first use by root or a sudo user, with a network" >&2
+exit 126

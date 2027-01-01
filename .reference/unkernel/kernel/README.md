@@ -1,6 +1,6 @@
 # kernel/
 
-Linux 7.3 built as one wasm module (`arch/wasm`, grown from Joel Severin's
+Linux 7.4 built as one wasm module (`arch/wasm`, grown from Joel Severin's
 linux-wasm port), with the kwemu aarch64 CPU (`src/`, contract in
 `include/kw_emu.h`) linked in to run unmodified aarch64 user space, and the
 bundle that carries it with the base initramfs (the guest side is in the
@@ -11,9 +11,9 @@ reference for changing anything here is in `.agents/` (start at
 | Path | What |
 | --- | --- |
 | `build.sh` | every kernel-side build step (below) |
-| `patches/linux/` | the kernel series on Linux v7.3.8 (`5c986616994`), applied as branch `kw-arm64-user` in `vendor/src/linux-wasm-kernel` (.agents/kernel.md, Tree and patch workflow) |
+| `patches/linux/` | the kernel series on Linux v7.4 (`87b69755cfd`), applied as branch `kw-arm64-user` in `vendor/src/linux-wasm-kernel` (.agents/kernel.md, Tree and patch workflow); `arch-wasm/` in it has `arch/wasm`, one patch per area |
 | `patches/llvm/` | the wasm-ld patches (.agents/toolchain.md) |
-| `tools/` | `bundle.mjs` (the bundle), `kwdiff.mjs` (the UP-to-SMP patch), `kwsparse.mjs`, `fake-llvm/` (Kbuild's toolchain wrapper), `env.sh` (host tools and the build helpers) |
+| `tools/` | `bundle.mjs` (the bundle), `kwdiff.mjs` (the UP-to-SMP patch), `kwsparse.mjs`, `fake-llvm/` (Kbuild's toolchain wrapper) |
 
 ## Build
 
@@ -23,7 +23,7 @@ build` and `kernel/build.sh all`. Steps, each on its own:
 | Step | Output |
 | --- | --- |
 | `toolchain` | `wasm-ld` from LLVM 22.1.8 with `patches/llvm/` (clang 22 comes from the system; .agents/toolchain.md) |
-| `binaryen` | Binaryen 133 in `vendor/toolchain/binaryen` (`lower` fetches it if needed) |
+| `binaryen` | Binaryen 134.a in `vendor/toolchain/binaryen` (`lower` fetches it if needed) |
 | `kernel` | the UP kernel `vendor/build/kernel/vmlinux` (wasm64) with kwemu from `zig-out/lib/libkwemu.a`, then `lower` and the bundle; the quick loop |
 | `smp` | the SMP kernel in `vendor/build/kernel-smp`, then the bundle with its patch |
 | `lower` | `vmlinux32.wasm`, the 32-bit-memory build every host runs |
@@ -37,7 +37,8 @@ build` and `kernel/build.sh all`. Steps, each on its own:
 `base.cpio` exists, and `distros.json` (its ABI and base id) when there are
 images. `KSRC`, `KOUT`, `KOUT_SMP` and `KW_BUILD` build another tree or into
 another output root; the header of `build.sh` lists every variable.
-Downloads are pinned (`build.sh`, `tools/env.sh`, `guest/**/pins.sh`).
+Downloads are pinned (`build.sh`, the repository's `tools/env.sh`,
+`guest/**/pins.sh`, `graphics/**/pins.sh`).
 
 ## Run
 

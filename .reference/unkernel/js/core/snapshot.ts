@@ -7,7 +7,8 @@
 // memory (arch/wasm/kernel/park.c), so a snapshot is the memory plus a few
 // host values. Disks are not copied: the snapshot records each disk's
 // identity and write generation (BlockDevice.snapshotState, core/block.ts),
-// and a restore refuses disks that changed since. The other devices keep
+// and a restore refuses disks that changed since. Forkable snapshots carry
+// writable CowDisk overlays and check the base images. The other devices keep
 // their host side's state (DeviceSnapshots): what the kernel told the host
 // once (an attachment, an open mask, a stream state), which a restored
 // kernel does not tell again. Connections do not survive: the kernel
@@ -16,7 +17,7 @@
 // terminal sessions (tty.ts) do: the guest keeps them through that reset,
 // and the snapshot lists them (`ttys`) for attach().
 
-import type { BlockDevice, DiskSnapshotState } from "./block.ts";
+import { CowDisk, decodeOverlay, encodeOverlay, isReadOnlyDisk, type BlockDevice, type DiskSnapshotState } from "./block.ts";
 import type { CameraSnapshot } from "./camera.ts";
 import { MAX_CPUS } from "./cpu.ts";
 import type { DisplaySnapshot } from "./display.ts";
@@ -51,7 +52,7 @@ export interface DeviceSnapshots {
 	network?: { mac: number[] } | null;
 	/**
 	 * virtio-gpu (kwvirtio): the transport's state. A snapshot is refused
-	 * while the device holds resources or commands (virtio-gpu.ts), so the
+	 * while the device holds resources or commands (graphics/js/virtio-gpu.ts), so the
 	 * model itself has nothing to keep.
 	 */
 	gpu?: { transport: VirtioTransportSnapshot[] } | null;
@@ -105,7 +106,7 @@ export interface KernelSnapshot {
 	consoleSize: number;
 	/** Console input the guest had not read yet. */
 	input: Uint8Array;
-	/** The disks, in order (/dev/wda, wdb, ...); a restore needs the same ones, unchanged. */
+	/** The disks, in order (/dev/wda, wdb, ...); a fork needs the same base images. */
 	disks: DiskSnapshotState[];
 	/** The other devices (empty in snapshots from before devices were saved). */
 	devices: DeviceSnapshots;
@@ -140,8 +141,8 @@ export interface KernelSnapshot {
  * stop: the kernel stays at its consistent point, the snapshot stored,
  * until the value `hold(snapshot, signal)` returns settles. "continue": the
  * kernel goes on as after a snapshot without `stop` (the stored snapshot is
- * then stale: remove it, since the guest writes its disks again); "stop" (or
- * anything else, a rejection too: the stored snapshot is safe to resume):
+ * then stale when the guest writes again, unless `forkDisks` saved its
+ * overlays); "stop" (or anything else, a rejection too):
  * it stops there, as without `hold`. No timeout applies: the caller bounds
  * the hold. snapshot() resolves with the snapshot once it ends, also when
  * the kernel ended meanwhile (stop(), a worker that died: `signal` aborts
@@ -175,6 +176,8 @@ export interface SnapshotOptions {
 	 * at), false for one it runs on from. A kernel that cannot ignores it.
 	 */
 	dropCaches?: boolean;
+	/** Capture writable in-memory CowDisk overlays so the snapshot can be restored more than once. */
+	forkDisks?: boolean;
 }
 
 /** How a snapshot({ commit, hold }) hold ends: the kernel goes on, or stops at the snapshot. */
@@ -189,6 +192,17 @@ export const HOLD_CLOCK_LAG_MS = 1000;
 
 /** snapshot({ commit })'s default commitTimeoutMs. */
 export const SNAPSHOT_COMMIT_TIMEOUT_MS = 30000;
+
+/**
+ * A snapshot point refused for a host queue that is not empty (block
+ * requests, network frames, vsock packets or a mount's request, shm
+ * requests, virtio commands) is asked for again up to this many times,
+ * each SNAPSHOT_BUSY_RETRY_MS after the kernel next suspends, before
+ * snapshot() rejects: the kernel resumes every task in between, and takes
+ * what waits for it.
+ */
+export const SNAPSHOT_BUSY_RETRIES = 10;
+export const SNAPSHOT_BUSY_RETRY_MS = 10;
 
 /**
  * snapshot({ commit }) gave the snapshot up after the copy (the commit
@@ -263,18 +277,24 @@ const diskName = (i: number) => `wd${String.fromCharCode(97 + i)}`;
 /**
  * Why `disks` cannot resume `saved` (a snapshot's disks), or null if they
  * can: the same number of disks, each with the same identity, write
- * generation and stamp. A disk that changed after the snapshot would not match the
- * restored kernel's caches (its file systems would be corrupted).
+ * generation and stamp. A captured overlay instead needs a CowDisk over the
+ * same base image. Mismatched disk contents could corrupt the guest filesystem.
  */
 export function snapshotDiskMismatch(saved: DiskSnapshotState[], disks: BlockDevice[]): string | null {
+	const fork = saved.some((s) => s.overlay !== undefined);
 	for (let i = 0; i < Math.max(saved.length, disks.length); i++) {
 		const s = saved[i], d = disks[i];
 		if (!d) return `disk ${diskName(i)} (${s!.name}) is missing: the snapshot has ${saved.length} disk(s), ${disks.length} given`;
 		if (!s) return `disk ${diskName(i)} was not in the snapshot: it has ${saved.length} disk(s), ${disks.length} given`;
 		if (typeof d.snapshotState !== "function") return `disk ${diskName(i)} cannot be checked against the snapshot (no snapshotState)`;
+		const writable = !isReadOnlyDisk(d);
+		if (s.overlay !== undefined && (!(d instanceof CowDisk) || !writable))
+			return `disk ${diskName(i)} (${s.name}) needs a writable in-memory CowDisk to restore its overlay`;
+		if (fork && s.overlay === undefined && writable)
+			return `disk ${diskName(i)} (${s.name}) must be read-only to restore this snapshot`;
 		let now: DiskSnapshotState;
 		try {
-			now = d.snapshotState();
+			now = s.overlay !== undefined && d instanceof CowDisk ? d.forkSnapshotState() : d.snapshotState();
 		} catch (e) {
 			return `disk ${diskName(i)}: ${(e as Error).message}`;
 		}
@@ -460,9 +480,11 @@ export function restoreSnapshotMemory(dst: Uint8Array, src: Uint8Array, dstUsedE
 
 /**
  * Encode a snapshot: MAGIC, a u32 header length, the JSON header (everything
- * but the memory and the input), the input, then each non-zero 64 KiB chunk
- * of the memory as a u32 chunk index and its bytes. Little-endian. A header
- * without `cpus` (files from before SMP snapshots) decodes as one CPU.
+ * but the memory, input and overlays), the input, then each non-zero 64 KiB chunk
+ * of the memory as a u32 chunk index and its bytes. Little-endian. Version
+ * 2 files append the CowDisk overlays (encodeOverlay) in disk order, with
+ * their lengths in the header; this is where their blocks are copied.
+ * A header without `cpus` (files from before SMP snapshots) decodes as one CPU.
  */
 export function encodeSnapshot(s: KernelSnapshot): Uint8Array {
 	const mem = s.memory;
@@ -471,12 +493,21 @@ export function encodeSnapshot(s: KernelSnapshot): Uint8Array {
 	const known = usedOf(mem);
 	const isZero = !known && hasSimd() ? isZeroUnindexedChunk : isZeroChunk;
 	for (let off = 0, c = 0; off < mem.byteLength; off += CHUNK, c++) if ((!known || known[c]) && !isZero(mem, off)) chunks.push(c);
+	// The overlays' blocks are copied here, not when the snapshot was taken.
+	const overlays = s.disks.map(({ overlay }) => overlay && encodeOverlay(overlay));
+	let overlayBytes = 0;
+	const disks = s.disks.map(({ overlay: _, ...state }, i) => {
+		const o = overlays[i];
+		if (!o) return state;
+		overlayBytes += o.byteLength;
+		return { ...state, overlayBytes: o.byteLength };
+	});
 	const header = encoder.encode(JSON.stringify({
-		version: s.version, fingerprint: s.fingerprint, cpus: s.cpus ?? 1, memory64: s.memory64, memoryBytes: mem.byteLength,
+		version: overlayBytes ? 2 : s.version, fingerprint: s.fingerprint, cpus: s.cpus ?? 1, memory64: s.memory64, memoryBytes: mem.byteLength,
 		freeBytes: s.freeBytes ?? 0, monotonicMs: s.monotonicMs, consoleSize: s.consoleSize, inputBytes: s.input.length, chunks: chunks.length,
-		disks: s.disks, devices: s.devices, ...(s.ttys?.length ? { ttys: s.ttys } : {}),
+		disks, devices: s.devices, ...(s.ttys?.length ? { ttys: s.ttys } : {}),
 	}));
-	const out = new Uint8Array(MAGIC.length + 4 + header.length + s.input.length + chunks.length * (4 + CHUNK));
+	const out = new Uint8Array(MAGIC.length + 4 + header.length + s.input.length + chunks.length * (4 + CHUNK) + overlayBytes);
 	const dv = new DataView(out.buffer);
 	let p = 0;
 	out.set(encoder.encode(MAGIC), p);
@@ -492,6 +523,11 @@ export function encodeSnapshot(s: KernelSnapshot): Uint8Array {
 		out.set(mem.subarray(c * CHUNK, (c + 1) * CHUNK), p + 4);
 		p += 4 + CHUNK;
 	}
+	for (const o of overlays) {
+		if (!o) continue;
+		out.set(o, p);
+		p += o.byteLength;
+	}
 	return out;
 }
 
@@ -503,7 +539,7 @@ export function decodeSnapshot(bytes: Uint8Array): KernelSnapshot {
 	p += 4;
 	const h = JSON.parse(decoder.decode(bytes.subarray(p, p + hlen)));
 	p += hlen;
-	if (h.version !== 1) throw new Error(`unsupported snapshot version ${h.version}`);
+	if (h.version !== 1 && h.version !== 2) throw new Error(`unsupported snapshot version ${h.version}`);
 	const input = bytes.slice(p, p + h.inputBytes);
 	p += h.inputBytes;
 	const memory = newSnapshotMemory(h.memoryBytes);
@@ -515,7 +551,19 @@ export function decodeSnapshot(bytes: Uint8Array): KernelSnapshot {
 		p += 4 + CHUNK;
 	}
 	usedChunks.set(memory, used);
+	let disks: DiskSnapshotState[] = Array.isArray(h.disks) ? h.disks : [];
+	if (h.version === 2) {
+		disks = (disks as Array<DiskSnapshotState & { overlayBytes?: number }>).map(({ overlayBytes, ...state }) => {
+			if (overlayBytes === undefined) return state;
+			if (!Number.isSafeInteger(overlayBytes) || overlayBytes <= 0 || overlayBytes > bytes.length - p)
+				throw new Error("snapshot: invalid disk overlay length");
+			const overlay = decodeOverlay(bytes.subarray(p, p + overlayBytes));
+			p += overlayBytes;
+			return { ...state, overlay };
+		});
+		if (p !== bytes.length || !disks.some((d) => d.overlay)) throw new Error("snapshot: invalid disk overlay data");
+	}
 	const ttys = Array.isArray(h.ttys) ? (h.ttys as TtySessionSnapshot[]).filter((t) => t && typeof t.id === "string") : [];
 	return { version: 1, fingerprint: h.fingerprint, cpus: Number.isInteger(h.cpus) && h.cpus > 1 ? h.cpus : 1, memory64: h.memory64, memory, freeBytes: h.freeBytes ?? 0, monotonicMs: h.monotonicMs, consoleSize: h.consoleSize, input,
-		disks: Array.isArray(h.disks) ? h.disks : [], devices: h.devices && typeof h.devices === "object" ? h.devices : {}, ...(ttys.length ? { ttys } : {}) };
+		disks, devices: h.devices && typeof h.devices === "object" ? h.devices : {}, ...(ttys.length ? { ttys } : {}) };
 }

@@ -1,7 +1,7 @@
 Welcome to unkernel
 ===================
 
-This is a Linux 7.3 kernel compiled to WebAssembly, running in a web
+This is a Linux 7.4 kernel compiled to WebAssembly, running in a web
 page or in Node.js on your machine; nothing runs on a server. The kernel
 is native wasm, and the programs are unmodified aarch64 Linux binaries,
 run by kwemu, an aarch64 CPU that is linked into the kernel.
@@ -40,14 +40,18 @@ Things to try
                     preview, Ctrl-A p).
 @if alpine
 
-x86_64, riscv64, i386 and arm binaries also run, through qemu-user
-(installed the first time one starts). "kw-arch x86_64 CMD" makes
-uname report x86_64, for installers that pick their download by it.
+x86_64 and i386 binaries also run, natively on unkernel's x86 CPU (the
+libraries a dynamic one needs are installed the first time one
+starts); riscv64 and arm ones through qemu-user (installed the first
+time one starts). "kw-arch x86_64 CMD" makes uname report x86_64, for
+installers that pick their download by it.
 @end
 @if debian
 
-x86_64 and i386 binaries also run, through box64 (installed the first
-time one starts, which takes about a minute).
+x86_64 and i386 binaries also run, natively on unkernel's x86 CPU (the
+libraries a dynamic one needs, libc6, libgcc-s1 and libstdc++6 of its
+architecture, are installed the first time one starts; more with
+"sudo apt-get install NAME:amd64" or "NAME:i386").
 @end
 
 Your changes
