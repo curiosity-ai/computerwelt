@@ -57,6 +57,7 @@ fn multiple(s: c.St, inst: u32) c.Error!c.Exit {
     const words = nregs * per;
     const n = c.rn(inst);
     const t = c.rd(inst);
+    if (!c.checkSp(s, n)) return .trap;
     const base = c.xsp(s, n);
     // memory as 64-bit words (no aggregate copies of buf: on wasm those
     // become memory.copy)
@@ -181,6 +182,7 @@ fn single(s: c.St, inst: u32) c.Error!c.Exit {
     const ebytes = @as(u64, 1) << scale;
     const n = c.rn(inst);
     const t = c.rd(inst);
+    if (!c.checkSp(s, n)) return .trap;
     const base = c.xsp(s, n);
     var el: [4]u64 = @splat(0);
     if (load) {

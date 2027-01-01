@@ -6,8 +6,8 @@
 //! BIF), table lookup (TBL, TBX), permute (UZP1/2, TRN1/2, ZIP1/2) and
 //! extract (EXT). decode.zig routes exactly these classes here.
 //!
-//! Complete for ARMv8.0. The FP16 FMOV (vector, immediate) (o2 = 1) is
-//! FEAT_FP16 and stays ILLEGAL, as do the reserved neighbours of each class
+//! Complete for ARMv8.0, plus the FP16 FMOV (vector, immediate) (o2 = 1)
+//! behind the FP16 feature. ILLEGAL: the reserved neighbours of each class
 //! (imm5 = x0000, the size/Q and imm4 combinations the Arm ARM marks
 //! reserved or unallocated, op2 != 00 of TBL/TBX and EXT).
 
@@ -134,8 +134,14 @@ pub fn expandImm(op: bool, cmode: u4, imm8: u8, q: bool) ?u64 {
 }
 
 fn modifiedImm(s: c.St, inst: u32) c.Exit {
-    if (c.bit(inst, 11)) return c.ill(s, inst); // o2: FMOV (half), FEAT_FP16
     const q = c.bit(inst, 30);
+    if (c.bit(inst, 11)) { // o2: FMOV (vector, half), FEAT_FP16: op 0, cmode 1111 only
+        if (c.bit(inst, 29) or c.bits(inst, 15, 12) != 0b1111 or !c.has(s, .fp16)) return c.ill(s, inst);
+        const imm8: u8 = @intCast((c.bits(inst, 18, 16) << 5) | c.bits(inst, 9, 5));
+        const h = c.replicate(@import("fparith.zig").expandImm(u16, imm8), 16);
+        c.setVec(s, c.rd(inst), q, c.v128(h, h));
+        return .next;
+    }
     const op = c.bit(inst, 29);
     const cmode: u4 = @intCast(c.bits(inst, 15, 12));
     const imm8: u8 = @intCast((c.bits(inst, 18, 16) << 5) | c.bits(inst, 9, 5));

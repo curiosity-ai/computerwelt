@@ -66,7 +66,7 @@ export interface CpuInit {
 	/** The idle task (kw_secondary_entry's argument), unless `go` brings it. */
 	idle: bigint;
 	/**
-	 * A thread started before the kernel asks for it (Kernel.startCpu()):
+	 * A thread started before the kernel asks for it (Kernel.prestartCpus()):
 	 * it instantiates the module, then waits until [0] is 1 (wasm_cpu_start)
 	 * and takes the idle task from the BigInt64 at [1] (bytes 8..15). One
 	 * that fails before then sets [0] to 2 (compareExchange, as the host).
@@ -94,16 +94,20 @@ export interface CpuInit {
 	 */
 	irqWord0: number;
 	/**
-	 * The guest's monotonic clock reads `performance.timeOrigin +
-	 * performance.now() - epochMs` (ms) on every thread: CPU 0's clock.
+	 * CPU 0's thread's performance.timeOrigin. The guest's monotonic clock
+	 * reads `performance.now() + (performance.timeOrigin - timeOrigin) +
+	 * clock[0]` (ms) on every thread. In Node every thread has the same
+	 * timeOrigin, so that is CPU 0's very sum and readings never go back
+	 * across CPUs; adding the origin itself (about 1.8e12 ms) would round
+	 * the clock to 244 ns.
 	 */
-	epochMs: number;
+	timeOrigin: number;
 	/**
-	 * epochMs on a SharedArrayBuffer ([0]), read instead of it where given:
+	 * WasiHost.monoOffset on a SharedArrayBuffer ([0]):
 	 * Kernel.advanceClock() moves it while the kernel waits at a snapshot
 	 * point (every CPU held, none reading it).
 	 */
-	clock?: Float64Array;
+	clock: Float64Array;
 	/** Offer kwemu's JIT tier on this CPU (KernelConfig.jit). */
 	jit: boolean;
 	/** The memory is a memory64 one (the JIT's modules import it as such). */
@@ -215,6 +219,7 @@ const IPI_STOP = 1 << 26;
 /** Run CPU `init.cpu` on this thread until the session ends (the owner terminates the thread). */
 export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {}): Promise<void> {
 	const { cpu, memory, module, clock } = init;
+	const originDelta = performance.timeOrigin - init.timeOrigin;
 	const i32 = new Int32Array(memory.buffer);
 	// The session ends here: stop CPU 0 (the stop IPI, which the kernel
 	// takes even while spinning with interrupts off), which may wait for
@@ -268,7 +273,7 @@ export async function runCpu(init: CpuInit, port: CpuPort, hooks: CpuHooks = {})
 				return ERRNO.SUCCESS;
 			}
 			if (id > CLOCK_THREAD_CPUTIME) return ERRNO.INVAL;
-			const ns = Math.round((performance.timeOrigin + performance.now() - (clock ? clock[0]! : init.epochMs)) * 1e6);
+			const ns = Math.round((performance.now() + originDelta + clock[0]!) * 1e6);
 			const v = dv();
 			v.setUint32(time, ns >>> 0, true);
 			v.setUint32(time + 4, Math.floor(ns / 4294967296), true);

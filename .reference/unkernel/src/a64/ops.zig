@@ -60,6 +60,10 @@ pub const H = enum(u8) {
     mov,
     /// a = (b + imm) & (~0 >> d) (ADD/SUB immediate, SP forms; SUB negates imm)
     add_i,
+    /// add_i with a = SP, and a value that may be no multiple of 16 though
+    /// SP was one (`spUse`; MOV SP, Xn): if it is not, the block stops after
+    /// the op (tier.zig, SP alignment)
+    mov_sp,
     /// flags of (b << d) + imm + e; a = (result >> d) & -f (ADDS/SUBS
     /// immediate, CMP, CMN: imm = (imm12 << d), inverted for SUB, e = 1)
     adds_i,
@@ -380,6 +384,54 @@ pub fn decode(inst: u32, pc: u64) Decoded {
     };
 }
 
+/// What a word does with SP as far as its alignment goes (tier.zig, SP
+/// alignment). Judged by the fields alone, so a reserved encoding or a PRFM
+/// may count as well: that only sends its block to the reference
+/// interpreter while SP is misaligned.
+pub const SpUse = struct {
+    /// Loads or stores with SP as the base register.
+    base: bool = false,
+    /// Writes SP a value that may not be a multiple of 16 though the old
+    /// one was.
+    breaks: bool = false,
+};
+pub fn spUse(inst: u32) SpUse {
+    switch (bits(inst, 28, 25)) {
+        0b0100, 0b0110, 0b1100, 0b1110 => {
+            if (c.rn(inst) != 31 or inst & 0x3b00_0000 == 0x1800_0000) return .{}; // literal: no base
+            if (inst & 0xbe00_0000 == 0x0c00_0000) return .{ .base = true, .breaks = bit(inst, 23) }; // structures, + bytes or Xm
+            if (inst & 0x3800_0000 == 0x2800_0000) { // pairs, post- and pre-index: imm7 << scale
+                const opc = bits(inst, 31, 30);
+                const scale: u5 = if (bit(inst, 26)) @intCast(2 + opc) else if (opc == 2) 3 else 2;
+                return .{ .base = true, .breaks = bit(inst, 23) and (bits(inst, 21, 15) << scale) & 15 != 0 };
+            }
+            const wb = inst & 0x3b20_0400 == 0x3800_0400; // single register, post- and pre-index: imm9
+            return .{ .base = true, .breaks = wb and bits(inst, 15, 12) != 0 };
+        },
+        0b1000, 0b1001 => {
+            if (c.rd(inst) != 31) return .{};
+            const from_sp = c.rn(inst) == 31;
+            switch (bits(inst, 25, 23)) {
+                0b010 => { // ADD, SUB (immediate)
+                    if (bit(inst, 29)) return .{}; // ADDS, SUBS: XZR
+                    return .{ .breaks = !(from_sp and bit(inst, 31) and (bit(inst, 22) or bits(inst, 21, 10) & 15 == 0)) };
+                },
+                0b100 => { // AND, ORR, EOR (immediate)
+                    const opc = bits(inst, 30, 29);
+                    if (opc == 3) return .{}; // ANDS: XZR
+                    const m = c.decodeBitMasks(@intFromBool(bit(inst, 22)), @intCast(bits(inst, 15, 10)), @intCast(bits(inst, 21, 16)), true, 64) orelse return .{};
+                    return .{ .breaks = !((opc == 0 or from_sp) and m.wmask & 15 == 0) }; // Rn = 31 is XZR
+                },
+                else => return .{},
+            }
+        },
+        0b0101, 0b1101 => { // ADD, SUB (extended register)
+            return .{ .breaks = inst & 0x3f20_0000 == 0x0b20_0000 and c.rd(inst) == 31 };
+        },
+        else => return .{},
+    }
+}
+
 fn dpImm(inst: u32, pc: u64) Decoded {
     const sf = bit(inst, 31);
     const rd = c.rd(inst);
@@ -394,7 +446,7 @@ fn dpImm(inst: u32, pc: u64) Decoded {
             const sub = bit(inst, 30);
             var imm: u64 = bits(inst, 21, 10);
             if (bit(inst, 22)) imm <<= 12;
-            if (!bit(inst, 29)) return mk(.add_i, xs(rd), xs(rn), 0, w32(sf), 0, 0, 0, if (sub) 0 -% imm else imm);
+            if (!bit(inst, 29)) return mk(if (spUse(inst).breaks) .mov_sp else .add_i, xs(rd), xs(rn), 0, w32(sf), 0, 0, 0, if (sub) 0 -% imm else imm);
             const B = imm << @intCast(w32(sf));
             return mk(.adds_i, xz(rd), xs(rn), 0, w32(sf), @intFromBool(sub), @intFromBool(rd != 31), 0, if (sub) ~B else B);
         },
@@ -617,7 +669,8 @@ fn branch(inst: u32, pc: u64) Decoded {
     if (inst & 0xfe00_0000 == 0xd600_0000) { // BR, BLR, RET
         if (inst & 0x001f_fc1f != 0x001f_0000) return generic(inst, pc, true);
         return switch (bits(inst, 24, 21)) {
-            0, 2 => ends(mk(.br, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)),
+            0 => ends(mk(.br, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)),
+            2 => ends(mk(.br, 0, xz(c.rn(inst)), 0, 1, 0, 0, 0, 0)), // RET (d = 1)
             1 => ends(mk(.blr, 0, xz(c.rn(inst)), 0, 0, 0, 0, 0, 0)),
             else => generic(inst, pc, true),
         };
@@ -758,7 +811,7 @@ fn singleZ(inst: u32, pc: u64, comptime zr_ok: bool) Decoded {
             if (option & 2 == 0) return generic(inst, pc, false);
             const k: u8 = if (bit(inst, 12)) scale else 0;
             x = if (option & 1 == 1) .{ .s1 = k, .s2 = 0, .mask = std.math.maxInt(u64) } // LSL, SXTX
-            else .{ .s1 = 32, .s2 = 32 - k, .mask = if (option & 4 != 0) std.math.maxInt(u64) else @as(u64, 0xffff_ffff) << @intCast(k) }; // SXTW, UXTW
+                else .{ .s1 = 32, .s2 = 32 - k, .mask = if (option & 4 != 0) std.math.maxInt(u64) else @as(u64, 0xffff_ffff) << @intCast(k) }; // SXTW, UXTW
         },
         else => off = c.sextN(bits(inst, 20, 12), 9),
     }

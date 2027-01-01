@@ -20,7 +20,7 @@ and creating an arena map fails with EINVAL as it does there.
 diff --git a/include/linux/bpf.h b/include/linux/bpf.h
 --- a/include/linux/bpf.h
 +++ b/include/linux/bpf.h
-@@ -720,7 +720,7 @@ void bpf_map_free_internal_structs(struct bpf_map *map, void *obj);
+@@ -742,7 +742,7 @@ void bpf_map_free_internal_structs(struct bpf_map *map, void *obj);
  int bpf_dynptr_from_file_sleepable(struct file *file, u32 flags,
  				   struct bpf_dynptr *ptr__uninit);
  

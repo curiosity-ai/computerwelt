@@ -18,7 +18,8 @@
 //                  overlay (in memory; in browsers saved in IndexedDB
 //                  under `persist`; the CLI's --disk URL, openHttpDisk()),
 //                  or with readOnly read straight from the server (a
-//                  distro image)
+//                  distro image); an image split into `parts` is always
+//                  read-only, with no overlay
 //          "data"  the persistent data disk (browsers: IndexedDB, or with
 //                  backend "opfs" OPFS extent files in a dedicated worker;
 //                  from the kernel bundle's unkernel.datadisk template or
@@ -31,10 +32,10 @@
 //          caller's thread: in worker mode the worker's NetStack passes the
 //          tunnel's packets to the owner, net-tunnel.ts RemoteTunnel)
 
-import { BaseDisk, CowDisk, F_RO, HttpBase, type BlockDevice, type CowDiskStats } from "./block.ts";
+import { BaseDisk, CowDisk, F_RO, HttpBase, HttpPartsBase, type BlockDevice, type CowDiskStats, type HttpBaseOptions } from "./block.ts";
 import { OpfsDisk, type OpfsDiskStats } from "./opfs-disk.ts";
 import { BootError } from "./load.ts";
-import { NetStack, type NetBackend, type NetTunnel } from "./net.ts";
+import { NetStack, offlineBackend, type NetBackend, type NetTunnel } from "./net.ts";
 import type { ControlState } from "./tailscale/control.ts";
 import type { TailscaleClient, TailscaleEvent } from "./tailscale/client.ts";
 import { fetchRoutes } from "./net-fetch.ts";
@@ -83,6 +84,17 @@ export interface HttpDiskSpec extends SpecCommon {
 	sha256?: string;
 }
 
+/** A read-only image split into fixed-size HTTP files, except for a possibly shorter last file. */
+export interface HttpPartsDiskSpec extends Omit<HttpDiskSpec, "url" | "persist" | "readOnly" | "prefetch"> {
+	/** Ordered part URLs; relative URLs resolve against the page before crossing to a worker. */
+	parts: readonly string[];
+	/** The size in bytes of every part except the last. */
+	partSize: number;
+	readOnly?: true;
+	/** Parts are read lazily; the whole image's distro prefetch hint is not applied to individual parts. */
+	prefetch?: false;
+}
+
 /** The persistent data disk (browsers: IndexedDB or OPFS; see js/web/disk.ts openDataDisk()). */
 export interface DataDiskSpec extends SpecCommon {
 	kind: "data";
@@ -100,13 +112,15 @@ export interface DataDiskSpec extends SpecCommon {
 	size?: number;
 }
 
-export type DiskSpec = FileDiskSpec | HttpDiskSpec | DataDiskSpec;
+export type DiskSpec = FileDiskSpec | HttpDiskSpec | HttpPartsDiskSpec | DataDiskSpec;
 
 /** The network device: a NetStack over a backend. */
 export interface NetSpec extends SpecCommon {
 	kind: "net";
 	backend:
 		| { kind: "direct" }
+		/** No way out: the device is there, every connection and lookup is refused (net.ts offlineBackend()). */
+		| { kind: "offline" }
 		| {
 			kind: "wisp"; servers: string | string[]; headers?: Record<string, string>;
 			/** Plain HTTP to these host names is answered with fetch() from these base URLs (net-fetch.ts fetchRoutes()). */
@@ -182,16 +196,31 @@ export interface DeviceRegistry {
 	backends: Record<string, (spec: never, ctx: DeviceContext) => NetBackend>;
 }
 
-/** The universal kinds: "http" disks with the overlay in memory, and Wisp. */
+/** Whether an "http" spec is an image split into parts (`parts: undefined` is a plain `url` spec). */
+export function isHttpParts(spec: HttpDiskSpec | HttpPartsDiskSpec): spec is HttpPartsDiskSpec {
+	return (spec as { parts?: unknown }).parts !== undefined;
+}
+
+/** The disk of a parts spec. It has no overlay, so the options that ask for one (which the types refuse) are errors. */
+export async function openHttpParts(spec: HttpPartsDiskSpec, opts: HttpBaseOptions): Promise<BaseDisk> {
+	const { readOnly, persist } = spec as { readOnly?: boolean; persist?: string };
+	if (readOnly === false || persist)
+		throw new Error(`an HTTP disk in parts is always read-only: it takes no ${persist ? "`persist`" : "`readOnly: false`"}`);
+	return new BaseDisk(await HttpPartsBase.open(spec.parts, spec.partSize, opts));
+}
+
+/** The universal kinds: "http" disks with the overlay in memory, Wisp, and offline. */
 export const coreDevices: DeviceRegistry = {
 	disks: {
-		async http(spec: HttpDiskSpec, ctx: DeviceContext) {
+		async http(spec: HttpDiskSpec | HttpPartsDiskSpec, ctx: DeviceContext) {
 			const opts = { chunkSize: spec.chunkSize, prefetch: spec.prefetch, ignoreValidator: spec.ignoreValidator, cacheTurns: spec.cacheTurns, log: ctx.log };
+			if (isHttpParts(spec)) return openHttpParts(spec, opts);
 			if (spec.readOnly) return new BaseDisk(await HttpBase.open(spec.url, { ...opts, strict: true }));
 			return new CowDisk(await HttpBase.open(spec.url, opts), { log: ctx.log });
 		},
 	},
 	backends: {
+		offline: () => offlineBackend(),
 		wisp: (spec: Extract<NetBackendSpec, { kind: "wisp" }>, ctx: DeviceContext) =>
 			wispBackend(spec.servers, { headers: spec.headers, log: ctx.log }),
 	},

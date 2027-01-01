@@ -26,9 +26,15 @@ pub const Kind = enum(u32) {
     breakpoint = 4,
     misaligned = 5,
     interrupt = 6,
+    fpe = 7,
+    gpf = 8,
+    entropy = 9,
     /// Internal (never reported to the kernel): a counter read (MRS
     /// CNTVCT_EL0); the run loop supplies the count.
     counter = 0x100,
+    /// Internal: SP, the base of an access, is no multiple of 16. Reported
+    /// as `misaligned` with ev.access = 1.
+    sp_misaligned = 0x101,
 };
 
 /// Values match `enum kw_access`.
@@ -46,7 +52,8 @@ pub const Hart = extern struct {
     /// breakpoint/misaligned/counter.
     trap: Kind = .budget,
     _pad: u32 = 0,
-    /// Raw instruction for .illegal and .breakpoint, address for .misaligned.
+    /// Raw instruction for .illegal and .breakpoint, address for .misaligned
+    /// and .sp_misaligned.
     trap_val: u64 = 0,
     /// The value the load-exclusive read at `resv` (smp: the
     /// store-exclusive succeeds only if it is still there).

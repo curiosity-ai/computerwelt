@@ -3,21 +3,24 @@ the tgid of the process that called connect() (in the request's unused flags),
 so the host knows which process holds a connection instead of believing the
 pid a host command claims (Commands.cs). Adds a patch to the Linux series.
 
-diff -urN a/kernel/patches/linux/series b/kernel/patches/linux/series
---- a/kernel/patches/linux/series	2026-12-14 06:22:32.787594278 +0000
-+++ b/kernel/patches/linux/series	2026-12-14 06:22:32.789005174 +0000
-@@ -45,3 +45,4 @@
+diff --git a/kernel/patches/linux/series b/kernel/patches/linux/series
+index ad0c6c4..1a3dcda 100644
+--- a/kernel/patches/linux/series
++++ b/kernel/patches/linux/series
+@@ -76,3 +76,4 @@ wasm-kwbt-a-Bluetooth-HCI-transport-to-the-JavaScrip.patch
  wasm-kwusb-a-USB-host-controller-served-by-the-JavaS.patch
  wasm-add-kw_defconfig.patch
  wasm-give-each-mm-a-TLB-generation-so-kwemu-keeps-it.patch
 +wasm-kwvsock-stamp-a-connection-request-with-the-connecting-process.patch
-diff -urN a/kernel/patches/linux/wasm-kwvsock-stamp-a-connection-request-with-the-connecting-process.patch b/kernel/patches/linux/wasm-kwvsock-stamp-a-connection-request-with-the-connecting-process.patch
---- a/kernel/patches/linux/wasm-kwvsock-stamp-a-connection-request-with-the-connecting-process.patch	1970-01-01 00:00:00.000000000 +0000
-+++ b/kernel/patches/linux/wasm-kwvsock-stamp-a-connection-request-with-the-connecting-process.patch	2026-12-14 06:22:32.790441556 +0000
+diff --git a/kernel/patches/linux/wasm-kwvsock-stamp-a-connection-request-with-the-connecting-process.patch b/kernel/patches/linux/wasm-kwvsock-stamp-a-connection-request-with-the-connecting-process.patch
+new file mode 100644
+index 0000000..36f2c33
+--- /dev/null
++++ b/kernel/patches/linux/wasm-kwvsock-stamp-a-connection-request-with-the-connecting-process.patch
 @@ -0,0 +1,46 @@
 +From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 +From: build <build@localhost>
-+Date: Mon, 14 Dec 2026 06:22:23 +0000
++Date: Thu, 31 Dec 2026 00:00:00 +0000
 +Subject: [PATCH] wasm: kwvsock: stamp a connection request with the connecting
 + process
 +
@@ -29,18 +32,18 @@ diff -urN a/kernel/patches/linux/wasm-kwvsock-stamp-a-connection-request-with-th
 + 1 file changed, 13 insertions(+)
 +
 +diff --git a/net/vmw_vsock/kwvsock.c b/net/vmw_vsock/kwvsock.c
-+index 4c088366a..e85ef76ec 100644
++index a8c46ce90..1bdeb828c 100644
 +--- a/net/vmw_vsock/kwvsock.c
 ++++ b/net/vmw_vsock/kwvsock.c
-+@@ -49,6 +49,7 @@
++@@ -52,6 +52,7 @@
 + #include <linux/kw_park.h>
 + #include <linux/module.h>
 + #include <linux/notifier.h>
 ++#include <linux/sched.h>
++ #include <linux/sched/mm.h>
 + #include <linux/skbuff.h>
 + #include <linux/slab.h>
-+ #include <linux/virtio_vsock.h>
-+@@ -153,8 +154,20 @@ static void kwvsock_tx_work(struct work_struct *work)
++@@ -182,8 +183,20 @@ static void kwvsock_tx_work(struct kthread_work *work)
 + 
 + static int kwvsock_send_pkt(struct sk_buff *skb, struct net *net)
 + {

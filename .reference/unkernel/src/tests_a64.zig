@@ -11,4 +11,5 @@ test {
     _ = @import("a64/tier_tests.zig");
     _ = @import("a64/jit/emit.zig");
     _ = @import("a64/jit/tests.zig");
+    _ = @import("emu/jit_isa_tests.zig");
 }

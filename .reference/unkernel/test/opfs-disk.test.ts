@@ -14,6 +14,7 @@ import { CowDisk, ZeroBase, type OverlayStore, type StoreIndex } from "../js/cor
 import { decodeKwsparse, encodeKwsparse } from "../js/core/kwsparse.ts";
 import { DiskInUseError, OPFS_EXTENT, OpfsDisk, decodeHeader, encodeHeaderSlot, type OpfsDiskDir, type OpfsHeader, type OpfsSyncFile } from "../js/core/opfs-disk.ts";
 import { DATA_DISK_FENCE, fencedIdentity, importDataDisk, isFencedIdentity, openDataDisk } from "../js/web/disk.ts";
+import { opfsDir } from "../js/web/opfs.ts";
 
 const B = 4096;
 const E = OPFS_EXTENT;
@@ -128,6 +129,42 @@ class FakeDir implements OpfsDiskDir {
 	}
 }
 
+test("OPFS reuses name handles from the size scan but recreates names after removal", async () => {
+	const files = new FakeDir();
+	let lookups = 0;
+	const h: Parameters<typeof opfsDir>[0] = {
+		kind: "directory",
+		async *keys() { yield* await files.list(); },
+		async getDirectoryHandle() { return h; },
+		async getFileHandle(name, { create = false } = {}) {
+			lookups++;
+			const first = await files.open(name, create);
+			first.close();
+			const identity = files.files.get(name);
+			return {
+				kind: "file",
+				getFile: async () => new File([new Uint8Array(await files.size(name))], name),
+				createSyncAccessHandle: async () => {
+					if (files.files.get(name) !== identity) throw named("NotFoundError", name);
+					return files.open(name, false);
+				},
+			};
+		},
+		removeEntry: (name) => files.remove(name),
+	};
+	const dir = opfsDir(h);
+	(await dir.open("e0", true)).close();
+	assert.equal(await dir.size!("e0"), 0);
+	(await dir.open("e0", false)).close();
+	assert.equal(lookups, 1);
+	await dir.remove("e0");
+	(await dir.open("e0", true)).close();
+	assert.equal(lookups, 2);
+	await files.remove("e0"); // a separate owner replaced the file name
+	(await dir.open("e0", true)).close();
+	assert.equal(lookups, 3);
+});
+
 const fill = (v: number, n = B) => new Uint8Array(n).fill(v);
 const tick = () => new Promise((r) => setTimeout(r, 0));
 const quiet = { log: () => {} };
@@ -177,15 +214,137 @@ test("format: a template's blocks land in their extents, one file per extent wri
 	again.close();
 });
 
+test("a short generation header write fails before writing any extent", async () => {
+	const { d, dir } = await fresh();
+	await d.write(0, [fill(1)]);
+	await d.flush();
+	d.close();
+	const open = dir.open.bind(dir);
+	dir.open = async (name, create) => {
+		const file = await open(name, create);
+		if (name === "meta") {
+			const write = file.write;
+			file.write = (buf, pos) => write(buf.subarray(0, 20), pos);
+		}
+		return file;
+	};
+	const reopened = await OpfsDisk.open(dir, { name: d.name, ...quiet });
+	assert.throws(() => reopened.write(0, [fill(2), fill(2)]), /short header write/);
+	assert.equal(reopened.gen, 1);
+	assert.deepEqual(await rd(reopened, 0, B), fill(1));
+	reopened.close();
+});
+
+test("a short extent write returns an error but its written prefix remains dirty", async () => {
+	const { d, dir } = await fresh();
+	const open = dir.open.bind(dir);
+	dir.open = async (name, create) => {
+		const file = await open(name, create);
+		if (name === "e0") {
+			const write = file.write;
+			file.write = (buf, pos) => write(buf.subarray(0, B), pos);
+		}
+		return file;
+	};
+	await assert.rejects(d.write(0, [fill(1), fill(2)]) as Promise<void>, /short write/);
+	assert.equal(d.storedBytes, B);
+	await d.flush();
+	assert.deepEqual(dir.files.get("e0")?.durable, fill(1));
+	d.close();
+});
+
+test("warm fragmented transfers stay synchronous and zero-fill a short extent", async () => {
+	const { d } = await fresh();
+	await d.write(0, [fill(1)]);
+	const a = fill(2), b = fill(3), c = fill(4);
+	const before = d.stats.fileWrites;
+	assert.equal(d.write(0, [a, b]), undefined);
+	assert.equal(d.stats.fileWrites - before, 1);
+	const reads = d.stats.fileReads;
+	assert.equal(d.read(0, [a, b, c]), undefined);
+	assert.deepEqual(a, fill(2));
+	assert.deepEqual(b, fill(3));
+	assert.deepEqual(c, fill(0));
+	assert.equal(d.stats.fileReads - reads, 1);
+	d.close();
+});
+
+test("a queued fragmented write owns its input, and large transfers use bounded spans", async () => {
+	const { d, dir } = await fresh();
+	const a = fill(1, 320 * 1024), b = fill(2, 320 * 1024);
+	dir.holdOpens = true;
+	const written = d.write(0, [a, b]);
+	a.fill(0); b.fill(0);
+	dir.releaseAll();
+	await written;
+	assert.equal(d.stats.fileWrites, 2);
+	assert.equal(d.read(0, [a, b]), undefined);
+	assert.equal(d.stats.fileReads, 2);
+	assert.deepEqual(a, fill(1, a.length));
+	assert.deepEqual(b, fill(2, b.length));
+	d.close();
+});
+
+test("sequential fragmented reads reuse a bounded window without stale bytes after writes or discard", async () => {
+	const { d } = await fresh();
+	const part = 64 * 1024, step = 2 * part;
+	await d.write(0, [fill(1, 6 * step)]);
+	const a = fill(9, part), b = fill(9, part);
+	const reads = d.stats.fileReads;
+	for (let i = 0; i < 3; i++) await d.read(i * step, [a, b]);
+	assert.equal(d.stats.fileReads - reads, 2, "third read uses the second read's prefetched bytes");
+	assert.deepEqual(a, fill(1, part));
+	await d.write(3 * step, [fill(2, part)]);
+	await d.read(3 * step, [a, b]);
+	assert.deepEqual(a, fill(2, part));
+	assert.deepEqual(b, fill(1, part));
+	await d.discard(4 * step, step);
+	await d.read(4 * step, [a, b]);
+	assert.deepEqual(a, fill(0, part));
+	assert.deepEqual(b, fill(0, part));
+	await d.discard(0, E);
+	await d.read(5 * step, [a, b]);
+	assert.deepEqual(a, fill(0, part));
+	d.close();
+});
+
+test("a failed extent cannot complete a read while a sibling can still write guest memory", async () => {
+	const { d, dir } = await fresh();
+	await d.write(E - B, [fill(1), fill(2)]);
+	await d.flush();
+	d.close();
+	const reopened = await OpfsDisk.open(dir, { name: d.name, ...quiet });
+	const open = dir.open.bind(dir);
+	let release!: () => void;
+	const hold = new Promise<void>((resolve) => { release = resolve; });
+	dir.open = async (name, create) => {
+		if (name === "e1") throw new Error("cannot read e1");
+		if (name === "e0") await hold;
+		return open(name, create);
+	};
+	const dst = fill(0);
+	let settled = false;
+	const res = Promise.resolve(reopened.read(E - B, [dst, fill(0)]));
+	void res.then(() => { settled = true; }, () => { settled = true; });
+	await tick();
+	assert.equal(settled, false);
+	release();
+	await assert.rejects(res, /cannot read e1/);
+	assert.deepEqual(dst, fill(1));
+	reopened.close();
+});
+
 test("reads and writes across an extent boundary and over several views", async () => {
 	const { dir, d } = await fresh();
 	const a = fill(1, 3 * B), b = fill(2, 2 * B);
 	await d.write(E - 2 * B, [a, b]); // 5 blocks from 2 before the boundary
+	assert.equal(d.stats.fileWrites, 2, "one write for each contiguous span on disk");
 	assert.deepEqual(dir.extents(), [0, 1]);
 	assert.equal(dir.files.get("e0")!.data.length, E);
 	assert.equal(dir.files.get("e1")!.data.length, 3 * B);
 	const x = new Uint8Array(B), y = new Uint8Array(4 * B);
 	await d.read(E - 2 * B, [x, y]);
+	assert.equal(d.stats.fileReads, 2, "one read for each contiguous span on disk");
 	assert.deepEqual(x, fill(1));
 	assert.deepEqual(y, Uint8Array.from([...fill(1, 2 * B), ...fill(2, 2 * B)]));
 	// 512-byte writes need no read-modify-write.

@@ -22,10 +22,14 @@ that left the trap but had not parked yet. The task stays counted frozen
 while parked (current->frozen is left alone), so the cgroup stays
 "frozen 1" throughout; a thaw while it is parked is taken by
 cgroup_leave_frozen() in get_signal() once resumed.
+
+A vfork child stays in the trap: the arch parks it only once it has
+exec'd or exited, which its parent waits for in wait_for_vfork_done(),
+where it cannot park, so leaving would let it run while frozen.
 ---
  include/linux/kw_park.h | 16 ++++++++++++++++
- kernel/signal.c         | 15 ++++++++++++++-
- 2 files changed, 30 insertions(+), 1 deletion(-)
+ kernel/signal.c         | 18 +++++++++++++++++-
+ 2 files changed, 33 insertions(+), 1 deletion(-)
 
 diff --git a/include/linux/kw_park.h b/include/linux/kw_park.h
 --- a/include/linux/kw_park.h
@@ -78,7 +82,7 @@ diff --git a/kernel/signal.c b/kernel/signal.c
  #include <linux/audit.h>
  #include <linux/sysctl.h>
  #include <uapi/linux/pidfd.h>
-@@ -2965,8 +2966,20 @@ bool get_signal(struct ksignal *ksig)
+@@ -2966,8 +2967,23 @@ bool get_signal(struct ksignal *ksig)
  			if (current->jobctl & JOBCTL_TRAP_MASK) {
  				do_jobctl_trap();
  				spin_unlock_irq(&sighand->siglock);
@@ -88,9 +92,12 @@ diff --git a/kernel/signal.c b/kernel/signal.c
 +				 * A park cycle (linux/kw_park.h) waits for this
 +				 * task at its user-mode boundary: leave with no
 +				 * signal. The park sets TIF_SIGPENDING again, so
-+				 * the task traps again once resumed.
++				 * the task traps again once resumed. A vfork child
++				 * stays: it parks only after its exec or exit,
++				 * which its parent waits for where it cannot park.
 +				 */
-+				if (kw_park_users_pending()) {
++				if (kw_park_users_pending() &&
++				    !READ_ONCE(current->vfork_done)) {
 +					clear_thread_flag(TIF_SIGPENDING);
 +					spin_unlock_irq(&sighand->siglock);
 +					return false;

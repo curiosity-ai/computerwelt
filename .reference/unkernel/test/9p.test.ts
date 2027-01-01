@@ -11,7 +11,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { P9FrameAssembler, serve9p } from "../js/core/9p.ts";
-import { FsError, type Fs, type FsAttr, type FsFile } from "../js/core/fs.ts";
+import { FsError, type Fs, type FsAttr, type FsFile, type FsOpenFlags } from "../js/core/fs.ts";
 import { MemoryFs, type MemoryFsChange } from "../js/core/memfs.ts";
 import { hostMode, nodeFs } from "../js/node/nodefs.ts";
 import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
@@ -266,7 +266,7 @@ function filesOnly(file: (path: string) => FsFile | Promise<FsFile>, extra: Part
 }
 
 const errno = (n: number) => (e: unknown) => e instanceof P9ClientError && e.errno === n;
-const O_RDONLY = 0, O_WRONLY = 1, O_RDWR = 2, O_EXCL = 0o200, O_TRUNC = 0o1000;
+const O_RDONLY = 0, O_WRONLY = 1, O_RDWR = 2, O_EXCL = 0o200, O_TRUNC = 0o1000, O_APPEND = 0o2000;
 
 // --- Tests ---------------------------------------------------------------------
 
@@ -505,6 +505,29 @@ test("nodeFs: a hung rename holds back links in its own host directory only", as
 	await fs.link!("/f", "/f2");
 	await fs.rename!("/f2", "/f3");
 	assert.equal(statSync(joinPath(free, "f3")).ino, statSync(joinPath(free, "f")).ino);
+});
+
+test("nodeFs: a closed file answers EBADF and closes once, so it never reaches the file that got its descriptor", async (t) => {
+	const dir = mkdtempSync(joinPath(tmpdir(), "unkernel-9p-closed-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	writeFileSync(joinPath(dir, "a"), "aaaa");
+	writeFileSync(joinPath(dir, "b"), "bbbb");
+	const fs = nodeFs(dir);
+	const a = await fs.open("/a", { read: true, write: true, truncate: false, append: false });
+	await a.close!();
+	// The host hands out the lowest free descriptor: b gets the one a had.
+	const b = await fs.open("/b", { read: true, write: true, truncate: false, append: false });
+	const ops: Record<string, () => unknown> = {
+		read: () => a.read(0, 4),
+		write: () => a.write!(0, enc.encode("XXXX")),
+		getattr: () => a.getattr!(),
+		setattr: () => a.setattr!({ size: 0 }),
+		fsync: () => a.fsync!(),
+	};
+	for (const [name, op] of Object.entries(ops)) await assert.rejects(async () => op(), (e: { code?: string }) => e.code === "EBADF", name);
+	await a.close!();
+	assert.equal(dec.decode(await b.read(0, 4)), "bbbb", "b is still open, with its data");
+	await b.close!();
 });
 
 test("nodeFs modes: a Windows host's files and directories get x where they have r; elsewhere the host's bits stand", async (t) => {
@@ -766,6 +789,28 @@ test("the path gate with a hung backend: waiting requests answer ETIMEDOUT and n
 	assert.equal(fs.readText("/g"), "x", "the remove that timed out did not run late");
 	await c.unlinkat(0, "g");
 	await assert.rejects(c.walk(0, ["g"]), errno(2));
+});
+
+test("a size that no file here can have is EFBIG, and the file stays as it was (MemoryFs, nodeFs)", async (t) => {
+	const dir = mkdtempSync(joinPath(tmpdir(), "kw9p-"));
+	t.after(() => rmSync(dir, { recursive: true, force: true }));
+	const mem = new MemoryFs();
+	mem.writeFile("/f", "data");
+	writeFileSync(joinPath(dir, "f"), "data");
+	for (const fs of [mem, nodeFs(dir)]) {
+		const { mount } = setup();
+		const { c } = await mount(fs);
+		const size = (fid: number, n: number) => c.rpc(T.setattr, new Enc().u32(fid).u32(8).u32(0).u32(0).u32(0).u64(n).u64(0).u64(0).u64(0).u64(0));
+		const { fid } = await c.walk(0, ["f"]), open = await c.open("f", O_RDWR);
+		for (const f of [fid, open]) {
+			await assert.rejects(size(f, 2 ** 63 - 1024), errno(27));
+			await assert.rejects(size(f, 2 ** 53), errno(27));
+		}
+		if (fs === mem) await assert.rejects(size(fid, 2 ** 52), errno(27), "an array that long cannot be made");
+		assert.equal(dec.decode(await c.read(open, 0, 9)), "data");
+		await size(fid, 2);
+		assert.equal(dec.decode(await c.read(open, 0, 9)), "da");
+	}
 });
 
 test("create, mkdir, symlink, readlink, readdir in pieces, unlinkat, rmdir, rename over, truncate on open; changes reported; Tlcreate without O_EXCL opens what exists", async () => {
@@ -1181,6 +1226,40 @@ test("snapshot of an export: the session and its connection are saved when quiet
 	}
 	assert.equal(total, 300 * 1024);
 	assert.equal(g.resets, 0, "the connection was never reset");
+	srv1.close();
+	srv2.close();
+});
+
+test("create() is told of O_APPEND as open() is, and a restore reopens the file it created for appending", async () => {
+	const calls: [string, string, boolean | undefined][] = [];
+	class Recorder extends MemoryFs {
+		override open(path: string, flags: FsOpenFlags): FsFile {
+			calls.push(["open", path, flags.append]);
+			return super.open(path, flags);
+		}
+		override create(path: string, mode: number, flags?: { append: boolean }): FsFile {
+			calls.push(["create", path, flags?.append]);
+			return super.create(path, mode);
+		}
+	}
+	const fs = new Recorder();
+	const g = new GuestVsock(4000);
+	const host1 = hostFor(g);
+	const srv1 = serve9p(host1);
+	const exp = srv1.add(fs);
+	await g.connect();
+	const c = new Client(g);
+	await c.mount(exp.name);
+	const log = (await c.walk(0, [])).fid, plain = (await c.walk(0, [])).fid;
+	await c.lcreate(log, "log", O_WRONLY | O_APPEND);
+	await c.lcreate(plain, "plain", O_WRONLY);
+	assert.deepEqual(calls.splice(0), [["create", "/log", true], ["create", "/plain", false]]);
+	await tick(5);
+	const saved = JSON.parse(JSON.stringify(srv1.saveExport(exp)));
+	const host2 = hostFor(g);
+	const srv2 = serve9p(host2);
+	await srv2.restoreExport(fs, {}, saved, host2.adopt(saved.conn));
+	assert.deepEqual(calls.sort(), [["open", "/log", true], ["open", "/plain", false]]);
 	srv1.close();
 	srv2.close();
 });

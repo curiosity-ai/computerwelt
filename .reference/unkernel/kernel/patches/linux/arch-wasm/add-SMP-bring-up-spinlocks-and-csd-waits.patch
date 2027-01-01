@@ -1,0 +1,842 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sun, 15 Nov 2026 10:16:09 +0000
+Subject: [PATCH] arch/wasm: add SMP bring-up, spinlocks and csd waits
+
+On SMP each CPU is an instance of the module in its own host thread, on one
+shared memory. Each CPU's current, __stack_pointer, interrupt flag and
+address of its word of pending interrupts are wasm globals of its instance.
+The host offers wasm_cpu_count() CPUs, and __cpu_up() starts one with
+wasm_cpu_start(): it enters at kw_secondary_entry with its idle task. The
+SMP parts of the TLB flushes, of task switching and of the interrupts are
+in tlb.c, process.c and irq.c.
+
+A CPU is a host thread the host may deschedule at any time, so waiters spin
+for kw_spin_us= (20) and then block in memory.atomic.wait32 on their word
+for up to kw_spin_sleep_us= (100) at a time; unlocks and csd_unlock() kick
+them (KW_IPI_KICK). With kw_spin_unfair=1, the default, a CPU takes a free
+spinlock out of turn, as x86 guests without PV spinlocks do: with ticket
+locks, a descheduled waiter held up every waiter behind it (8 threads on
+one spinlock beside 24 busy host threads: 9.95 s with tickets, 0.08 s
+without).
+
+The host's device imports answer on CPU 0 alone (but for kwblk's reads of a
+disk the host marks KWBLK_F_ANY_CPU), and their interrupts arrive there;
+kw_host_call(fn, arg) runs fn on CPU 0 (at once there, else in a work item
+while the caller sleeps).
+
+Co-developed-by: Joel Severin <joel.severin@icemanor.se>
+Signed-off-by: Pooya Parsa <pooya@pi0.io>
+---
+ arch/wasm/include/asm/smp.h      |  73 +++++++
+ arch/wasm/include/asm/spinlock.h | 102 ++++++++++
+ arch/wasm/kernel/smp.c           | 335 +++++++++++++++++++++++++++++++
+ arch/wasm/kernel/wait.c          | 272 +++++++++++++++++++++++++
+ 4 files changed, 782 insertions(+)
+ create mode 100644 arch/wasm/include/asm/smp.h
+ create mode 100644 arch/wasm/include/asm/spinlock.h
+ create mode 100644 arch/wasm/kernel/smp.c
+ create mode 100644 arch/wasm/kernel/wait.c
+
+diff --git a/arch/wasm/include/asm/smp.h b/arch/wasm/include/asm/smp.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/smp.h
+@@ -0,0 +1,73 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_SMP_H
++#define _ASM_WASM_SMP_H
++
++#include <linux/cpumask.h>
++#include <linux/thread_info.h>
++
++#ifdef CONFIG_SMP
++/*
++ * Each CPU is an instance of the kernel module on its own host thread;
++ * `current` is a wasm global of the instance, so it is per CPU, and a task
++ * moves to another CPU only while it is switched out where its stack can
++ * be dropped (ARCH_TASKS_STAY_ON_CPU, process.c).
++ */
++#define raw_smp_processor_id() (current_thread_info()->cpu)
++
++void arch_send_call_function_ipi_mask(const struct cpumask *mask);
++void arch_send_call_function_single_ipi(int cpu);
++
++/* process.c: tell this CPU's host which stacks will never run again. */
++void kw_stack_drain(void);
++
++/*
++ * kernel/smp.c: wait for a cross-CPU call's answer (wait.c): spin for a
++ * while, then block until csd_unlock() kicks, an interrupt or a timeout.
++ */
++void kw_csd_lock_wait(unsigned int *flags);
++#define arch_csd_lock_wait kw_csd_lock_wait
++void kw_csd_kick(unsigned int *flags);
++extern int kw_csd_sleepers;
++static inline void arch_csd_unlocked(unsigned int *flags)
++{
++	/*
++	 * Dekker with kw_csd_lock_wait(): smp_store_release() is a seq_cst
++	 * store (asm/barrier.h), which this seq_cst load cannot pass.
++	 */
++	if (unlikely(__atomic_load_n(&kw_csd_sleepers, __ATOMIC_SEQ_CST)))
++		kw_csd_kick(flags);
++}
++#define arch_csd_unlocked arch_csd_unlocked
++
++/* setup_arch(): the CPUs the host offers become possible and present. */
++void __init kw_smp_init_cpus(void);
++/* The other CPUs come up after boot (smp.c): from CPU 0's idle, or now. */
++bool kw_smp_idle(long long timeout);
++void kw_smp_tick(void);
++void kw_smp_bringup_sync(void);
++/* kw_secondary_entry (entry.S): a secondary CPU's idle task starts here. */
++asmlinkage void __noreturn kw_secondary_start(void);
++/* kw_secondary_resume (entry.S): the same CPU in a restored snapshot. */
++asmlinkage void __noreturn kw_secondary_restart(void);
++/* A restored snapshot (park.c): forget every CPU's stacks to drop (process.c). */
++void kw_stack_drops_reset(void);
++/* ... and every other CPU's pending interrupts (irq.c). */
++void kw_irq_words_reset(void);
++#else
++static inline void kw_smp_init_cpus(void)
++{
++}
++static inline bool kw_smp_idle(long long timeout)
++{
++	return false;
++}
++static inline void kw_smp_tick(void)
++{
++}
++static inline void kw_smp_bringup_sync(void)
++{
++}
++#endif
++
++#endif /* _ASM_WASM_SMP_H */
+diff --git a/arch/wasm/include/asm/spinlock.h b/arch/wasm/include/asm/spinlock.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/spinlock.h
+@@ -0,0 +1,102 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_SPINLOCK_H
++#define _ASM_WASM_SPINLOCK_H
++
++/*
++ * asm-generic's ticket lock with the wait out of line (wait.c): a guest CPU
++ * is a host thread that the host may deschedule at any moment, so a waiter
++ * spins only for a while (kw_spin_us=) and then blocks its thread until
++ * the unlock kicks it or a short timeout passes. The unlock is one atomic
++ * 16-bit add on the owner half (as cheap as smp_store_release() on x86-64),
++ * which also orders it before the read of kw_lock_sleepers.
++ *
++ * A ticket waiter whose thread the host has descheduled holds up every
++ * waiter behind it, even once the lock is free. So by default
++ * (kw_spin_unfair=1, wait.c) a CPU takes no ticket: it takes the lock as
++ * arch_spin_trylock() does, only while no ticket is outstanding, and
++ * otherwise waits for that in kw_steal_wait() (spinning, blocking and
++ * kicked as a ticket waiter). Waiters are then served in no particular
++ * order, as on x86 guests without PV spinlocks (virt_spin_lock()). Both
++ * kinds share the word, the unlock and the kick, so the parameter may
++ * change at any time: a ticket holder is served in turn, a CPU without
++ * one never overtakes a ticket, and one still waiting when the parameter
++ * turns 0 takes a ticket. arch_spin_is_contended() sees only tickets.
++ */
++#include <linux/atomic.h>
++#include <asm-generic/spinlock_types.h>
++
++void kw_ticket_wait(arch_spinlock_t *lock, u16 ticket);
++void kw_ticket_kick(arch_spinlock_t *lock);
++void kw_steal_wait(arch_spinlock_t *lock);
++/* CPUs blocked in a lock wait (wait.c; the unlock kicks them). */
++extern int kw_lock_sleepers;
++extern bool kw_spin_unfair;
++
++static __always_inline bool arch_spin_trylock(arch_spinlock_t *lock)
++{
++	u32 old = atomic_read(&lock->val);
++
++	if ((old >> 16) != (old & 0xffff))
++		return false;
++
++	return atomic_try_cmpxchg(&lock->val, &old, old + (1 << 16)); /* SC, for RCsc */
++}
++
++static __always_inline void kw_ticket_lock(arch_spinlock_t *lock)
++{
++	u32 val = atomic_fetch_add(1 << 16, &lock->val);
++	u16 ticket = val >> 16;
++
++	if (ticket == (u16)val)
++		return;
++	kw_ticket_wait(lock, ticket);
++}
++
++static __always_inline void arch_spin_lock(arch_spinlock_t *lock)
++{
++	if (!READ_ONCE(kw_spin_unfair))
++		kw_ticket_lock(lock);
++	else if (unlikely(!arch_spin_trylock(lock)))
++		kw_steal_wait(lock);
++}
++
++static __always_inline void arch_spin_unlock(arch_spinlock_t *lock)
++{
++	/* Little endian: the owner is the low half. */
++	__atomic_fetch_add((u16 *)lock, 1, __ATOMIC_SEQ_CST);
++	if (unlikely(__atomic_load_n(&kw_lock_sleepers, __ATOMIC_SEQ_CST)))
++		kw_ticket_kick(lock);
++}
++
++static __always_inline int arch_spin_value_unlocked(arch_spinlock_t lock)
++{
++	u32 val = lock.val.counter;
++
++	return ((val >> 16) == (val & 0xffff));
++}
++
++static __always_inline int arch_spin_is_locked(arch_spinlock_t *lock)
++{
++	arch_spinlock_t val = READ_ONCE(*lock);
++
++	return !arch_spin_value_unlocked(val);
++}
++
++static __always_inline int arch_spin_is_contended(arch_spinlock_t *lock)
++{
++	u32 val = atomic_read(&lock->val);
++
++	return (s16)((val >> 16) - (val & 0xffff)) > 1;
++}
++#define arch_spin_is_contended arch_spin_is_contended
++
++/*
++ * The lock is an RMW, which without LSE lets a later load pass an earlier
++ * store on arm64 hosts (asm/barrier.h).
++ */
++#define smp_mb__after_spinlock()	smp_mb()
++
++#include <asm/qrwlock.h>
++
++#endif /* _ASM_WASM_SPINLOCK_H */
+diff --git a/arch/wasm/kernel/smp.c b/arch/wasm/kernel/smp.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/smp.c
+@@ -0,0 +1,335 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * SMP: one instance of the kernel module per CPU, each in its own host
++ * thread, all on one shared memory. CPU 0 boots as on UP; __cpu_up() asks
++ * the host for another instance (wasm_cpu_start()), which enters at
++ * kw_secondary_entry (entry.S) with the CPU's idle task.
++ *
++ * IPIs are bits in the target's word of pending interrupts (irq.c,
++ * kw_irq_raise()), taken at its next poll point: a user slice end (kwemu
++ * polls the word every block), idle (where the sender's notify wakes it),
++ * an interrupt enable, or cpu_relax().
++ *
++ * A task's wasm stack lives in the thread of the CPU that started it, so
++ * the task is held there (migration-disabled from its first run,
++ * ARCH_TASKS_STAY_ON_CPU) except where the stack can be dropped: a user
++ * task at the reschedule on its way to user mode, a kthread at a restart
++ * point. Moved, it starts on a fresh stack (process.c).
++ */
++
++#include <linux/cpu.h>
++#include <linux/delay.h>
++#include <linux/interrupt.h>
++#include <linux/memblock.h>
++#include <linux/moduleparam.h>
++#include <linux/sched/mm.h>
++#include <linux/sched/task_stack.h>
++#include <linux/smp.h>
++#include <linux/timekeeping.h>
++#include <linux/workqueue.h>
++#include <asm/irq.h>
++#include <asm/kwcpu.h>
++#include <asm/park.h>
++#include <asm/time.h>
++#include <asm/wasm.h>
++
++/* asm/barrier.h comes before struct thread_info. */
++static_assert(offsetof(struct thread_info, mb) == KW_THREAD_INFO_MB);
++
++static DECLARE_COMPLETION(cpu_running);
++
++/*
++ * The other CPUs come up after boot, by default: a CPU's host thread takes
++ * a while to start, and smp_init() brings the CPUs up one after another,
++ * each waiting for the last, before any initcall runs. And each CPU has
++ * its own kwemu with its own decoded and compiled code, so boot's short
++ * programs run colder spread over several CPUs than on one. smp_init()
++ * then brings up only this one (setup_max_cpus), and the first time CPU 0
++ * idles for at least kw_smp_idle_ns once init runs (SYSTEM_RUNNING), or
++ * idles at all KW_SMP_LATE_NS after its first idle then, or takes its
++ * timer interrupt KW_SMP_LATE_NS after its first one then (kw_smp_tick():
++ * work started right at the prompt may keep it from ever idling again), a
++ * work item brings up the rest (kw_smp_bringup_fn()); kwparkd does it
++ * first if a park comes earlier (kw_smp_bringup_sync()). A short idle is
++ * boot waiting for the host (a disk read in a browser), not boot done.
++ * kw.smp=boot brings them up in smp_init(); kw.smp=NS sets the idle
++ * (default 20 ms).
++ */
++#define KW_SMP_LATE_NS	NSEC_PER_SEC
++static bool kw_smp_defer = true;
++static bool kw_smp_pending, kw_smp_queued;
++static long long kw_smp_idle_ns = 20 * NSEC_PER_MSEC;
++static u64 kw_smp_first_idle, kw_smp_first_tick;
++
++static int __init kw_smp_param(char *p)
++{
++	if (!p)
++		return -EINVAL;
++	if (!strcmp(p, "boot"))
++		kw_smp_defer = false;
++	else
++		return kstrtoll(p, 0, &kw_smp_idle_ns);
++	return 0;
++}
++early_param("kw.smp", kw_smp_param);
++
++static void kw_smp_bringup_fn(struct work_struct *work)
++{
++	unsigned int cpu;
++	int ret;
++
++	for_each_present_cpu(cpu) {
++		if (cpu_online(cpu))
++			continue;
++		ret = cpu_device_up(get_cpu_device(cpu));
++		if (ret)
++			pr_warn("smp: CPU%u did not come up (%d)\n", cpu, ret);
++	}
++	WRITE_ONCE(kw_smp_pending, false);
++	/* Not on the console: the user's shell has it by now. */
++	printk(KERN_DEBUG "smp: %u CPUs after boot\n", num_online_cpus());
++}
++static DECLARE_WORK(kw_smp_work, kw_smp_bringup_fn);
++
++/*
++ * CPU 0's idle loop, with interrupts off, about to sleep for @timeout ns
++ * (-1: no timer): true if it queued the bring-up instead.
++ */
++bool kw_smp_idle(long long timeout)
++{
++	u64 now;
++
++	if (likely(!READ_ONCE(kw_smp_pending)) || kw_smp_queued ||
++	    system_state != SYSTEM_RUNNING)
++		return false;
++	now = ktime_get_mono_fast_ns();
++	if (!kw_smp_first_idle)
++		kw_smp_first_idle = now;
++	if (timeout >= 0 && timeout < kw_smp_idle_ns &&
++	    now - kw_smp_first_idle < KW_SMP_LATE_NS)
++		return false;
++	kw_smp_queued = true;
++	schedule_work(&kw_smp_work);
++	return true;
++}
++
++/*
++ * The timer interrupt. The idle path alone missed a CPU 0 kept busy from
++ * before its first long enough idle: the other CPUs then never came up.
++ */
++void kw_smp_tick(void)
++{
++	u64 now;
++
++	if (likely(!READ_ONCE(kw_smp_pending)) || smp_processor_id() ||
++	    kw_smp_queued || system_state != SYSTEM_RUNNING)
++		return;
++	now = ktime_get_mono_fast_ns();
++	if (!kw_smp_first_tick)
++		kw_smp_first_tick = now;
++	if (now - kw_smp_first_tick < KW_SMP_LATE_NS)
++		return;
++	kw_smp_queued = true;
++	schedule_work(&kw_smp_work);
++}
++
++/* Every CPU up before this returns (process context). */
++void kw_smp_bringup_sync(void)
++{
++	if (!READ_ONCE(kw_smp_pending))
++		return;
++	schedule_work(&kw_smp_work);
++	flush_work(&kw_smp_work);
++}
++
++/*
++ * Userspace (kwtty serve) writes to /sys/module/kernel/parameters/kw_smp_bringup
++ * once boot is done to bring the deferred CPUs up at once instead of waiting
++ * for the idle heuristic.
++ */
++static int kw_smp_bringup_set(const char *val, const struct kernel_param *kp)
++{
++	if (system_state == SYSTEM_RUNNING)
++		kw_smp_bringup_sync();
++	return 0;
++}
++
++static const struct kernel_param_ops kw_smp_bringup_ops = {
++	.set = kw_smp_bringup_set,
++};
++__module_param_call("", kw_smp_bringup, &kw_smp_bringup_ops, NULL, 0200, -1, 0);
++
++void __init kw_smp_init_cpus(void)
++{
++	int n = min_t(int, wasm_cpu_count(), nr_cpu_ids), cpu;
++
++	for (cpu = 1; cpu < n; cpu++) {
++		/* kwemu's state (kw_cpu_size) for each further CPU. */
++		kw_cpus[cpu] = kw_cpu_alloc();
++		if (!kw_cpus[cpu]) {
++			pr_warn("smp: no memory for CPU%d's kwemu state\n", cpu);
++			break;
++		}
++		set_cpu_possible(cpu, true);
++		set_cpu_present(cpu, true);
++	}
++	/* Unless maxcpus= said otherwise. */
++	if (kw_smp_defer && cpu > 1 && setup_max_cpus == NR_CPUS) {
++		setup_max_cpus = 1;
++		kw_smp_pending = true;
++	}
++}
++
++void __init smp_prepare_cpus(unsigned int max_cpus)
++{
++}
++
++void __init smp_cpus_done(unsigned int max_cpus)
++{
++}
++
++int __cpu_up(unsigned int cpu, struct task_struct *tidle)
++{
++	int ret;
++
++	tidle->thread_info.cpu = cpu;
++	ret = wasm_cpu_start(cpu, tidle);
++	if (ret) {
++		pr_crit("CPU%u: the host cannot start it (%d)\n", cpu, ret);
++		return ret;
++	}
++	/* The host starts a thread and instantiates the module: give it time. */
++	wait_for_completion_timeout(&cpu_running, secs_to_jiffies(30));
++	if (!cpu_online(cpu)) {
++		pr_crit("CPU%u: failed to come online\n", cpu);
++		return -EIO;
++	}
++	return 0;
++}
++
++static void kw_irq_word_set(u32 *word)
++{
++	__asm__ volatile("local.get %0\n\t"
++			 "global.set kw_irq_word" : : "r"(word) : "memory");
++}
++
++asmlinkage void __noreturn kw_secondary_start(void)
++{
++	unsigned int cpu = smp_processor_id();
++	struct mm_struct *mm = &init_mm;
++
++	kw_irq_word_set(kw_irq_word_of(cpu));
++	/* The idle task runs on this, the thread's first stack. */
++	current_thread_info()->flags &= ~_TIF_NEVER_RUN;
++	current->thread.stack_cpu = cpu;
++	kw_cpu_start();
++
++	mmgrab(mm);
++	current->active_mm = mm;
++
++	notify_cpu_starting(cpu);
++	kw_timer_start_cpu();
++	set_cpu_online(cpu, true);
++	complete(&cpu_running);
++
++	local_irq_enable();
++	cpu_startup_entry(CPUHP_AP_ONLINE_IDLE);
++}
++
++#ifdef CONFIG_KW_PARK
++/*
++ * kw_secondary_resume (entry.S): this CPU of a restored snapshot, in a new
++ * instance in a new thread. Everything the bring-up set up is in the saved
++ * memory (online, its clockevent, its kwemu's ISA and page table, the idle
++ * task's mm); only what lives in the instance is new: the kw_irq_word
++ * global, and kwemu's compiled and decoded code (kw_host_reset()). Its
++ * idle task was held in the park rendezvous; park.c restarts it.
++ */
++asmlinkage void __noreturn kw_secondary_restart(void)
++{
++	unsigned int cpu = smp_processor_id();
++
++	kw_irq_word_set(kw_irq_word_of(cpu));
++	kw_host_reset(wasm_kw_cpu);
++	kw_park_cpu_resume(cpu);
++}
++#endif
++
++void arch_smp_send_reschedule(int cpu)
++{
++	kw_irq_raise(cpu, BIT(KW_IPI_RESCHEDULE));
++}
++
++void arch_send_call_function_single_ipi(int cpu)
++{
++	kw_irq_raise(cpu, BIT(KW_IPI_CALL_FUNC));
++}
++
++void arch_send_call_function_ipi_mask(const struct cpumask *mask)
++{
++	int cpu;
++
++	for_each_cpu(cpu, mask)
++		kw_irq_raise(cpu, BIT(KW_IPI_CALL_FUNC));
++}
++
++static void __noreturn kw_ipi_stop(void)
++{
++	static int never;
++
++	set_cpu_online(smp_processor_id(), false);
++	local_irq_disable();
++	for (;;) {
++		/*
++		 * CPU 0 suspends instead of blocking its thread: the host
++		 * there still has to take the exit (a panic) from the CPU that
++		 * stopped it. Its idle wait ends as soon as its word of pending
++		 * interrupts is not 0, so clear the word first: a stop bit left
++		 * there (taken in cpu_relax(), or raised again by a CPU whose
++		 * session ended) would end every wait at once, and the host,
++		 * resuming CPU 0 without end, would never get to that exit.
++		 */
++		if (smp_processor_id() == 0) {
++			xchg(kw_irq_word_of(0), 0);
++			wasm_idle(-1);
++		} else
++			__builtin_wasm_memory_atomic_wait32(&never, 0, -1);
++	}
++}
++
++void kw_handle_ipis(u32 bits)
++{
++	if (bits & BIT(KW_IPI_RESCHEDULE))
++		scheduler_ipi();
++	if (bits & BIT(KW_IPI_CALL_FUNC))
++		generic_smp_call_function_interrupt();
++	if (bits & BIT(KW_IPI_STOP))
++		kw_ipi_stop();
++}
++
++long kw_host_call(long (*fn)(void *), void *arg)
++{
++	might_sleep();
++	/* A task in the kernel stays on its CPU (ARCH_TASKS_STAY_ON_CPU). */
++	if (!raw_smp_processor_id())
++		return fn(arg);
++	return work_on_cpu(0, fn, arg);
++}
++
++void smp_send_stop(void)
++{
++	unsigned long timeout = USEC_PER_SEC;
++	int cpu;
++
++	if (num_online_cpus() > 1) {
++		for_each_online_cpu(cpu)
++			if (cpu != smp_processor_id())
++				kw_irq_raise(cpu, BIT(KW_IPI_STOP));
++	}
++	/* Up to one second for the others to take it. */
++	while (num_online_cpus() > 1 && timeout--)
++		udelay(1);
++	if (num_online_cpus() > 1)
++		pr_warn("smp: failed to stop secondary CPUs %*pbl\n",
++			cpumask_pr_args(cpu_online_mask));
++}
+diff --git a/arch/wasm/kernel/wait.c b/arch/wasm/kernel/wait.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/wait.c
+@@ -0,0 +1,272 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * SMP: how a CPU waits for another. A guest CPU is a host thread that the
++ * host may deschedule at any moment and for as long as it likes: a busy or
++ * oversubscribed host, a browser that throttles a worker, a garbage
++ * collection or a synchronous compile in that thread. A CPU that spins
++ * for a lock, a cross-CPU call's answer or a task leaving another CPU
++ * while the CPU it waits for is not running burns its own host time for
++ * nothing and, to the host, looks busy: it is then descheduled more often
++ * itself, also while it holds a lock. With 24 busy host threads beside a
++ * 4-CPU guest a pipe ping-pong ran 34-100x slower than its share of the
++ * host explains, nearly all of it in spinlock waits of 1-15 ms (host load
++ * study, 2026-11-16).
++ *
++ * So a waiter spins for kw_spin_us= (default 20 µs, far longer than a lock
++ * is held while its holder runs) and then blocks its thread in
++ * memory.atomic.wait32 on its own word of pending interrupts until the
++ * word changes, for at most kw_spin_sleep_us= (default 100 µs) at a time.
++ * An IPI to it ends the block at once (kw_irq_raise() sets a bit and
++ * notifies the word), so it still answers shootdowns while it waits. A
++ * spinlock unlock and csd_unlock() kick blocked waiters (KW_IPI_KICK); the
++ * other spins (smp_cond_load_*(), asm/barrier.h) rely on the timeout.
++ * kw_spin_us=0 spins as before. Every 256 spins the waiter also takes
++ * its timer if it expired (kw_spin_timer()).
++ *
++ * kw_spin_unfair= (default 1) lets a CPU take a free spinlock out of turn
++ * while no ticket is outstanding (asm/spinlock.h); 0 makes spinlocks fair
++ * ticket locks. All three parameters are boot parameters and writable in
++ * /sys/module/kernel/parameters/ at any time.
++ *
++ * Nothing here suspends under JSPI: memory.atomic.wait32 blocks the thread
++ * (a CPU's thread may block: SMP runs every CPU in a worker), and the
++ * clock is a plain import.
++ */
++
++#include <linux/init.h>
++#include <linux/moduleparam.h>
++#include <linux/percpu.h>
++#include <linux/sched.h>
++#include <linux/smp.h>
++#include <linux/spinlock.h>
++#include <asm/irq.h>
++#include <asm/time.h>
++#include <asm/wasm.h>
++
++bool kw_spin_unfair __read_mostly = true;
++EXPORT_SYMBOL(kw_spin_unfair);
++core_param(kw_spin_unfair, kw_spin_unfair, bool, 0644);
++static unsigned int kw_spin_us = 20;
++static unsigned int kw_spin_sleep_us = 100;
++core_param(kw_spin_us, kw_spin_us, uint, 0644);
++core_param(kw_spin_sleep_us, kw_spin_sleep_us, uint, 0644);
++
++/*
++ * Blocked waiters, for the kicks. arch_spin_unlock() and csd_unlock() read
++ * the count after their release (an atomic RMW or a seq_cst store, which
++ * the seq_cst read cannot pass), and then the per-CPU keys; a waiter
++ * publishes its key and the count before it reads the lock word again.
++ * Either the waiter sees the release or the releaser sees the waiter and
++ * sets KW_IPI_KICK in its word, which ends or forestalls the block
++ * (memory.atomic.wait32 compares the word first). A CPU publishes one key
++ * at a time: nothing between the publication and its withdrawal takes an
++ * interrupt.
++ */
++int kw_lock_sleepers;
++EXPORT_SYMBOL(kw_lock_sleepers);
++static DEFINE_PER_CPU(void *, kw_lock_waiting);
++int kw_csd_sleepers;
++static DEFINE_PER_CPU(void *, kw_csd_waiting);
++
++static __always_inline u32 *kw_word(void)
++{
++	u32 *word;
++
++	__asm__ volatile("global.get kw_irq_word\n\t"
++			 "local.set %0" : "=r"(word));
++	return word;
++}
++
++static __always_inline u64 kw_now(void)
++{
++	return wasm_cpu_clock_get_monotonic();
++}
++
++/*
++ * A spinning CPU learns of its own timer only at a poll point: cpu_relax()
++ * takes what is in its word of pending interrupts, but the clockevent's
++ * deadline is compared with the clock only at slice ends, in idle and when
++ * interrupts are enabled with something in the word. A long spin with
++ * interrupts on (a descheduled lock holder) so starved this CPU's tick:
++ * RCU reported its kthread's timer as not fired for 1000 jiffies on a
++ * CPU that spun for a file lock. Take an expired timer as an interrupt.
++ */
++static void kw_spin_timer(void)
++{
++	if (arch_local_save_flags() == ARCH_IRQ_ENABLED && wasm_timer_timeout() == 0) {
++		kw_irq_flags_set(ARCH_IRQ_DISABLED);
++		kw_irq_enable_pending();
++	}
++}
++
++/*
++ * One spin of a wait, then every 256 spins: an expired timer, and whether
++ * the CPU has spun for kw_spin_us= since the first such check (a short
++ * wait never reads the clock).
++ */
++static __always_inline bool kw_spun_out(struct kw_spin *s)
++{
++	u64 limit, now;
++
++	cpu_relax();
++	if (++s->n & 255)
++		return false;
++	kw_spin_timer();
++	now = kw_now();
++	if (s->n == 256) {
++		s->t0 = now;
++		return false;
++	}
++	limit = (u64)READ_ONCE(kw_spin_us) * NSEC_PER_USEC;
++	return limit && now - s->t0 >= limit;
++}
++
++/*
++ * Block this CPU's thread until its word of pending interrupts changes (an
++ * IPI, a kick, a device interrupt on CPU 0) or for kw_spin_sleep_us=. With
++ * interrupts on, what is pending already is cpu_relax()'s to take, so do
++ * not block over it. With interrupts off it may have to wait (a reschedule
++ * IPI that arrived during an irqsave lock wait): block until something new
++ * arrives. Never block over a kick or a stop.
++ */
++static void kw_block(u32 *word)
++{
++	u32 cur = READ_ONCE(*word);
++
++	if (cur & (BIT(KW_IPI_KICK) | BIT(KW_IPI_STOP)))
++		return;
++	if (cur && arch_local_save_flags() == ARCH_IRQ_ENABLED)
++		return;
++	__builtin_wasm_memory_atomic_wait32((int *)word, (int)cur,
++			(u64)READ_ONCE(kw_spin_sleep_us) * NSEC_PER_USEC);
++	/* Time passed outside the user slice (traps.c). */
++	__this_cpu_or(kw_slice_recut, KW_RECUT_GAP);
++}
++
++/*
++ * A kick that arrived after its waiter had stopped waiting (the releaser
++ * read the key just before it was withdrawn). Cleared only while this CPU
++ * publishes no key, so a kick for a current wait is never lost.
++ */
++static void kw_kick_clear(u32 *word)
++{
++	if (READ_ONCE(*word) & BIT(KW_IPI_KICK))
++		atomic_andnot(BIT(KW_IPI_KICK), (atomic_t *)word);
++}
++
++/* Block until kicked: @key is what the releaser compares, @busy reads the lock again. */
++static void kw_block_on(void __percpu *waiting, int *sleepers, void *key,
++			bool (*busy)(void *key, unsigned long arg), unsigned long arg)
++{
++	void **mine = this_cpu_ptr((void * __percpu *)waiting);
++	u32 *word = kw_word();
++
++	kw_kick_clear(word);
++	__atomic_store_n(mine, key, __ATOMIC_SEQ_CST);
++	__atomic_fetch_add(sleepers, 1, __ATOMIC_SEQ_CST);
++	if (busy(key, arg))
++		kw_block(word);
++	__atomic_fetch_sub(sleepers, 1, __ATOMIC_SEQ_CST);
++	__atomic_store_n(mine, NULL, __ATOMIC_SEQ_CST);
++	kw_kick_clear(word);
++}
++
++static void kw_kick(void __percpu *waiting, void *key)
++{
++	int cpu;
++
++	/* Present, not online: a CPU coming up may wait before it is online. */
++	for_each_present_cpu(cpu)
++		if (__atomic_load_n(per_cpu_ptr((void * __percpu *)waiting, cpu),
++				    __ATOMIC_SEQ_CST) == key)
++			kw_irq_raise(cpu, BIT(KW_IPI_KICK));
++}
++
++static bool kw_ticket_busy(void *key, unsigned long ticket)
++{
++	arch_spinlock_t *lock = key;
++
++	return (u16)__atomic_load_n(&lock->val.counter, __ATOMIC_SEQ_CST) != (u16)ticket;
++}
++
++void kw_ticket_wait(arch_spinlock_t *lock, u16 ticket)
++{
++	struct kw_spin s = { 0, 0 };
++
++	while ((u16)atomic_read(&lock->val) != ticket)
++		if (kw_spun_out(&s))
++			kw_block_on(&kw_lock_waiting, &kw_lock_sleepers, lock,
++				    kw_ticket_busy, ticket);
++	/* As asm-generic's: RCsc acquire. */
++	smp_mb();
++}
++EXPORT_SYMBOL(kw_ticket_wait);
++
++void kw_ticket_kick(arch_spinlock_t *lock)
++{
++	kw_kick(&kw_lock_waiting, lock);
++}
++EXPORT_SYMBOL(kw_ticket_kick);
++
++static bool kw_steal_busy(void *key, unsigned long arg)
++{
++	arch_spinlock_t *lock = key;
++	u32 val = __atomic_load_n(&lock->val.counter, __ATOMIC_SEQ_CST);
++
++	return (val >> 16) != (val & 0xffff);
++}
++
++/*
++ * arch_spin_lock() with kw_spin_unfair=1: until the lock is free with no
++ * ticket outstanding, then take it. Only an unlock makes it so, and every
++ * unlock with sleepers kicks all of them, so the ticket protocol holds.
++ * Once the parameter is 0, take a ticket: with fair waiters arriving all
++ * the time the lock may never be free without one.
++ */
++void kw_steal_wait(arch_spinlock_t *lock)
++{
++	struct kw_spin s = { 0, 0 };
++
++	do {
++		if (kw_spun_out(&s))
++			kw_block_on(&kw_lock_waiting, &kw_lock_sleepers, lock,
++				    kw_steal_busy, 0);
++		if (arch_spin_trylock(lock))
++			return;
++	} while (READ_ONCE(kw_spin_unfair));
++	kw_ticket_lock(lock);
++}
++EXPORT_SYMBOL(kw_steal_wait);
++
++static bool kw_csd_busy(void *key, unsigned long arg)
++{
++	return __atomic_load_n((unsigned int *)key, __ATOMIC_SEQ_CST) & CSD_FLAG_LOCK;
++}
++
++/* Until CSD_FLAG_LOCK is clear; the caller acquires afterwards. */
++void kw_csd_lock_wait(unsigned int *flags)
++{
++	struct kw_spin s = { 0, 0 };
++
++	while (READ_ONCE(*flags) & CSD_FLAG_LOCK)
++		if (kw_spun_out(&s))
++			kw_block_on(&kw_csd_waiting, &kw_csd_sleepers, flags, kw_csd_busy, 0);
++}
++
++void kw_csd_kick(unsigned int *flags)
++{
++	kw_kick(&kw_csd_waiting, flags);
++}
++
++/* One step of smp_cond_load_relaxed() (asm/barrier.h): no kick, an interrupt or the timeout ends a block. */
++void kw_spin_step(struct kw_spin *s)
++{
++	u32 *word;
++
++	if (!kw_spun_out(s))
++		return;
++	word = kw_word();
++	kw_kick_clear(word);
++	kw_block(word);
++}
++EXPORT_SYMBOL(kw_spin_step);

@@ -27,7 +27,7 @@ as soon as kernel.sysrq is set non-zero, which systemd's 50-default.conf
 diff --git a/drivers/tty/sysrq.c b/drivers/tty/sysrq.c
 --- a/drivers/tty/sysrq.c
 +++ b/drivers/tty/sysrq.c
-@@ -1031,10 +1031,17 @@ static const struct input_device_id sysrq_ids[] = {
+@@ -1028,10 +1028,17 @@ static const struct input_device_id sysrq_ids[] = {
  	{ },
  };
  

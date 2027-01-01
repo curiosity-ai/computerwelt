@@ -63,7 +63,7 @@ diff --git a/drivers/usb/Makefile b/drivers/usb/Makefile
 diff --git a/drivers/usb/host/Kconfig b/drivers/usb/host/Kconfig
 --- a/drivers/usb/host/Kconfig
 +++ b/drivers/usb/host/Kconfig
-@@ -733,3 +733,14 @@ config USB_XEN_HCD
+@@ -746,3 +746,14 @@ config USB_XEN_HCD
  	  by the Xen host (usually Dom0).
  	  Only needed if the kernel is running in a Xen guest and generic
  	  access to a USB device is needed.

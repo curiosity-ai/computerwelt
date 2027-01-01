@@ -315,6 +315,21 @@ public class GpuDeviceTests
     }
 
     [Fact]
+    public void AConvertedFormat_IsBlackPastItsBacking()
+    {
+        (Driver drv, _, Display display, _) = Make();
+        long a = drv.Alloc(8);
+        drv.Put(a, [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88]);
+        drv.Post(0, Create2d(1, 67, 2, 2));
+        drv.Post(0, Attach(1, (a, 8)));           // the first row only
+        drv.Post(0, SetScanout(1, 2, 2));
+        DisplayFrame f = display.ReadFrame()!;
+        Assert.Equal(0xff556677u, f[1, 0]);
+        Assert.Equal(0xff000000u, f[0, 1]);
+        Assert.Equal(0xff000000u, f[1, 1]);
+    }
+
+    [Fact]
     public void WithoutABackend_3dCommandsFail_AndFencesAreEchoed()
     {
         (Driver drv, VirtioGpu gpu, _, _) = Make();

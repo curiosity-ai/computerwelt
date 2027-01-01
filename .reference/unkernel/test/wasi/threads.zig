@@ -28,6 +28,12 @@
 //   threads.wasm cpustart      prints the process and thread CPU times at
 //                              the start, a thread's at its start, and the
 //                              process's after the join
+//   threads.wasm short N       spawns and joins N threads that return at
+//                              once, one after the other
+//   threads.wasm bare N        the same without spawn()'s gate (below): it
+//                              can hang on a host that starts a thread at once
+//   threads.wasm deep N        N nested calls (the engine's stack, none of the
+//                              program's own), in main and then in a thread
 const std = @import("std");
 
 // std's default panic handler does not build for threaded wasm32-wasi in zig 0.16 (std.Io.Threaded); a panic traps.
@@ -233,6 +239,39 @@ fn sleeper() void {
     sleepMs(1000);
 }
 var thread_start_cpu = std.atomic.Value(u32).init(0);
+fn nothing() void {}
+
+/// `n` nested calls, each keeping a few values over the next (on the engine's stack: nothing here has an address).
+noinline fn nest(n: u32, a: u64, b: u64, c: u64) u64 {
+    if (n == 0) return a ^ b ^ c;
+    const x = nest(n - 1, a *% 6364136223846793005, b +% a, c ^ n);
+    return (x +% a) ^ (x *% b) ^ c;
+}
+fn nester(n: usize) void {
+    print("a thread nested {d} calls ({x})\n", .{ n, nest(@intCast(n), 1, 2, 3) });
+}
+/// std.Thread.spawn() with a gate: `f` runs once spawn() has returned. zig's std (0.17) stores the tid that
+/// thread-spawn returns after the thread may have ended and stored 0 there, and join() then waits forever for a thread
+/// that is gone. That is std's race, which any host may lose: wasi-threads does not say when a thread starts.
+/// Only main spawns: each thread waits for the count of those that were returned from to pass its own number.
+fn spawn(cfg: std.Thread.SpawnConfig, comptime f: anytype, args: anytype) std.Thread {
+    const Gated = struct {
+        fn run(number: u32, a: @TypeOf(args)) void {
+            while (true) {
+                const n = returned.load(.seq_cst);
+                if (n > number) break;
+                _ = wait32(&returned, n, -1);
+            }
+            @call(.auto, f, a);
+        }
+    };
+    const number = returned.load(.seq_cst);
+    const t = std.Thread.spawn(cfg, Gated.run, .{ number, args }) catch fail("spawn", .{});
+    returned.store(number + 1, .seq_cst);
+    _ = notify(&returned, std.math.maxInt(u32));
+    return t;
+}
+var returned = std.atomic.Value(u32).init(0);
 fn startReader() void {
     thread_start_cpu.store(@intCast(clockNs(3) / 1000), .seq_cst);
     _ = work(10, 1);
@@ -253,7 +292,7 @@ pub fn main() void {
     _ = args_get(&argv, &argbuf);
     const mode = if (argc > 1) std.mem.span(argv[1]) else "";
     const n: usize = if (argc > 2) std.fmt.parseInt(usize, std.mem.span(argv[2]), 10) catch 4 else 4;
-    if (n > tids.len) fail("at most {d} threads", .{tids.len});
+    if (n > tids.len and !std.mem.eql(u8, mode, "short") and !std.mem.eql(u8, mode, "bare") and !std.mem.eql(u8, mode, "deep")) fail("at most {d} threads", .{tids.len});
 
     var fba = std.heap.FixedBufferAllocator.init(&heap);
     // Only this thread spawns and joins, so the allocator is not shared.
@@ -261,7 +300,7 @@ pub fn main() void {
     var threads: [64]std.Thread = undefined;
 
     if (std.mem.eql(u8, mode, "files")) {
-        for (0..n) |i| threads[i] = std.Thread.spawn(cfg, fileWorker, .{i}) catch fail("spawn", .{});
+        for (0..n) |i| threads[i] = spawn(cfg, fileWorker, .{i});
         for (0..n) |i| threads[i].join();
         for (0..n) |i| {
             const t = tids[i].load(.seq_cst);
@@ -271,27 +310,27 @@ pub fn main() void {
         }
         print("tids positive and unique\n", .{});
     } else if (std.mem.eql(u8, mode, "stdin")) {
-        const r = std.Thread.spawn(cfg, stdinReader, .{}) catch fail("spawn", .{});
+        const r = spawn(cfg, stdinReader, .{});
         // Wait for the reader to be in its read (its worker may take a while to start).
         while (!reader_reading.load(.seq_cst)) _ = sched_yield();
         sleepMs(200);
-        for (0..n) |i| threads[i] = std.Thread.spawn(cfg, fileWorker, .{i}) catch fail("spawn", .{});
+        for (0..n) |i| threads[i] = spawn(cfg, fileWorker, .{i});
         for (0..n) |i| threads[i].join();
         print("{d} threads did their file calls; the stdin reader {s}\n", .{ n, if (reader_done.load(.seq_cst)) "had finished" else "still waited" });
         r.join();
         print("stdin: {s}", .{line[0..line_len]});
     } else if (std.mem.eql(u8, mode, "exit") or std.mem.eql(u8, mode, "trap")) {
-        const t = (if (mode[0] == 'e') std.Thread.spawn(cfg, exiter, .{}) else std.Thread.spawn(cfg, trapper, .{})) catch fail("spawn", .{});
+        const t = if (mode[0] == 'e') spawn(cfg, exiter, .{}) else spawn(cfg, trapper, .{});
         t.join();
         fail("the thread came back", .{});
     } else if (std.mem.eql(u8, mode, "spin")) {
-        for (0..n) |i| threads[i] = std.Thread.spawn(cfg, spinner, .{}) catch fail("spawn", .{});
+        for (0..n) |i| threads[i] = spawn(cfg, spinner, .{});
         print("spinning\n", .{});
         spinner();
     } else if (std.mem.eql(u8, mode, "cpu")) {
         const p0 = clockNs(2);
         const m0 = clockNs(3);
-        for (0..n) |i| threads[i] = std.Thread.spawn(cfg, cpuBurner, .{i}) catch fail("spawn", .{});
+        for (0..n) |i| threads[i] = spawn(cfg, cpuBurner, .{i});
         while (finished.load(.seq_cst) < n) sleepMs(1);
         const mid = clockNs(2) - p0;
         const own_mid = clockNs(3) - m0;
@@ -305,7 +344,7 @@ pub fn main() void {
         for (0..n) |i| want += 2 * @as(u64, burned[i].load(.seq_cst)) * 1000;
         print("process cpu grew {d} ms while they waited, {d}% of the threads' (twice their first 200 ms) and main's own; {d} ms after the joins, {d}%\n", .{ mid / 1_000_000, mid * 100 / (want + own_mid), grew / 1_000_000, grew * 100 / (want + own) });
     } else if (std.mem.eql(u8, mode, "cpulive")) {
-        for (0..n) |i| threads[i] = std.Thread.spawn(cfg, liveBurner, .{i}) catch fail("spawn", .{});
+        for (0..n) |i| threads[i] = spawn(cfg, liveBurner, .{i});
         while (started.load(.seq_cst) < n) sleepMs(1);
         sleepMs(50);
         const w0 = clockNs(1);
@@ -324,8 +363,8 @@ pub fn main() void {
         for (0..n) |i| threads[i].join();
         print("process cpu grew {d} ms in {d} ms of wall time, {d}.{d:0>2} x, {d} of 10 readings larger than the one before\n", .{ (last - p0) / 1_000_000, wall / 1_000_000, (last - p0) / wall, (last - p0) * 100 / wall % 100, steps });
     } else if (std.mem.eql(u8, mode, "cpuidle")) {
-        threads[0] = std.Thread.spawn(cfg, futexWaiter, .{}) catch fail("spawn", .{});
-        threads[1] = std.Thread.spawn(cfg, sleeper, .{}) catch fail("spawn", .{});
+        threads[0] = spawn(cfg, futexWaiter, .{});
+        threads[1] = spawn(cfg, sleeper, .{});
         while (started.load(.seq_cst) < 2) sleepMs(1);
         sleepMs(50);
         const p0 = clockNs(2);
@@ -339,10 +378,19 @@ pub fn main() void {
     } else if (std.mem.eql(u8, mode, "cpustart")) {
         const p0 = clockNs(2) / 1_000_000;
         const m0 = clockNs(3) / 1_000_000;
-        const t = std.Thread.spawn(cfg, startReader, .{}) catch fail("spawn", .{});
+        const t = spawn(cfg, startReader, .{});
         t.join();
         print("process {d} ms, main {d} ms at the start; the thread {d} ms at its start; process {d} ms after the join\n", .{ p0, m0, thread_start_cpu.load(.seq_cst) / 1000, clockNs(2) / 1_000_000 });
+    } else if (std.mem.eql(u8, mode, "short")) {
+        for (0..n) |_| spawn(cfg, nothing, .{}).join();
+        print("{d} short threads joined\n", .{n});
+    } else if (std.mem.eql(u8, mode, "bare")) {
+        for (0..n) |_| (std.Thread.spawn(cfg, nothing, .{}) catch fail("spawn", .{})).join();
+        print("{d} short threads joined\n", .{n});
+    } else if (std.mem.eql(u8, mode, "deep")) {
+        print("main nested {d} calls ({x})\n", .{ n, nest(@intCast(n), 1, 2, 3) });
+        spawn(cfg, nester, .{n}).join();
     } else {
-        fail("usage: threads.wasm files|stdin|exit|trap|spin|cpu|cpulive|cpuidle|cpustart [N]", .{});
+        fail("usage: threads.wasm files|stdin|exit|trap|spin|cpu|cpulive|cpuidle|cpustart|short|bare|deep [N]", .{});
     }
 }

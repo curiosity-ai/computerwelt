@@ -5,14 +5,18 @@
 // cookies, the ts2021 Noise channel), BLAKE2s with its HMAC and Noise HKDF
 // (WireGuard handshake), and NaCl box (XSalsa20-Poly1305, disco messages).
 //
-// Pure JS without BigInt, so it runs the same in Node and browsers and
-// needs no async WebCrypto round trip per packet. ChaCha20 keeps its state
-// in locals and XORs whole words where buffers are 4-byte aligned; Poly1305
-// uses ten 13-bit limbs (poly1305-donna-16), whose partial products stay
-// below 2^32; X25519 uses sixteen 16-bit limbs in a Float64Array with a
+// Pure JS without BigInt (with a lazy Wasm SIMD fast path in ./simd.ts for
+// ChaCha20-Poly1305 / XChaCha20-Poly1305), so it runs the same in Node and
+// browsers and needs no async WebCrypto round trip per packet. ChaCha20 keeps
+// its state in locals and XORs whole words where buffers are 4-byte aligned;
+// Poly1305 uses ten 13-bit limbs (poly1305-donna-16), whose partial products
+// stay below 2^32; X25519 uses sixteen 16-bit limbs in a Float64Array with a
 // constant-time Montgomery ladder (RFC 7748). Inputs are never modified.
 
+import { getTailscaleSimd, TAILSCALE_SIMD_SCRATCH_BYTES } from "./simd.ts";
+
 const LE = new Uint8Array(new Uint32Array([1]).buffer)[0] === 1;
+const SIMD_AEAD_DATA = 48;
 
 function checkLen(name: string, b: Uint8Array, n: number): void {
 	if (b.length !== n) throw new RangeError(`${name} must be ${n} bytes, got ${b.length}`);
@@ -404,6 +408,17 @@ function aeadOpen(k: Uint32Array, n0: number, n1: number, n2: number, sealed: Ui
 export function chacha20poly1305Seal(key: Uint8Array, nonce: Uint8Array, plaintext: Uint8Array, aad: Uint8Array = EMPTY): Uint8Array {
 	checkLen("key", key, 32);
 	checkLen("nonce", nonce, 12);
+	const simd = getTailscaleSimd();
+	const aadLen = aad.length, ptLen = plaintext.length;
+	if (simd && SIMD_AEAD_DATA + aadLen + ptLen + 16 <= TAILSCALE_SIMD_SCRATCH_BYTES) {
+		const sc = simd.scratch;
+		sc.set(key, 0);
+		sc.set(nonce, 32);
+		if (aadLen) sc.set(aad, SIMD_AEAD_DATA);
+		if (ptLen) sc.set(plaintext, SIMD_AEAD_DATA + aadLen);
+		if (simd.chacha20poly1305Seal(aadLen, ptLen))
+			return sc.slice(SIMD_AEAD_DATA + aadLen, SIMD_AEAD_DATA + aadLen + ptLen + 16);
+	}
 	return aeadSeal(keyWords(key), u32(nonce, 0), u32(nonce, 4), u32(nonce, 8), plaintext, aad);
 }
 
@@ -411,6 +426,18 @@ export function chacha20poly1305Seal(key: Uint8Array, nonce: Uint8Array, plainte
 export function chacha20poly1305Open(key: Uint8Array, nonce: Uint8Array, sealed: Uint8Array, aad: Uint8Array = EMPTY): Uint8Array | null {
 	checkLen("key", key, 32);
 	checkLen("nonce", nonce, 12);
+	if (sealed.length < 16) return null;
+	const simd = getTailscaleSimd();
+	const aadLen = aad.length, ctLen = sealed.length - 16;
+	if (simd && SIMD_AEAD_DATA + aadLen + sealed.length <= TAILSCALE_SIMD_SCRATCH_BYTES) {
+		const sc = simd.scratch;
+		sc.set(key, 0);
+		sc.set(nonce, 32);
+		if (aadLen) sc.set(aad, SIMD_AEAD_DATA);
+		sc.set(sealed, SIMD_AEAD_DATA + aadLen);
+		if (!simd.chacha20poly1305Open(aadLen, ctLen)) return null;
+		return sc.slice(SIMD_AEAD_DATA + aadLen, SIMD_AEAD_DATA + aadLen + ctLen);
+	}
 	return aeadOpen(keyWords(key), u32(nonce, 0), u32(nonce, 4), u32(nonce, 8), sealed, aad);
 }
 
@@ -418,13 +445,40 @@ export function chacha20poly1305Open(key: Uint8Array, nonce: Uint8Array, sealed:
 export function xchacha20poly1305Seal(key: Uint8Array, nonce: Uint8Array, plaintext: Uint8Array, aad: Uint8Array = EMPTY): Uint8Array {
 	checkLen("key", key, 32);
 	checkLen("nonce", nonce, 24);
-	return aeadSeal(hchacha20(key, nonce), 0, u32(nonce, 16), u32(nonce, 20), plaintext, aad);
+	const sub = hchacha20(key, nonce);
+	const simd = getTailscaleSimd();
+	const aadLen = aad.length, ptLen = plaintext.length;
+	if (simd && SIMD_AEAD_DATA + aadLen + ptLen + 16 <= TAILSCALE_SIMD_SCRATCH_BYTES) {
+		const sc = simd.scratch;
+		for (let i = 0; i < 8; i++) put32(sc, i * 4, sub[i]!);
+		put32(sc, 32, 0);
+		sc.set(nonce.subarray(16, 24), 36);
+		if (aadLen) sc.set(aad, SIMD_AEAD_DATA);
+		if (ptLen) sc.set(plaintext, SIMD_AEAD_DATA + aadLen);
+		if (simd.chacha20poly1305Seal(aadLen, ptLen))
+			return sc.slice(SIMD_AEAD_DATA + aadLen, SIMD_AEAD_DATA + aadLen + ptLen + 16);
+	}
+	return aeadSeal(sub, 0, u32(nonce, 16), u32(nonce, 20), plaintext, aad);
 }
 
 export function xchacha20poly1305Open(key: Uint8Array, nonce: Uint8Array, sealed: Uint8Array, aad: Uint8Array = EMPTY): Uint8Array | null {
 	checkLen("key", key, 32);
 	checkLen("nonce", nonce, 24);
-	return aeadOpen(hchacha20(key, nonce), 0, u32(nonce, 16), u32(nonce, 20), sealed, aad);
+	if (sealed.length < 16) return null;
+	const sub = hchacha20(key, nonce);
+	const simd = getTailscaleSimd();
+	const aadLen = aad.length, ctLen = sealed.length - 16;
+	if (simd && SIMD_AEAD_DATA + aadLen + sealed.length <= TAILSCALE_SIMD_SCRATCH_BYTES) {
+		const sc = simd.scratch;
+		for (let i = 0; i < 8; i++) put32(sc, i * 4, sub[i]!);
+		put32(sc, 32, 0);
+		sc.set(nonce.subarray(16, 24), 36);
+		if (aadLen) sc.set(aad, SIMD_AEAD_DATA);
+		sc.set(sealed, SIMD_AEAD_DATA + aadLen);
+		if (!simd.chacha20poly1305Open(aadLen, ctLen)) return null;
+		return sc.slice(SIMD_AEAD_DATA + aadLen, SIMD_AEAD_DATA + aadLen + ctLen);
+	}
+	return aeadOpen(sub, 0, u32(nonce, 16), u32(nonce, 20), sealed, aad);
 }
 
 // --- BLAKE2s (RFC 7693) ---

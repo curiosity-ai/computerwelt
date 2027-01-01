@@ -234,6 +234,12 @@ export function readOnlySpec(spec: DiskSpec): DiskSpec {
 	return out;
 }
 
+/** What messages and snapshots call a spec's image: its path or URL, or its first part and the part count. */
+function specName(spec: DiskSpec): string | undefined {
+	const { path, url, parts } = spec as { path?: string; url?: string; parts?: readonly string[] };
+	return path ?? url ?? (parts?.length ? `${parts[0]} (${parts.length} part${parts.length === 1 ? "" : "s"})` : undefined);
+}
+
 /**
  * Open the distro option as a DistroDisk. `owned`: built here (from a
  * path, URL or spec), so the instance closes it at exit.
@@ -242,7 +248,7 @@ export async function openDistro(src: DistroSource, registry: DeviceRegistry | u
 	toSpec?: (src: string | URL) => DiskSpec): Promise<{ disk: DistroDisk; owned: boolean }> {
 	const item = typeof src === "string" || src instanceof URL ? distroSpecOf(src, toSpec) : isDiskSpec(src) ? readOnlySpec(src) : src;
 	const owned = isDiskSpec(item);
-	const name = owned ? ((item as { path?: string; url?: string }).path ?? (item as { url?: string }).url) : undefined;
+	const name = owned ? specName(item as DiskSpec) : undefined;
 	let dev: BlockDevice;
 	try {
 		if (owned) {

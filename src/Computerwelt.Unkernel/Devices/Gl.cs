@@ -1,4 +1,4 @@
-// Port of js/core/gl-stream.ts and the host half of js/core/gl.ts: guest GL
+// Port of graphics/js/gl-stream.ts and the host half of graphics/js/gl.ts: guest GL
 // over the vtest link.
 //
 //   guest: GL program -> Mesa virpipe (GALLIUM_DRIVER=virpipe) -> /tmp/.virgl_test

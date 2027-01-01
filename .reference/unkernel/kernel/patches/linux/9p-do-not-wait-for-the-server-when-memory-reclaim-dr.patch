@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Tue, 22 Dec 2026 00:18:33 +0000
+Subject: [PATCH] 9p: do not wait for the server when memory reclaim drops a
+ fid
+
+A cached dentry holds fids, and releasing it clunks them, which waits for
+the server's reply. The shrinkers release dentries too, so a task in
+reclaim (kswapd, or any GFP_KERNEL allocation) waited for the server. The
+reply takes memory to receive, and the task or the lock that receives it
+can be the one in reclaim:
+
+- a transport's receive work that allocates with GFP_KERNEL can end up
+  waiting for a reply that only it can deliver (seen with kwvsock);
+- a task that allocates with the transport's socket locked waits for a
+  reply that the receive work cannot queue to that socket;
+- kswapd stops reclaiming while the receive side needs it to free memory.
+
+Clunk such fids from a work item instead when the task has PF_MEMALLOC,
+which reclaim sets. The fid stays allocated, and its number taken, until
+then. p9_client_destroy() waits for the work before it closes the
+transport.
+---
+ include/net/9p/client.h |  8 +++++++-
+ net/9p/client.c         | 43 ++++++++++++++++++++++++++++++++++++++++-
+ 2 files changed, 49 insertions(+), 2 deletions(-)
+
+diff --git a/include/net/9p/client.h b/include/net/9p/client.h
+--- a/include/net/9p/client.h
++++ b/include/net/9p/client.h
+@@ -12,6 +12,7 @@
+ #include <linux/utsname.h>
+ #include <linux/idr.h>
+ #include <linux/tracepoint-defs.h>
++#include <linux/workqueue.h>
+ 
+ /* Number of requests per row */
+ #define P9_ROW_MAXTAG 255
+@@ -92,7 +93,7 @@ struct p9_req_t {
+ 
+ /**
+  * struct p9_client - per client instance state
+- * @lock: protect @fids and @reqs
++ * @lock: protect @fids, @reqs and @clunk_list
+  * @msize: maximum data size negotiated by protocol
+  * @proto_version: 9P protocol version to use
+  * @trans_mod: module API instantiated with this client
+@@ -100,6 +101,8 @@ struct p9_req_t {
+  * @trans: transport instance state and API
+  * @fids: All active FID handles
+  * @reqs: All active requests.
++ * @clunk_list: fids that memory reclaim dropped, for @clunk_work to clunk
++ * @clunk_work: clunks the fids of @clunk_list
+  * @name: node name used as client id
+  *
+  * The client structure is used to keep track of various per-client
+@@ -133,6 +136,9 @@ struct p9_client {
+ 	struct idr fids;
+ 	struct idr reqs;
+ 
++	struct hlist_head clunk_list;
++	struct work_struct clunk_work;
++
+ 	char name[__NEW_UTS_LEN + 1];
+ };
+ 
+diff --git a/net/9p/client.c b/net/9p/client.c
+--- a/net/9p/client.c
++++ b/net/9p/client.c
+@@ -81,6 +81,8 @@ static int safe_errno(int err)
+ 	return err;
+ }
+ 
++static void p9_client_clunk_work(struct work_struct *work);
++
+ static int apply_client_options(struct p9_client *clnt, struct fs_context *fc)
+ {
+ 	struct v9fs_context *ctx = fc->fs_private;
+@@ -878,6 +880,8 @@ struct p9_client *p9_client_create(struct fs_context *fc)
+ 	spin_lock_init(&clnt->lock);
+ 	idr_init(&clnt->fids);
+ 	idr_init(&clnt->reqs);
++	INIT_HLIST_HEAD(&clnt->clunk_list);
++	INIT_WORK(&clnt->clunk_work, p9_client_clunk_work);
+ 
+ 	err = apply_client_options(clnt, fc);
+ 	if (err)
+@@ -955,6 +959,9 @@ void p9_client_destroy(struct p9_client *clnt)
+ 
+ 	p9_debug(P9_DEBUG_MUX, "clnt %p\n", clnt);
+ 
++	/* Clunks that reclaim left behind still need the transport. */
++	flush_work(&clnt->clunk_work);
++
+ 	if (clnt->trans_mod)
+ 		clnt->trans_mod->close(clnt);
+ 
+@@ -1319,7 +1326,7 @@ int p9_client_fsync(struct p9_fid *fid, int datasync)
+ }
+ EXPORT_SYMBOL(p9_client_fsync);
+ 
+-int p9_client_clunk(struct p9_fid *fid)
++static int __p9_client_clunk(struct p9_fid *fid)
+ {
+ 	int err = 0;
+ 	struct p9_client *clnt;
+@@ -1353,6 +1360,40 @@ int p9_client_clunk(struct p9_fid *fid)
+ 	}
+ 	return err;
+ }
++
++static void p9_client_clunk_work(struct work_struct *work)
++{
++	struct p9_client *clnt = container_of(work, struct p9_client, clunk_work);
++	struct hlist_node *p, *n;
++	struct hlist_head head;
++
++	spin_lock_irq(&clnt->lock);
++	hlist_move_list(&clnt->clunk_list, &head);
++	spin_unlock_irq(&clnt->lock);
++
++	hlist_for_each_safe(p, n, &head)
++		__p9_client_clunk(hlist_entry(p, struct p9_fid, dlist));
++}
++
++int p9_client_clunk(struct p9_fid *fid)
++{
++	struct p9_client *clnt = fid->clnt;
++	unsigned long flags;
++
++	/*
++	 * Memory reclaim drops dentries and with them their fids. It must not
++	 * wait for the server: the reply needs memory, and may need a task or
++	 * a lock that is stuck in or behind this very reclaim.
++	 */
++	if (!(current->flags & PF_MEMALLOC))
++		return __p9_client_clunk(fid);
++
++	spin_lock_irqsave(&clnt->lock, flags);
++	hlist_add_head(&fid->dlist, &clnt->clunk_list);
++	spin_unlock_irqrestore(&clnt->lock, flags);
++	queue_work(system_dfl_wq, &clnt->clunk_work);
++	return 0;
++}
+ EXPORT_SYMBOL(p9_client_clunk);
+ 
+ int p9_client_remove(struct p9_fid *fid)

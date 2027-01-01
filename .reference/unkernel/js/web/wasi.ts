@@ -10,8 +10,8 @@
 // From source (Vite) the worker is `new Worker(new URL(...), { type:
 // "module" })` on the entry file. `pnpm build` (build.config.ts, WORKERS)
 // replaces the URL below (the expression must appear exactly once in this
-// file) with inlineWasiUrl(code): a Blob URL, revoked once the worker has
-// started.
+// file) with inlineWasiUrl(code): a Blob URL, revoked at the worker's first
+// message or its end.
 
 import type { Vsock } from "../core/vsock.ts";
 import { serveWasiProgramsWith, type WasiExecOptions, type WasiExecServer } from "../core/wasi-exec.ts";
@@ -50,6 +50,7 @@ export function spawnWebWasi(): WasiProgramEndpoint {
 		// A Web Worker has no exit event: it is gone once terminated.
 		terminate: () => {
 			w.terminate();
+			revoke(); // a program killed before it exits may have posted no message
 			const exit = onExit;
 			onExit = undefined;
 			exit?.();

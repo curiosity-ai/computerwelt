@@ -55,12 +55,12 @@ pub const St = struct {
 // `has(s, .x)` (else `ill`), test it, then add it to `implemented`; the
 // kernel then advertises it (AT_HWCAP) through kw_set_isa.
 
-pub const Feature = enum(u6) { aes = 0, pmull = 1, sha1 = 2, sha2 = 3, crc32 = 4, lse = 5, sha512 = 6, sha3 = 7, jscvt = 8, dotprod = 9 };
+pub const Feature = enum(u6) { aes = 0, pmull = 1, sha1 = 2, sha2 = 3, crc32 = 4, lse = 5, sha512 = 6, sha3 = 7, jscvt = 8, dotprod = 9, lrcpc = 10, fp16 = 11, flagm = 12 };
 pub inline fn featureBit(f: Feature) u64 {
     return @as(u64, 1) << @intFromEnum(f);
 }
 /// The features this build implements (kw_isa_supported()).
-pub const implemented: u64 = featureBit(.aes) | featureBit(.pmull) | featureBit(.sha1) | featureBit(.sha2) | featureBit(.crc32) | featureBit(.lse) | featureBit(.sha512) | featureBit(.sha3) | featureBit(.jscvt) | featureBit(.dotprod);
+pub const implemented: u64 = featureBit(.aes) | featureBit(.pmull) | featureBit(.sha1) | featureBit(.sha2) | featureBit(.crc32) | featureBit(.lse) | featureBit(.sha512) | featureBit(.sha3) | featureBit(.jscvt) | featureBit(.dotprod) | featureBit(.lrcpc) | featureBit(.fp16) | featureBit(.flagm);
 /// The features of `isa` that can be on together: SHA512 needs SHA2 (the
 /// architecture has no SHA-512 without SHA-256, and ID_AA64ISAR0_EL1.SHA2
 /// = 2 means both), so a set without SHA2 loses SHA512.
@@ -403,7 +403,7 @@ fn ror(v: u64, r: u6, esize: u7) u64 {
 // unaligned and page-straddling accesses; they record the fault address and
 // access themselves and return error.PageFault. A single access either
 // happens completely or not at all. Instructions with several accesses
-// (pairs, 128-bit, structures, DC ZVA) must not leave memory half written:
+// (pairs, 128-bit, structures) must not leave memory half written:
 // call `probeWrite` over the whole range before the first store.
 
 pub inline fn load(s: St, comptime T: type, va: u64) Error!T {
@@ -426,11 +426,12 @@ pub fn store128(s: St, va: u64, v: u128) Error!void {
     try s.m.store(u64, va +% 8, h[1]);
 }
 /// Fault now, before anything is written, unless all of [va, va + len) is
-/// writable (len in 1..4096).
+/// writable (len in 1..4096). The fault address is the first byte of the
+/// range in the page that faults: va, or the start of the second page.
 pub fn probeWrite(s: St, va: u64, len: u64) Error!void {
     try s.m.probe(va, .write);
     const last = va +% (len - 1);
-    if (last >> 12 != va >> 12) try s.m.probe(last, .write);
+    if (last >> 12 != va >> 12) try s.m.probe(last & ~@as(u64, 0xfff), .write);
 }
 /// Whether va is a multiple of `size` (a power of two); if not, records an
 /// alignment fault (the caller returns .trap).
@@ -438,6 +439,20 @@ pub inline fn checkAlign(s: St, va: u64, size: u64) bool {
     if (va & (size - 1) == 0) return true;
     _ = misaligned(s, va);
     return false;
+}
+/// CheckSPAlignment for an access whose base is register `n`: SP (31) must
+/// be a multiple of 16 (Linux sets SCTLR_EL1.SA0), whatever the offset; if
+/// not, records an alignment fault with SP as the address (the caller
+/// returns .trap). It comes before every other fault of the access. PRFM
+/// does not check.
+pub inline fn checkSp(s: St, n: u32) bool {
+    if (n == 31 and s.r.sp & 15 != 0) {
+        @branchHint(.cold);
+        s.h.trap = .sp_misaligned;
+        s.h.trap_val = s.r.sp;
+        return false;
+    }
+    return true;
 }
 /// A full barrier when CPUs share the memory (DMB, DSB, acquire/release);
 /// nothing for one CPU.
@@ -462,9 +477,14 @@ pub const FPCR_FZ: u32 = 1 << 24;
 pub const FPCR_DN: u32 = 1 << 25;
 pub const FPCR_AHP: u32 = 1 << 26;
 /// FPCR bits that exist in ARMv8.0 without trapping support (the trap
-/// enables IOE..IXE, IDE read as zero: they are not implemented; FZ16 is
-/// FEAT_FP16, Len and Stride AArch32 only: RES0).
+/// enables IOE..IXE, IDE read as zero: they are not implemented; Len and
+/// Stride AArch32 only: RES0). FZ16 is FEAT_FP16's: `fpcrMask`.
 pub const FPCR_MASK: u32 = FPCR_AHP | FPCR_DN | FPCR_FZ | (3 << FPCR_RMODE_SHIFT);
+/// The FPCR bits MSR FPCR keeps: FPCR_MASK, and FZ16 while FP16 is on
+/// (RES0 without it).
+pub inline fn fpcrMask(s: St) u32 {
+    return FPCR_MASK | (if (has(s, .fp16)) FPCR_FZ16 else 0);
+}
 
 pub const FPSR_IOC: u32 = 1 << 0;
 pub const FPSR_DZC: u32 = 1 << 1;
@@ -473,6 +493,8 @@ pub const FPSR_UFC: u32 = 1 << 3;
 pub const FPSR_IXC: u32 = 1 << 4;
 pub const FPSR_IDC: u32 = 1 << 7;
 pub const FPSR_QC: u32 = 1 << 27;
+/// The five cumulative exception flags.
+pub const FPSR_CUMULATIVE: u32 = FPSR_IOC | FPSR_DZC | FPSR_OFC | FPSR_UFC | FPSR_IXC;
 /// FPSR bits that exist for AArch64 (the AArch32 NZCV bits read as zero).
 pub const FPSR_MASK: u32 = FPSR_QC | FPSR_IDC | FPSR_IXC | FPSR_UFC | FPSR_OFC | FPSR_DZC | FPSR_IOC;
 

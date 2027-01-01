@@ -23,6 +23,7 @@ export { tailscaleArgs } from "./tailscale-args.ts";
 export { directBackend } from "./net.ts";
 export { nodeFs } from "./nodefs.ts";
 export { nodePlatform } from "./platform.ts";
+export { prestartNodeWorker } from "./worker.ts";
 export { cliSound, cliSoundIn } from "./sound.ts";
 export { cliCamera } from "./camera.ts";
 export { serveWasiPrograms } from "./wasi.ts";

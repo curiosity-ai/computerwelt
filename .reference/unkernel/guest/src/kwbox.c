@@ -5,15 +5,16 @@
  * /usr/bin/kwbox in the base's kw layer, so that they share one copy of
  * libc. guest/base/build.sh compiles each tool's source as an object of
  * its own with its main renamed (-Dmain=kwtty_main, ...) and links them
- * with this file; each source still builds alone.
+ * with this file; each source still builds alone. The graphics layer's
+ * tools come as objects and a header that lists them
+ * (graphics/guest/build.sh; KWBOX_EXTRA_TOOLS, below).
  *
  *   kwbox TOOL [ARG...]   run TOOL: tty (kwtty.c), 9p (kw9p.c), vsock
  *                         (kwvsock.c), shm (kwshm.c), wasi (kwwasi.c), cmd
- *                         (kwcmd.c), hotplug (kwhotplug.c), vtest
- *                         (gl/bridge/vtest-bridge.c, the guest GL
- *                         forwarder: vtest clients to the host),
+ *                         (kwcmd.c), hotplug (kwhotplug.c) or one of
+ *                         the graphics layer's,
  *                         with argv[0] and the process name (comm) the
- *                         program's own (kwtty, ..., vtest-bridge), so ps,
+ *                         program's own (kwtty, kw9p, ...), so ps,
  *                         top and pidof tell the tools apart and their
  *                         messages keep their names
  *   /usr/lib/kw/kwwasi    kwwasi: binfmt_misc's interpreter for WASI
@@ -48,8 +49,16 @@
 #define EXT4_IOC_RESIZE_FS _IOW('f', 16, uint64_t)
 #endif
 
+/* The tools the build adds with -include: T(NAME, PROG, MAIN) for each. */
+#ifndef KWBOX_EXTRA_TOOLS
+#define KWBOX_EXTRA_TOOLS(T)
+#endif
+
 typedef int tool_main(int argc, char **argv);
-tool_main kwtty_main, kw9p_main, kwvsock_main, kwshm_main, kwwasi_main, kwcmd_main, kwhotplug_main, vtest_bridge_main;
+tool_main kwtty_main, kw9p_main, kwvsock_main, kwshm_main, kwwasi_main, kwcmd_main, kwhotplug_main;
+#define T(name, prog, fn) extern tool_main fn;
+KWBOX_EXTRA_TOOLS(T)
+#undef T
 
 /* kwbox's name for each, and the program's own (argv[0], comm). */
 static const struct { const char *name, *prog; tool_main *main; } tools[] = {
@@ -57,7 +66,9 @@ static const struct { const char *name, *prog; tool_main *main; } tools[] = {
 	{ "vsock", "kwvsock", kwvsock_main }, { "shm", "kwshm", kwshm_main },
 	{ "wasi", "kwwasi", kwwasi_main }, { "cmd", "kwcmd", kwcmd_main },
 	{ "hotplug", "kwhotplug", kwhotplug_main },
-	{ "vtest", "vtest-bridge", vtest_bridge_main },
+#define T(name, prog, fn) { name, prog, fn },
+	KWBOX_EXTRA_TOOLS(T)
+#undef T
 };
 
 static uint32_t le32(const unsigned char *p)
@@ -123,6 +134,8 @@ int main(int argc, char **argv)
 	}
 	if (argc >= 2 && !strcmp(argv[1], "growfs"))
 		return growfs_main(argc - 1, argv + 1);
-	fprintf(stderr, "usage: kwbox TOOL [ARG...], TOOL one of tty 9p vsock shm wasi cmd vtest growfs\n");
+#define T(name, prog, fn) " " name
+	fprintf(stderr, "usage: kwbox TOOL [ARG...], TOOL one of tty 9p vsock shm wasi cmd" KWBOX_EXTRA_TOOLS(T) " growfs\n");
+#undef T
 	return 2;
 }

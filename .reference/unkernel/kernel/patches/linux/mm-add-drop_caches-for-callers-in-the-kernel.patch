@@ -62,7 +62,7 @@ diff --git a/fs/drop_caches.c b/fs/drop_caches.c
 diff --git a/include/linux/mm.h b/include/linux/mm.h
 --- a/include/linux/mm.h
 +++ b/include/linux/mm.h
-@@ -5192,6 +5192,11 @@ static inline int in_gate_area(struct mm_struct *mm, unsigned long addr)
+@@ -5393,6 +5393,11 @@ static inline int in_gate_area(struct mm_struct *mm, unsigned long addr)
  bool process_shares_mm(const struct task_struct *p, const struct mm_struct *mm);
  
  void drop_slab(void);

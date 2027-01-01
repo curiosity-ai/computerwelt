@@ -2,7 +2,7 @@
 
 A real Linux machine inside the Computerwelt sandbox, in pure managed code.
 
-[unkernel](https://github.com/curiosity-ai/unkernel) is Linux 7.3 compiled to
+[unkernel](https://github.com/pithings/unkernel) is Linux 7.4 compiled to
 one WebAssembly module, with aarch64 user space run by kwemu inside the
 kernel. This package hosts that module on `Computerwelt.WebAssembly` (a
 managed wasm interpreter plus an IL compiler): no browser, no Node, no native
@@ -15,7 +15,7 @@ await using var linux = LinuxSandbox.CreateBuilder()
     .Build();
 
 ExecResult r = await linux.ExecAsync("uname -a; echo $((6 * 7))");
-Console.Write(r.Stdout);          // Linux unkernel 7.3.8+ ... aarch64 Linux / 42
+Console.Write(r.Stdout);          // Linux unkernel 7.4.0+ ... aarch64 Linux / 42
 ```
 
 ## Shape
@@ -46,6 +46,7 @@ code 124, a missing program 127).
 | `LinuxSandboxBuilder.WithDisplay(DisplayOptions)`, `WithInput()` | `/dev/fb0` read by the host, and `/dev/input/event0..2` fed by it: `Kernel.Display`, `Kernel.Input` |
 | `LinuxSandboxBuilder.WithGpu(GpuOptions)`, `WithGl(GlOptions)`, `WithVulkan(VulkanOptions)` | a virtio-gpu (`/dev/dri/card0`, KMS, shown on `Kernel.Display`), and guest GL / Vulkan links to renderers the host supplies: `Kernel.Gpu`, `Kernel.Gl`, `Kernel.Vulkan` |
 | `LinuxSandboxBuilder.WithCpus(n)` | several CPUs: the SMP kernel, a host thread per CPU (below) |
+| `LinuxSandboxBuilder.WithCodeCache(mib)` | how large each CPU's caches of decoded and compiled guest code may grow, 9 to 24 MiB of guest memory (`kw.cache=`); left out, the kernel picks 24 where memory is plenty, else 9 |
 | `LinuxSandboxBuilder.WithMemoryAccess(GuestMemoryAccess.Wrapped)` | opt-in: the guest's compiled code reaches its memory without bounds checks, wrapping inside its own reservation (below, "Guest memory") |
 | `Kernel` | the low level: console, vsock (`Kernel.Vsock`: connect, listen), exit status, stats |
 
@@ -731,7 +732,7 @@ DisplayFrame? f = linux.Kernel!.Display!.ReadFrame();        // the KMS scanout 
 
 Three upstream pieces, each off by default:
 
-- **virtio-gpu** (`js/core/virtio.ts`, `virtio-gpu.ts`: `Devices/Virtio.cs`, `VirtioGpu.cs`). kwvirtio
+- **virtio-gpu** (`js/core/virtio.ts`, `graphics/js/virtio-gpu.ts`: `Devices/Virtio.cs`, `VirtioGpu.cs`). kwvirtio
   is a virtio transport whose registers are host imports (`wasm_driver_virtio_*`, IRQ 10), with
   split rings the host reads in guest memory; the bundled kernel has it and the stock
   `virtio_gpu` DRM driver (`CONFIG_DRM_VIRTIO_GPU=y`), so `WithGpu` gives the guest
@@ -747,14 +748,14 @@ Three upstream pieces, each off by default:
   `ERR_UNSPEC`, and Mesa renders in software. A snapshot keeps the transport (`devices.gpu`, the
   rings and status), and is refused while a program holds resources (`virtio-gpu resources`),
   as upstream's.
-- **Guest GL** (`js/core/gl.ts`, `gl-stream.ts`: `Devices/Gl.cs`). The guest's forwarder
+- **Guest GL** (`graphics/js/gl.ts`, `gl-stream.ts`: `Devices/Gl.cs`). The guest's forwarder
   (`kwbox vtest`, vtest-bridge.c, in the base) carries Mesa's virpipe clients
   (`/tmp/.virgl_test`) over one vsock stream to port 1019; `VtestStreamHost` demultiplexes it
   (u32 length, u32 client, u8 OPEN/DATA/CLOSE/READY/LOG) to an `IVtestRenderer`, with upstream's
   back pressure (a busy renderer stops the reads). `LinuxSandbox` starts the forwarder after the
   boot and adds `kw.gl=1` (the guest's profile then points Mesa at virpipe when there is no render
   node). Renderer state is not in a snapshot; the forwarder relinks by itself after a restore.
-- **Guest Vulkan** (`js/core/vk.ts`: `Devices/Vulkan.cs`). Port 1018, a renderer connection per
+- **Guest Vulkan** (`graphics/js/vk.ts`: `Devices/Vulkan.cs`). Port 1018, a renderer connection per
   guest stream (`IVulkanRenderer`). The guest side is the ICD `libvulkan_kw.so`, which the
   embedded kernel's base does not carry (built with `KW_VK=0`).
 
@@ -803,8 +804,8 @@ between kernels of one module, and holds no state of either.
 | `js/core/9p.ts`, `mounts.ts` | `P9Server` (`NineP/`), `MountTable`, `Mount` |
 | `js/core/commands.ts` | `HostCommandTable`, `HostCommand`, `HostCommandContext`; `HostCommands.FromBuiltin` for the Bash half's `IBuiltin` |
 | `js/core/display.ts`, `input.ts` | `Display`, `InputDevices`, `LinuxKeys` (`Devices/`) |
-| `js/core/virtio.ts`, `virtio-gpu.ts` | `VirtioHost`, `Virtqueue`, `VirtioGpu`, `IGpuBackend` (`Devices/`) |
-| `js/core/gl.ts`, `gl-stream.ts`, `vk.ts` | `GlHost`, `VtestStreamHost`, `IVtestRenderer`; `VulkanHost`, `IVulkanRenderer` (`Devices/`) |
+| `js/core/virtio.ts`, `graphics/js/virtio-gpu.ts` | `VirtioHost`, `Virtqueue`, `VirtioGpu`, `IGpuBackend` (`Devices/`) |
+| `graphics/js/gl.ts`, `gl-stream.ts`, `vk.ts` | `GlHost`, `VtestStreamHost`, `IVtestRenderer`; `VulkanHost`, `IVulkanRenderer` (`Devices/`) |
 | V8 (Liftoff, TurboFan) | the WACS interpreter and the Liftoff IL compiler |
 
 kwemu's JIT tier is the host's (`JitHost`, js/core/jit.ts): kwemu hands over a

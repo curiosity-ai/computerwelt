@@ -237,19 +237,12 @@ export class WasiHost {
 		return this.u8Cache!;
 	}
 
-	/** [ptr, len] pairs of an iovec array. */
-	iovecs(iovs: number, n: number): Array<[number, number]> {
-		const dv = this.dv();
-		const out: Array<[number, number]> = [];
-		for (let i = 0; i < n; i++) out.push([dv.getUint32(iovs + 8 * i, true), dv.getUint32(iovs + 8 * i + 4, true)]);
-		return out;
-	}
-
 	/** Bytes of console input queued in the kernel object. */
 	stdinQueued(): number {
 		const k = this.k;
+		if (k.inputHead >= k.input.length) return 0;
 		let n = -k.inputOffset;
-		for (const c of k.input) n += c.length;
+		for (let i = k.inputHead; i < k.input.length; i++) n += k.input[i]!.length;
 		return n;
 	}
 
@@ -257,15 +250,22 @@ export class WasiHost {
 		const k = this.k;
 		const u8 = this.u8();
 		let n = 0;
-		while (n < want && k.input.length) {
-			const head = k.input[0]!;
+		while (n < want && k.inputHead < k.input.length) {
+			const head = k.input[k.inputHead]!;
 			const take = Math.min(want - n, head.length - k.inputOffset);
-			u8.set(head.subarray(k.inputOffset, k.inputOffset + take), dst + n);
+			u8.set(take === head.length && !k.inputOffset ? head : head.subarray(k.inputOffset, k.inputOffset + take), dst + n);
 			n += take;
 			k.inputOffset += take;
 			if (k.inputOffset >= head.length) {
-				k.input.shift();
+				k.input[k.inputHead++] = undefined!;
 				k.inputOffset = 0;
+				if (k.inputHead >= k.input.length) {
+					k.input.length = 0;
+					k.inputHead = 0;
+				} else if (k.inputHead >= 64 && k.inputHead * 2 >= k.input.length) {
+					k.input.splice(0, k.inputHead);
+					k.inputHead = 0;
+				}
 			}
 		}
 		return n;
@@ -398,23 +398,30 @@ export class WasiHost {
 			fd_write(fd: number, iovs: number, n: number, nwritten: number): number {
 				const f = w.fds.get(fd);
 				if (!f || (f.type !== "stdout" && f.type !== "stderr")) return ERRNO.BADF;
+				const dv = w.dv();
 				const u8 = w.u8();
+				const isStdout = f.type === "stdout";
 				let total = 0;
-				for (const [p, len] of w.iovecs(iovs, n)) {
+				for (let i = 0; i < n; i++) {
+					const p = dv.getUint32(iovs + 8 * i, true);
+					const len = dv.getUint32(iovs + 8 * i + 4, true);
 					if (!len) continue;
-					if (f.type === "stdout") k.consoleWrite(u8, p, len);
+					if (isStdout) k.consoleWrite(u8, p, len);
 					else w.stderr = (w.stderr + decoder.decode(u8.slice(p, p + len))).slice(-4096);
 					total += len;
 				}
-				w.dv().setUint32(nwritten, total, true);
+				dv.setUint32(nwritten, total, true);
 				return ERRNO.SUCCESS;
 			},
 			fd_read(fd: number, iovs: number, n: number, nread: number): number {
 				const f = w.fds.get(fd);
 				if (!f) return ERRNO.BADF;
+				const dv = w.dv();
 				let total = 0;
 				if (f.type === "stdin") {
-					for (const [p, len] of w.iovecs(iovs, n)) {
+					for (let i = 0; i < n; i++) {
+						const p = dv.getUint32(iovs + 8 * i, true);
+						const len = dv.getUint32(iovs + 8 * i + 4, true);
 						const got = w.readStdin(p, len);
 						total += got;
 						if (got < len) break;
@@ -422,7 +429,9 @@ export class WasiHost {
 					if (!total && n) return ERRNO.AGAIN;
 				} else if (f.type === "file") {
 					const u8 = w.u8();
-					for (const [p, len] of w.iovecs(iovs, n)) {
+					for (let i = 0; i < n; i++) {
+						const p = dv.getUint32(iovs + 8 * i, true);
+						const len = dv.getUint32(iovs + 8 * i + 4, true);
 						const take = Math.min(len, f.data.length - f.pos);
 						u8.set(f.data.subarray(f.pos, f.pos + take), p);
 						f.pos += take;
@@ -432,7 +441,7 @@ export class WasiHost {
 				} else {
 					return ERRNO.BADF;
 				}
-				w.dv().setUint32(nread, total, true);
+				dv.setUint32(nread, total, true);
 				return ERRNO.SUCCESS;
 			},
 			fd_close(fd: number): number {

@@ -28,7 +28,11 @@
 //!    emitted: a self-loop's back edge) emits nothing when the block needs
 //!    no flags at its start (`Ext.head_dead`): l_nzcv may then be stale
 //!    there, because nothing reads it and nothing can leave before the
-//!    block's first flag write.
+//!    block's first flag write. A page-window probe's exit at the loop head
+//!    (mem.zig `loopHead`) leaves before it with the stale value, which is
+//!    safe: the pass restarts at op 0 (`run` enters the block again or
+//!    hands it back there), and that first flag write comes before any read
+//!    or leave.
 //!
 //! Lazy flags. A flag-setting op does not compute NZCV: it leaves its
 //! operands and result in l_alu locals (A in l_fa, B in l_fb or the
@@ -50,9 +54,13 @@
 
 const std = @import("std");
 const ops = @import("../ops.zig");
+const kwemu = @import("../../emu/kwemu.zig");
 const jc = @import("../../emu/jitcore.zig");
 const jit = @import("emit.zig");
 const cm = @import("common.zig");
+const gen = @import("generic.zig");
+const vec = @import("vec.zig");
+const crc = @import("crc.zig");
 const Op = ops.Op;
 const Use = jit.Use;
 const Emit = jit.Emit;
@@ -91,6 +99,8 @@ pub const Ext = struct {
     /// (bits 3..0 = N, Z, C, V).
     ccmp: bool = false,
     def: u4 = 0,
+    /// The flags are those with C inverted (CFINV; not with .exact).
+    inv: bool = false,
     /// l_nzcv already holds the flags `kind` describes (sync: nothing to do).
     synced: bool = true,
     /// Bit k: the flags op k of the member writes are dead (overwritten
@@ -133,8 +143,8 @@ const Fx = enum {
     none,
     /// writes all four flags, reads none
     write,
-    /// CCMP/CCMN: reads them only when its own flags are live (else it
-    /// emits nothing)
+    /// CCMP/CCMN, CFINV, SETF, RMIF of some flags: reads them only when its
+    /// own flags are live (else it emits nothing)
     ccmp,
     /// ADCS/SBCS: reads C whenever it emits anything, writes all four
     adcs,
@@ -143,7 +153,28 @@ const Fx = enum {
     use,
 };
 
-fn effect(o: Op) Fx {
+fn vecPure(e: *Emit, raw: u32) bool {
+    if (!e.simd) return false;
+    const v = vec.decode(raw) orelse return false;
+    if (!vec.enabled(e, v)) return false;
+    return switch (v.k) {
+        .ld1, .st1, .ldn, .stn, .ldlane, .stlane, .ldrep, .ldpv, .stpv => false,
+        // A form behind the member's FP entry check hands back on a failed test.
+        .fp_bin, .fp_mla => e.table and (e.x.fp_level == 0 or !vec.fpCheckable(v)),
+        .fp_addp, .fp_minmax, .fp_sqrt, .fp_cmp, .fp_cmp0, .fp_cvtf, .fp_cvtz, .fp_rint, .fp_cvti, .fp_cvtf2, .fp_cvtl, .fp_cvtn, .fp_across => e.table,
+        else => true,
+    };
+}
+
+fn genPure(raw: u32) bool {
+    const f = gen.decode(raw) orelse return false;
+    return switch (f.kind) {
+        .to_x, .from_x, .ins64, .movi, .logic, .dup, .mrs_fp, .mrs_k, .fmov1, .fimm => true,
+        else => false,
+    };
+}
+
+fn effect(e: *Emit, o: Op) Fx {
     return switch (jit.family(o.h)) {
         .bits => .none,
         .alu => switch (o.h) {
@@ -155,8 +186,119 @@ fn effect(o: Op) Fx {
         },
         // followed branches: no flags, no exit (ops.zig)
         .branch => if (o.h == .b_f or o.h == .bl_f) .none else .use,
+        .none => if (gen.flagsOnly(e, o.aux())) |all| (if (all) .write else .ccmp) // MSR NZCV, FlagM
+        else if (genPure(o.aux()) or vecPure(e, o.aux()) or (if (crc.decode(o.aux())) |x| crc.enabled(e, x) else false)) .none else .use,
         else => .use,
     };
+}
+
+/// Snapshot of the emit-time lazy flag state transferred across a single-site
+/// forward edge into a `head_dead` member's `checkedEntry` stop paths.
+pub const LazyState = struct {
+    kind: Kind = .exact,
+    bk: ?u64 = null,
+    ccmp: bool = false,
+    def: u4 = 0,
+    inv: bool = false,
+    synced: bool = true,
+};
+
+/// Region-wide NZCV liveness state (computed once in `beginRegion`, preserved
+/// across `beginMember` calls).
+pub const RgExt = struct {
+    /// Bit t = 1 iff member t is `head_dead` and has exactly one incoming
+    /// branch site in the region, from a strictly earlier member `src < t`
+    /// (with no indirect jumps or generic calls in the region).
+    single_dead: u16 = 0,
+    saved: [jc.max_members]LazyState = @splat(.{}),
+};
+
+pub fn saveState(e: *const Emit) LazyState {
+    const x = &e.x.alu;
+    return .{
+        .kind = x.kind,
+        .bk = x.bk,
+        .ccmp = x.ccmp,
+        .def = x.def,
+        .inv = x.inv,
+        .synced = x.synced,
+    };
+}
+
+pub fn restoreState(e: *Emit, s: LazyState) void {
+    e.x.alu.kind = s.kind;
+    e.x.alu.bk = s.bk;
+    e.x.alu.ccmp = s.ccmp;
+    e.x.alu.def = s.def;
+    e.x.alu.inv = s.inv;
+    e.x.alu.synced = s.synced;
+}
+
+/// Region-wide analysis of `single_dead` targets (v1 regions only).
+pub fn beginRegion(e: *Emit, cpu: *kwemu.Cpu, rg: *const jc.Region) void {
+    e.x.alu_rg = .{};
+    if (e.v2 or rg.n < 2 or rg.n > jc.max_members) return;
+    const n = rg.n;
+
+    var head_dead: [jc.max_members]bool = @splat(false);
+    var sites: [jc.max_members]u8 = @splat(0);
+    var src_of: [jc.max_members]u8 = @splat(0xff);
+
+    for (0..n) |m| {
+        const blk = rg.block(m);
+        const all = jit.ops(cpu, blk);
+        var u: usize = 0;
+        while (u < all.len and jit.supported(all[u])) u += 1;
+        const o = all[0..u];
+
+        // Same forward scan as `beginMember`: first op touching NZCV or leaving writes it.
+        for (o) |op| switch (effect(e, op)) {
+            .none => {},
+            .write => {
+                head_dead[m] = true;
+                break;
+            },
+            else => break,
+        };
+
+        // Count every incoming branch site to every member t != m.
+        for (o) |op| {
+            // Any indirect branch targets all members; any generic op may leave via regionSide.
+            if (op.h == .br or op.h == .blr or jit.family(op.h) == .none) {
+                if (op.h == .br or op.h == .blr) return;
+                if (jit.mem.isGenericCall(e, op)) return;
+            }
+            switch (op.h) {
+                .bcond_x, .cbz_x, .tbz_x, .b, .bl, .goto => {
+                    if (rg.memberAt(op.imm)) |t| if (t != m) {
+                        sites[t] +|= 1;
+                        src_of[t] = @intCast(m);
+                    };
+                },
+                .bcond, .cbz, .tbz => {
+                    if (op.imm != blk.pc) {
+                        if (rg.memberAt(op.imm)) |t| if (t != m) {
+                            sites[t] +|= 1;
+                            src_of[t] = @intCast(m);
+                        };
+                    }
+                    if (rg.memberAt(blk.end_pc)) |t| if (t != m) {
+                        sites[t] +|= 1;
+                        src_of[t] = @intCast(m);
+                    };
+                },
+                else => {},
+            }
+        }
+    }
+
+    var mask: u16 = 0;
+    for (1..n) |t| {
+        if (head_dead[t] and sites[t] == 1 and src_of[t] < t) {
+            mask |= @as(u16, 1) << @intCast(t);
+        }
+    }
+    e.x.alu_rg.single_dead = mask;
 }
 
 pub fn beginMember(e: *Emit, o: []const Op) void {
@@ -164,10 +306,11 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
     // Backward: is NZCV live after op k?
     var live = true; // the member ends in an exit or a hand-back
     var written = false;
+    var last_k: ?usize = null;
     var k = o.len;
     while (k > 0) {
         k -= 1;
-        const fx = effect(o[k]);
+        const fx = effect(e, o[k]);
         if (fx == .none) continue;
         if (fx == .use or k >= 64) {
             live = true;
@@ -175,7 +318,10 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
         }
         const bit = @as(u64, 1) << @intCast(k);
         if (!live) x.dead |= bit;
-        if (!written) x.last |= bit;
+        if (!written) {
+            x.last |= bit;
+            last_k = k;
+        }
         written = true;
         live = switch (fx) {
             .write => false,
@@ -185,7 +331,7 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
         };
     }
     // Forward: the first op that touches NZCV (or may leave) writes it.
-    for (o) |op| switch (effect(op)) {
+    for (o) |op| switch (effect(e, op)) {
         .none => {},
         .write => {
             x.head_dead = true;
@@ -193,10 +339,65 @@ pub fn beginMember(e: *Emit, o: []const Op) void {
         },
         else => break,
     };
+    // Skip eager NZCV materialisation on the hot main path when no op after
+    // `last_k` can hand back (zero extra sync copies) and at least one branch
+    // target of the terminator is a `single_dead` member (which needs no sync).
+    if (last_k) |lk| {
+        if (e.rg) |rg| {
+            const sd = e.x.alu_rg.single_dead;
+            const blk = rg.block(rg.cur);
+            if (!e.v2 and sd != 0 and o.len == blk.n and o.len > 0) {
+                var ok = true;
+                for (o[lk + 1 .. o.len - 1]) |op| {
+                    switch (jit.family(op.h)) {
+                        .alu, .bits => {},
+                        .branch => switch (op.h) {
+                            .b_f, .bl_f => {},
+                            .bcond_x, .cbz_x, .tbz_x => {
+                                const t = rg.memberAt(op.imm) orelse {
+                                    ok = false;
+                                    break;
+                                };
+                                if (sd & (@as(u16, 1) << @intCast(t)) == 0) {
+                                    ok = false;
+                                    break;
+                                }
+                            },
+                            else => {
+                                ok = false;
+                                break;
+                            },
+                        },
+                        else => {
+                            ok = false;
+                            break;
+                        },
+                    }
+                }
+                if (ok) {
+                    const term = o[o.len - 1];
+                    const has_dead_target = switch (term.h) {
+                        .b, .bl, .goto => term.imm != blk.pc and blk_t: {
+                            const t = rg.memberAt(term.imm) orelse break :blk_t false;
+                            break :blk_t (sd & (@as(u16, 1) << @intCast(t))) != 0;
+                        },
+                        .bcond, .cbz, .tbz => term.imm != blk.pc and blk_t: {
+                            var any = false;
+                            if (rg.memberAt(term.imm)) |t| any = any or (sd & (@as(u16, 1) << @intCast(t)) != 0);
+                            if (rg.memberAt(blk.end_pc)) |t| any = any or (sd & (@as(u16, 1) << @intCast(t)) != 0);
+                            break :blk_t any;
+                        },
+                        else => false,
+                    };
+                    if (has_dead_target) x.last = 0;
+                }
+            }
+        }
+    }
     e.x.alu = x;
 }
 
-fn isDead(e: *Emit, at: At) bool {
+pub fn isDead(e: *Emit, at: At) bool {
     return at.k < 64 and e.x.alu.dead & (@as(u64, 1) << @intCast(at.k)) != 0;
 }
 
@@ -211,7 +412,13 @@ fn produced(e: *Emit, at: At, kind: Kind, bk: ?u64, ccmp: bool, def: u4) void {
     e.x.alu.bk = bk;
     e.x.alu.ccmp = ccmp;
     e.x.alu.def = def;
+    e.x.alu.inv = false;
     e.x.alu.synced = kind == .exact;
+    eager(e, at);
+}
+
+/// The materialisation at once of `produced`.
+fn eager(e: *Emit, at: At) void {
     const last = at.k < 64 and e.x.alu.last & (@as(u64, 1) << @intCast(at.k)) != 0;
     if (last and (!at.self_loop or e.rg != null) and !e.x.alu.synced) {
         e.site = 3;
@@ -226,7 +433,22 @@ pub fn exactNow(e: *Emit) void {
     e.x.alu.kind = .exact;
     e.x.alu.bk = null;
     e.x.alu.ccmp = false;
+    e.x.alu.inv = false;
     e.x.alu.synced = true;
+}
+
+/// CFINV: lazy flags stay lazy (`Ext.inv`).
+pub fn cfinv(e: *Emit, at: At) void {
+    if (isDead(e, at)) return;
+    if (e.x.alu.kind == .exact) {
+        e.get(cm.l_nzcv);
+        e.k64(1 << 29);
+        e.op(W.i64_xor);
+        return e.set(cm.l_nzcv);
+    }
+    e.x.alu.inv = !e.x.alu.inv;
+    e.x.alu.synced = false;
+    eager(e, at);
 }
 
 pub fn sync(e: *Emit) void {
@@ -262,21 +484,34 @@ fn pushB(e: *Emit) void {
 /// Push V in bit 63: (A ^ B) & (A ^ R) for A - B, (A ^ R) & (B ^ R) for
 /// A + B.
 fn overflow(e: *Emit) void {
-    if (e.x.alu.kind == .sub) {
-        e.get(l_fa);
-        pushB(e);
-        e.op(W.i64_xor);
+    const x = &e.x.alu;
+    if (x.kind == .sub) {
+        if (x.bk) |k| {
+            e.get(l_fa);
+            if (k >> 63 != 0) not(e);
+        } else {
+            e.get(l_fa);
+            e.get(l_fb);
+            e.op(W.i64_xor);
+        }
         e.get(l_fa);
         e.get(l_fr);
+        e.op(W.i64_xor);
+        e.op(W.i64_and);
     } else {
         e.get(l_fa);
         e.get(l_fr);
         e.op(W.i64_xor);
-        pushB(e);
-        e.get(l_fr);
+        if (x.bk) |k| {
+            e.get(l_fr);
+            if (k >> 63 != 0) not(e);
+        } else {
+            e.get(l_fb);
+            e.get(l_fr);
+            e.op(W.i64_xor);
+        }
+        e.op(W.i64_and);
     }
-    e.op(W.i64_xor);
-    e.op(W.i64_and);
 }
 
 /// Push an i32: the sign bit of the i64 on the stack is set (`set`) or
@@ -310,51 +545,70 @@ fn inner(e: *Emit, c: u4) void {
         e.get(l_fr);
         return sign(e, pos);
     }
+    const bk_zero = e.x.alu.bk != null and e.x.alu.bk.? == 0;
     switch (e.x.alu.kind) {
         .exact => unreachable,
         .sub => switch (c >> 1) {
-            3 => { // VS / VC
+            1 => if (bk_zero) e.k32(@intFromBool(pos)) else { // CS / CC
+                e.get(l_fa);
+                pushB(e);
+                e.op(if (pos) W.i64_ge_u else W.i64_lt_u);
+            },
+            3 => if (bk_zero) e.k32(@intFromBool(!pos)) else { // VS / VC
                 overflow(e);
                 sign(e, pos);
             },
             else => { // compares of A and B
-                e.get(l_fa);
-                pushB(e);
-                e.op(switch (c) {
-                    0 => W.i64_eq,
-                    1 => W.i64_ne,
-                    2 => W.i64_ge_u, // CS: no borrow
-                    3 => W.i64_lt_u,
-                    8 => W.i64_gt_u, // HI: C & !Z
-                    9 => W.i64_le_u,
-                    10 => W.i64_ge_s, // GE: N == V
-                    11 => W.i64_lt_s,
-                    12 => W.i64_gt_s,
-                    13 => W.i64_le_s,
-                    else => unreachable,
-                });
+                if (bk_zero and (c == 0 or c == 9)) {
+                    e.get(l_fa);
+                    e.op(W.i64_eqz);
+                } else {
+                    e.get(l_fa);
+                    pushB(e);
+                    e.op(switch (c) {
+                        0 => W.i64_eq,
+                        1 => W.i64_ne,
+                        8 => W.i64_gt_u, // HI: C & !Z
+                        9 => W.i64_le_u,
+                        10 => W.i64_ge_s, // GE: N == V
+                        11 => W.i64_lt_s,
+                        12 => W.i64_gt_s,
+                        13 => W.i64_le_s,
+                        else => unreachable,
+                    });
+                }
             },
         },
         .add => switch (c >> 1) {
             0 => zero(e, !pos), // EQ / NE
-            1 => carryAdd(e, pos), // CS / CC
-            3 => { // VS / VC
+            1 => if (bk_zero) e.k32(@intFromBool(!pos)) else carryAdd(e, pos), // CS / CC
+            3 => if (bk_zero) e.k32(@intFromBool(!pos)) else { // VS / VC
                 overflow(e);
                 sign(e, pos);
             },
-            4 => { // HI: C & !Z; LS: !C | Z
+            4 => if (bk_zero) e.k32(@intFromBool(!pos)) else { // HI: C & !Z; LS: !C | Z
                 carryAdd(e, pos);
                 zero(e, pos);
                 e.op(if (pos) W.i32_and else W.i32_or);
             },
             5, 6 => { // GE: N == V; LT; GT: GE & !Z; LE: LT | Z
-                e.get(l_fr);
-                overflow(e);
-                e.op(W.i64_xor);
-                sign(e, !pos);
-                if (c >> 1 == 6) {
-                    zero(e, pos);
-                    e.op(if (pos) W.i32_and else W.i32_or);
+                if (bk_zero) {
+                    e.get(l_fr);
+                    if (c >> 1 == 5) {
+                        sign(e, !pos);
+                    } else {
+                        e.k64(0);
+                        e.op(if (pos) W.i64_gt_s else W.i64_le_s);
+                    }
+                } else {
+                    e.get(l_fr);
+                    overflow(e);
+                    e.op(W.i64_xor);
+                    sign(e, !pos);
+                    if (c >> 1 == 6) {
+                        zero(e, pos);
+                        e.op(if (pos) W.i32_and else W.i32_or);
+                    }
                 }
             },
             else => unreachable,
@@ -389,19 +643,27 @@ fn testMask(e: *Emit, mask: u16, exact: bool) void {
     e.op(W.i32_and);
 }
 
+/// The mask (ops.condMask) that holds for NZCV when `mask` holds for NZCV
+/// with C inverted: C is bit 1 of the mask's index.
+fn invertC(mask: u16) u16 {
+    return ((mask & 0x3333) << 2) | ((mask >> 2) & 0x3333);
+}
+
 /// Push an i32: 1 if the condition with mask `mask` (ops.condMask) holds
 /// for the current flags, else 0.
 pub fn cond(e: *Emit, mask: u16) void {
     const x = &e.x.alu;
     if (mask == 0xffff) return e.k32(1);
-    const c = condOf(mask) orelse {
+    // In terms of the flags before CFINV inverted C.
+    const m = if (x.inv) invertC(mask) else mask;
+    const c = condOf(m) orelse {
         // Not a condition code's mask: test it against the whole word.
         return testMask(e, mask, false);
     };
     if (x.kind == .exact) return testMask(e, mask, true);
     inner(e, c);
     if (x.ccmp) {
-        e.k32(@intCast((mask >> x.def) & 1));
+        e.k32(@intCast((m >> x.def) & 1));
         e.get(l_fc);
         e.op(W.i32_wrap);
         e.op(W.select);
@@ -434,29 +696,40 @@ fn materialise(e: *Emit) void {
     e.op(W.i64_shl);
     e.op(W.i64_or);
     if (x.kind != .logic) {
-        // C
-        if (x.kind == .sub) {
-            e.get(l_fa);
-            pushB(e);
-            e.op(W.i64_ge_u);
-        } else carryAdd(e, true);
-        e.op(W.i64_ext_u);
-        e.k64(29);
-        e.op(W.i64_shl);
-        e.op(W.i64_or);
-        // V
-        overflow(e);
-        e.k64(63);
-        e.op(W.i64_shr_u);
-        e.k64(28);
-        e.op(W.i64_shl);
-        e.op(W.i64_or);
+        if (x.bk != null and x.bk.? == 0) {
+            if (x.kind == .sub) {
+                e.k64(1 << 29);
+                e.op(W.i64_or);
+            }
+        } else {
+            // C
+            if (x.kind == .sub) {
+                e.get(l_fa);
+                pushB(e);
+                e.op(W.i64_ge_u);
+            } else carryAdd(e, true);
+            e.op(W.i64_ext_u);
+            e.k64(29);
+            e.op(W.i64_shl);
+            e.op(W.i64_or);
+            // V
+            overflow(e);
+            e.k64(63);
+            e.op(W.i64_shr_u);
+            e.k64(28);
+            e.op(W.i64_shl);
+            e.op(W.i64_or);
+        }
     }
     if (x.ccmp) {
         e.k64(@as(u64, x.def) << 28);
         e.get(l_fc);
         e.op(W.i32_wrap);
         e.op(W.select);
+    }
+    if (x.inv) {
+        e.k64(1 << 29);
+        e.op(W.i64_xor);
     }
 }
 
@@ -592,8 +865,10 @@ pub fn emit(e: *Emit, o: Op, at: At) void {
         },
         .add_i => {
             cm.get(e, o.b);
-            e.k64(o.imm);
-            e.op(W.i64_add);
+            if (o.imm != 0) {
+                e.k64(o.imm);
+                e.op(W.i64_add);
+            }
             if (o.d != 0) {
                 e.k64(ones >> @intCast(o.d));
                 e.op(W.i64_and);
@@ -982,14 +1257,23 @@ fn wAdc(r: std.Random, n: u32, m: u32) u32 { // ADC, ADCS, SBC, SBCS
     return 0x1a00_0000 | kt.sf(r) | (r.uintLessThan(u32, 2) << 30) | (s << 29) | (m << 16) | (n << 5) | (if (s != 0) dstz(r) else kt.dst(r));
 }
 
-/// Flag producers, consumers and what lies between them: hand-backs (MRS and
-/// MSR NZCV, an FP op), side exits (B.cond), a fault (a load from x23's
+fn wCfinv(_: std.Random, _: u32, _: u32) u32 {
+    return 0xd500_401f;
+}
+/// RMIF (any mask), SETF8, SETF16; rarely with a reserved bit set.
+fn wFlagM(r: std.Random, n: u32, _: u32) u32 {
+    const bad = if (r.uintLessThan(u32, 64) == 0) @as(u32, 1) << @intCast(r.uintLessThan(u32, 16)) else 0;
+    return bad ^ (if (r.boolean()) 0xba00_0400 | (r.uintLessThan(u32, 64) << 15) | r.uintLessThan(u32, 16) else 0x3a00_080d | (r.uintLessThan(u32, 2) << 14)) | (n << 5);
+}
+
+/// Flag producers, consumers and what lies between them: MRS and MSR NZCV,
+/// the FlagM forms, an interpreter call (an FP op), side exits (B.cond), a fault (a load from x23's
 /// unmapped page, rarely: it ends the program).
 pub fn soup(r: std.Random, out: []u32, pc: u64) usize {
     _ = pc;
     const n = src(r);
     const m = src(r);
-    out[0] = switch (r.uintLessThan(u32, 40)) {
+    out[0] = switch (r.uintLessThan(u32, 46)) {
         0...3 => wAddsI(r, n, m),
         4...6 => wAddSubsR(r, n, m),
         7...8 => wAddsRR(r, n, m),
@@ -1003,12 +1287,20 @@ pub fn soup(r: std.Random, out: []u32, pc: u64) usize {
         31 => 0xd51b_4200 | n, // msr nzcv, xn
         32 => 0x1e60_2800 | (r.uintLessThan(u32, 32) << 16) | (r.uintLessThan(u32, 32) << 5) | r.uintLessThan(u32, 32), // fadd d
         33...35 => 0x5400_0000 | ((1 + r.uintLessThan(u32, 3)) << 5) | r.uintLessThan(u32, 16), // b.cond a few words on
+        40...42 => wCfinv(r, n, m),
+        43...45 => wFlagM(r, n, m),
         36 => if (r.uintLessThan(u32, 8) == 0) 0xf940_0000 | (23 << 5) | kt.dst(r) else wLogicR(r, n, m), // ldr xd, [x23]: faults
         else => wLogicR(r, n, m),
     };
     return 1;
 }
 
+test "a64 jit alu: CFINV after every producer, lazy and exact" {
+    try kt.kind(.generic, Mix(wCfinv), .{});
+}
+test "a64 jit alu: RMIF, SETF8, SETF16" {
+    try kt.kind(.generic, Mix(wFlagM), .{});
+}
 test "a64 jit alu: nop" {
     try kt.kind(.nop, kt.one(kt.nop), .{});
 }

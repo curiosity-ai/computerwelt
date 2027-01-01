@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Mon, 14 Dec 2026 09:22:32 +0000
+Subject: [PATCH] fs: translate the open flags of arch/wasm's x86 tasks
+
+arch/wasm runs x86-64 and i386 programs beside arm64 ones
+(CONFIG_WASM_X86). x86 numbers O_DIRECT, O_LARGEFILE, O_DIRECTORY and
+O_NOFOLLOW as asm-generic does; the kernel has arm64's numbers. The
+arch's syscall wrappers translate the flags of open, openat,
+open_by_handle_at and fcntl. oflags_from_user() and oflags_to_user()
+translate those that reach the kernel elsewhere for a task with TIF_X86:
+openat2's struct open_how, pipe2, fanotify_init's event flags, io_uring's
+OPENAT, OPENAT2 and PIPE, and the flags in /proc/PID/fdinfo and in a
+fanotify group's fdinfo, shown in the reader's numbering. Other
+architectures are unchanged.
+---
+ fs/notify/fanotify/fanotify_user.c |  1 +
+ fs/notify/fdinfo.c                 |  2 +-
+ fs/open.c                          |  1 +
+ fs/pipe.c                          |  2 +-
+ fs/proc/fd.c                       |  2 +-
+ include/linux/fcntl.h              | 19 +++++++++++++++++++
+ io_uring/openclose.c               |  5 +++--
+ 7 files changed, 27 insertions(+), 5 deletions(-)
+
+diff --git a/fs/notify/fanotify/fanotify_user.c b/fs/notify/fanotify/fanotify_user.c
+--- a/fs/notify/fanotify/fanotify_user.c
++++ b/fs/notify/fanotify/fanotify_user.c
+@@ -1594,6 +1594,7 @@ SYSCALL_DEFINE2(fanotify_init, unsigned int, flags, unsigned int, event_f_flags)
+ 	unsigned int class = flags & FANOTIFY_CLASS_BITS;
+ 	unsigned int internal_flags = 0;
+ 
++	event_f_flags = oflags_from_user(event_f_flags);
+ 	pr_debug("%s: flags=%x event_f_flags=%x\n",
+ 		 __func__, flags, event_f_flags);
+ 
+diff --git a/fs/notify/fdinfo.c b/fs/notify/fdinfo.c
+--- a/fs/notify/fdinfo.c
++++ b/fs/notify/fdinfo.c
+@@ -141,7 +141,7 @@ void fanotify_show_fdinfo(struct seq_file *m, struct file *f)
+ 
+ 	seq_printf(m, "fanotify flags:%x event-flags:%x\n",
+ 		   group->fanotify_data.flags & FANOTIFY_INIT_FLAGS,
+-		   group->fanotify_data.f_flags);
++		   (unsigned int)oflags_to_user(group->fanotify_data.f_flags));
+ 
+ 	show_fdinfo(m, f, fanotify_fdinfo);
+ }
+diff --git a/fs/open.c b/fs/open.c
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -1488,6 +1488,7 @@ SYSCALL_DEFINE4(openat2, int, dfd, const char __user *, filename,
+ 	err = copy_struct_from_user(&tmp, sizeof(tmp), how, usize);
+ 	if (err)
+ 		return err;
++	tmp.flags = oflags_from_user(tmp.flags);
+ 
+ 	audit_openat2_how(&tmp);
+ 
+diff --git a/fs/pipe.c b/fs/pipe.c
+--- a/fs/pipe.c
++++ b/fs/pipe.c
+@@ -1093,7 +1093,7 @@ static int do_pipe2(int __user *fildes, int flags)
+ 
+ SYSCALL_DEFINE2(pipe2, int __user *, fildes, int, flags)
+ {
+-	return do_pipe2(fildes, flags);
++	return do_pipe2(fildes, oflags_from_user(flags));
+ }
+ 
+ SYSCALL_DEFINE1(pipe, int __user *, fildes)
+diff --git a/fs/proc/fd.c b/fs/proc/fd.c
+--- a/fs/proc/fd.c
++++ b/fs/proc/fd.c
+@@ -55,7 +55,7 @@ static int seq_show(struct seq_file *m, void *v)
+ 		return ret;
+ 
+ 	seq_printf(m, "pos:\t%lli\nflags:\t0%o\nmnt_id:\t%i\nino:\t%llu\n",
+-		   (long long)file->f_pos, f_flags,
++		   (long long)file->f_pos, (int)oflags_to_user(f_flags),
+ 		   real_mount(file->f_path.mnt)->mnt_id,
+ 		   file_inode(file)->i_ino);
+ 
+diff --git a/include/linux/fcntl.h b/include/linux/fcntl.h
+--- a/include/linux/fcntl.h
++++ b/include/linux/fcntl.h
+@@ -43,6 +43,25 @@
+ #define force_o_largefile() (!IS_ENABLED(CONFIG_ARCH_32BIT_OFF_T))
+ #endif
+ 
++#ifdef CONFIG_WASM_X86
++#include <linux/thread_info.h>
++/*
++ * arch/wasm's x86 tasks (TIF_X86) number O_DIRECT, O_LARGEFILE,
++ * O_DIRECTORY and O_NOFOLLOW as x86 does, the kernel as arm64 does. The
++ * arch's syscall wrappers translate the flags of open, openat and fcntl;
++ * these translate the ones that reach the kernel another way.
++ */
++unsigned long wasm_x86_oflags_from_user(unsigned long flags);
++unsigned long wasm_x86_oflags_to_user(unsigned long flags);
++#define oflags_from_user(flags) \
++	(test_thread_flag(TIF_X86) ? wasm_x86_oflags_from_user(flags) : (flags))
++#define oflags_to_user(flags) \
++	(test_thread_flag(TIF_X86) ? wasm_x86_oflags_to_user(flags) : (flags))
++#else
++#define oflags_from_user(flags)	(flags)
++#define oflags_to_user(flags)	(flags)
++#endif
++
+ #if BITS_PER_LONG == 32
+ #define IS_GETLK32(cmd)		((cmd) == F_GETLK)
+ #define IS_SETLK32(cmd)		((cmd) == F_SETLK)
+diff --git a/io_uring/openclose.c b/io_uring/openclose.c
+--- a/io_uring/openclose.c
++++ b/io_uring/openclose.c
+@@ -98,7 +98,7 @@ int io_openat_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
+ {
+ 	struct io_open *open = io_kiocb_to_cmd(req, struct io_open);
+ 	u64 mode = READ_ONCE(sqe->len);
+-	u64 flags = READ_ONCE(sqe->open_flags);
++	u64 flags = oflags_from_user(READ_ONCE(sqe->open_flags));
+ 
+ 	open->how = build_open_how(flags, mode);
+ 	return __io_openat_prep(req, sqe);
+@@ -119,6 +119,7 @@ int io_openat2_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
+ 	ret = copy_struct_from_user(&open->how, sizeof(open->how), how, len);
+ 	if (ret)
+ 		return ret;
++	open->how.flags = oflags_from_user(open->how.flags);
+ 
+ 	return __io_openat_prep(req, sqe);
+ }
+@@ -334,7 +335,7 @@ int io_pipe_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
+ 		return -EINVAL;
+ 
+ 	p->fds = u64_to_user_ptr(READ_ONCE(sqe->addr));
+-	p->flags = READ_ONCE(sqe->pipe_flags);
++	p->flags = oflags_from_user(READ_ONCE(sqe->pipe_flags));
+ 	if (p->flags & ~(O_CLOEXEC | O_NONBLOCK | O_DIRECT | O_NOTIFICATION_PIPE))
+ 		return -EINVAL;
+ 

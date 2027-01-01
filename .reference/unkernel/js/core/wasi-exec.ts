@@ -13,7 +13,8 @@
 // kernel's thread inline, on the owner's thread in worker mode and with
 // several CPUs. It reads the START frame, gets the module (ModuleCache:
 // compiled once per SHA-256 of its bytes, so a program run again is not
-// sent or compiled again and runs the code V8 tiered up), checks its
+// sent or compiled again and runs the code V8 tiered up; another machine
+// served on this thread that still keeps it shares it), checks its
 // imports and gives the program a worker of its own (spawned by the
 // platform's binding, js/node/wasi.ts or
 // js/web/wasi.ts; WorkerPool), posting it the compiled module. kwwasi sends
@@ -28,10 +29,12 @@
 // the owner's, not the kernel worker's, because the connection is here: a
 // request crosses one thread boundary, not two.
 //
-// Imports: WASI preview 1 and 0, and for wasi-threads wasi.thread-spawn and
-// env.memory. A shared env.memory is made here, with the limits read from
-// the module's import section (importedMemory(); Module.imports() has no
-// limits), and posted to every thread's worker; one that is not shared is
+// Imports: WASI preview 1 and 0, the POSIX and Linux modules
+// (POSIX_MODULE: what POSIX has and preview 1 lacks; LINUX_MODULE: system calls of
+// the guest; kwwasi.c's top), the embedder's (WasiExecOptions.imports), and for wasi-threads
+// wasi.thread-spawn and env.memory. A shared env.memory is made here, with
+// the limits read from the module's import section (importedMemory();
+// Module.imports() has no limits), and posted to every thread's worker; one that is not shared is
 // made in the worker. Threads need the shared path: elsewhere such a
 // module ends at its start (126). Each wasm thread has a worker, a channel
 // and a kwwasi connection of its own (Link): kwwasi's thread-spawn request
@@ -43,6 +46,11 @@
 // samples the other threads' workers (WasiProgramEndpoint.cpuUsage, where
 // the platform has it) and adds those that returned (CPU_DONE).
 //
+// Forks: a program that forks is copied by its worker ("forked"), and kwwasi
+// by the guest's kernel, whose child connects with FORKED (the parent's token,
+// the child's pid). Program.#half() brings the two together: the child is
+// a Program of its own, with a token, a worker and START's data of its parent.
+//
 // Ending: proc_exit, a return from `_start` or a trap (in any thread) comes
 // as an "exit" message, sent to kwwasi as EXIT; kwwasi exits with that
 // status, and that worker, idle now, is kept for the next program (at most
@@ -50,7 +58,9 @@
 // terminated. A thread that returned ("done") gives its worker back the
 // same way. When a connection ends first (kwwasi killed: Ctrl-C, SIGKILL,
 // SIGPIPE; the kernel exited or was stopped), every worker of the program
-// is terminated at once, even in the middle of a computation.
+// is terminated at once, even in the middle of a computation. So it is when
+// the program execs another (R_EXEC): kwwasi's process is the new program's
+// then, and its connections close without a REPLY.
 //
 // Snapshots: programs are not part of one. Nothing here holds up the
 // snapshot point (no VsockDevice.hostBusy, no VsockDevice.keep), so a
@@ -59,14 +69,14 @@
 
 import type { Vsock, VsockConnection, VsockListener } from "./vsock.ts";
 import {
-	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, H_CPU, hostClockNs, OP_DATA, OP_END,
-	OP_EXIT, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, type ProgramClock, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
-	type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
+	CH_CPU0, CH_DATA, CH_INITIAL, CH_WAITED, CH_WAITING, CH_LEN, CH_MAX, CH_REP, CH_REQ, CH_SIGNAL, CH_SPAWNED, CH_WORD, channelRoom, CPU_BYTES, CPU_DONE, CPU_LIVE, Enc, EV_NOTED, EV_SIGNAL, H_CPU, H_THREAD_CPU, hostClockNs,
+	absentModule, EXTEND_PATHS, HOST_FUNCTIONS, HOST_NAMES, OP_DATA, OP_END, OP_EXIT, OP_EXTEND, OP_FORKED, OP_MODULE, OP_REPLY, OP_START, OP_THREAD, POSIX_MODULE, type ProgramClock, R_EXEC, settlesPaths, WASI_MEMORY, WASI_MODULES, WASI_PROTOCOL_VERSION, WASI_THREAD_SPAWN, WASI_TOKEN_BYTES,
+	WALL_BYTES, WALL_SET, type WasiForkState, type WasiFromProgram, type WasiProgramEndpoint, type WasiToProgram,
 } from "./wasi-program.ts";
 import { sharedMemoryAvailable } from "./worker-shared.ts";
 import { errorText } from "./output.ts";
 
-export type { WasiFromProgram, WasiProgramEndpoint, WasiProgramPort, WasiToProgram } from "./wasi-program.ts";
+export type { WasiFromProgram, WasiImportContext, WasiImportFactory, WasiProgramEndpoint, WasiProgramPort, WasiToProgram } from "./wasi-program.ts";
 
 /** The host port kwwasi connects to (guest/src/kwwasi.c KWWASI_PORT). */
 export const WASI_EXEC_PORT = 1021;
@@ -82,7 +92,10 @@ export interface WasiExecOptions {
 	/**
 	 * Compiled modules kept, least recently used dropped first: at most
 	 * `count` (default 16) and `bytes` of module files (default 512 MiB; the
-	 * newest is kept even when larger).
+	 * newest is kept even when larger). Another machine served on this
+	 * thread, with the same `sharedMemory`, that compiles the same bytes
+	 * while this one keeps them gets this one's module; a stopped machine
+	 * keeps none.
 	 */
 	moduleCache?: { count?: number; bytes?: number };
 	/**
@@ -91,6 +104,28 @@ export interface WasiExecOptions {
 	 * false: messages and JSPI.
 	 */
 	sharedMemory?: boolean;
+	/**
+	 * Import modules of the embedder's own: the module name a program
+	 * imports, and the URL (absolute) of an ES module whose default export is
+	 * a WasiImportFactory. It is imported in the program's worker, as its
+	 * functions are called there, synchronously and with the program's memory
+	 * at hand; so it shares nothing with this thread but what it arranges
+	 * itself. A program that imports any other module exits 126, but for one
+	 * named as the POSIX module is (posix_vN, posix_NAME_vN): its functions are
+	 * ENOSYS when they are called. These
+	 * functions run on the host with the host's rights, on behalf of any
+	 * guest program that imports them.
+	 */
+	imports?: Record<string, string | URL>;
+	/**
+	 * The stack of each program's worker, and of each of its threads', in MiB
+	 * (default 64): how deep a program's calls can nest, as the engine keeps
+	 * them there and not in the program's memory. Node only: a browser has no
+	 * way to ask for a Web Worker's stack. On the message path (`sharedMemory`
+	 * false) the engine runs a program on a stack of its own (JSPI), about
+	 * 1 MiB, whatever this says.
+	 */
+	stackSizeMb?: number;
 }
 
 /**
@@ -231,16 +266,23 @@ export function serveWasiProgramsWith(vsock: Vsock, opts: WasiExecOptions & Wasi
 		started: 0, running: 0, threads: 0, failed: 0, requests: 0, received: 0, cached: 0, workers: 0, idle: 0, channels: 0,
 		get busyMs() { return busy.ms(); },
 	};
-	const cache = new ModuleCache(opts.moduleCache?.count ?? 16, opts.moduleCache?.bytes ?? 512 << 20, stats);
-	const pool = new WorkerPool(opts.spawn, opts.idleWorkers ?? 2, stats);
 	const shared = opts.sharedMemory ?? wasiSharedChannelAvailable();
-	const ctx: RunContext = { log, maxModule, stats, busy, cache, pool, shared, programs: new Map() };
+	const cache = new ModuleCache(opts.moduleCache?.count ?? 16, opts.moduleCache?.bytes ?? 512 << 20, stats, shared);
+	const pool = new WorkerPool(opts.spawn, opts.idleWorkers ?? 2, stats);
+	const imports = new Map<string, string>();
+	for (const [mod, url] of Object.entries(opts.imports ?? {})) {
+		if (WASI_MODULES.includes(mod) || HOST_FUNCTIONS.has(mod) || mod === WASI_MEMORY.module || mod === WASI_THREAD_SPAWN.module)
+			throw new TypeError(`serveWasiPrograms: the import module ${mod} is the host's own`);
+		imports.set(mod, new URL(url).href);
+	}
+	const ctx: RunContext = { log, maxModule, stats, busy, cache, pool, shared, imports, wall: shared ? new SharedArrayBuffer(WALL_BYTES) : undefined, programs: new Map() };
 	const listener: VsockListener = vsock.listen(port, (conn) => {
 		void accept(conn, ctx).catch((e) => log(`[wasi] ${errorText(e)}`));
 	});
 	const close = () => {
 		listener.close();
 		pool.close();
+		cache.clear();
 	};
 	// With a handler, accept() resolves only with null: once the listener is closed or the kernel
 	// exited. Then end the idle workers, so that a stopped machine leaves no thread behind.
@@ -276,6 +318,10 @@ interface RunContext {
 	cache: ModuleCache;
 	pool: WorkerPool;
 	shared: boolean;
+	/** The embedder's import modules (WasiExecOptions.imports): their URLs. */
+	imports: Map<string, string>;
+	/** The wall clock's words (WALL_*), on the shared path. */
+	wall?: SharedArrayBuffer;
 	/** Running programs by their token (MODULE gave it to kwwasi; its THREAD frames bring it back). */
 	programs: Map<string, Program>;
 	/** The best guest-minus-host monotonic offset of recent STARTs (programClock()). */
@@ -386,11 +432,62 @@ function importedMemory(b: Uint8Array): MemoryImport | undefined {
 	return undefined;
 }
 
+type CacheEntry = { module: Promise<Compiled>; bytes: number };
+
+/**
+ * Every machine's compiled modules on this thread, by key, held weakly: a
+ * ModuleCache that compiles bytes another one keeps takes that one's entry
+ * (one compile for several machines), and the last ModuleCache to drop an
+ * entry frees it (a stopped machine's cache is cleared), so nothing is kept
+ * for machines that are gone. The key also says when requests go as
+ * messages: shareMemory() is for the shared path only, so machines on
+ * different paths do not share.
+ */
+const sharedModules = new Map<string, WeakRef<CacheEntry>>();
+const sharedGone = new FinalizationRegistry<string>((key) => {
+	if (!sharedModules.get(key)?.deref()) sharedModules.delete(key);
+});
+
+/**
+ * The module with its own memory made a shared one, if it imports the POSIX module's
+ * sigword: a word that the owner sets while the program computes can be in no other. A shared memory
+ * does all that another does, and needs a maximum: the most there can be, if
+ * the module says none.
+ */
+function shareMemory(b: Uint8Array): Uint8Array {
+	const leb = (at: number): [value: number, next: number] => {
+		let v = 0;
+		for (let shift = 0; ; shift += 7) {
+			const c = b[at++]!;
+			v += (c & 0x7f) * 2 ** shift;
+			if (!(c & 0x80)) return [v, at];
+		}
+	};
+	const text = (s: string) => String.fromCharCode(s.length) + s;
+	let wanted = false;
+	for (let at = 8; at < b.length;) {
+		const id = b[at]!, [size, body] = leb(at + 1), end = body + size;
+		if (id === 2) wanted = new TextDecoder("latin1").decode(b.subarray(body, end)).includes(text(POSIX_MODULE) + text("sigword"));
+		if (id === 5 && wanted && b[body] === 1 && b[body + 1]! <= 1) {
+			const limits = b.slice(body + 2, end), max = b[body + 1] ? [] : [0x80, 0x80, 0x04]; // 65536 pages
+			const section = [5, 2 + limits.length + max.length, 1, 3, ...limits, ...max]; // at most 12 bytes: a size of one byte
+			const out = new Uint8Array(at + section.length + b.length - end);
+			out.set(b.subarray(0, at));
+			out.set(section, at);
+			out.set(b.subarray(end), at + section.length);
+			return out;
+		}
+		at = end;
+	}
+	return b;
+}
+
 /**
  * Compiled modules, by the SHA-256 of their bytes (a counter where there is
- * no crypto.subtle), and the identities kwwasi gave for those bytes (size,
- * dev, ino, mtime, ctime of the file it opened; only settled ones, whose
- * ctime was 2 s old, kwwasi.c). Identities are this
+ * no crypto.subtle; ones another machine keeps come from sharedModules),
+ * and the identities kwwasi gave for those bytes (size, dev, ino, mtime,
+ * ctime of the file it opened; only settled ones, whose ctime was 2 s old,
+ * kwwasi.c). Identities are this
  * machine's: one ModuleCache belongs to one serveWasiPrograms(), that is
  * one VsockHost, and a machine restored from a snapshot is another
  * VsockHost with its own (inode numbers mean nothing across machines).
@@ -398,7 +495,7 @@ function importedMemory(b: Uint8Array): MemoryImport | undefined {
  * ID_LIMIT identities.
  */
 class ModuleCache {
-	#modules = new Map<string, { module: Promise<Compiled>; bytes: number }>();
+	#modules = new Map<string, CacheEntry>();
 	#bytes = 0;
 	#ids = new Map<string, Promise<string | undefined>>();
 	#count: number;
@@ -407,7 +504,9 @@ class ModuleCache {
 	#serial = 0;
 	static readonly ID_LIMIT = 256;
 
-	constructor(count: number, bytes: number, stats: WasiExecStats) {
+	#shared: boolean;
+	constructor(count: number, bytes: number, stats: WasiExecStats, shared: boolean) {
+		this.#shared = shared;
 		this.#count = Math.max(1, count);
 		this.#limit = bytes;
 		this.#stats = stats;
@@ -461,17 +560,37 @@ class ModuleCache {
 	async compile(bytes: Uint8Array): Promise<{ key: string; module: Promise<Compiled> }> {
 		const subtle = globalThis.crypto?.subtle;
 		const key = subtle
-			? Array.from(new Uint8Array(await subtle.digest("SHA-256", bytes as BufferSource)), (b) => b.toString(16).padStart(2, "0")).join("")
+			? (this.#shared ? "" : "messages:") + Array.from(new Uint8Array(await subtle.digest("SHA-256", bytes as BufferSource)), (b) => b.toString(16).padStart(2, "0")).join("")
 			: `#${++this.#serial}`;
-		const had = this.#touch(key);
+		const had = this.#touch(key) ?? this.#adopt(key);
 		if (had) return { key, module: had.module };
 		let memory: MemoryImport | undefined;
 		try {
 			memory = importedMemory(bytes);
+			if (this.#shared) bytes = shareMemory(bytes);
 		} catch {
 			// not a valid module: compile() says why
 		}
-		const e = { module: WebAssembly.compile(bytes as BufferSource).then((module): Compiled => ({ module, memory })), bytes: bytes.length };
+		const e: CacheEntry = { module: WebAssembly.compile(bytes as BufferSource).then((module): Compiled => ({ module, memory })), bytes: bytes.length };
+		e.module.catch(() => {
+			if (sharedModules.get(key)?.deref() === e) sharedModules.delete(key);
+		});
+		if (!key.startsWith("#")) {
+			sharedModules.set(key, new WeakRef(e));
+			sharedGone.register(e, key);
+		}
+		this.#add(key, e);
+		return { key, module: e.module };
+	}
+
+	/** Another machine's entry for `key`, kept here too. */
+	#adopt(key: string): CacheEntry | undefined {
+		const e = sharedModules.get(key)?.deref();
+		if (e) this.#add(key, e);
+		return e;
+	}
+
+	#add(key: string, e: CacheEntry): void {
 		e.module.catch(() => {
 			if (this.#modules.get(key) === e) this.#drop(key);
 		});
@@ -479,7 +598,14 @@ class ModuleCache {
 		this.#bytes += e.bytes;
 		while (this.#modules.size > 1 && (this.#modules.size > this.#count || this.#bytes > this.#limit)) this.#drop(this.#modules.keys().next().value!);
 		this.#stats.cached = this.#modules.size;
-		return { key, module: e.module };
+	}
+
+	/** Drop every module and identity (the machine stopped). */
+	clear(): void {
+		this.#modules.clear();
+		this.#ids.clear();
+		this.#bytes = 0;
+		this.#stats.cached = 0;
 	}
 
 	#drop(key: string): void {
@@ -521,21 +647,36 @@ async function receiveModule(reader: ByteReader, size: number, identity: Uint8Ar
 	}
 }
 
-/** kwwasi's first frame on a connection: START (a program), or THREAD (one of its threads, wasi-threads). */
+/** kwwasi's first frame on a connection: START (a program), THREAD (one of its threads, wasi-threads), or FORKED (a child that is a copy of a program). */
 async function accept(conn: VsockConnection, ctx: RunContext): Promise<void> {
 	const reader = new ByteReader(conn.readable);
+	// Before kwwasi reads its clocks: once more is seen, they were set since.
+	const set = ctx.wall && Atomics.load(new Int32Array(ctx.wall), WALL_SET);
 	const head = await reader.exact(8);
 	if (!head) return conn.reset();
 	const hv = view(head);
 	const op = hv.getUint32(0, true);
 	const len = hv.getUint32(4, true);
-	if ((op !== OP_START && op !== OP_THREAD) || len > MAX_FRAME) {
+	if ((op !== OP_START && op !== OP_THREAD && op !== OP_FORKED) || len > MAX_FRAME) {
 		ctx.log(`[wasi] bad first frame (op ${op}, ${len} bytes)`);
 		return conn.reset();
 	}
 	const payload = await reader.exact(len);
 	if (!payload) return conn.reset();
-	return op === OP_START ? runProgram(conn, reader, payload, ctx) : attachThread(conn, reader, payload, ctx);
+	return op === OP_START ? runProgram(conn, reader, payload, ctx, set) : op === OP_THREAD ? attachThread(conn, reader, payload, ctx) : attachChild(conn, reader, payload, ctx);
+}
+
+/** FORKED: u32 version, the parent's token, u32 pid, u32 ppid, u32 n, n x u32 fd that the child has not (kwwasi.c). */
+function attachChild(conn: VsockConnection, reader: ByteReader, f: Uint8Array, ctx: RunContext): void {
+	const fv = view(f), at = 4 + WASI_TOKEN_BYTES, u32 = (i: number) => fv.getUint32(at + i * 4, true);
+	const parent = f.length >= at + 12 && fv.getUint32(0, true) === WASI_PROTOCOL_VERSION && f.length === at + 12 + u32(2) * 4
+		? ctx.programs.get(hex(f.subarray(4, at)))
+		: undefined;
+	if (!parent || parent.ended) {
+		ctx.log("[wasi] a child of no running program; connection reset");
+		return conn.reset();
+	}
+	parent.childConnected(conn, reader, { pid: u32(0), ppid: u32(1), closed: Array.from({ length: u32(2) }, (_, i) => u32(3 + i)) });
 }
 
 /** THREAD: u32 version, the program's token, u32 tid, u32 start argument (kwwasi.c). */
@@ -552,9 +693,10 @@ function attachThread(conn: VsockConnection, reader: ByteReader, t: Uint8Array, 
 	prog.run(new Link(conn, reader, ctx, prog.name, () => prog.end()), { tid, arg });
 }
 
+const newToken = () => crypto.getRandomValues(new Uint8Array(WASI_TOKEN_BYTES));
 const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
 
-async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint8Array, ctx: RunContext): Promise<void> {
+async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint8Array, ctx: RunContext, set?: number): Promise<void> {
 	// The host's clock when START came, against which its guest clock readings become offsets (ProgramClock).
 	const host = hostClockNs();
 	let prog: Program | undefined;
@@ -574,6 +716,8 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 	};
 	let args: Uint8Array[], env: Uint8Array[], identity: Uint8Array, size: number, unsettled: boolean, clock: ProgramClock;
 	const preopens: Array<[number, Uint8Array]> = [];
+	/** pid, ppid, uid, euid, gid, egid, the cwd, the program's file, and the preopen's descriptor after OP_EXTEND. */
+	let ids: number[], cwd: Uint8Array, exe: Uint8Array, extendedFd: number;
 	try {
 		const version = u32();
 		if (version !== WASI_PROTOCOL_VERSION)
@@ -584,24 +728,31 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 		unsettled = (sv.getBigUint64(at + IDENTITY, true) & 1n) !== 0n;
 		at += IDENTITY + 8;
 		clock = programClock(ctx, sv.getBigUint64(at, true), sv.getBigUint64(at + 8, true), host);
+		clock.wall = ctx.wall;
+		clock.set = set;
 		at += 16;
+		ids = Array.from({ length: 6 }, u32);
 		args = Array.from({ length: argc }, str);
 		env = Array.from({ length: envc }, str);
 		for (let i = 0; i < npre; i++) {
 			const fd = u32();
 			preopens.push([fd, str()]);
 		}
+		cwd = str();
+		exe = str();
+		extendedFd = u32();
 	} catch (e) {
 		ctx.log(`[wasi] bad START frame: ${(e as Error).message}`);
 		return conn.reset();
 	}
-	const name = utf8d.decode(args[0] ?? new Uint8Array());
+	const argv0 = utf8d.decode(args[0] ?? new Uint8Array()), file = utf8d.decode(exe);
+	/** For messages: the path it was started by, or its file. */
+	const name = argv0.includes("/") ? argv0 : file || argv0;
 	link.name = name;
 	if (size > ctx.maxModule) return link.exit(126, `kwwasi: ${name}: ${size} bytes, larger than the host takes (${ctx.maxModule})`);
 
-	// MODULE also gives kwwasi the program's token, which its threads' connections bring back (THREAD).
-	const token = new Uint8Array(WASI_TOKEN_BYTES);
-	crypto.getRandomValues(token);
+	// MODULE also gives kwwasi the program's token, which its threads' connections bring back (THREAD), and its children's (FORKED).
+	const token = newToken();
 	// The module: compiled before for this identity, or sent now (always for a file changed just now, UNSETTLED).
 	let compiled: Compiled;
 	const got = unsettled ? undefined : await ctx.cache.acquire(Array.from(identity).join(","));
@@ -630,14 +781,25 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 		}
 	}
 	const { module } = compiled;
-	let threads = false, memoryImport = false;
+	let threads = false, memoryImport = false, extended = false, posix = false, paths = false;
+	const imports = Object.create(null) as Record<string, string>; // by the program's names: one may be __proto__
 	for (const imp of WebAssembly.Module.imports(module)) {
+		// A function that preview 1, 0 or a module of HOST_NAMES lacks here is ENOSYS (wasi-program.ts, imports()),
+		// and so is every one of a portable module that is not here at all, unless the embedder has it.
 		if (WASI_MODULES.includes(imp.module)) continue;
 		if (imp.module === WASI_MEMORY.module && imp.name === WASI_MEMORY.name && imp.kind === "memory") memoryImport = true;
 		else if (imp.module === WASI_THREAD_SPAWN.module && imp.name === WASI_THREAD_SPAWN.name && imp.kind === "function") threads = true;
+		else if ((HOST_NAMES.has(imp.module) || HOST_FUNCTIONS.get(imp.module)?.includes(imp.name)) && imp.kind === "function") {
+			extended = true;
+			posix ||= imp.module === POSIX_MODULE;
+			paths ||= settlesPaths(imp.module, imp.name);
+		}
+		else if (ctx.imports.has(imp.module) && imp.kind === "function") imports[imp.module] = ctx.imports.get(imp.module)!;
+		// Not `extended`: what such a module says of paths and of "/" cannot be known here, so alone it changes nothing for the program.
+		else if (absentModule(imp.module) && imp.kind === "function") continue;
 		else {
-			return link.exit(126, `kwwasi: ${name}: imports ${imp.module}.${imp.name}; only wasi_snapshot_preview1, wasi_unstable, ` +
-				"and for wasi-threads wasi.thread-spawn and env.memory, are provided");
+			return link.exit(126, `kwwasi: ${name}: imports ${imp.module}.${imp.name}; only wasi_snapshot_preview1, wasi_unstable, ${[...HOST_FUNCTIONS.keys()].join(", ")}, ` +
+				`${[...ctx.imports.keys()].map((m) => `${m}, `).join("")}and for wasi-threads wasi.thread-spawn and env.memory, are provided`);
 		}
 	}
 	const exports = WebAssembly.Module.exports(module);
@@ -662,7 +824,15 @@ async function runProgram(conn: VsockConnection, reader: ByteReader, start: Uint
 			return link.exit(126, `kwwasi: ${name}: cannot make its shared memory: ${(e as Error)?.message ?? e}`);
 		}
 	}
-	prog = new Program(ctx, hex(token), name, compiled, { args, env, preopens, clock }, memory);
+	if (extended) {
+		link.send(new Enc().u32(paths ? EXTEND_PATHS : 0).frame(OP_EXTEND));
+		preopens[0]![0] = extendedFd;
+	}
+	// A shell gives a program that it found through $PATH its bare name, from which one that looks for its files beside
+	// argv[0] (CPython's stdlib) would not find them, and WASI has no call that tells the file: it sees the file's path.
+	// With the POSIX module there is start_exe(), and argv[0] is what the parent passed.
+	if (!posix && file && !argv0.includes("/") && file.endsWith(`/${argv0}`)) args[0] = exe;
+	prog = new Program(ctx, hex(token), name, compiled, { args, env, preopens, clock, imports, embedded: [...ctx.imports.keys()], posix: posix ? { ids, cwd, exe } : undefined }, memory);
 	prog.run(link);
 }
 
@@ -678,6 +848,8 @@ class Link {
 	name: string;
 	/** No more requests (stop()). */
 	stopped = false;
+	/** An R_EXEC is not answered: the connection's end is then its success. */
+	execing = false;
 	#writer: WritableStreamDefaultWriter<Uint8Array | string>;
 	#ctx: RunContext;
 	#broken: () => void;
@@ -686,8 +858,8 @@ class Link {
 	/** The message path's requests, in order (each waits for the one before). */
 	#queue = Promise.resolve();
 	#ctl: Int32Array | undefined;
-	/** H_CPU's answer (a threaded program's channel): the CPU time of the program's other threads (ns). */
-	cpu: (() => Promise<bigint>) | undefined;
+	/** H_CPU's answer (a threaded program's channel): the CPU time of the program's other threads (ns); and H_THREAD_CPU's, that of thread `tid`, undefined if there is none. */
+	cpu: ((tid?: number) => Promise<bigint | undefined>) | undefined;
 
 	constructor(conn: VsockConnection, reader: ByteReader, ctx: RunContext, name: string, broken: () => void) {
 		this.conn = conn;
@@ -793,9 +965,9 @@ class Link {
 	}
 	async #request(frame: Uint8Array, place?: (len: number) => Uint8Array | undefined): Promise<Uint8Array | null> {
 		this.#ctx.stats.requests++;
+		this.execing = frame[0] === R_EXEC; // the op: a request's fits its first byte
 		this.send(frame);
-		const h = await this.reader.into(this.#replyHead);
-		const len = h && this.#replyView.getUint32(0, true) === OP_REPLY ? this.#replyView.getUint32(4, true) : -1;
+		const { h, len } = await (this.#next ?? this.#head());
 		let body: Uint8Array | null = null;
 		if (len >= 4) {
 			const at = place?.(len);
@@ -813,7 +985,54 @@ class Link {
 			this.#fail();
 			return null;
 		}
+		this.execing = false;
+		if (this.#next) this.watch();
 		return body;
+	}
+	/**
+	 * The next frame's header, a REPLY's: its length (-1: another frame, or `h`
+	 * false: the connection's end). kwwasi's EV_SIGNALs and EV_NOTEDs before it are taken
+	 * here: a signal that the program catches has come (CH_SIGNAL, and CH_WORD if this thread hears of it; on the
+	 * message path the program asks).
+	 */
+	async #head(): Promise<{ h: boolean; len: number }> {
+		for (;;) {
+			const h = await this.reader.into(this.#replyHead);
+			const op = h ? this.#replyView.getUint32(0, true) : 0, len = h ? this.#replyView.getUint32(4, true) : 0;
+			if ((op === EV_SIGNAL || op === EV_NOTED) && len === 0) {
+				if (this.#ctl) Atomics.store(this.#ctl, CH_SIGNAL, 1);
+				if (op === EV_SIGNAL) this.#setWord();
+				continue;
+			}
+			return { h, len: op === OP_REPLY ? len : -1 };
+		}
+	}
+	/** The program's memory, a shared one (the worker's "memory"). */
+	#memory: WebAssembly.Memory | undefined;
+	/** A signal came for a word (CH_WORD) before `#memory` did. */
+	#unset = false;
+	/** The thread's word for signals (pp_sigword()) is in `memory`. */
+	words(memory: WebAssembly.Memory): void {
+		this.#memory = memory;
+		if (this.#unset) this.#setWord();
+	}
+	#setWord(): void {
+		const at = this.#ctl ? Atomics.load(this.#ctl, CH_WORD) : 0;
+		if (at && !this.#memory) this.#unset = true;
+		else if (at) {
+			// Its buffer here may be from before the program grew it.
+			if (at >= this.#memory!.buffer.byteLength) this.#memory!.grow(0);
+			if (at < this.#memory!.buffer.byteLength) Atomics.store(new Int32Array(this.#memory!.buffer), at >>> 2, 1);
+		}
+	}
+	/** The next REPLY's header, read ahead, when the program imports the POSIX module, as its signals come between requests too. */
+	#next: Promise<{ h: boolean; len: number }> | undefined;
+	watch(): void {
+		this.#next = this.#head();
+	}
+	/** How many of this thread's thread-spawns returned a tid (CH_SPAWNED). */
+	spawned(): number {
+		return this.#ctl ? Atomics.load(this.#ctl, CH_SPAWNED) : 0;
 	}
 	#fail(): void {
 		this.conn.reset();
@@ -846,6 +1065,8 @@ class Link {
 		const serve = async () => {
 			let seen = 0;
 			for (;;) {
+				// Before the wait too: a stop() since the reply came (kwwasi killed right after it) woke nobody, and nothing will.
+				if (this.stopped) return;
 				const w = Atomics.waitAsync(ctl, CH_REQ, seen);
 				if (w.async) await w.value;
 				if (this.stopped) return;
@@ -854,12 +1075,12 @@ class Link {
 				seen = seq;
 				const len = Atomics.load(ctl, CH_LEN);
 				let n: number;
-				if (this.cpu && len === 8 && op[0] === H_CPU) {
-					const ns = await this.cpu();
-					if (this.stopped) return;
+				if (this.cpu && ((len === 8 && op[0] === H_CPU) || (len === 12 && op[0] === H_THREAD_CPU))) {
 					const dv = new DataView(channel, CH_DATA, 12);
-					dv.setInt32(0, 0, true);
-					dv.setBigUint64(4, ns, true);
+					const ns = await this.cpu(len === 12 ? dv.getUint32(8, true) : undefined);
+					if (this.stopped) return;
+					dv.setInt32(0, ns === undefined ? ESRCH : 0, true);
+					dv.setBigUint64(4, ns ?? 0n, true);
 					n = 12;
 				} else {
 					// The reply is read straight into the channel, over the request.
@@ -885,20 +1106,33 @@ class Link {
 }
 
 /** What every thread's "start" brings of its program's START. */
-type ProgramStart = Pick<Extract<WasiToProgram, { t: "start" }>, "args" | "env" | "preopens" | "clock">;
+type ProgramStart = Pick<Extract<WasiToProgram, { t: "start" }>, "args" | "env" | "preopens" | "clock" | "imports" | "embedded" | "posix" | "preopen">;
+
+/** A forked child's two halves (Program.#half()): its connection, and its parent's state; `gone`: its connection ended before that came. */
+interface ForkHalves {
+	conn?: { conn: VsockConnection; reader: ByteReader; pid: number; ppid: number; closed: number[] };
+	copy?: Extract<WasiFromProgram, { t: "forked" }>;
+	gone?: boolean;
+}
 
 /** One of a program's threads: its connection and its worker (tid 0: the program's own, `_start`). */
 interface Part {
 	link: Link;
 	worker: ProgramWorker;
 	tid: number;
-	/** A thread whose wasi_thread_start returned. */
+	/** A thread that returned, or ended by thread_exit, as the first one may too. */
 	done: boolean;
 	/** A threaded program's: the channel's CH_CPU0 (the thread's start), the CPU time (ns) its last sample gave, and its total once it returned. */
 	cpu0?: BigInt64Array;
 	seen: bigint;
 	final?: bigint;
 }
+
+/** How long after its spawner's thread-spawn returned a thread starts (ms; Program's #held). A new worker takes longer to start anyway. */
+const SPAWN_GRACE_MS = 1;
+
+/** Linux's errno for a thread that there is not. */
+const ESRCH = 3;
 
 /** How long a sample of a worker's CPU time may take (ms) before its last one stands in. */
 const CPU_SAMPLE_MS = 250;
@@ -944,7 +1178,25 @@ class Program {
 	#cpuDone: BigInt64Array | undefined;
 	#cpuLive: Int32Array | undefined;
 	#main: Part | undefined;
+	/** The threads that are not over. The first one's connection stays when it is (#threadDone()). */
 	#parts = new Set<Part>();
+	/** How many threads "spawned" told of, and how many connections of threads came: one that is not there yet is a thread too. */
+	#spawned = 0;
+	#attached = 0;
+	/**
+	 * Threads by tid of which one of two things is there, which come in either
+	 * order: the spawner has the tid (`true`), or the thread's connection is
+	 * there (what starts it). A thread must not run before
+	 * its thread-spawn returns: Zig's std.Thread.spawn() stores the tid after
+	 * that, over the 0 of a thread that has ended by then, and its join()
+	 * waits forever. CH_SPAWNED is set just before the return, so the thread
+	 * starts SPAWN_GRACE_MS or more after it; a spawner that the host's OS
+	 * holds up for longer right there still loses the race, which only the
+	 * program could close.
+	 */
+	#held = new Map<number, true | (() => void)>();
+	/** Forked children by pid of which one half is there. */
+	#children = new Map<number, ForkHalves>();
 
 	constructor(ctx: RunContext, token: string, name: string, compiled: Compiled, start: ProgramStart, memory?: WebAssembly.Memory) {
 		this.#ctx = ctx;
@@ -960,8 +1212,8 @@ class Program {
 		}
 	}
 
-	/** Run the program on `link` with a worker of its own, or (`thread`) one of its threads. */
-	run(link: Link, thread?: { tid: number; arg: number }): void {
+	/** Run the program on `link` with a worker of its own, or (`thread`) one of its threads; `fork`: go on from there. */
+	run(link: Link, thread?: { tid: number; arg: number }, fork?: WasiForkState): void {
 		const ctx = this.#ctx;
 		let worker: ProgramWorker;
 		try {
@@ -977,6 +1229,7 @@ class Program {
 		const part: Part = { link, worker, tid: thread?.tid ?? 0, done: false, seen: 0n };
 		this.#parts.add(part);
 		if (thread) {
+			this.#attached++;
 			ctx.stats.threads++;
 		} else {
 			this.#main = part;
@@ -985,12 +1238,13 @@ class Program {
 			ctx.stats.running++;
 		}
 		const channel = ctx.shared ? link.channel() : undefined;
+		if (this.#start.posix) link.watch();
 		if (channel && this.#cpu) {
 			// Counted before its worker starts (CPU_LIVE), from its start on (CH_CPU0, the worker writes it).
 			part.cpu0 = new BigInt64Array(channel, 0, CH_DATA / 8);
 			Atomics.store(part.cpu0, CH_CPU0, -1n);
 			Atomics.add(this.#cpuLive!, 0, 1);
-			link.cpu = () => this.#othersCpu(part);
+			link.cpu = (tid) => tid === undefined ? this.#othersCpu(part) : this.#threadCpu(tid);
 		}
 		worker.on = {
 			message: (m) => {
@@ -1002,6 +1256,26 @@ class Program {
 					link.after(() => this.end({ code: m.code, msg: m.msg }, worker));
 				} else if (m.t === "done") {
 					this.#threadDone(part, m.cpu);
+				} else if (m.t === "spawned") {
+					// The worker is about to return the tid: wait until it is, then SPAWN_GRACE_MS.
+					this.#spawned++;
+					const { tid, n } = m;
+					const returned = () => {
+						if (this.ended) return;
+						const on = link.spawned() >= n;
+						setTimeout(on ? () => this.#hold(tid, true) : returned, SPAWN_GRACE_MS);
+					};
+					returned();
+				} else if (m.t === "forked") {
+					this.#half(m.pid, { copy: m });
+				} else if (m.t === "memory") {
+					link.words(m.memory);
+				} else if (m.t === "clock") {
+					// The message path's programs; the shared path's look at ProgramClock's `wall`.
+					for (const p of ctx.programs.values()) {
+						if (p !== this) p.#main?.worker.ep.post(m);
+						p.#wallSet(m.ahead);
+					}
 				} else if (m.t === "log") {
 					ctx.log(m.msg);
 				}
@@ -1013,19 +1287,83 @@ class Program {
 			},
 		};
 		void link.conn.closed.then(() => {
-			if (this.ended || part.done) return;
-			ctx.log(`[wasi] ${this.name}: kwwasi went away; worker${this.#parts.size > 1 ? "s" : ""} terminated`);
+			// The first thread's connection is the program's, also when that thread is over.
+			if (this.ended || (part.done && part !== this.#main)) return;
+			if (![...this.#parts].some((p) => p.link.execing)) ctx.log(`[wasi] ${this.name}: kwwasi went away; worker${this.#parts.size > 1 ? "s" : ""} terminated`);
 			this.end();
 		});
 		const { module, memory: mem } = this.#compiled;
-		const start: Extract<WasiToProgram, { t: "start" }> = { t: "start", module, name: this.name, ...this.#start, channel, thread, cpu: this.#cpu };
+		const start: Extract<WasiToProgram, { t: "start" }> = { t: "start", module, name: this.name, ...this.#start, channel, thread, cpu: this.#cpu, fork };
 		if (this.#memory) start.memory = this.#memory;
-		else if (mem) start.memoryType = { initial: mem.initial, maximum: mem.maximum };
-		worker.ep.post(start);
-		link.busyStart();
+		if (mem) start.memoryType = { initial: mem.initial, maximum: mem.maximum };
+		const go = () => {
+			worker.ep.post(start, fork?.memory && [fork.memory]);
+			link.busyStart();
+		};
+		if (thread) this.#hold(thread.tid, go);
+		else go();
 	}
 
-	/** A thread returned (`cpu`: its CPU time, ns): its connection ends (and kwwasi's pthread for it), its worker can run something else. */
+	/** The guest's wall clock is `ahead` of its monotonic one now, also for a child that this program forks later. */
+	#wallSet(ahead: bigint): void {
+		this.#start.clock = { ...this.#start.clock, real: this.#start.clock.mono + ahead };
+	}
+
+	/** One of the two things that thread `tid` starts on (#held) is there: start it if the other one is too. */
+	#hold(tid: number, what: true | (() => void)): void {
+		if (this.ended) return;
+		const other = this.#held.get(tid);
+		if (other === undefined) {
+			this.#held.set(tid, what);
+			return;
+		}
+		this.#held.delete(tid);
+		if (other !== true) other();
+		else if (what !== true) what();
+	}
+
+	/** FORKED came from a child of this program. */
+	childConnected(conn: VsockConnection, reader: ByteReader, child: { pid: number; ppid: number; closed: number[] }): void {
+		void conn.closed.then(() => {
+			const had = this.#children.get(child.pid);
+			if (had?.conn?.conn === conn) this.#children.set(child.pid, { gone: true });
+		});
+		this.#half(child.pid, { conn: { conn, reader, ...child } });
+	}
+	/**
+	 * One half of the forked child `pid` is there, its connection or its
+	 * parent's state: with both it runs. kwwasi answers R_FORK, upon which the parent's
+	 * worker sends the state, once FORKED was sent; but the two come by different ways.
+	 */
+	#half(pid: number, half: ForkHalves): void {
+		if (this.ended) return half.conn?.conn.reset();
+		const other = this.#children.get(pid), { conn, copy } = { ...(half.conn && other?.gone ? undefined : other), ...half };
+		if (!conn || !copy) {
+			if (copy && other?.gone) this.#children.delete(pid); // killed meanwhile
+			else this.#children.set(pid, { conn, copy });
+			return;
+		}
+		this.#children.delete(pid);
+		const ctx = this.#ctx, token = newToken();
+		const start: ProgramStart = {
+			...this.#start,
+			preopens: copy.preopens.filter(([fd]) => !conn.closed.includes(fd)),
+			preopen: copy.preopen,
+			// Its CPU time is counted from here; what it was at the start is its parent's, but for the two numbers.
+			clock: { ...this.#start.clock, start: hostClockNs() },
+			posix: this.#start.posix && { ...this.#start.posix, ids: [conn.pid, conn.ppid, ...this.#start.posix.ids.slice(2)] },
+		};
+		let child: Program | undefined;
+		const link = new Link(conn.conn, conn.reader, ctx, this.name, () => child?.end());
+		link.send(new Enc().u32(0).bytes(token).frame(OP_MODULE));
+		child = new Program(ctx, hex(token), this.name, this.#compiled, start, copy.memory);
+		child.run(link, undefined, copy.state);
+	}
+
+	/**
+	 * A thread is over (`cpu`: its CPU time, ns): its connection ends (and kwwasi's pthread for it), its worker can run something else.
+	 * But the first one's connection stays, for the program's end, which comes with its last thread: status 0.
+	 */
 	#threadDone(part: Part, cpu?: bigint): void {
 		if (this.ended || part.done) return;
 		part.done = true;
@@ -1035,10 +1373,15 @@ class Program {
 			Atomics.sub(this.#cpuLive!, 0, 1);
 		}
 		this.#parts.delete(part);
-		this.#ctx.stats.threads--;
-		part.link.stop();
-		part.link.closeWrite();
+		if (part === this.#main) {
+			part.link.busyEnd();
+		} else {
+			this.#ctx.stats.threads--;
+			part.link.stop();
+			part.link.closeWrite();
+		}
 		this.#ctx.pool.release(part.worker, true);
+		if (!this.#parts.size && this.#spawned <= this.#attached) this.end({ code: 0, msg: "" });
 	}
 
 	/**
@@ -1053,6 +1396,13 @@ class Program {
 		const parts = [...this.#parts].filter((p) => p !== asker);
 		for (const ns of await Promise.all(parts.map(partCpu))) sum += ns;
 		return sum;
+	}
+
+	/** H_THREAD_CPU: that of one thread that runs (0: the first one). Without the platform's samples, the time it ran. */
+	async #threadCpu(tid: number): Promise<bigint | undefined> {
+		const part = [...this.#parts].find((p) => p.tid === tid);
+		if (!part) return undefined;
+		return part.worker.ep.cpuUsage ? partCpu(part) : BigInt(Math.round(part.link.busyMs(hostClockNs()) * 1e6));
 	}
 
 	/**
@@ -1075,7 +1425,12 @@ class Program {
 			}
 			ctx.pool.release(part.worker, part.worker === by);
 		}
+		this.#main?.link.stop();
 		this.#parts.clear();
+		this.#held.clear();
+		// Children whose state this program's worker cannot send any more.
+		for (const { conn } of this.#children.values()) conn?.conn.reset();
+		this.#children.clear();
 	}
 }
 

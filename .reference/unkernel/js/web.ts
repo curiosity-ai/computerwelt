@@ -74,12 +74,9 @@ export const bundledGlWasmUrl: URL = new URL("./virgl.wasm", import.meta.url);
  */
 export const bundledVkShaderUrl: URL = new URL("./kwvk-naga.wasm", import.meta.url);
 
-const platform = webPlatform(bundledKernelUrl, { module: bundledGlUrl, wasm: bundledGlWasmUrl }, {
-	shaderWasm: bundledVkShaderUrl,
-	load: async () => {
-		const [host, shader] = await Promise.all([import("./core/vk-host.ts"), import("./core/vk-shader.ts")]);
-		return { VkRenderer: host.VkRenderer, loadVkShader: shader.loadVkShader as (wasm: never) => Promise<unknown> };
-	},
+const platform = webPlatform(bundledKernelUrl, {
+	gl: { module: bundledGlUrl, wasm: bundledGlWasmUrl },
+	vk: { shaderWasm: bundledVkShaderUrl },
 });
 
 /**

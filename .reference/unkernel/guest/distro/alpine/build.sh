@@ -5,18 +5,24 @@
 # (guest/lib/image.sh), the read-only root that the base initramfs mounts
 # under the root overlay: the aarch64 minirootfs as Alpine builds it, apk
 # with lazy repositories and command-not-found installs, qemu-user for
-# foreign binaries, the curl shim, the X.Org config. The kw guest
+# riscv64 and arm binaries (x86 ones run on the kernel's x86 front end,
+# their libraries installed on first use), the curl shim, the X.Org config. The kw guest
 # tools, the runtime its init calls (/usr/lib/kw/) and the overlay root's
 # boot logic come from the base. An `apk add` that was cut off needs no
 # cleanup: run it again, and apk replaces what it left. The files unkernel
-# adds are in rootfs/, at their installed paths (guest/lib/stage.sh:
-# install_tree).
+# adds are in rootfs/, at their installed paths (tools/install-tree.sh).
 #
 #   /sbin/init                busybox init (the minirootfs's), etc/inittab:
 #                             the kw layer's rc, welcome and net (/usr/lib/kw/),
-#                             the qemu-user binfmt formats, a shell on hvc0
-#                             and kwtty serve (respawned); the layer's
-#                             shutdown at poweroff
+#                             the qemu-user binfmt formats (riscv64, arm), a
+#                             shell on hvc0 and kwtty serve (respawned); the
+#                             layer's shutdown at poweroff
+#   /lib/ld-musl-x86_64.so.1, /lib64/ld-linux-x86-64.so.2,
+#   /lib/ld-musl-i386.so.1, /lib/ld-linux.so.2
+#                             links to stand-in loaders (/usr/lib/kw/x86/
+#                             ld-ARCH) until the first dynamic x86 program
+#                             makes the x86 root /usr/lib/kw-ARCH
+#                             (/usr/lib/kw/x86/install) and links them there
 #   /usr/lib/kw-distro        "alpine"
 #   /usr/lib/kw-image         alpine-<version>-<hash of the tree>
 #   doas, doas-sudo-shim      `sudo` (pinned in pins.sh: ALPINE_APKS), which
@@ -62,6 +68,12 @@ install_tree "$here/rootfs" "$stage"
 chmod 400 "$stage/etc/doas.d/kw-user.conf"
 install_common "$stage"
 echo 'hvc0' >> "$stage/etc/securetty"
+# x86 programs run on the kernel's x86 front end; a dynamic one finds a
+# stand-in at its loader's path until /usr/lib/kw/x86/install has made an
+# x86 root and linked the loader paths to it.
+[ ! -e "$stage/lib64" ] || { echo "alpine: expected no /lib64" >&2; exit 1; }
+install_x86_ld "$stage" x86_64:/lib/ld-musl-x86_64.so.1 x86_64:/lib64/ld-linux-x86-64.so.2 \
+	i386:/lib/ld-musl-i386.so.1 i386:/lib/ld-linux.so.2
 
 # --- doas and sudo ---------------------------------------------------------------
 # The image's apk installs the pinned packages (signed: it checks them

@@ -45,6 +45,9 @@ internal static class AddressPolicy
         if (a == 0 || a == 127 || a >= 224) return AddressClass.Denied;        // "this network", loopback, multicast, reserved, broadcast
         if ((ip & 0xFFFF0000) == 0xA9FE0000) return AddressClass.Denied;      // 169.254/16 link-local (instance metadata)
         if ((ip & 0xFFFFFF00) == 0xC0000000) return AddressClass.Denied;      // 192.0.0/24 IETF protocol assignments
+        // 192.0.2/24 and 203.0.113/24 documentation. Not the third such range, 198.51.100/24: NetRoutes
+        // gives its addresses to routed names, and the guest dials them.
+        if ((ip & 0xFFFFFF00) is 0xC0000200 or 0xCB007100) return AddressClass.Denied;
         if ((ip & 0xFFFFFF00) == 0xC0586300) return AddressClass.Denied;      // 192.88.99/24 6to4 relay anycast
         if ((ip & 0xFFFE0000) == 0xC6120000) return AddressClass.Denied;      // 198.18/15 benchmarking
         if (a == 10) return AddressClass.Private;                              // 10/8

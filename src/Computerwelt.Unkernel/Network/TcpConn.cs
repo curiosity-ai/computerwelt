@@ -380,6 +380,12 @@ internal sealed class TcpConn : INetConnectionEvents
             }
             needAck = true;
         }
+        else if (SeqLt(seq, _rcvNxt))
+        {
+            // No data, below the window: a keepalive or a zero-window probe, which the sender
+            // repeats, and then resets the connection, until it is answered (RFC 9293, 3.10.7.4).
+            needAck = true;
+        }
         uint before = _sndNxt;
         Flush();
         if (needAck && _sndNxt == before) SendAck();

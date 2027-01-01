@@ -209,8 +209,17 @@ pub fn kind(comptime h: ops.H, gen: Gen, opt: Opt) !void {
         }
         const T = &p.m[0];
         const Rf = &p.m[1];
-        const kt = T.run(opt.budget);
-        const kr = Rf.runRef(opt.budget);
+        var kt = T.run(opt.budget);
+        var kr = Rf.runRef(opt.budget);
+        // An access through a misaligned SP: align it and go on, as long as
+        // both agree.
+        while (kt == mach.EV_MISALIGNED and kr == kt and T.cpu.ev.addr == T.regs.sp and Rf.cpu.ev.addr == T.regs.sp and
+            T.regs.sp & 15 != 0 and Rf.regs.sp == T.regs.sp and T.regs.pc == Rf.regs.pc and T.cpu.icount == Rf.cpu.icount and T.cpu.icount < opt.budget)
+        {
+            for (&p.m) |*m| m.regs.sp &= ~@as(u64, 15);
+            kt = T.run(opt.budget);
+            kr = Rf.runRef(opt.budget);
+        }
         var bad = kt != kr or T.cpu.icount != Rf.cpu.icount or !std.mem.eql(u8, std.mem.asBytes(&T.regs), std.mem.asBytes(&Rf.regs));
         if (kt != mach.EV_BUDGET and !std.mem.eql(u8, std.mem.asBytes(&T.cpu.ev), std.mem.asBytes(&Rf.cpu.ev))) bad = true;
         if (!std.mem.eql(u8, T.mem[0..@intCast(T.next)], Rf.mem[0..@intCast(Rf.next)])) bad = true;
@@ -221,7 +230,7 @@ pub fn kind(comptime h: ops.H, gen: Gen, opt: Opt) !void {
             T.cpu.priv.a64.excl_val2 != Rf.cpu.priv.a64.excl_val2) bad = true;
         // What was decoded and compiled.
         const arena = T.cpu.opArena(ops.Op);
-        for (&T.cpu.priv.blocks) |*b| {
+        for (T.cpu.blocks()) |*b| {
             if (b.pc == std.math.maxInt(u64)) continue;
             const o = arena[b.op..][0..b.n];
             var u: usize = 0;

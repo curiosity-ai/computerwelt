@@ -93,6 +93,10 @@ export class ConsoleOutput {
 					if (this.#closed || this.#ended()) c.close();
 					else this.#controller = c;
 				},
+				// The reader left (a break, cancel(), an aborted pipe): enqueue() would throw into the kernel's write.
+				cancel: () => {
+					this.#controller = undefined;
+				},
 			});
 		}
 		return this.#stream;

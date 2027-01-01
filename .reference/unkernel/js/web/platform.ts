@@ -10,25 +10,22 @@
 // or a worker of the caller's own; never on the page's main thread
 // (webCpuBlocker()).
 // The entry (web.ts, or the page's web/src/sdk.ts) passes the
-// default kernel's URL, the GL renderer's and the Vulkan translator's (web.ts only), so
+// default kernel's URL and those of the graphics renderers' files, so
 // `new URL(..., import.meta.url)` stays in it.
 
-import type { GlModuleSource } from "../core/gl.ts";
 import type { Platform } from "../core/instance.ts";
-import type { VkPlatform } from "../core/vk.ts";
+import type { GxAssets } from "../core/gx.ts";
 import { DEFAULT_MEMORY_FALLBACK_MIB, autoMemoryMiB } from "./memory.ts";
 import { spawnWebCpu, webCpuBlock } from "./cpu.ts";
 import { webDevices } from "./devices.ts";
 import { loadTailscale } from "../core/tailscale-load.ts";
 import { spawnWebWorker } from "./worker.ts";
 
-export function webPlatform(defaultKernel: URL, gl?: GlModuleSource, vk?: VkPlatform): Platform {
+export function webPlatform(defaultKernel: URL, gx?: GxAssets): Platform {
 	return {
 		defaultKernel: () => defaultKernel,
-		// The `gl` option's renderer (virgl.mjs and virgl.wasm), loaded only when asked for.
-		glModule: gl && (() => gl),
-		// The `vk` option's renderer and its translator (kwvk-naga.wasm), loaded only at the guest's first Vulkan instance.
-		vk: vk && (() => vk),
+		// The graphics renderers' files, each loaded only on the guest's first use of it.
+		gx: gx && (() => gx),
 		defaultMemoryMiB: () => autoMemoryMiB().mib,
 		defaultMemoryFallbackMiB: [...DEFAULT_MEMORY_FALLBACK_MIB],
 		spawnWorker: spawnWebWorker,

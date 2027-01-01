@@ -78,6 +78,8 @@ async function run(kernelPath: string, initrdPath: string, cmdline = "console=hv
 		}),
 		wasm_dump_stacktrace: () => {},
 		wasm_snapshot_point: () => -95, // EOPNOTSUPP; called only after IRQ 8, which this host never raises
+		wasm_sync_begin: () => {}, // called only after IRQ 4, which this host never raises
+		wasm_sync_end: () => {},
 		wasm_driver_console_size: () => 0,
 		wasm_driver_block_info: () => -ENODEV,
 		wasm_driver_block_submit: () => -ENODEV,

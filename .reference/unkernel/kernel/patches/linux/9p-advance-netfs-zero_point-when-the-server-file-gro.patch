@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Quake <quake@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 15:48:05 +0900
+Subject: [PATCH] 9p: advance netfs zero_point when the server file grows
+
+When a 9p server extends a file out-of-band, v9fs_stat2inode_dotl() and
+v9fs_stat2inode() refresh i_size and netfs remote_i_size, but leave
+netfs zero_point at the earlier size. netfs treats reads at or past
+zero_point as holes and fills them with zero bytes without issuing a
+Tread to the server, so newly appended bytes read back as NULs until the
+inode is evicted and re-read.
+
+Advance netfs zero_point to the reported server size whenever the server
+size exceeds the current zero_point.
+---
+ fs/9p/vfs_inode.c      | 2 ++
+ fs/9p/vfs_inode_dotl.c | 4 ++++
+ 2 files changed, 6 insertions(+)
+
+diff --git a/fs/9p/vfs_inode.c b/fs/9p/vfs_inode.c
+--- a/fs/9p/vfs_inode.c
++++ b/fs/9p/vfs_inode.c
+@@ -1171,6 +1171,8 @@ v9fs_stat2inode(struct p9_wstat *stat, struct inode *inode,
+ 
+ 	spin_lock(&inode->i_lock);
+ 	netfs_write_remote_i_size(inode, stat->length);
++	if (netfs_read_zero_point(inode) < stat->length)
++		netfs_write_zero_point(inode, stat->length);
+ 	if (!(flags & V9FS_STAT2INODE_KEEP_ISIZE))
+ 		i_size_write(inode, stat->length);
+ 	/* not real number of blocks, but 512 byte ones ... */
+diff --git a/fs/9p/vfs_inode_dotl.c b/fs/9p/vfs_inode_dotl.c
+--- a/fs/9p/vfs_inode_dotl.c
++++ b/fs/9p/vfs_inode_dotl.c
+@@ -668,6 +668,8 @@ v9fs_stat2inode_dotl(struct p9_stat_dotl *stat, struct inode *inode,
+ 
+ 		spin_lock(&inode->i_lock);
+ 		netfs_write_remote_i_size(inode, stat->st_size);
++		if (netfs_read_zero_point(inode) < stat->st_size)
++			netfs_write_zero_point(inode, stat->st_size);
+ 		if (!(flags & V9FS_STAT2INODE_KEEP_ISIZE))
+ 			i_size_write(inode, stat->st_size);
+ 		inode->i_blocks = stat->st_blocks;
+@@ -700,6 +702,8 @@ v9fs_stat2inode_dotl(struct p9_stat_dotl *stat, struct inode *inode,
+ 		if (!(flags & V9FS_STAT2INODE_KEEP_ISIZE) &&
+ 		    stat->st_result_mask & P9_STATS_SIZE) {
+ 			netfs_write_remote_i_size(inode, stat->st_size);
++			if (netfs_read_zero_point(inode) < stat->st_size)
++				netfs_write_zero_point(inode, stat->st_size);
+ 			i_size_write(inode, stat->st_size);
+ 		}
+ 		if (stat->st_result_mask & P9_STATS_BLOCKS)

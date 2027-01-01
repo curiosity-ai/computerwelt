@@ -24,9 +24,9 @@ public class SmpModuleTests
         // What js/core/kpatch.ts smpKernelFromBundle makes of the committed bundle (kernel/unkernel.wasm).
         // A checkout that embeds a fresh local build (artifacts/kernel/unkernel.wasm) has another
         // bundle, so the pin applies only to the committed one.
-        const string PinnedBundle = "5b95c1cdba6d4f1bed90e3cd2a46d1f15e1fa176bd48685c75527670b5c5668f";
+        const string PinnedBundle = "7e20e42c683ac8833aa6e704ac9fcc181ecb2683d9550f86b64e8aac3bd40759";
         if (Convert.ToHexStringLower(SHA256.HashData(up.WireBytes)) == PinnedBundle)
-            Assert.Equal("9467c61c18b5b2f8b740dd092380807247accb6acc7b8c9555067d8e576ea0c3",
+            Assert.Equal("d02b593aa04e919df132478ee9d31a345baf29036352fe816a68796610dc8edc",
                 Convert.ToHexStringLower(SHA256.HashData(smp.WireBytes)));
         Assert.Equal(up.BundledCmdline, smp.BundledCmdline);
     }
@@ -77,19 +77,24 @@ public class SmpModuleTests
     }
 
     /// <summary>
-    /// Each CPU past the first takes 48 MiB of guest memory for kwemu's state: more CPUs than the
+    /// Each CPU past the first takes 12 MiB of guest memory for kwemu's state (more with larger code caches): more CPUs than the
     /// memory holds left the guest kernel out of memory at boot, so they are capped, and said so.
     /// </summary>
     [Fact]
     public void CpuLimit_CapsCpusByMemory()
     {
-        (int cpus, CpuLimit? limit, string log) = Offered(new KernelOptions { Cpus = 4, MemoryMiB = 200 });
+        (int cpus, CpuLimit? limit, string log) = Offered(new KernelOptions { Cpus = 4, MemoryMiB = 72 });
         Assert.Equal(3, cpus);
         Assert.Equal(new CpuLimit(4, CpuLimitReason.Memory), limit);
         Assert.Equal("memory", limit!.ReasonName);
-        Assert.Contains("[host] 4 CPUs asked: 200 MiB of memory holds kwemu's state for 3", log, StringComparison.Ordinal);
-        Assert.Equal(1, Kernel.CpusThatFit(64));
-        Assert.Equal(4, Kernel.CpusThatFit(256));
+        Assert.Contains("[host] 4 CPUs asked: 72 MiB of memory holds kwemu's state for 3", log, StringComparison.Ordinal);
+        Assert.Equal(1, Kernel.CpusThatFit(48));
+        Assert.Equal(2, Kernel.CpusThatFit(64));
+        Assert.Equal(4, Kernel.CpusThatFit(84));
+        Assert.Equal(16, Kernel.CpusThatFit(228));
+        (cpus, limit, log) = Offered(new KernelOptions { Cpus = 4, MemoryMiB = 117, CodeCacheMiB = 24 });
+        Assert.Equal(3, cpus);
+        Assert.Contains("each CPU past the first takes 27 MiB", log, StringComparison.Ordinal);
     }
 
     /// <summary>

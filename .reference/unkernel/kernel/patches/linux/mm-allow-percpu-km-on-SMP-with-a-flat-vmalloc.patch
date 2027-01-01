@@ -44,7 +44,7 @@ small.
 diff --git a/mm/Kconfig b/mm/Kconfig
 --- a/mm/Kconfig
 +++ b/mm/Kconfig
-@@ -1041,12 +1041,16 @@ config VMALLOC_FLAT
+@@ -1036,12 +1036,16 @@ config VMALLOC_FLAT
  	bool
  
  #
@@ -313,7 +313,7 @@ diff --git a/mm/percpu-vm.c b/mm/percpu-vm.c
 diff --git a/mm/percpu.c b/mm/percpu.c
 --- a/mm/percpu.c
 +++ b/mm/percpu.c
-@@ -1739,6 +1739,7 @@ void __percpu *pcpu_alloc_noprof(size_t size, size_t align, bool reserved,
+@@ -1737,6 +1737,7 @@ void __percpu *pcpu_alloc_noprof(size_t size, size_t align, bool reserved,
  	gfp_t pcpu_gfp;
  	bool is_atomic;
  	bool do_warn;
@@ -321,7 +321,7 @@ diff --git a/mm/percpu.c b/mm/percpu.c
  	struct obj_cgroup *objcg = NULL;
  	static atomic_t warn_limit = ATOMIC_INIT(10);
  	struct pcpu_chunk *chunk, *next;
-@@ -1836,6 +1837,8 @@ void __percpu *pcpu_alloc_noprof(size_t size, size_t align, bool reserved,
+@@ -1834,6 +1835,8 @@ void __percpu *pcpu_alloc_noprof(size_t size, size_t align, bool reserved,
  			off = pcpu_alloc_area(chunk, bits, bit_align, off);
  			if (off >= 0) {
  				pcpu_reintegrate_chunk(chunk);
@@ -330,7 +330,7 @@ diff --git a/mm/percpu.c b/mm/percpu.c
  				goto area_found;
  			}
  		}
-@@ -1850,7 +1853,27 @@ void __percpu *pcpu_alloc_noprof(size_t size, size_t align, bool reserved,
+@@ -1848,7 +1851,27 @@ void __percpu *pcpu_alloc_noprof(size_t size, size_t align, bool reserved,
  
  	/* No space left.  Create a new chunk. */
  	if (list_empty(&pcpu_chunk_lists[pcpu_free_slot])) {
@@ -359,7 +359,7 @@ diff --git a/mm/percpu.c b/mm/percpu.c
  		if (!chunk) {
  			err = "failed to allocate new chunk";
  			goto fail;
-@@ -3392,6 +3415,7 @@ unsigned long pcpu_nr_pages(void)
+@@ -3387,6 +3410,7 @@ unsigned long pcpu_nr_pages(void)
  static int __init percpu_enable_async(void)
  {
  	pcpu_async_enabled = true;

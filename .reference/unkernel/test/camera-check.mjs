@@ -56,7 +56,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { findChrome, sleep, startServer } from "../web/test/lib.mjs";
-import { annexBUnits, parseSps, unescapeRbsp } from "../js/core/va-h264.ts";
+import { annexBUnits, parseSps, unescapeRbsp } from "../graphics/js/va-h264.ts";
 
 const args = process.argv.slice(2);
 const opt = (n, d) => (args.includes(n) ? args[args.indexOf(n) + 1] : d);

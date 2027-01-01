@@ -33,9 +33,9 @@ calls.
 
 Signed-off-by: Pooya Parsa <pooya@pi0.io>
 ---
- arch/wasm/configs/kw_defconfig  | 289 ++++++++++++++++++++++++++++++++
- arch/wasm/configs/kw_smp.config |  47 ++++++
- 2 files changed, 336 insertions(+)
+ arch/wasm/configs/kw_defconfig  | 295 ++++++++++++++++++++++++++++++++
+ arch/wasm/configs/kw_smp.config |  49 ++++++
+ 2 files changed, 344 insertions(+)
  create mode 100644 arch/wasm/configs/kw_defconfig
  create mode 100644 arch/wasm/configs/kw_smp.config
 
@@ -43,10 +43,12 @@ diff --git a/arch/wasm/configs/kw_defconfig b/arch/wasm/configs/kw_defconfig
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/configs/kw_defconfig
-@@ -0,0 +1,289 @@
-+# unkernel: wasm64 kernel, emulated arm64 user mode (kwemu)
+@@ -0,0 +1,295 @@
++# unkernel: wasm64 kernel, emulated arm64 and x86-64 user mode (kwemu)
 +# CONFIG_LOCALVERSION_AUTO is not set
 +CONFIG_DEFAULT_HOSTNAME="unkernel"
++# x86-64 programs as their own tasks, beside arm64 (x86_*.c)
++CONFIG_WASM_X86=y
 +CONFIG_SYSVIPC=y
 +CONFIG_POSIX_MQUEUE=y
 +CONFIG_NO_HZ_IDLE=y
@@ -333,15 +335,21 @@ new file mode 100644
 +# CONFIG_SECTION_MISMATCH_WARN_ONLY is not set
 +# CONFIG_RUNTIME_TESTING_MENU is not set
 +# CONFIG_DEBUG_MISC is not set
++
++# 256 KiB pageblocks, not 4 MiB: a CMA area (the reserve of kwemu's caches,
++# arch/wasm/mm/tlb.c) is whole pageblocks
++CONFIG_PAGE_BLOCK_MAX_ORDER=6
 diff --git a/arch/wasm/configs/kw_smp.config b/arch/wasm/configs/kw_smp.config
 new file mode 100644
 --- /dev/null
 +++ b/arch/wasm/configs/kw_smp.config
-@@ -0,0 +1,47 @@
+@@ -0,0 +1,49 @@
 +# unkernel SMP build: merged over kw_defconfig (make kw_defconfig kw_smp.config).
 +# One wasm instance per CPU on a shared memory; see arch/wasm/Kconfig, SMP.
 +CONFIG_SMP=y
 +CONFIG_NR_CPUS=16
++# One per CPU: the reserve of kwemu's caches (arch/wasm/mm/tlb.c)
++CONFIG_CMA_AREAS=16
 +
 +# A Kubernetes node (k3s refuses to start without cpuset, which needs SMP),
 +# so only this kernel pays for it (+128 KB gzip, 8 bytes of struct page per

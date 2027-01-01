@@ -7,33 +7,36 @@ FUSE maps READDIR and READDIRPLUS replies with vm_map_ram(). The bulk
 page allocator may return scattered pages, which VMALLOC_FLAT cannot
 map. The directory read then fails with ENOMEM despite free memory.
 
-Use one page for the reply with VMALLOC_FLAT. Subsequent getdents calls
-continue from the last accepted directory offset. A server that allows
-names longer than about 4000 bytes (name_max above a page) cannot fit
-such an entry in one page; that is left for a contiguous allocation.
+Use one page for the reply with VMALLOC_FLAT, also as the least the
+allocator must get. Subsequent getdents calls continue from the last
+accepted directory offset. A server that allows names longer than about
+4000 bytes (name_max above a page) cannot fit such an entry in one page;
+that is left for a contiguous allocation.
 ---
- fs/fuse/readdir.c | 9 +++++++--
- 1 file changed, 7 insertions(+), 2 deletions(-)
+ fs/fuse/readdir.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
 
 diff --git a/fs/fuse/readdir.c b/fs/fuse/readdir.c
 --- a/fs/fuse/readdir.c
 +++ b/fs/fuse/readdir.c
-@@ -389,11 +389,16 @@ static int fuse_readdir_uncached(struct file *file, struct dir_context *ctx)
- 	struct fuse_io_args ia = {};
- 	struct fuse_args_pages *ap = &ia.ap;
- 	void *buf;
--	size_t bufsize = clamp((unsigned int) ctx->count, PAGE_SIZE, fc->max_pages << PAGE_SHIFT);
-+	size_t bufsize = PAGE_SIZE;
+@@ -397,11 +397,18 @@ static int fuse_readdir_uncached(struct file *file, struct dir_context *ctx)
+ 	/* Room for the largest entry the server may send, a direntplus. */
+ 	size_t minsize = max(PAGE_SIZE,
+ 			     FUSE_DIRENT_ALIGN(FUSE_NAME_OFFSET_DIRENTPLUS + fc->name_max));
+-	size_t bufsize = clamp((unsigned int) ctx->count, minsize, fc->max_pages << PAGE_SHIFT);
++	size_t bufsize;
  	u64 attr_version = 0, evict_ctr = 0;
  	bool locked;
--	struct page **pages = fuse_readdir_alloc_buf(ap, &bufsize);
+-	struct page **pages = fuse_readdir_alloc_buf(ap, &bufsize, minsize);
 +	struct page **pages;
  
-+	/* Flat vmalloc can only map physically contiguous pages. */
-+	if (!IS_ENABLED(CONFIG_VMALLOC_FLAT))
-+		bufsize = clamp((unsigned int) ctx->count, PAGE_SIZE,
++	/* Flat vmalloc can only map physically contiguous pages: one page. */
++	if (IS_ENABLED(CONFIG_VMALLOC_FLAT))
++		minsize = bufsize = PAGE_SIZE;
++	else
++		bufsize = clamp((unsigned int) ctx->count, minsize,
 +				fc->max_pages << PAGE_SHIFT);
-+	pages = fuse_readdir_alloc_buf(ap, &bufsize);
++	pages = fuse_readdir_alloc_buf(ap, &bufsize, minsize);
  	if (!pages)
  		return -ENOMEM;
  

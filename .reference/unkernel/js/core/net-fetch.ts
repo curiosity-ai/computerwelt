@@ -20,7 +20,7 @@
 // BASE/path?q) and forwards only the headers in FORWARD_HEADERS; a
 // function route gets a Request with the guest's headers.
 
-import type { NetBackend, NetConnection, NetConnectionEvents, NetDatagramEvents, NetDatagramSocket } from "./net.ts";
+import { refusedConnection as refused, type NetBackend, type NetConnection, type NetConnectionEvents, type NetDatagramEvents, type NetDatagramSocket } from "./net.ts";
 
 /** A base URL (prefix rewrite) or a handler. */
 export type FetchRoute = string | ((req: Request) => Response | Promise<Response>);
@@ -74,13 +74,6 @@ interface Req {
 	/** Its fetch, once started (prefetch), and what aborts it. */
 	pending?: Promise<Response>;
 	ctl?: AbortController;
-}
-
-/** A refused connection: onClose with an error, asynchronously. */
-function refused(ev: NetConnectionEvents, why: string): NetConnection {
-	let dead = false;
-	queueMicrotask(() => { if (!dead) ev.onClose(new Error(why)); });
-	return { write() {}, end() {}, destroy() { dead = true; }, pause() {}, resume() {}, buffered: 0 };
 }
 
 function parseHead(head: string): Req {

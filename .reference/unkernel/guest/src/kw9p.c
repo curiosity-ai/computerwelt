@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <linux/vm_sockets.h>
+#include "kwconnect.h"
 
 #define KW9P_PORT 564
 #define KW9P_OPTIONS "cache=readahead,metatimeout=1000,noxattr,access=client,msize=131072"
@@ -70,7 +71,6 @@ static int mkdirs(char *path)
 
 int main(int argc, char **argv)
 {
-	struct sockaddr_vm a = { .svm_family = AF_VSOCK, .svm_cid = VMADDR_CID_HOST, .svm_port = KW9P_PORT };
 	const char *name, *dir;
 	char data[256], source[128], path[4096];
 	unsigned long flags = 0;
@@ -98,10 +98,8 @@ int main(int argc, char **argv)
 		return fail("already a mount point:", dir);
 	}
 
-	s = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+	s = kw_connect(VMADDR_CID_HOST, KW9P_PORT);
 	if (s < 0)
-		return fail("socket", NULL);
-	if (connect(s, (struct sockaddr *)&a, sizeof(a)))
 		return fail("connect to the host's 9p server", NULL);
 	snprintf(data, sizeof(data), "trans=fd,rfdno=%d,wfdno=%d,version=9p2000.L,aname=%s," KW9P_OPTIONS, s, s, name);
 	snprintf(source, sizeof(source), "kw9p:%s", name);

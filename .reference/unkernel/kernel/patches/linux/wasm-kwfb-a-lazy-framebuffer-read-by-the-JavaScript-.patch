@@ -59,8 +59,8 @@ as on UP while it runs.
 ---
  drivers/video/fbdev/Kconfig  |  10 +
  drivers/video/fbdev/Makefile |   1 +
- drivers/video/fbdev/kwfb.c   | 413 +++++++++++++++++++++++++++++++++++
- 3 files changed, 424 insertions(+)
+ drivers/video/fbdev/kwfb.c   | 465 +++++++++++++++++++++++++++++++++++
+ 3 files changed, 476 insertions(+)
  create mode 100644 drivers/video/fbdev/kwfb.c
 
 diff --git a/drivers/video/fbdev/Kconfig b/drivers/video/fbdev/Kconfig
@@ -95,7 +95,7 @@ diff --git a/drivers/video/fbdev/kwfb.c b/drivers/video/fbdev/kwfb.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/video/fbdev/kwfb.c
-@@ -0,0 +1,413 @@
+@@ -0,0 +1,465 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwfb: a framebuffer whose pixels the JavaScript host (unkernel) reads
@@ -127,11 +127,13 @@ new file mode 100644
 + * wants the host page to show through: a program that leaves X at 0 is
 + * then invisible. A program may ask for another size with
 + * FBIOPUT_VSCREENINFO; the buffer is then reallocated, which is allowed
-+ * only while the caller's open file is the only one and nothing is mapped
-+ * (-EBUSY otherwise, unless the size does not change). fbdev maps under
-+ * info->mm_lock, not info->lock, so the mode change checks the mappings
-+ * and switches the buffer under mm_lock too. Other depths are adjusted to
-+ * 32 bpp, as fbdev's check_var does with unsupported values.
++ * only while the caller's open file is the only one, nothing is mapped and
++ * no read() or write() is under way (-EBUSY otherwise, unless the size does
++ * not change). fbdev maps under info->mm_lock, not info->lock, and reads
++ * and writes under neither, so kwfb counts these under mm_lock, and the
++ * mode change checks both counts and switches the buffer under mm_lock too.
++ * Other depths are adjusted to 32 bpp, as fbdev's check_var does with
++ * unsupported values.
 + *
 + * The buffer is one physically contiguous allocation (alloc_pages_exact).
 + * The kernel runs in the direct map (virtual == physical == Wasm linear
@@ -231,6 +233,7 @@ new file mode 100644
 +	unsigned int users;	/* open files, under info->lock */
 +	bool claimed;		/* a user open file exists, under info->lock */
 +	atomic_t maps;		/* user mappings of the buffer */
++	unsigned int io;	/* reads and writes under way, under info->mm_lock */
 +	void *pixels;
 +	size_t alloc;		/* bytes allocated (page aligned) */
 +	u32 width, height;
@@ -366,20 +369,25 @@ new file mode 100644
 +	return 0;
 +}
 +
++/* Under info->mm_lock: the buffer is in use and must stay. */
++static bool kwfb_busy(void)
++{
++	return atomic_read(&kwfb.maps) || kwfb.io;
++}
++
 +/* FBIOPUT_VSCREENINFO, under info->lock: adjust @var to what can be set. */
 +static int kwfb_check_var(struct fb_var_screeninfo *var, struct fb_info *info)
 +{
 +	u32 w = var->xres, h = var->yres;
-+
-+	int maps;
++	bool busy;
 +
 +	kwfb_fit(&w, &h);
 +	if (w != kwfb.width || h != kwfb.height) {
 +		/* An mmap that has begun (under mm_lock) has counted itself after it. */
 +		mutex_lock(&info->mm_lock);
-+		maps = atomic_read(&kwfb.maps);
++		busy = kwfb_busy();
 +		mutex_unlock(&info->mm_lock);
-+		if (kwfb.users > 1 || maps)
++		if (kwfb.users > 1 || busy)
 +			return -EBUSY;
 +	}
 +	kwfb_set_var(var, w, h);
@@ -397,12 +405,13 @@ new file mode 100644
 +		return 0;
 +	/*
 +	 * check_var said: only our file is open. fb_mmap() holds mm_lock, not
-+	 * info->lock, so hold it across the map check, the allocation and the
-+	 * switch: an mmap then either counts itself first (-EBUSY here) or
-+	 * maps the new buffer.
++	 * info->lock, and so do kwfb_read() and kwfb_write() to count
++	 * themselves, so hold it across the check, the allocation and the
++	 * switch: each then either counts itself first (-EBUSY here) or uses
++	 * the new buffer.
 +	 */
 +	mutex_lock(&info->mm_lock);
-+	if (atomic_read(&kwfb.maps))
++	if (kwfb_busy())
 +		err = -EBUSY;
 +	else if (!(p = kwfb_alloc(w, h, &size)))
 +		err = -ENOMEM;
@@ -410,6 +419,48 @@ new file mode 100644
 +		kwfb_install(info, p, size, w, h);
 +	mutex_unlock(&info->mm_lock);
 +	return err;
++}
++
++/*
++ * fbdev calls fb_read and fb_write without a lock, and their user copies may
++ * sleep in a fault. Count them, so that no mode change frees the buffer
++ * meanwhile. mm_lock is not held across the copy: it nests inside mmap_lock
++ * (fb_mmap()), which the fault takes.
++ */
++static void kwfb_io_begin(struct fb_info *info)
++{
++	mutex_lock(&info->mm_lock);
++	kwfb.io++;
++	mutex_unlock(&info->mm_lock);
++}
++
++static void kwfb_io_end(struct fb_info *info)
++{
++	mutex_lock(&info->mm_lock);
++	kwfb.io--;
++	mutex_unlock(&info->mm_lock);
++}
++
++static ssize_t kwfb_read(struct fb_info *info, char __user *buf, size_t count,
++			 loff_t *ppos)
++{
++	ssize_t ret;
++
++	kwfb_io_begin(info);
++	ret = fb_sys_read(info, buf, count, ppos);
++	kwfb_io_end(info);
++	return ret;
++}
++
++static ssize_t kwfb_write(struct fb_info *info, const char __user *buf,
++			  size_t count, loff_t *ppos)
++{
++	ssize_t ret;
++
++	kwfb_io_begin(info);
++	ret = fb_sys_write(info, buf, count, ppos);
++	kwfb_io_end(info);
++	return ret;
 +}
 +
 +static void kwfb_vm_open(struct vm_area_struct *vma)
@@ -453,7 +504,8 @@ new file mode 100644
 +	.owner		= THIS_MODULE,
 +	.fb_open	= kwfb_open,
 +	.fb_release	= kwfb_release,
-+	__FB_DEFAULT_SYSMEM_OPS_RDWR,
++	.fb_read	= kwfb_read,
++	.fb_write	= kwfb_write,
 +	.fb_check_var	= kwfb_check_var,
 +	.fb_set_par	= kwfb_set_par,
 +	.fb_mmap	= kwfb_mmap,

@@ -1,4 +1,4 @@
-// Port of the host half of js/core/vk.ts: guest Vulkan.
+// Port of the host half of graphics/js/vk.ts: guest Vulkan.
 //
 //   guest app -> Vulkan loader -> libvulkan_kw.so (the guest's ICD)
 //          -> AF_VSOCK, host CID 2, port 1018, one stream per VkInstance

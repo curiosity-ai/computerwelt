@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
-// nodeFs(): a host directory as an Fs (core/fs.ts), on node:fs/promises,
-// for vm.mount() and the CLI's --mount.
+// nodeFs(): a host directory as an Fs (core/fs.ts), on node:fs (sync hot path
+// for local metadata and positional fd I/O; async fsync and node:fs/promises
+// behind SwapLock for link/rename/remove/symlink), for vm.mount() and --mount.
+// The sync calls block the Node thread while a slow or hung host mount (NFS,
+// sshfs, FUSE) does not answer, and requestTimeout does not cover them.
 //
 //   await vm.mount("/work", nodeFs("./project"));
 //   await vm.mount("/ref", nodeFs("/usr/share/doc"), { readOnly: true });
@@ -11,11 +14,10 @@
 // `dir` when it is walked. Symlinks are listed and read as symlinks (lstat,
 // readlink) and never followed here: the guest resolves them itself,
 // inside its own tree. Opens use O_NOFOLLOW, and O_NONBLOCK so that a FIFO
-// in the tree cannot block a libuv thread (anything but a regular file
-// refuses to open). A hard link checks every directory on both its paths
-// and that its source is a regular file (Darwin's link(2) follows a
-// symlink), and no rename, remove or symlink in the directory runs during
-// it (SwapLock).
+// in the tree cannot block open (anything but a regular file refuses to
+// open). A hard link checks every directory on both its paths and that its
+// source is a regular file (Darwin's link(2) follows a symlink), and no
+// rename, remove or symlink in the directory runs during it (SwapLock).
 //
 // A path is only below `dir` if no directory on it is a symlink. The guest
 // could otherwise keep a fid, remove its directory, and put a symlink out
@@ -37,7 +39,10 @@
 // that are not UTF-8 are left out of listings (the guest could not name
 // them).
 
-import { constants, realpathSync } from "node:fs";
+import {
+	chmodSync, closeSync, constants, fchmodSync, fstatSync, fsync, ftruncateSync, futimesSync, lstatSync, lutimesSync, mkdirSync,
+	openSync, readdirSync, readlinkSync, readSync, realpathSync, statfsSync, utimesSync, writeSync,
+} from "node:fs";
 import * as fsp from "node:fs/promises";
 import path from "node:path";
 import { FsError, type Fs, type FsAttr, type FsDirEntry, type FsFile, type FsStatFs } from "../core/fs.ts";
@@ -48,7 +53,7 @@ const O_NONBLOCK = constants.O_NONBLOCK ?? 0;
 const utf8 = new TextDecoder("utf-8", { fatal: true });
 const WINDOWS = path.sep === "\\";
 
-type BigStats = Awaited<ReturnType<typeof fsp.lstat>> & { ino: bigint; dev: bigint; mtimeNs: bigint; atimeNs: bigint; ctimeNs: bigint; size: bigint; nlink: bigint; mode: bigint };
+type BigStats = ReturnType<typeof lstatSync> & { ino: bigint; dev: bigint; mtimeNs: bigint; atimeNs: bigint; ctimeNs: bigint; size: bigint; nlink: bigint; mode: bigint };
 
 /**
  * The permission bits the guest sees for a host file of this type and
@@ -82,6 +87,7 @@ function attrOf(st: BigStats): FsAttr {
 }
 
 const lstat = (p: string) => fsp.lstat(p, { bigint: true }) as Promise<BigStats>;
+const lstatNow = (p: string) => lstatSync(p, { bigint: true }) as BigStats;
 
 /** How long a hard link, or a rename, remove or symlink, waits for the other kind (SwapLock), and a link may hold the lock, in ms. */
 const SWAP_LOCK_MS = 10_000;
@@ -155,54 +161,71 @@ async function realParents(root: string, rp: string, p: string): Promise<void> {
 	}
 }
 
-/** An open host file for the guest: positional reads and writes on one FileHandle (it survives renames and unlink). */
-function openFile(fh: fsp.FileHandle, writable: boolean): FsFile {
+/** An open host file for the guest: positional reads and writes on one fd (it survives renames and unlink). */
+function openFile(fd: number, writable: boolean): FsFile {
+	let closed = false;
+	const check = () => {
+		if (closed) throw new FsError("EBADF", "file closed");
+	};
 	return {
-		async read(offset, length) {
+		read(offset, length) {
+			check();
 			const buf = new Uint8Array(length);
 			let n = 0;
 			while (n < length) {
-				const { bytesRead } = await fh.read(buf, n, length - n, offset + n);
+				const bytesRead = readSync(fd, buf, n, length - n, offset + n);
 				if (!bytesRead) break;
 				n += bytesRead;
 			}
 			return n === length ? buf : buf.subarray(0, n);
 		},
-		write: writable ? async (offset, data) => {
+		write: writable ? (offset, data) => {
+			check();
 			let n = 0;
 			while (n < data.length) {
-				const { bytesWritten } = await fh.write(data, n, data.length - n, offset + n);
+				const bytesWritten = writeSync(fd, data, n, data.length - n, offset + n);
 				if (!bytesWritten) throw new FsError("EIO", "a write wrote nothing");
 				n += bytesWritten;
 			}
 			return n;
 		} : undefined,
-		getattr: async () => attrOf((await fh.stat({ bigint: true })) as BigStats),
-		async setattr(attr) {
+		getattr: () => {
+			check();
+			return attrOf(fstatSync(fd, { bigint: true }) as BigStats);
+		},
+		setattr(attr) {
+			check();
 			if (attr.size !== undefined) {
 				if (!writable) throw new FsError("EBADF");
-				await fh.truncate(attr.size);
+				ftruncateSync(fd, attr.size);
 			}
-			if (attr.mode !== undefined) await fh.chmod(attr.mode);
+			if (attr.mode !== undefined) fchmodSync(fd, attr.mode);
 			if (attr.atimeMs !== undefined || attr.mtimeMs !== undefined) {
-				const st = await fh.stat();
-				await fh.utimes((attr.atimeMs ?? st.atimeMs) / 1000, (attr.mtimeMs ?? st.mtimeMs) / 1000);
+				const st = fstatSync(fd);
+				futimesSync(fd, (attr.atimeMs ?? st.atimeMs) / 1000, (attr.mtimeMs ?? st.mtimeMs) / 1000);
 			}
 		},
-		fsync: () => fh.sync(),
-		close: () => fh.close(),
+		fsync: () => {
+			check();
+			return new Promise<void>((resolve, reject) => fsync(fd, (e) => (e ? reject(e) : resolve())));
+		},
+		close() {
+			if (closed) return;
+			closed = true;
+			closeSync(fd);
+		},
 	};
 }
 
 /** Open `p` for the guest: never through a final symlink, never block, only regular files. */
-async function openRegular(p: string, flags: number, mode?: number): Promise<FsFile> {
-	const fh = await fsp.open(p, flags | O_NOFOLLOW | O_NONBLOCK, mode);
+function openRegular(p: string, flags: number, mode?: number): FsFile {
+	const fd = openSync(p, flags | O_NOFOLLOW | O_NONBLOCK, mode);
 	try {
-		const st = await fh.stat();
+		const st = fstatSync(fd);
 		if (!st.isFile()) throw new FsError(st.isDirectory() ? "EISDIR" : "EPERM", `${p}: not a regular file`);
-		return openFile(fh, (flags & 3) !== O_RDONLY);
+		return openFile(fd, (flags & 3) !== O_RDONLY);
 	} catch (e) {
-		await fh.close().catch(() => {});
+		try { closeSync(fd); } catch {}
 		throw e;
 	}
 }
@@ -218,31 +241,31 @@ export function nodeFs(dir: string): Fs {
 		return p === "/" ? root : root + p;
 	};
 	return {
-		async getattr(p) {
-			return attrOf(await lstat(real(p)));
+		getattr(p) {
+			return attrOf(lstatNow(real(p)));
 		},
-		async readdir(p) {
+		readdir(p) {
 			const dir = real(p);
-			const list = await fsp.readdir(dir, { encoding: "buffer" });
-			const out: Array<FsDirEntry | undefined> = [];
+			const list = readdirSync(dir, { encoding: "buffer" });
+			const out: FsDirEntry[] = [];
 			// lstat each entry, so that the guest's d_ino (ls -i) is the inode number stat shows.
-			for (let i = 0; i < list.length; i += 64) {
-				out.push(...await Promise.all(list.slice(i, i + 64).map(async (raw) => {
-					let name: string;
-					try {
-						name = utf8.decode(raw);
-					} catch {
-						return undefined; // not UTF-8: the guest could not name it
-					}
-					const a = await lstat(`${dir}/${name}`).then(attrOf, () => undefined);
-					return a && { name, type: a.type, ino: a.ino, dev: a.dev };
-				})));
+			for (let i = 0; i < list.length; i++) {
+				let name: string;
+				try {
+					name = utf8.decode(list[i]!);
+				} catch {
+					continue; // not UTF-8: the guest could not name it
+				}
+				try {
+					const a = attrOf(lstatNow(`${dir}/${name}`));
+					out.push({ name, type: a.type, ino: a.ino, dev: a.dev });
+				} catch {}
 			}
-			return out.filter((e) => e !== undefined);
+			return out;
 		},
-		async readlink(p) {
+		readlink(p) {
 			try {
-				return utf8.decode(await fsp.readlink(real(p), { encoding: "buffer" }));
+				return utf8.decode(readlinkSync(real(p), { encoding: "buffer" }));
 			} catch (e) {
 				if (e instanceof TypeError) throw new FsError("EILSEQ", "a link target that is not UTF-8");
 				throw e;
@@ -255,8 +278,8 @@ export function nodeFs(dir: string): Fs {
 		create(p, mode) {
 			return openRegular(real(p), O_RDWR | O_CREAT | O_EXCL, mode);
 		},
-		async mkdir(p, mode) {
-			await fsp.mkdir(real(p), { mode });
+		mkdir(p, mode) {
+			mkdirSync(real(p), { mode });
 		},
 		async symlink(p, target) {
 			await lock.swap(() => fsp.symlink(target, real(p)));
@@ -287,30 +310,30 @@ export function nodeFs(dir: string): Fs {
 				}
 			});
 		},
-		async setattr(p, attr) {
+		setattr(p, attr) {
 			const rp = real(p);
-			const st = await fsp.lstat(rp);
+			const st = lstatSync(rp);
 			if (st.isSymbolicLink()) {
 				// Only times can change on a link itself (Linux has no lchmod); never touch its target.
 				if (attr.size !== undefined) throw new FsError("EINVAL");
 				if (attr.atimeMs !== undefined || attr.mtimeMs !== undefined)
-					await fsp.lutimes(rp, (attr.atimeMs ?? st.atimeMs) / 1000, (attr.mtimeMs ?? st.mtimeMs) / 1000);
+					lutimesSync(rp, (attr.atimeMs ?? st.atimeMs) / 1000, (attr.mtimeMs ?? st.mtimeMs) / 1000);
 				return;
 			}
 			if (attr.size !== undefined) {
-				const f = await openRegular(rp, O_WRONLY);
+				const f = openRegular(rp, O_WRONLY);
 				try {
-					await f.setattr!({ size: attr.size });
+					f.setattr!({ size: attr.size });
 				} finally {
-					await f.close!();
+					f.close!();
 				}
 			}
-			if (attr.mode !== undefined) await fsp.chmod(rp, attr.mode);
+			if (attr.mode !== undefined) chmodSync(rp, attr.mode);
 			if (attr.atimeMs !== undefined || attr.mtimeMs !== undefined)
-				await fsp.utimes(rp, (attr.atimeMs ?? st.atimeMs) / 1000, (attr.mtimeMs ?? st.mtimeMs) / 1000);
+				utimesSync(rp, (attr.atimeMs ?? st.atimeMs) / 1000, (attr.mtimeMs ?? st.mtimeMs) / 1000);
 		},
-		async statfs(): Promise<FsStatFs> {
-			const s = await fsp.statfs(root);
+		statfs(): FsStatFs {
+			const s = statfsSync(root);
 			return { bsize: s.bsize, blocks: s.blocks, bfree: s.bfree, bavail: s.bavail, files: s.files, ffree: s.ffree };
 		},
 	};

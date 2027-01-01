@@ -82,8 +82,9 @@ overlayfs, behaves as it does on a server, because it runs the same code.
   on WebCodecs, and [serial ports](#serial-ports), [Bluetooth](#bluetooth)
   and [USB devices](#usb-devices) from Web Serial, Web Bluetooth and WebUSB.
 - **aarch64 user space**: ARMv8.0-A with FP and AdvSIMD plus the AES,
-  PMULL, SHA1, SHA2, SHA512, SHA3, JSCVT, CRC32, LSE atomics and dot
-  product (SDOT/UDOT) extensions, so distribution binaries and
+  PMULL, SHA1, SHA2, SHA512, SHA3, JSCVT, CRC32, LSE atomics, dot
+  product (SDOT/UDOT) and RCpc (LDAPR, LDAPUR/STLUR) extensions, so
+  distribution binaries and
   OpenSSL's hardware AES, GHASH and SHA paths run unchanged. aarch64 is a
   first-class port of
   every distribution, so their full, current package archives are
@@ -102,7 +103,8 @@ overlayfs, behaves as it does on a server, because it runs the same code.
 - **Run real runtimes and tools**: Node and npm, Python, OpenSSL, curl and
   `wget`, straight from the distribution. Debian 13 boots the same way as
   Alpine (`--distro debian`), with apt. x86-64 and i386 binaries run too,
-  through box64 on Debian and qemu-user on Alpine.
+  natively on kwemu's x86 front end; a dynamic one's libraries are
+  installed the first time it starts.
 - **Run desktop apps on the GPU** (Debian, in the browser): Wayland and X11
   apps open as windows of the page, such as Firefox, Chromium, Zed and Xfce.
   The guest's Mesa renders on the page's WebGL2 and its Vulkan on WebGPU,
@@ -225,6 +227,8 @@ npx unkernel --mem 1024 --no-net             # more memory, no network
 npx unkernel --mount .:/work                 # this directory at /work in the guest (:ro for read-only)
 npx unkernel --forward 8000:80               # host 127.0.0.1:8000 to port 80 in the guest
 npx unkernel --timeout 60 --input '{8}uname -a\n{2}poweroff\n'   # scripted: wait, type, wait, type
+npx unkernel --run 'uname -a'               # run a command, power off, exit with its status
+npx unkernel --mount .:/work --cwd /work --run 'make test'   # ... in this directory
 npx unkernel --help                          # everything else
 ```
 
@@ -234,7 +238,10 @@ gone at exit; with it, each distro keeps its own in `/data/distros/<name>/`.
 `UNKERNEL_CACHE_DIR` moves the download cache.
 
 Exit codes: 0 power off, 1 halt or boot failure, 2 restart, 124 timeout, 253
-kernel panic, 254 wasm trap, 255 fatal error. The CLI is built on the
+kernel panic, 254 wasm trap, 255 fatal error; with `--run`, the command's
+status (128 + N when signal N ended it), or 125 when it could not be started
+or the guest powered off before it ended.
+The CLI is built on the
 [JavaScript SDK](#-use-it-from-javascript): `--mount` uses its [host
 mounts](#mount-host-files) and `--forward` its
 [`vm.connect()`](#talk-over-vsock).
@@ -420,7 +427,13 @@ flow reaches `inner`: allow, refuse, or `{ host, port }` to send it
 elsewhere. On ports 443 and 80 it reads the name from the guest's TLS
 ClientHello (SNI) or HTTP `Host` first. That name is whatever the guest
 sent, so with `connectByName` the connection goes to the name that was
-checked rather than to the address the guest chose.
+checked rather than to the address the guest chose. `directBackend()` reaches
+the host's own networks too (its LAN, and a cloud instance's metadata
+service); `policyBackend(directBackend(), ({ host }) =>
+isPublicAddress(host), { sniff: {} })` allows only public addresses. That
+still includes the host's own public address and platform endpoints in public
+ranges (Azure's 168.63.129.16), which the policy has to refuse itself, and
+DNS lookups are not gated.
 
 ### Join a tailnet
 
@@ -587,6 +600,28 @@ console.log((await zipped).length);
 With `pty: false` the program gets pipes: `stdin`, `stdout` and `stderr`
 web streams, byte for byte.
 
+### Transfer guest files
+
+```js
+import { readGuestFile, writeGuestFile } from "unkernel";
+
+await writeGuestFile(vm, "/home/user/data.bin", new Uint8Array([0, 1, 2, 255]));
+const bytes = await readGuestFile(vm, "/home/user/data.bin");
+```
+
+`readGuestFile(vm, path, opts?)` and `writeGuestFile(vm, path, bytes, opts?)`
+transfer one regular file as a buffered `Uint8Array` at a guest-absolute path
+(with optional `user`, `signal`, and `maxBuffer` on reads, defaulting to 64 MiB).
+On the distro images with a data disk attached, write to normal guest paths
+such as `/home/user/...` so changes land in the live overlay; writing directly
+under `/data` needs a directory writable by the selected user (`/data` is
+root-owned `0755`, while the default user is `user`, uid 1000) or `user: "root"`.
+Writes stage to a unique sibling temporary file and atomically replace the
+destination with a file owned by the selected user. Replacements keep the
+existing read, write and execute permissions. New files use mode `0644`. Call
+`vm.sync()` or power off cleanly for disk durability. For large or streamed
+transfers, use `vm.spawn(..., { pty: false })` on pipes directly.
+
 ### Host commands
 
 ```js
@@ -679,6 +714,25 @@ guest's 127.0.0.1 at the URL's port; the host name only goes into the
 `Host` header, so `vm.fetch("http://localhost:8000/")` reaches a dev server
 listening on port 8000. `fetchOver(connect, url, init)` is the same client
 over any byte stream.
+
+```js
+import { websocketOver } from "unkernel";
+
+const ws = await websocketOver((port, o) => vm.connect(port, o), "ws://localhost:8000/ws");
+await ws.send("hello");
+for await (const msg of ws.messages) console.log(msg);   // a string for text, a Uint8Array for binary
+console.log(await ws.closed);                            // { code, reason, wasClean }
+```
+
+`websocketOver(connect, url, options)` is a WebSocket (RFC 6455) client
+over the same byte streams: like `vm.fetch()`, it connects to the guest's
+127.0.0.1 at the URL's port (`ws:` or `http:` URLs; no TLS, no
+extensions). `options` take `protocols`, `headers`, a `signal` that aborts
+the handshake, `maxMessage` (default 64 MiB) and `closeTimeout` (default
+5 s). A refused handshake rejects with `WebSocketHandshakeError`
+(`status`). `messages` is read only as you pull it, so the guest's sends
+wait for your reader; cancelling it, or `close(code, reason)`, closes the
+connection.
 
 ### Share memory
 
@@ -876,7 +930,7 @@ Nothing loads before the guest's first Vulkan program (`vm.vk.status`).
 Vulkan 1.2 with Wayland, X11 and headless presentation (frames come back
 by readback); vkcube, vkmark, SDL's GPU API and GTK 4's Vulkan renderer run
 on it. Node has no WebGPU, so there `vk` is ignored with a log line.
-[vk/PROTOCOL.md](vk/PROTOCOL.md) has the design.
+[graphics/kwvk/PROTOCOL.md](graphics/kwvk/PROTOCOL.md) has the design.
 
 ### Video in the guest (browsers with WebCodecs)
 
@@ -894,7 +948,7 @@ one), and ffmpeg's `vp9_vaapi` encodes on a `VideoEncoder`. Pictures come
 back as NV12, or with `gl` as dmabufs filled on the GPU (mpv's
 `--hwdec=vaapi --vo=dmabuf-wayland`). `vm.va.status` lists what is offered.
 Node has no WebCodecs, so there `va` is ignored with a log line.
-[va/PROTOCOL.md](va/PROTOCOL.md) has the design.
+[graphics/kwva/PROTOCOL.md](graphics/kwva/PROTOCOL.md) has the design.
 
 ### Save and restore a machine
 
@@ -914,14 +968,15 @@ pages and, when it stops, the clean file cache left out: the idle base
 shell in a 2 GiB guest saved to 46 MiB on 2026-11-30) plus a few host values. `snapshot()` alone lets
 the machine run on, `{ stop: true }` stops it, and `{ commit }` stops it only
 once the snapshot is stored, so a failed save never loses the machine.
-Disks are not copied: a restore needs the same disks, unwritten since, and
-the same devices and CPU count, or `createKernel()` rejects with the reason.
-Host mounts and detachable sessions
-survive a restore, and only a session on a pty can be detachable; other
-vsock sessions and TCP connections are reset. The encoded size grows with
-`memoryMiB` even for an idle guest (the base shell: 22 MiB at 512 MiB,
-76 MiB at 4 GiB, 2026-12-01), and `decodeSnapshot()` allocates the whole
-guest memory (on Node only the saved chunks take RAM, but each buffer
+By default disks are not copied: a restore needs the same disks, unwritten
+since, and the same devices and CPU count, or `createKernel()` rejects with
+the reason. With `snapshot({ forkDisks: true })`, the overlays of in-memory
+CowDisks are kept with the snapshot, so each restore can write independently
+over the same base images. Host mounts and detachable sessions survive a restore, and only a session on a pty can be
+detachable; other vsock sessions and TCP connections are reset. The encoded
+size grows with `memoryMiB` even for an idle guest (the base shell: 22 MiB at
+512 MiB, 76 MiB at 4 GiB, 2026-12-01), and `decodeSnapshot()` allocates the
+whole guest memory (on Node only the saved chunks take RAM, but each buffer
 counts in full in `process.memoryUsage().arrayBuffers`), so keep snapshots
 encoded and decode one just before its restore. The CLI's `--input
 '{save=FILE}'` and `--restore FILE` use it, and the page suspends a
@@ -970,7 +1025,7 @@ as `"max"`, `"module-not-smp"` or `"not-isolated"`.
 On a server, `worker: true` keeps the event loop free at no cost in speed,
 and `cpus: 4` gets most of what more CPUs give (about 3x on parallel work;
 8 or 16 add little, and each CPU adds to boot time and takes 9 MiB of
-guest memory). `node test/profile.ts` measures your host, and the page's
+guest memory, 24 once its code cache grew: `codeCacheMiB`). `node test/profile.ts` measures your host, and the page's
 `/profile.html` a browser.
 
 ### Boot options and helpers
@@ -1029,9 +1084,10 @@ or `skipLibCheck`.
 
 ## 🛠️ Building from source
 
-You need Linux (x86-64 or arm64), Zig 0.16, Node 24, clang 21+ with the
-wasm target, and the usual build tools. `./setup.sh --check` lists what's
-missing. The first build takes about 12 minutes, most of it spent on a
+You need Linux (x86-64 or arm64), Node 24, clang 21+ with the wasm
+target, and the usual build tools; Zig 0.16 is fetched into `vendor/`
+when the host has none. `./setup.sh --check` lists what's missing and
+the command that installs it. The first build takes about 12 minutes, most of it spent on a
 patched `wasm-ld`, and uses 5 GiB of disk.
 
 ```sh
@@ -1092,8 +1148,8 @@ the patched linker, the SDK and the page. `./setup.sh` rebuilds the kernel
 file from source.
 
 The project is GPL-2.0-or-later ([LICENSE](LICENSE)) unless a file says
-otherwise. The JavaScript SDK and page (`js/`, `web/`, SDK tests) are MIT
-([LICENSE-MIT](LICENSE-MIT)), so you can embed them anywhere.
+otherwise. The JavaScript SDK and page (`js/`, `graphics/js/`, `web/`, SDK tests)
+are MIT ([LICENSE-MIT](LICENSE-MIT)), so you can embed them anywhere.
 
 The npm package ships a Linux kernel (GPL-2.0) with a small base system
 (Alpine's static busybox, GPL-2.0, and unkernel's own tools), so it is `MIT
@@ -1105,7 +1161,7 @@ GPL-2.0-or-later). [THIRD-PARTY.md](THIRD-PARTY.md), in the package and on
 the page at `/licenses.md`, lists what is not unkernel's, with the notices
 its licenses ask for. The distro images it downloads hold the distributions'
 packages, which keep their own licenses. The
-kernel's source is Linux 7.3.8 plus
+kernel's source is Linux 7.4 plus
 [kernel/patches/linux](kernel/patches/linux) (`arch/wasm` is based on
 linux-wasm's). Those patches and
 `kernel/tools/fake-llvm` are GPL-2.0-only, and the patches in

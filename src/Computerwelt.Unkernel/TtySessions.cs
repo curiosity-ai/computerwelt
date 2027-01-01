@@ -647,6 +647,7 @@ public sealed class GuestPty : GuestSession
     {
         _vsock = vsock;
         Pts = (int)opened.Pts;
+        ReplayBytes = opened.ReplayBytes;
         Columns = cols;
         Rows = rows;
         SessionId = sessionId;
@@ -655,6 +656,12 @@ public sealed class GuestPty : GuestSession
 
     /// <summary>The pty's number: the program's terminal is /dev/pts/<see cref="Pts"/>.</summary>
     public int Pts { get; }
+
+    /// <summary>
+    /// On an attach, how many bytes at the start of the output are the session's history replayed
+    /// (what came before this attach); null for a new session, and on a guest that does not tell.
+    /// </summary>
+    public int? ReplayBytes { get; }
 
     /// <summary>Columns, as last set.</summary>
     public int Columns { get; private set; }
@@ -776,7 +783,7 @@ public static partial class Kwtty
     const string DefaultTerm = "xterm-256color";
     const int ErrorMax = 255;
 
-    internal readonly record struct OpenedInfo(int Version, uint Features, int Pid, uint Pts);
+    internal readonly record struct OpenedInfo(int Version, uint Features, int Pid, uint Pts, int? ReplayBytes = null);
 
     static readonly ConditionalWeakTable<VsockHost, DetachableSet> s_detachables = new();
 
@@ -1007,7 +1014,9 @@ public static partial class Kwtty
                     ReadOnlySpan<byte> s = p.Span;
                     ushort version = BinaryPrimitives.ReadUInt16LittleEndian(s);
                     if (version is < 1 or > Version) throw new GuestProcessException("EPROTO", $"kwtty: the guest chose version {version} (this client speaks 1 to {Version})");
-                    return new(version, BinaryPrimitives.ReadUInt32LittleEndian(s[2..]), (int)BinaryPrimitives.ReadUInt32LittleEndian(s[6..]), BinaryPrimitives.ReadUInt32LittleEndian(s[10..]));
+                    return new(version, BinaryPrimitives.ReadUInt32LittleEndian(s[2..]), (int)BinaryPrimitives.ReadUInt32LittleEndian(s[6..]), BinaryPrimitives.ReadUInt32LittleEndian(s[10..]),
+                        // On ATTACH only, and not from a guest from before it.
+                        s.Length >= OpenedSize + 4 ? (int)Math.Min(BinaryPrimitives.ReadUInt32LittleEndian(s[OpenedSize..]), int.MaxValue) : null);
                 }
                 if (type == Error) throw RemoteError(p.Span);
                 if (type is Data or Exit || (flags & FlagCritical) != 0)

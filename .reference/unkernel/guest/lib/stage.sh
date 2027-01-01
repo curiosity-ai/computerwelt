@@ -9,9 +9,15 @@
 #                            /usr/lib/kw-distro (NAME)
 #   install_tree SRC DEST    the files of the mirror tree SRC (initramfs/,
 #                            rootfs/) into DEST at the same paths
+#                            (tools/install-tree.sh)
 #   install_common DEST      what every distro image has and the base's kw
 #                            layer (RAM-resident) leaves out: the game and
 #                            display self-test, /usr/bin/glimmer
+#   install_x86_ld DEST ARCH:PATH...
+#                            the stand-in loaders /usr/lib/kw/x86/ld-x86_64
+#                            and ld-i386 (src/kw-x86-ld.c), and each PATH a
+#                            link to ARCH's (x86_64 or i386); the image's
+#                            /usr/lib/kw/x86/install does the rest
 #   install_user DEST SHELL GROUP...
 #                            the image's user (kwtty's default): "user",
 #                            uid and gid 1000, home /home/user (mode 700,
@@ -21,15 +27,8 @@
 #                            DISTRO (after install_user)
 # The user's home goes into the image owned by 1000:1000: pass
 # "${user_owner[@]}" to distro_images (mktree.py --owner).
-#
-# A mirror tree holds files at their installed path and name. Each starts
-# with the repository's header (SPDX line, copyright, what the file is): a
-# comment block (# or //) after an optional #! line, ended by an empty
-# line; install_tree leaves that block and the empty line out, so the
-# image has the file's text only. A file without comment syntax has its
-# header in NAME.license next to it, which is not installed. Modes: 755
-# for a file with the x bit, else 644; directories 755; symlinks as they
-# are. Anything else is set by the build script.
+
+. "$root/tools/install-tree.sh"
 
 # distro_unpack NAME VAR: sets $VAR_TARBALL and $stage. Owners, exact modes
 # and hard links come from the tarball later (mktree.py), so the extraction
@@ -49,41 +48,53 @@ distro_unpack() {
 	echo "$name" > "$stage/usr/lib/kw-distro"
 }
 
-# strip_header FILE: FILE without its header (see the top) on stdout; fails
-# when FILE has none.
-strip_header() {
-	awk '
-		NR == 1 && /^#!/ { print; next }
-		state == 0 && /^(#|\/\/)( |$)/ { hdr = 1; next }
-		state == 0 && hdr && /^$/ { state = 1; next }
-		state == 0 { exit 1 }
-		{ print }
-		END { if (!state) exit 1 }' "$1"
-}
-
-# install_tree SRC DEST
-install_tree() {
-	local src=$1 dest=$2 f
-	[ -d "$src" ] || { echo "install_tree: no $src" >&2; return 1; }
-	while IFS= read -r -d '' f; do
-		case $f in *.license) continue ;; esac
-		mkdir -p "$dest/$(dirname "$f")"
-		if [ -L "$src/$f" ]; then
-			ln -sfn "$(readlink "$src/$f")" "$dest/$f"
-		elif [ -e "$src/$f.license" ]; then
-			cat "$src/$f" > "$dest/$f"
-		else
-			strip_header "$src/$f" > "$dest/$f" ||
-				{ echo "install_tree: $src/$f has no header block (SPDX lines, then an empty line)" >&2; return 1; }
-		fi
-		[ -L "$src/$f" ] || if [ -x "$src/$f" ]; then chmod 755 "$dest/$f"; else chmod 644 "$dest/$f"; fi
-	done < <(cd "$src" && find . \( -type f -o -type l \) -printf '%P\0' | sort -z)
-}
-
 # install_common DEST
 install_common() {
 	"${cc_guest[@]}" -o "$1/usr/bin/glimmer" "$guest/src/glimmer.c"
 	chmod 755 "$1/usr/bin/glimmer"
+}
+
+# install_x86_ld DEST ARCH:PATH...: a dynamically linked x86 program whose
+# loader is missing fails to exec with ENOENT; a stand-in at the loader's
+# path installs the ISA's libraries on first use and runs the program again
+# (kw-x86-ld.c). Freestanding ET_DYN, about 3 KB each, without relocations
+# (nothing processes them for a PT_INTERP), which this checks.
+install_x86_ld() {
+	local dest=$1 t f arg
+	shift
+	mkdir -p "$dest/usr/lib/kw/x86"
+	for t in x86_64:x86_64 x86:i386; do
+		f="$dest/usr/lib/kw/x86/ld-${t#*:}"
+		"$zig" cc -target "${t%%:*}-linux-musl" -Os -fPIC -ffreestanding -fno-builtin \
+			-fno-stack-protector -fno-asynchronous-unwind-tables -fvisibility=hidden \
+			-nostdlib -shared -Wl,-e,_start -Wl,-z,defs -Wl,-z,norelro -Wl,--build-id=none \
+			-s "-ffile-prefix-map=$root/=" -o "$f" "$guest/src/kw-x86-ld.c"
+		python3 -I -c '
+import struct, sys
+f = sys.argv[1]
+d = open(f, "rb").read()
+w = d[4] == 2
+u = "<Q" if w else "<I"
+ph, n = struct.unpack_from(u, d, 32 if w else 28)[0], struct.unpack_from("<H", d, 56 if w else 44)[0]
+for i in range(n):
+    o = ph + i * (56 if w else 32)
+    t = struct.unpack_from("<I", d, o)[0]
+    off = struct.unpack_from(u, d, o + (8 if w else 4))[0]
+    size = struct.unpack_from(u, d, o + (32 if w else 16))[0]
+    if t == 3:
+        sys.exit(f + ": has a PT_INTERP")
+    for j in range(0, size if t == 2 else 0, 16 if w else 8):
+        tag, val = struct.unpack_from("<qQ" if w else "<iI", d, off + j)
+        if tag in (8, 18, 2, 35) and val:  # RELASZ, RELSZ, PLTRELSZ, RELRSZ
+            sys.exit(f + ": has relocations")
+' "$f"
+		chmod 755 "$f"
+	done
+	for arg; do
+		f=${arg#*:}
+		mkdir -p "$dest$(dirname "$f")"
+		ln -sfn "/usr/lib/kw/x86/ld-${arg%%:*}" "$dest$f"
+	done
 }
 
 # install_user DEST SHELL GROUP...: passwd, group, shadow (and gshadow,

@@ -14,7 +14,7 @@ anonymous fault.
 diff --git a/mm/memory.c b/mm/memory.c
 --- a/mm/memory.c
 +++ b/mm/memory.c
-@@ -5458,7 +5458,8 @@ void map_anon_folio_pte_nopf(struct folio *folio, pte_t *pte,
+@@ -5524,7 +5524,8 @@ void map_anon_folio_pte_nopf(struct folio *folio, pte_t *pte,
  	if (uffd_wp)
  		entry = pte_mkuffd(entry);
  

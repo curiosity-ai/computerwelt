@@ -1,0 +1,246 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sun, 15 Nov 2026 10:16:09 +0000
+Subject: [PATCH] arch/wasm: add the hvc_wasm console
+
+hvc_wasm is a console on the host's: output goes to it as it is written,
+and WASM_IRQ_CONSOLE says that there is input. It takes the console window
+size from the host and resizes the tty (SIGWINCH) when it changes.
+
+On SMP, CPU 0's console interrupt moves the input into a FIFO and records
+the window size, which khvcd and openers read on any CPU.
+
+Co-developed-by: Joel Severin <joel.severin@icemanor.se>
+Signed-off-by: Pooya Parsa <pooya@pi0.io>
+---
+ drivers/tty/hvc/Kconfig    |  18 ++++
+ drivers/tty/hvc/Makefile   |   1 +
+ drivers/tty/hvc/hvc_wasm.c | 183 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 202 insertions(+)
+ create mode 100644 drivers/tty/hvc/hvc_wasm.c
+
+diff --git a/drivers/tty/hvc/Kconfig b/drivers/tty/hvc/Kconfig
+--- a/drivers/tty/hvc/Kconfig
++++ b/drivers/tty/hvc/Kconfig
+@@ -118,6 +118,24 @@ config HVC_RISCV_SBI
+ 
+ 	  If you don't know what do to here, say N.
+ 
++config HVC_WASM
++	bool "Wasm console support"
++	depends on WASM
++	select HVC_DRIVER
++	help
++	  This config option enables support for a console managed by the Wasm
++	  host, for example to read printk output during boot as well as
++	  receiving user input. It works both as an earlycon and a tty. As an
++	  earlycon, very early debug logging is output. As a tty (enabled later
++	  on in the boot process), it also supports user input from the host.
++
++	  In addition to enabling this config option at build time, you also
++	  need to specify console=hvc as a parameter on the kernel command line
++	  to activate the feature at runtime. Just specifying console=hvc is
++	  enough to enable the earlycon aspects of this console driver as well.
++
++	  If you don't know what to do here, say Y.
++
+ config HVCS
+ 	tristate "IBM Hypervisor Virtual Console Server support"
+ 	depends on PPC_PSERIES && HVC_CONSOLE
+diff --git a/drivers/tty/hvc/Makefile b/drivers/tty/hvc/Makefile
+--- a/drivers/tty/hvc/Makefile
++++ b/drivers/tty/hvc/Makefile
+@@ -10,4 +10,5 @@ obj-$(CONFIG_HVC_XEN)		+= hvc_xen.o
+ obj-$(CONFIG_HVC_IUCV)		+= hvc_iucv.o
+ obj-$(CONFIG_HVC_UDBG)		+= hvc_udbg.o
+ obj-$(CONFIG_HVC_RISCV_SBI)	+= hvc_riscv_sbi.o
++obj-$(CONFIG_HVC_WASM)		+= hvc_wasm.o
+ obj-$(CONFIG_HVCS)		+= hvcs.o
+diff --git a/drivers/tty/hvc/hvc_wasm.c b/drivers/tty/hvc/hvc_wasm.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/tty/hvc/hvc_wasm.c
+@@ -0,0 +1,183 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <linux/interrupt.h>
++#include <linux/kfifo.h>
++#include <linux/tty.h>
++#include <asm/irq.h>
++#include <asm/wasm.h>
++#include "hvc_console.h"
++
++static struct hvc_struct *hvc_wasm_hp;
++/* WASM_IRQ_CONSOLE is ours: input needs no polling (notifier_add). */
++static bool hvc_wasm_irq;
++/* Last host window size (rows << 16 | cols) given to the tty; hp->lock. */
++static u32 hvc_wasm_size;
++
++#ifdef CONFIG_SMP
++/*
++ * SMP: the host's console is CPU 0's (its imports answer there), while
++ * khvcd and openers run on any CPU. CPU 0's console interrupt moves the
++ * input into this FIFO and records the window size; get_chars and
++ * notifier_add read those. Output (put_chars) works on every CPU: each
++ * CPU's host forwards it.
++ */
++static DEFINE_KFIFO(hvc_wasm_in, u8, 4096);
++/* The host window size as CPU 0 last read it. */
++static u32 hvc_wasm_host_size;
++/* The FIFO filled up: CPU 0 pulls more once there is room. */
++static bool hvc_wasm_in_full;
++
++/* CPU 0, interrupts off: take the host's input and window size. */
++static void hvc_wasm_pull(void)
++{
++	u8 buf[256];
++	ssize_t n;
++
++	WRITE_ONCE(hvc_wasm_host_size, wasm_driver_console_size());
++	while (kfifo_avail(&hvc_wasm_in)) {
++		n = wasm_console_read(buf, min_t(size_t, sizeof(buf),
++						 kfifo_avail(&hvc_wasm_in)));
++		if (n <= 0)
++			return;
++		kfifo_in(&hvc_wasm_in, buf, n);
++	}
++	WRITE_ONCE(hvc_wasm_in_full, true);
++}
++
++static u32 hvc_wasm_console_size(void)
++{
++	return READ_ONCE(hvc_wasm_host_size);
++}
++
++/* Called under hp->lock (one reader at a time). */
++static ssize_t hvc_wasm_read(u8 *buf, size_t count)
++{
++	ssize_t n = kfifo_out(&hvc_wasm_in, buf, count);
++
++	if (READ_ONCE(hvc_wasm_in_full) &&
++	    kfifo_avail(&hvc_wasm_in) >= kfifo_size(&hvc_wasm_in) / 2) {
++		WRITE_ONCE(hvc_wasm_in_full, false);
++		kw_irq_raise(0, BIT(WASM_IRQ_CONSOLE));	/* pull the rest */
++	}
++	return n;
++}
++#else
++static u32 hvc_wasm_console_size(void)
++{
++	return wasm_driver_console_size();
++}
++
++static ssize_t hvc_wasm_read(u8 *buf, size_t count)
++{
++	return wasm_console_read(buf, count);
++}
++#endif
++
++static struct winsize hvc_wasm_winsize(u32 size)
++{
++	return (struct winsize){ .ws_row = size >> 16, .ws_col = size & 0xffff };
++}
++
++static ssize_t hvc_wasm_put_chars(uint32_t vtermno, const u8 *buf, size_t count)
++{
++	return wasm_console_write(buf, count);
++}
++
++/*
++ * Called by __hvc_poll() with hp->lock held and a tty attached. Besides
++ * reading input, pick up a new host window size: the host raises
++ * WASM_IRQ_CONSOLE after a resize, so this runs promptly, and __hvc_resize()
++ * updates the tty (and sends SIGWINCH) from a work item.
++ */
++static ssize_t hvc_wasm_get_chars(uint32_t vtermno, u8 *buf, size_t count)
++{
++	struct hvc_struct *hp = hvc_wasm_hp;
++	u32 size;
++
++	if (hp) {
++		size = hvc_wasm_console_size();
++		if (size && size != hvc_wasm_size) {
++			hvc_wasm_size = size;
++			__hvc_resize(hp, hvc_wasm_winsize(size));
++		}
++	}
++	return hvc_wasm_read(buf, count);
++}
++
++/*
++ * First open of the tty (from hvc_open(), may sleep). A new tty starts at
++ * 0x0, so set the host size before the opener can ask for it. With the
++ * console interrupt (the host raises it for every input and resize, and
++ * hvc_open() kicks khvcd once after this for input that came before),
++ * hp->irq_requested stops khvcd's input polling: an idle console then
++ * wakes no CPU (khvcd polled every 10 to 30 ms after output, longer when
++ * quiet). Without it khvcd keeps polling.
++ */
++static int hvc_wasm_notifier_add(struct hvc_struct *hp, int data)
++{
++	u32 size = hvc_wasm_console_size();
++	struct winsize ws = hvc_wasm_winsize(size);
++	struct tty_struct *tty;
++	unsigned long flags;
++
++	spin_lock_irqsave(&hp->lock, flags);
++	hvc_wasm_size = size;
++	if (size)
++		hp->ws = ws;
++	hp->irq_requested = hvc_wasm_irq;
++	spin_unlock_irqrestore(&hp->lock, flags);
++
++	tty = tty_port_tty_get(&hp->port);
++	if (tty && size)
++		tty_do_resize(tty, &ws);
++	tty_kref_put(tty);
++	return 0;
++}
++
++static const struct hv_ops hvc_wasm_ops = {
++	.get_chars = hvc_wasm_get_chars,
++	.put_chars = hvc_wasm_put_chars,
++	.notifier_add = hvc_wasm_notifier_add,
++};
++
++#ifdef WASM_IRQ_CONSOLE
++/* The host raises WASM_IRQ_CONSOLE on input or a resize: poll right away. */
++static irqreturn_t hvc_wasm_input_irq(int irq, void *dev_id)
++{
++#ifdef CONFIG_SMP
++	hvc_wasm_pull();
++#endif
++	hvc_kick();
++	return IRQ_HANDLED;
++}
++#endif
++
++static int __init hvc_wasm_init(void)
++{
++	struct hvc_struct *hp = hvc_alloc(0, 0, &hvc_wasm_ops, PAGE_SIZE);
++
++	if (IS_ERR(hp))
++		return PTR_ERR(hp);
++	hvc_wasm_hp = hp;
++#ifdef CONFIG_SMP
++	/* In kernel_init, which runs on CPU 0. */
++	WRITE_ONCE(hvc_wasm_host_size, wasm_driver_console_size());
++#endif
++#ifdef WASM_IRQ_CONSOLE
++	if (request_irq(WASM_IRQ_CONSOLE, hvc_wasm_input_irq, 0, "hvc_wasm",
++			NULL))
++		pr_warn("hvc_wasm: no input interrupt, polling\n");
++	else
++		hvc_wasm_irq = true;
++#endif
++	return 0;
++}
++device_initcall(hvc_wasm_init);
++
++static int __init hvc_wasm_console_init(void)
++{
++	hvc_instantiate(0, 0, &hvc_wasm_ops);
++
++	return 0;
++}
++console_initcall(hvc_wasm_console_init);

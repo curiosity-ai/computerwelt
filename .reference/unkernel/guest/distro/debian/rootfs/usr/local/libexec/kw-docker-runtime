@@ -3,18 +3,24 @@
 # Copyright (C) 2026 Pooya Parsa <pooya@pi0.io>
 # Docker's runtime in the Debian image (/etc/docker/daemon.json, written by
 # the docker shim, /usr/local/bin/docker): crun, called as runc is by
-# containerd's shim, with two changes to the bundle's config.json first.
+# containerd's shim, with three changes to the bundle's config.json first.
 # - The device cgroup: on cgroup2 it is a BPF program, and the kernel has
 #   no bpf(2). crun goes on without it when no rule denies anything, so the
 #   rules become one: allow every device. runc cannot: it adds rules of its
 #   own that allow only mknod, and then fails.
 # - "blockIO":{}, which Docker always sets: crun then wants the io
 #   controller, and cgroup2 here has only pids.
+# - The default seccomp profile names arm64's and arm's architectures only,
+#   so libseccomp kills an x86 task (an amd64 or 386 image: the kernel runs
+#   x86 programs itself) with SIGSYS at its first syscall. It gets x86_64
+#   and x86 too, and arch_prctl, which x86-64's libc needs for its TLS and
+#   which Docker allows only on an amd64 host.
 # Docker writes the spec as compact JSON in Go's field order (resources
 # starts with devices, whose rules hold no brackets), which the sed
 # expressions expect; if that changes, crun's own error shows.
 
-# unkernel: crun without a device cgroup or the io controller.
+# unkernel: crun without a device cgroup or the io controller, and with
+# seccomp for x86 images.
 bundle= prev=
 for a; do
 	case $prev in --bundle|-b) bundle=$a ;; esac
@@ -23,6 +29,9 @@ for a; do
 done
 if [ -n "$bundle" ] && [ -f "$bundle/config.json" ]; then
 	sed -i -e 's/"resources":{"devices":\[[^]]*\]/"resources":{"devices":[{"allow":true,"access":"rwm"}]/' \
-		-e 's/,"blockIO":{}//' "$bundle/config.json" || exit 1
+		-e 's/,"blockIO":{}//' \
+		-e '/"architectures":\["SCMP_ARCH_AARCH64"/s/"syscalls":\[/"syscalls":[{"names":["arch_prctl"],"action":"SCMP_ACT_ALLOW"},/' \
+		-e 's/"architectures":\["SCMP_ARCH_AARCH64"/"architectures":["SCMP_ARCH_AARCH64","SCMP_ARCH_X86_64","SCMP_ARCH_X86"/' \
+		"$bundle/config.json" || exit 1
 fi
 exec /usr/bin/crun "$@"

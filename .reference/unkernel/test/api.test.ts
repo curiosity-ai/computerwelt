@@ -32,10 +32,11 @@ import { promisify } from "node:util";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import { Worker } from "node:worker_threads";
+import type { KernelHandle, PipeOptions, Subprocess } from "../js/node.ts";
 
 const spec = process.env.UNKERNEL_DIST ? "unkernel" : "../js/node.ts";
 const sdk: typeof import("../js/node.ts") = await import(spec);
-const { createKernel, ConsoleRouter, NetStack, directBackend, wispBackend, FileDisk, bundledBoot, bundledKernelUrl, createImageFromKwsparse, MemoryFs, nodeFs } = sdk;
+const { createKernel, ConsoleRouter, NetStack, directBackend, wispBackend, FileDisk, bundledBoot, bundledKernelUrl, createImageFromKwsparse, MemoryFs, nodeFs, readGuestFile, writeGuestFile } = sdk;
 type Instance = Awaited<ReturnType<typeof createKernel>>;
 type CameraPixelFormat = import("../js/node.ts").CameraPixelFormat;
 type CameraFormat = import("../js/node.ts").CameraFormat;
@@ -170,6 +171,51 @@ const ownerThreadTests: Array<() => void> = [];
 const ownerThread = (onThread: boolean, register: () => void) => (onThread ? void ownerThreadTests.push(register) : register());
 
 describe("api", { concurrency: CONCURRENCY }, () => {
+	for (const { worker, shared, name } of TRANSPORTS) test(`multipart HTTP disk specs reach the guest read-only (${name})`, async (t) => {
+		const partSize = 32768;
+		const image = Uint8Array.from({ length: 81920 }, (_, i) => (i * 7 + (i >> 9)) & 255);
+		const server = createServer((req, res) => {
+			const index = Number(req.url?.slice(1));
+			const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "");
+			if (!Number.isInteger(index) || index < 0 || index > 2 || !m) { res.writeHead(404); res.end(); return; }
+			const part = image.subarray(index * partSize, (index + 1) * partSize);
+			const start = Number(m[1]), end = Math.min(Number(m[2]), part.length - 1);
+			res.writeHead(206, { "content-range": `bytes ${start}-${end}/${part.length}`, "content-length": end - start + 1, etag: `"part-${index}"` });
+			res.end(part.subarray(start, end + 1));
+		});
+		await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+		t.after(() => { server.closeAllConnections(); server.close(); });
+		const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+		const vm = await boot(t, { worker, shared, memoryMiB: 512, log: () => {}, disks: [{ kind: "http", parts: [0, 1, 2].map((i) => `${base}/${i}`), partSize, chunkSize: 1024 }] });
+		const result = await vm.exec("sh", ["-c", "sha256sum /dev/wda; cat /sys/block/wda/ro"]);
+		assert.equal(result.exitCode, 0, result.stderr);
+		assert.deepEqual(result.stdout.trim().split(/\s+/), [createHash("sha256").update(image).digest("hex"), "/dev/wda", "1"]);
+	});
+
+	test("multipart HTTP disk specs resolve each relative URL before crossing to a worker", { skip: !!process.env.UNKERNEL_DIST && "a platform from the sources" }, async (t) => {
+		const image = new Uint8Array(4096).fill(0x5a);
+		const server = createServer((req, res) => {
+			const m = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "")!;
+			const start = Number(m[1]), end = Math.min(Number(m[2]), image.length - 1);
+			res.writeHead(206, { "content-range": `bytes ${start}-${end}/${image.length}`, etag: '"part"' });
+			res.end(image.subarray(start, end + 1));
+		});
+		await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
+		t.after(() => { server.closeAllConnections(); server.close(); });
+		const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}/`;
+		const [{ nodePlatform }, { createKernelOn }] = await Promise.all([import("../js/node/platform.ts"), import("../js/core/create-kernel.ts")]);
+		const resolved: string[] = [], parts = ["image.0", "image.1"];
+		const vm = await createKernelOn({ ...nodePlatform(pathToFileURL(kernelFile)), absoluteUrl: (src) => { resolved.push(src); return new URL(src, base).href; } }, {
+			worker: true, kernel: kernelModule, memoryMiB: 512, log: () => {}, disks: [{ kind: "http", parts, partSize: image.length }, { kind: "http", url: "plain", parts: undefined }],
+		});
+		t.after(() => vm.stop({ reason: "test cleanup" }));
+		const result = await vm.exec("sh", ["-c", "sha256sum /dev/wda"]);
+		assert.equal(result.exitCode, 0, result.stderr);
+		assert.equal(result.stdout.trim().split(/\s+/)[0], createHash("sha256").update(image).update(image).digest("hex"));
+		assert.deepEqual(resolved, [...parts, "plain"], "`parts: undefined` is a plain url");
+		assert.deepEqual(parts, ["image.0", "image.1"], "the caller's spec is not changed");
+	});
+
 	// Powering off with exit code 0 is checked by the display, data disk, jit and device tests.
 	for (const { worker, shared, name, transport } of TRANSPORTS) describe(`createKernel() with no devices, one kernel (${spec}, ${name})`, { concurrency: 1 }, () => {
 		const stages: string[] = [], kernelLines: string[] = [];
@@ -369,8 +415,8 @@ describe("api", { concurrency: CONCURRENCY }, () => {
 
 	// Workers inherit the flag, so the dist's inlined workers must not depend on Node detecting
 	// ES module syntax (each is a data:text/javascript URL; build.config.ts). The child runs a
-	// script file, not -e with --input-type=module: workers inherit that flag too, which would
-	// hide the failure. From source the workers are .ts files of a "type": "module" package.
+	// script file, not -e with --input-type=module: with that flag the workers get none of the
+	// process's (js/node/exec-argv.ts), which would hide the failure. From source the workers are .ts files of a "type": "module" package.
 	test("worker mode under node --no-experimental-detect-module: the kernel worker and its CPU workers start", async (t) => {
 		const cpus = testCpus ?? (hasSmpPatch ? 2 : 1);
 		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-detect-"));
@@ -387,6 +433,36 @@ console.log(stdout.trim());
 			timeout: 120_000, env: { ...process.env, KERNEL: testKernel ?? "" },
 		});
 		assert.equal(stdout.trim(), String(cpus));
+	});
+
+	// Workers inherit --input-type too, and Node refuses to load one from a URL under it (js/node/exec-argv.ts).
+	test("under node --input-type=module -e: the kernel worker, its CPU workers and a WASI program's worker start",
+		{ skip: !kernelHasVsock && "the kernel under test has no vsock" }, async () => {
+		const cpus = testCpus ?? (hasSmpPatch ? 2 : 1);
+		// A module with a memory and an empty _start.
+		const wasm = "\\0asm\\1\\0\\0\\0\\1\\4\\1\\140\\0\\0\\3\\2\\1\\0\\5\\3\\1\\0\\1\\7\\23\\2\\6memory\\2\\0\\6_start\\0\\0\\12\\4\\1\\2\\0\\13";
+		const script = `const { createKernel, serveWasiPrograms } = await import(${JSON.stringify(import.meta.resolve(spec))});
+const vm = await createKernel({ worker: true, kernel: process.env.KERNEL || undefined, cpus: ${cpus}, log: () => {} });
+serveWasiPrograms(vm.vsock);
+const r = await vm.exec("sh", ["-c", ${JSON.stringify(`nproc; printf '${wasm}' > /tmp/e.wasm; chmod +x /tmp/e.wasm; /tmp/e.wasm; echo "wasi $?"`)}], { user: "root" });
+await vm.stop();
+console.log(r.stdout + r.stderr);
+`;
+		const { stdout } = await promisify(execFile)(process.execPath, ["--input-type=module", "-e", script], {
+			timeout: 120_000, env: { ...process.env, KERNEL: testKernel ?? "" },
+		});
+		assert.equal(stdout.trim(), `${cpus}\nwasi 0`);
+	});
+
+	test("CLI: a kernel worker that fails while the SMP kernel is still made from the bundle is a failed boot",
+		{ skip: !hasSmpPatch && "the kernel under test carries no SMP kernel" }, async () => {
+		const cli = fileURLToPath(new URL(process.env.UNKERNEL_DIST ? "../dist/cli.mjs" : "../js/cli.ts", import.meta.url));
+		const fail = `import { isMainThread } from "node:worker_threads"; if (!isMainThread) throw new Error("no worker today");`;
+		const r = await promisify(execFile)(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(fail)}`, cli,
+			"--distro", "none", "--cpus", "2", "--timeout", "60", ...(testKernel ? ["--kernel", testKernel] : [])], { timeout: 90_000 })
+			.then(() => ({ code: 0, stderr: "" }), (e: { code?: number; stderr?: string }) => ({ code: e.code, stderr: e.stderr ?? "" }));
+		assert.equal(r.code, 1, r.stderr);
+		assert.match(r.stderr, /\[host\] boot failed: [^\n]*no worker today/, r.stderr);
 	});
 
 	// The CLI's {suspend=FILE} stops the machine only once FILE is written, and replaces FILE
@@ -645,6 +721,8 @@ console.log(stdout.trim());
 		let at = s.text.length;
 		vm.write("glimmer --test 2\n");
 		await waitFor(/glimmer: test ready/, at);
+		// Through shared memory the text can be here before the message with the mode.
+		for (let i = 0; i < 100 && !modes.length; i++) await new Promise((r) => setTimeout(r, 10));
 		assert.deepEqual(modes, [{ width: 320, height: 240, stride: 1280 }]);
 		assert.deepEqual(vm.display?.mode && { w: vm.display.mode.width, h: vm.display.mode.height }, { w: 320, h: 240 });
 		const f = await vm.readFrame();
@@ -1142,7 +1220,8 @@ console.log(stdout.trim());
 			vm.write("echo 360000 > /proc/sys/vm/dirty_expire_centisecs; echo 360000 > /proc/sys/vm/dirty_writeback_centisecs; " +
 				"mount -o remount,commit=600 /data && echo kept-$((6*7)) > /data/kept.txt && echo written\n");
 			await waitFor(/^written/m, at);
-			assert.equal(await vm.sync({ timeout: 10000 }), true, "the kernel confirms the sync with a flush");
+			assert.equal(await vm.sync({ timeout: 10000 }), true, "the kernel confirms the sync");
+			if (vm instanceof sdk.KernelInstance) assert.ok(vm.kernel.syncs.flushedSeq > 0, "the kernel reported the end of its sync (wasm_sync_end)");
 			if (vm instanceof sdk.WorkerKernel) {
 				const d = vm.disks[0]!;
 				assert.deepEqual({ index: d.index, kind: d.kind, persistent: d.persistent, readOnly: d.readOnly, size: d.size }, { index: 0, kind: "file", persistent: true, readOnly: false, size: 4 * 2 ** 30 });
@@ -1248,8 +1327,10 @@ console.log(stdout.trim());
 		host.attach({ __indirect_function_table: table });
 		// available, 32-bit memory, env.table, SIMD, fused multiply-adds, tail calls, module format v2 (KW_JIT_V2=1), chaining (KW_JIT_CHAIN=0: off), wide multiply
 		const simd = sdk.jitSimd(), tail = sdk.jitTail();
+		const v2 = process.env.KW_JIT_V2 === "1";
+		const loop = !v2 && process.env.KW_JIT_TAIL === "loop";
 		assert.equal(host.caps(), 3 | 16 | (simd ? 32 : 0) | (simd && sdk.jitFma() ? 64 : 0) | (tail ? 128 : 0) |
-			(process.env.KW_JIT_V2 === "1" ? 256 : 0) | (tail && process.env.KW_JIT_CHAIN !== "0" ? 512 : 0) | (sdk.jitWideMul() ? 1024 : 0));
+			(v2 ? 256 : 0) | ((tail || loop) && process.env.KW_JIT_CHAIN !== "0" ? 512 : 0) | (sdk.jitWideMul() ? 1024 : 0));
 		// Finalizers never run inside one synchronous loop, so nothing is collected here.
 		const results: number[] = [];
 		for (let i = 0; i < 6; i++) {
@@ -2065,6 +2146,14 @@ console.log(stdout.trim());
 		assert.equal((await vm.exec("cat", ["/good/g.txt"])).stdout, "good");
 	});
 
+	for (const { worker, name } of MODES) test(`mounts: ones inside another are reachable, in any order (${name})`,
+		{ skip: (!kernelHasVsock && "the kernel under test has no kwvsock") || (!kernelHas9p && "the kernel under test has no 9p") }, async (t) => {
+		const vm = await boot(t, { worker, log: () => {}, mounts: { "/a/b/c": { "c.txt": "c" }, "/a": { "a.txt": "a" }, "/a/b": { "b.txt": "b" } } });
+		const r = await vm.exec("cat", ["/a/a.txt", "/a/b/b.txt", "/a/b/c/c.txt"]);
+		assert.deepEqual([r.stdout, r.stderr], ["abc", ""]);
+		assert.equal(vm.mounts.size, 3);
+	});
+
 	/** Collects a terminal session's output and lets a test wait for a pattern in it. */
 	const termScreen = (sess: import("../js/node.ts").Pty) => {
 		const dec = new TextDecoder();
@@ -2419,6 +2508,191 @@ console.log(stdout.trim());
 		});
 	});
 
+	// Guest file transfers (js/core/guest-files.ts): readGuestFile() and writeGuestFile() across all three transports.
+	for (const { worker, shared, name } of TRANSPORTS) describe(`guest file transfers (readGuestFile / writeGuestFile), one kernel (${name})`,
+		{ concurrency: 1, skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, () => {
+		const k = sharedKernel(() => ({ worker, shared, log: () => {} }));
+		const sh = async (script: string) => {
+			const r = await k.vm.exec("sh", ["-c", script]);
+			assert.equal(r.exitCode, 0, r.stderr);
+			return r.stdout;
+		};
+		const sha256 = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
+
+		before(async () => {
+			await sh("mkdir /tmp/gf-dir && ln -s /tmp/gf-dir /tmp/gf-link && mkfifo /tmp/gf-dir/pipe && ln -s /tmp/gf-dir/nope /tmp/gf-dir/dangling");
+		});
+
+		test("empty and binary payloads, unusual filenames, symlink reads and permission-preserving replacement", async () => {
+			// Empty file round trip.
+			const emptyPath = "/tmp/gf-dir/empty.bin";
+			await writeGuestFile(k.vm, emptyPath, new Uint8Array(0));
+			const emptyOut = await readGuestFile(k.vm, emptyPath);
+			assert.equal(emptyOut.byteLength, 0);
+			assert.equal((await sh(`stat -c '%s %a' -- '${emptyPath}'`)).trim(), "0 644");
+
+			// Multi-chunk binary payload with NUL, invalid UTF-8 and control bytes, under an unusual name through a directory symlink.
+			const payload = new Uint8Array(128 * 1024 + 17);
+			payload.set([0x00, 0x01, 0x0d, 0x0a, 0x7f, 0x80, 0xc0, 0xaf, 0xfe, 0xff], 0);
+			for (let i = 10; i < payload.length; i++) payload[i] = (i * 37 + (i >> 7)) & 0xff;
+			const weird = "/tmp/gf-link/-a café's.bin";
+			await writeGuestFile(k.vm, weird, payload);
+
+			const got = await readGuestFile(k.vm, weird);
+			assert.equal(got.byteLength, payload.byteLength);
+			assert.ok(Buffer.from(got).equals(Buffer.from(payload)), "binary payload matches byte for byte");
+			const guestHash = (await k.vm.exec("sh", ["-c", 'sha256sum < "$1" | cut -d" " -f1', "sh", weird])).stdout.trim();
+			assert.equal(guestHash, sha256(payload), "guest sha256 matches host sha256");
+			assert.equal((await sh("find /tmp/gf-dir -name '.unkernel-write.*'")).trim(), "");
+
+			// Symlink to regular file: readable, not writable.
+			const link = "/tmp/gf-dir/file-link";
+			assert.equal((await k.vm.exec("ln", ["-s", "--", weird, link])).exitCode, 0);
+			const viaLink = await readGuestFile(k.vm, link);
+			assert.ok(Buffer.from(viaLink).equals(Buffer.from(payload)), "readGuestFile follows symlink to regular file");
+
+			// Keep the executable and access bits on replacement, leaving special bits on the old inode.
+			const chmod = await k.vm.exec("chmod", ["--", "4751", weird]);
+			assert.equal(chmod.exitCode, 0, chmod.stderr);
+			const replacement = Uint8Array.of(0xff, 0x00, 0xfe, 0x42, 0x80);
+			await writeGuestFile(k.vm, weird, replacement);
+			const replaced = await readGuestFile(k.vm, weird);
+			assert.ok(Buffer.from(replaced).equals(Buffer.from(replacement)), "replacement bytes match");
+			const mode = await k.vm.exec("stat", ["-c", "%a", "--", weird]);
+			assert.equal(mode.exitCode, 0, mode.stderr);
+			assert.equal(mode.stdout.trim(), "751");
+			assert.equal((await sh("find /tmp/gf-dir -name '.unkernel-write.*'")).trim(), "");
+		});
+
+		test("missing paths, non-regular files, final symlinks, small maxBuffer and pre-aborted calls", async () => {
+			const target = "/tmp/gf-dir/target.bin";
+			const before = Uint8Array.of(1, 2, 3);
+			await writeGuestFile(k.vm, target, before);
+			await sh("ln -s /tmp/gf-dir/target.bin /tmp/gf-dir/target-link");
+
+			await assert.rejects(readGuestFile(k.vm, "/tmp/gf-dir/missing"), /readGuestFile \/tmp\/gf-dir\/missing:/);
+			await assert.rejects(readGuestFile(k.vm, "/tmp/gf-dir/dangling"), /readGuestFile \/tmp\/gf-dir\/dangling:/);
+			await assert.rejects(readGuestFile(k.vm, "/tmp/gf-dir"), /readGuestFile \/tmp\/gf-dir: not a regular file/);
+			await assert.rejects(readGuestFile(k.vm, "/tmp/gf-dir/pipe"), /readGuestFile \/tmp\/gf-dir\/pipe: not a regular file/);
+
+			await assert.rejects(writeGuestFile(k.vm, "/tmp/gf-dir", Uint8Array.of(1)), /writeGuestFile \/tmp\/gf-dir: destination is not a regular file/);
+			await assert.rejects(writeGuestFile(k.vm, "/tmp/gf-dir/pipe", Uint8Array.of(1)), /writeGuestFile \/tmp\/gf-dir\/pipe: destination is not a regular file/);
+			await assert.rejects(writeGuestFile(k.vm, "/tmp/gf-dir/target-link", Uint8Array.of(9, 9, 9)), /writeGuestFile \/tmp\/gf-dir\/target-link: destination is not a regular file/);
+			await assert.rejects(writeGuestFile(k.vm, "/tmp/gf-dir/dangling", Uint8Array.of(1)), /writeGuestFile \/tmp\/gf-dir\/dangling: destination is not a regular file/);
+			await assert.rejects(writeGuestFile(k.vm, "/tmp/gf-no-such-parent/file.bin", Uint8Array.of(1)), /writeGuestFile \/tmp\/gf-no-such-parent\/file\.bin: .*\/tmp\/gf-no-such-parent.*No such file or directory/);
+			assert.ok(Buffer.from(await readGuestFile(k.vm, target)).equals(Buffer.from(before)), "rejected symlink write left target untouched");
+
+			// Small maxBuffer cap rejects with PtyError ENOBUFS.
+			const bigger = new Uint8Array(64).fill(0x55);
+			await writeGuestFile(k.vm, "/tmp/gf-dir/capped.bin", bigger);
+			await assert.rejects(
+				readGuestFile(k.vm, "/tmp/gf-dir/capped.bin", { maxBuffer: 16 }),
+				(e: unknown) => e instanceof sdk.PtyError && e.code === "ENOBUFS",
+			);
+
+			// Pre-aborted signal rejects with PtyError ABORTED and leaves existing target intact.
+			const ac = new AbortController();
+			ac.abort();
+			const isAborted = (e: unknown) => e instanceof sdk.PtyError && e.code === "ABORTED";
+			await assert.rejects(readGuestFile(k.vm, "/tmp/gf-dir/capped.bin", { signal: ac.signal }), isAborted);
+			await assert.rejects(writeGuestFile(k.vm, "/tmp/gf-dir/capped.bin", Uint8Array.of(1, 2, 3), { signal: ac.signal }), isAborted);
+			assert.ok(Buffer.from(await readGuestFile(k.vm, "/tmp/gf-dir/capped.bin")).equals(Buffer.from(bigger)));
+		});
+
+		test("failed write (ENOSPC), deterministic in-flight cancellation and concurrent writes preserve whole targets and clean up temporaries", async () => {
+			// Failed guest publication (ENOSPC on a tiny tmpfs): preserves existing target and cleans up temp file.
+			await sh("mkdir -p /tmp/gf-small && mount -t tmpfs -o size=64k tmpfs /tmp/gf-small");
+			try {
+				const keep = new TextEncoder().encode("preserve-enospc");
+				await writeGuestFile(k.vm, "/tmp/gf-small/target.bin", keep);
+				await assert.rejects(
+					writeGuestFile(k.vm, "/tmp/gf-small/target.bin", new Uint8Array(128 * 1024).fill(0xaa)),
+					/writeGuestFile \/tmp\/gf-small\/target\.bin:/,
+				);
+				assert.ok(Buffer.from(await readGuestFile(k.vm, "/tmp/gf-small/target.bin")).equals(Buffer.from(keep)));
+				assert.equal((await sh("find /tmp/gf-small -name '.unkernel-write.*'")).trim(), "");
+			} finally {
+				await k.vm.exec("umount", ["/tmp/gf-small"]);
+			}
+
+			// Deterministic in-flight cancellation against the real guest: pause after chunk 1 once the guest's
+			// sibling temp file has bytes on disk, then abort before chunk 2 or EOF.
+			await sh("rm -rf /tmp/gf-cancel && mkdir /tmp/gf-cancel");
+			const keepCancel = new TextEncoder().encode("preserve-cancel");
+			await writeGuestFile(k.vm, "/tmp/gf-cancel/target.bin", keepCancel);
+			const ac = new AbortController();
+			let stdinClosed = false, stdinAborted = false;
+			const wrappedVm = {
+				exec: k.vm.exec.bind(k.vm),
+				spawn: async (file: string | undefined, args: readonly string[] | undefined, opts: PipeOptions) => {
+					const real = await k.vm.spawn(file, args, opts);
+					const realWriter = real.stdin.getWriter();
+					let writes = 0;
+					const stdin = new WritableStream<Uint8Array | string>({
+						async write(chunk) {
+							writes++;
+							await realWriter.write(chunk);
+							if (writes === 1) {
+								const deadline = Date.now() + 10000;
+								for (;;) {
+									const st = await k.vm.exec("sh", ["-c", "stat -c %s /tmp/gf-cancel/.unkernel-write.* 2>/dev/null || :"]);
+									if (Number(st.stdout.trim()) > 0) break;
+									assert.ok(Date.now() < deadline, "guest did not receive partial write before cancel");
+									await new Promise((r) => setTimeout(r, 25));
+								}
+								ac.abort();
+							}
+						},
+						close: () => {
+							stdinClosed = true;
+							return realWriter.close();
+						},
+						abort: (reason) => {
+							stdinAborted = true;
+							return realWriter.abort(reason);
+						},
+					});
+					const proc: Subprocess = {
+						pid: real.pid,
+						get exitCode() { return real.exitCode; },
+						version: real.version,
+						features: real.features,
+						stdin,
+						stdout: real.stdout,
+						stderr: real.stderr,
+						ended: real.ended,
+						kill: (sig?: string) => real.kill(sig),
+						close: () => real.close(),
+						[Symbol.asyncDispose]: () => real[Symbol.asyncDispose](),
+					};
+					return proc;
+				},
+			} as unknown as KernelHandle;
+			await assert.rejects(
+				writeGuestFile(wrappedVm, "/tmp/gf-cancel/target.bin", new Uint8Array(128 * 1024).fill(0xbb), { signal: ac.signal }),
+				(e: unknown) => e instanceof sdk.PtyError && e.code === "ABORTED",
+			);
+			assert.equal(stdinClosed, false, "stdin was not closed on cancel");
+			assert.equal(stdinAborted, false, "stdin was not aborted on cancel");
+			assert.ok(Buffer.from(await readGuestFile(k.vm, "/tmp/gf-cancel/target.bin")).equals(Buffer.from(keepCancel)), "existing target preserved after cancel");
+			assert.equal((await sh("find /tmp/gf-cancel -name '.unkernel-write.*'")).trim(), "", "sibling temporary file removed on cancel");
+
+			// Concurrent writes to the same destination: final file matches one complete payload with no leftover temp files.
+			const a = new Uint8Array(96 * 1024).fill(0x41);
+			const b = new Uint8Array(96 * 1024).fill(0x42);
+			await Promise.all([
+				writeGuestFile(k.vm, "/tmp/gf-dir/race.bin", a),
+				writeGuestFile(k.vm, "/tmp/gf-dir/race.bin", b),
+			]);
+			const finalBytes = await readGuestFile(k.vm, "/tmp/gf-dir/race.bin");
+			assert.ok(
+				Buffer.from(finalBytes).equals(Buffer.from(a)) || Buffer.from(finalBytes).equals(Buffer.from(b)),
+				"concurrent write left one whole payload",
+			);
+			assert.equal((await sh("find /tmp/gf-dir -name '.unkernel-write.*'")).trim(), "");
+		});
+	});
+
 	// Host commands (js/core/commands.ts; guest/src/kwcmd.c): guest processes that run functions of the host.
 	for (const { worker, name } of MODES) describe(`host commands (kwcmd), one kernel (${name})`,
 		{ concurrency: 1, skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, () => {
@@ -2526,6 +2800,70 @@ console.log(stdout.trim());
 			(e: Error) => e instanceof sdk.CommandError && e.code === "ENODEV");
 	});
 
+	// Every snapshot parks the guest's tasks, which ends a vsock connect() with EINTR (guest/src/kwconnect.h).
+	describe("a guest tool parked while it connects to the host connects again, one kernel", { concurrency: 1, skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, () => {
+		let calls = 0;
+		const k = sharedKernel(() => ({ log: () => {}, commands: { hello: () => { calls++; return "hi\n"; } } }));
+		/**
+		 * run() with the guest parked every 20 ms. The first REQUEST to `port` is held until the guest, interrupted, sends
+		 * another; then the host gets both, first the one the guest gave up.
+		 */
+		const parked = async <T>(port: number, run: () => Promise<T>): Promise<T> => {
+			assert.ok(k.vm instanceof sdk.KernelInstance);
+			const dev = k.vm.kernel.vsock, onPacket = dev.onPacket!;
+			const held: Uint8Array[] = [];
+			dev.onPacket = (pkt) => {
+				const h = sdk.decodeVsockHeader(pkt);
+				if (h.op !== 1 /* REQUEST */ || h.dstPort !== port) return onPacket(pkt);
+				if (held.push(pkt) < 2) return;
+				dev.onPacket = onPacket;
+				for (const p of held) onPacket(p);
+			};
+			const parks = k.vm.exec("sh", ["-c", "rm -f /tmp/enough; while [ ! -e /tmp/enough ]; do echo 1 > /proc/kwpark; usleep 20000; done"]);
+			try {
+				const r = await run();
+				assert.equal(held.length, 2, "interrupted, then asked again");
+				return r;
+			} finally {
+				dev.onPacket = onPacket;
+				await k.vm.exec("touch", ["/tmp/enough"]);
+				await parks;
+			}
+		};
+
+		test("a host command: it runs, and once", async () => {
+			assert.deepEqual(await parked(1020, () => k.vm.exec("hello")), { stdout: "hi\n", stderr: "", exitCode: 0, signal: null });
+			assert.equal(calls, 1);
+		});
+
+		test("mount()", async () => {
+			const m = await parked(564, () => k.vm.mount("/mnt/m", new MemoryFs({ "m.txt": "memory\n" })));
+			assert.equal((await k.vm.exec("cat", ["/mnt/m/m.txt"])).stdout, "memory\n");
+			await m.unmount();
+		});
+
+		test("kwbox vsock connect", async (t) => {
+			const got: string[] = [];
+			const l = k.vm.vsock!.listen(5000, async (c) => {
+				got.push(await new Response(c.readable).text().catch((e: Error) => e.message));
+				await c.writable.close().catch(() => {});
+			});
+			t.after(() => l.close());
+			const r = await parked(5000, () => k.vm.exec("sh", ["-c", "echo over | kwbox vsock connect 5000"]));
+			assert.deepEqual(r, { stdout: "", stderr: "", exitCode: 0, signal: null });
+			assert.equal(got.at(-1), "over\n");
+		});
+
+		test("a WASI program", async (t) => {
+			const server = sdk.serveWasiPrograms(k.vm.vsock!);
+			t.after(() => server.close());
+			// A module with a memory and an empty _start.
+			await k.vm.exec("sh", ["-c", "printf '\\0asm\\1\\0\\0\\0\\1\\4\\1\\140\\0\\0\\3\\2\\1\\0\\5\\3\\1\\0\\1\\7\\23\\2\\6memory\\2\\0\\6_start\\0\\0\\12\\4\\1\\2\\0\\13' > /tmp/e.wasm; chmod +x /tmp/e.wasm"]);
+			assert.deepEqual(await parked(1021, () => k.vm.exec("/tmp/e.wasm")), { stdout: "", stderr: "", exitCode: 0, signal: null });
+			assert.equal(server.stats.started, 1);
+		});
+	});
+
 	// A distro root (guest/distro/alpine, the kw layer of guest/base/rootfs on top): what only a full userland has.
 	describe("Alpine, one kernel", { concurrency: 1, skip: noAlpine || (!kernelHasVsock && "the kernel under test has no kwvsock") }, () => {
 		const alpLog: string[] = [];
@@ -2586,12 +2924,96 @@ console.log(stdout.trim());
 		assert.match(warnings()[0]!, /run programs as root; pass user: "root"/);
 	});
 
+	test("guest file transfers on Alpine with a persistent data disk: permissions, user-writable /data, overlay home persistence across clean reboot",
+		{ skip: noAlpine || (!kernelHasVsock && "the kernel under test has no kwvsock") }, async (t) => {
+		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-gf-data-"));
+		try {
+			const tpl = bundledBoot(kernelModule).datadisk;
+			assert.ok(tpl, "the bundle carries the data disk template (kernel/build.sh datadisk)");
+			const file = path.join(dir, "data.img");
+			await createImageFromKwsparse(file, tpl);
+			const sha256 = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
+			const homePayload = new Uint8Array(65536 + 13);
+			for (let i = 0; i < homePayload.length; i++) homePayload[i] = (i * 29 + 7) & 0xff;
+			const dataPayload = new Uint8Array(4096 + 9);
+			for (let i = 0; i < dataPayload.length; i++) dataPayload[i] = (i * 53 + 11) & 0xff;
+			const rootPayload = Uint8Array.of(0x00, 0xde, 0xad, 0xbe, 0xef, 0xff);
+
+			// Boot 1 (inline): verify default user cannot write directly under /data, write as root and as default user, then poweroff cleanly.
+			const disks = [{ kind: "file" as const, path: file }];
+			let vm = await boot(t, { distro: alpine!, disks, log: () => {} });
+			await assert.rejects(
+				writeGuestFile(vm, "/data/denied.bin", dataPayload),
+				/writeGuestFile \/data\/denied\.bin:.*Permission denied/i,
+			);
+			const mk = await vm.exec("sh", ["-c", "mkdir /data/user-files && chown 1000:1000 /data/user-files && touch /data/root-only.bin && chmod 600 /data/root-only.bin"], { user: "root" });
+			assert.equal(mk.exitCode, 0, mk.stderr);
+			await writeGuestFile(vm, "/data/root-only.bin", rootPayload, { user: "root" });
+
+			const dataFile = "/data/user-files/a b's.bin";
+			const homeFile = "/home/user/persist.bin";
+			await writeGuestFile(vm, dataFile, dataPayload);
+			await writeGuestFile(vm, homeFile, homePayload);
+
+			const meta = await vm.exec("sh", ["-c", 'stat -c "%u:%g %a" -- /data/root-only.bin "$1" "$2"', "sh", dataFile, homeFile], { user: "root" });
+			assert.equal(meta.exitCode, 0, meta.stderr);
+			assert.equal(meta.stdout, "0:0 600\n1000:1000 644\n1000:1000 644\n");
+
+			vm.write("\npoweroff\n");
+			assert.equal((await vm.exited).code, 0);
+
+			// Boot 2 (worker mode, same data disk): verify persistence and permissions across modes.
+			vm = await boot(t, { worker: true, distro: alpine!, disks, log: () => {} });
+			const gotHome = await readGuestFile(vm, homeFile);
+			const gotData = await readGuestFile(vm, dataFile);
+			assert.ok(Buffer.from(gotHome).equals(Buffer.from(homePayload)), "merged overlay home file survived reboot");
+			assert.ok(Buffer.from(gotData).equals(Buffer.from(dataPayload)), "/data user file survived reboot");
+
+			// Root-owned 0600 file is unreadable by default user, readable with user: "root".
+			await assert.rejects(readGuestFile(vm, "/data/root-only.bin"), /readGuestFile \/data\/root-only\.bin:.*Permission denied/i);
+			const gotRoot = await readGuestFile(vm, "/data/root-only.bin", { user: "root" });
+			assert.ok(Buffer.from(gotRoot).equals(Buffer.from(rootPayload)), "root-owned /data file survived reboot");
+
+			// Independent guest sha256 verification against host hashes.
+			const sums = await vm.exec("sh", ["-c", 'sha256sum < "$1" | cut -d" " -f1; sha256sum < "$2" | cut -d" " -f1', "sh", homeFile, dataFile]);
+			assert.equal(sums.exitCode, 0, sums.stderr);
+			assert.equal(sums.stdout, `${sha256(homePayload)}\n${sha256(dataPayload)}\n`);
+
+			vm.write("\npoweroff\n");
+			assert.equal((await vm.exited).code, 0);
+		} finally {
+			rmSync(dir, { recursive: true, force: true });
+		}
+	});
+
 	test("connect() and fetch() on an instance created with vsock: false: ENODEV", async (t) => {
 		const vm = await boot(t, { vsock: false, log: () => {}, cmdline: "console=hvc0 rdinit=/bin/true" });
 		const isNoDev = (e: Error & { code?: string }) => e.name === "PtyError" && e.code === "ENODEV";
 		await assert.rejects(vm.connect(80), isNoDev);
 		await assert.rejects(vm.fetch("http://guest/"), isNoDev);
+		await assert.rejects(readGuestFile(vm, "/etc/hostname"), isNoDev);
+		await assert.rejects(writeGuestFile(vm, "/tmp/x", new Uint8Array()), isNoDev);
 		await vm.exited;
+	});
+
+	test("console input that no program reads leaves the kernel idle, and arrives once one does", async (t) => {
+		const vm = await boot(t, { vsock: false, log: () => {} });
+		assert.ok(vm instanceof sdk.KernelInstance);
+		const a = screen(vm);
+		await a.waitFor(PROMPT);
+		vm.write("stty raw -echo; echo rea''dy; sleep 3; head -c 24000 | md5sum; stty sane; echo pas''ted\n");
+		await a.waitFor(/ready/);
+		// The first write fills the tty, which is then throttled: the rest waits in the host (on SMP, once the FIFO is full too).
+		const data = "0123456789abcde\n".repeat(1500);
+		for (const at of [0, 8000, 16000]) {
+			vm.write(data.slice(at, at + 8000));
+			await new Promise((r) => setTimeout(r, 100));
+		}
+		const { yields } = vm.kernel.stats;
+		await new Promise((r) => setTimeout(r, 1000));
+		assert.ok(vm.kernel.stats.yields - yields < 10, `${vm.kernel.stats.yields - yields} yields in 1 s of idle: the idle loop spins`);
+		await a.waitFor(/pasted/);
+		assert.ok(a.s.text.includes(createHash("md5").update(data).digest("hex")), a.s.text.slice(-300));
 	});
 
 	test("snapshot() of a running machine, resumed by createKernel({ restore }) in a new instance (console only)", async (t) => {
@@ -2616,6 +3038,23 @@ console.log(stdout.trim());
 		await assert.rejects(boot(t, { restore: snap, log: () => {} }), /snapshot: the snapshot has no vsock device, but this machine is given one/);
 	});
 
+	for (const { worker, name } of MODES) test(`codeCacheMiB: each CPU's caches start at 9 MiB and may grow to the size given, which a restore keeps; other sizes are refused (${name})`, async (t) => {
+		for (const mib of [8, 25, 12.5]) await assert.rejects(boot(t, { worker, codeCacheMiB: mib, log: () => {} }), /codeCacheMiB: .* is not a whole number from 9 to 24/);
+		const sizes = async (opts: BootOptions, set = "") => {
+			const vm = await boot(t, { worker, vsock: false, memoryMiB: 256, ...opts, log: () => {} });
+			const a = screen(vm);
+			if (!opts.restore) await a.waitFor(PROMPT);
+			vm.write(`${set}echo cache-$(grep 'kw cache' /proc/cpuinfo | sort -u | tr -dc 0-9a-z)-end\n`);
+			await a.waitFor(/cache-\w+-end/);
+			return { vm, line: a.s.text.match(/cache-(\w+)-end/)![1] };
+		};
+		assert.equal((await sizes({ codeCacheMiB: 9 })).line, "kwcache9of9i");
+		const { vm, line } = await sizes({ codeCacheMiB: 16 });
+		assert.equal(line, "kwcache9of16i");
+		const snap = await vm.snapshot({ stop: true });
+		assert.equal((await sizes({ restore: snap, codeCacheMiB: 9 })).line, line);
+	});
+
 	test("snapshot() asked for as soon as createKernel() resolves, while the kernel boots, settles; the guest and its restore boot on", async (t) => {
 		const vm = await boot(t, { vsock: false, log: () => {} });
 		const a = screen(vm);
@@ -2631,9 +3070,33 @@ console.log(stdout.trim());
 
 		const vm2 = await boot(t, { vsock: false, restore: sdk.decodeSnapshot(sdk.encodeSnapshot(snap)), log: () => {} });
 		const b = screen(vm2);
-		await b.waitFor(PROMPT);
+		// The snapshot may come after the shell printed its prompt, and the restore then prints none: its answer shows it boots on.
 		vm2.write("echo restored-$((6*7))\n");
 		await b.waitFor(/restored-42/);
+	});
+
+	test("snapshot() asks again for a snapshot point that host queues keep busy: refused 3 times, it resolves; refused every time, it rejects and the guest goes on", async (t) => {
+		const vm = await boot(t, { vsock: false, log: () => {} });
+		assert.ok(vm instanceof sdk.KernelInstance);
+		const a = screen(vm);
+		await a.waitFor(PROMPT);
+		// Only the snapshot point asks the vsock device; it answers as with packets waiting for the guest.
+		const dev = vm.kernel.vsock;
+		const blocker = dev.blocker.bind(dev);
+		let asked = 0, busyFor = 3;
+		dev.blocker = () => (++asked <= busyFor ? "vsock packets" : blocker());
+		t.after(() => { dev.blocker = blocker; });
+		const snap = await vm.snapshot();
+		assert.equal(asked, 4, "three busy snapshot points, then the one taken");
+		assert.equal(snap.memory.byteLength, 2048 * 1048576);
+		vm.write("echo ran-$((6*7))\n");
+		await a.waitFor(/ran-42/);
+		asked = 0;
+		busyFor = Infinity;
+		await assert.rejects(vm.snapshot(), /^Error: snapshot: vsock packets in flight$/);
+		assert.equal(asked, 11, "the first snapshot point and SNAPSHOT_BUSY_RETRIES (10) more");
+		vm.write("echo still-$((6*7))\n");
+		await a.waitFor(/still-42/);
 	});
 
 	test("snapshot() leaves out the free pages: after a memory-heavy workload the file stays small, and tmpfs and a running process survive", async (t) => {
@@ -3153,13 +3616,13 @@ console.log(stdout.trim());
 			if (i > 200) assert.fail("the guest's first write did not arrive");
 			await new Promise((r) => setTimeout(r, 25));
 		}
-		// Plain snapshot(): no commit, the mounts are mounted. A busy point (a request in flight) rejects: try again.
+		// Plain snapshot(): no commit, the mounts are mounted. A busy point (a request or vsock packets in flight) rejects: try again.
 		let snap: Awaited<ReturnType<typeof vm.snapshot>> | undefined;
 		for (let i = 0; !snap; i++) {
 			try {
 				snap = sdk.decodeSnapshot(sdk.encodeSnapshot(await vm.snapshot({ stop: true })));
 			} catch (e) {
-				if (i >= 20 || !/host file system/.test((e as Error).message)) throw e;
+				if (i >= 20 || !/host file system|in flight/.test((e as Error).message)) throw e;
 			}
 		}
 		assert.equal((await vm.exited).kind, "stopped");
@@ -3249,13 +3712,13 @@ console.log(stdout.trim());
 			if (i > 100) assert.fail("the held-back read did not finish");
 			await new Promise((r) => setTimeout(r, 50));
 		}
-		// Not stopped: the machine runs on after the snapshot, on the same mount.
+		// Not stopped: the machine runs on after the snapshot, on the same mount. The exec()s above may leave vsock packets in flight: try again.
 		let snap: Awaited<ReturnType<typeof vm.snapshot>> | undefined;
 		for (let i = 0; !snap; i++) {
 			try {
 				snap = sdk.decodeSnapshot(sdk.encodeSnapshot(await vm.snapshot()));
 			} catch (e) {
-				if (i >= 20 || !/host file system/.test((e as Error).message)) throw e;
+				if (i >= 20 || !/host file system|in flight/.test((e as Error).message)) throw e;
 			}
 		}
 		assert.equal(await Promise.race([vm.exited.then(() => "exited"), new Promise((r) => setTimeout(r, 100, "running"))]), "running", "the kernel runs on");
@@ -3269,6 +3732,81 @@ console.log(stdout.trim());
 		vm2.write("poweroff\n");
 		assert.equal((await vm2.exited).code, 0);
 	});
+
+	const guest9p = async (vm: { exec: InstanceType<typeof sdk.KernelInstance>["exec"] }) => (await vm.exec("sh", ["-c", "grep ' 9p ' /proc/mounts | cut -d' ' -f2"])).stdout.trim();
+
+	test("mount() during a snapshot whose point is busy waits for it; a second snapshot is refused meanwhile",
+		{ skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, async (t) => {
+		const vm = await boot(t, { log: () => {} });
+		assert.ok(vm instanceof sdk.KernelInstance);
+		await vm.exec("true");
+		// Only the snapshot point asks the vsock device; busy, the guest runs on until the next try.
+		const dev = vm.kernel.vsock;
+		const blocker = dev.blocker.bind(dev);
+		let asked = 0;
+		dev.blocker = () => (++asked <= 5 ? "vsock packets" : blocker());
+		t.after(() => { dev.blocker = blocker; });
+		const saved = vm.snapshot();
+		let settled = false;
+		void saved.then(() => (settled = true), () => (settled = true));
+		const fs = new MemoryFs({ "m.txt": "memory\n" });
+		const getattr = fs.getattr.bind(fs);
+		let early = false;
+		fs.getattr = (...a) => { early ||= !settled; return getattr(...a); };
+		const mounting = vm.mount("/mnt/m", fs);
+		await assert.rejects(vm.mount("/mnt/m", fs), { code: "EBUSY" });
+		await assert.rejects(vm.snapshot(), /^Error: snapshot: \/mnt\/m is being mounted$/);
+		const snap = await saved;
+		assert.ok(asked > 5, "the busy points were tried again");
+		assert.equal(snap.devices.vsock?.mounts, undefined);
+		await mounting;
+		assert.equal(early, false, "the guest asked for the file system only after the snapshot");
+		assert.equal((await vm.exec("cat", ["/mnt/m/m.txt"])).stdout, "memory\n");
+		assert.deepEqual((await vm.snapshot()).devices.vsock?.mounts?.mounts.map((m) => m.path), ["/mnt/m"]);
+	});
+
+	test("worker mode: mount() during a plain snapshot() waits for it: the snapshot has no mount the guest would find dead",
+		{ skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, async (t) => {
+		const vm = await boot(t, { worker: true, log: () => {} });
+		assert.ok(vm instanceof sdk.WorkerKernel);
+		await vm.exec("true");
+		const saved = vm.snapshot();
+		const mounting = vm.mount("/mnt/m", new MemoryFs({ "m.txt": "memory\n" }));
+		assert.equal(vm.mounts.size, 0, "not started: the worker takes this snapshot as one without mounts");
+		const snap = await saved;
+		assert.equal(snap.devices.vsock?.mounts, undefined);
+		await mounting;
+		assert.equal((await vm.exec("cat", ["/mnt/m/m.txt"])).stdout, "memory\n");
+		await vm.stop({ reason: "test" });
+		const vm2 = await boot(t, { worker: true, log: () => {}, restore: snap });
+		assert.ok(vm2 instanceof sdk.WorkerKernel);
+		assert.equal(await guest9p(vm2), "");
+		await vm2.stop({ reason: "test" });
+	});
+
+	for (const worker of [false, true]) {
+		test(`mount() during a snapshot that is held or stops the kernel (${worker ? "worker" : "inline"}): ETIMEDOUT, ECONNABORTED, and none is left half done`,
+			{ skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, async (t) => {
+			const vm = await boot(t, { worker, log: () => {} });
+			assert.ok(vm instanceof sdk.KernelInstance || vm instanceof sdk.WorkerKernel);
+			await vm.exec("true");
+			const fs = () => new MemoryFs({ "m.txt": "memory\n" });
+			let go!: () => void;
+			const release = new Promise<void>((r) => (go = r));
+			const held = vm.snapshot({ commit: () => {}, hold: async () => { await release; return "continue" as const; } });
+			await assert.rejects(vm.mount("/mnt/m", fs(), { timeout: 100 }), { code: "ETIMEDOUT" });
+			assert.equal(vm.mounts.size, 0);
+			const later = vm.mount("/mnt/m", fs());
+			go();
+			await held;
+			await later;
+			assert.equal(await guest9p(vm), "/mnt/m");
+			const stopped = vm.snapshot({ stop: true });
+			await assert.rejects(vm.mount("/mnt/n", fs()), { code: "ECONNABORTED" });
+			assert.deepEqual((await stopped).devices.vsock?.mounts?.mounts.map((m) => m.path), ["/mnt/m"]);
+			assert.equal((await vm.exited).kind, "stopped");
+		});
+	}
 
 	test("worker mode: snapshot({ commit }) with a host file system mounted is not failed by packets the host sends on other connections",
 		{ skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, async (t) => {
@@ -3323,6 +3861,7 @@ console.log(stdout.trim());
 		assert.ok(vm instanceof sdk.KernelInstance);
 		const a = screen(vm);
 		await a.waitFor(PROMPT);
+		await assert.rejects(vm.snapshot({ forkDisks: true, stop: true }), /disk wda: forkable snapshots require an in-memory CowDisk/);
 		// /data/synced reaches the disk; /data/dirty stays in the page cache (writeback and commits slowed down).
 		vm.write("echo 360000 > /proc/sys/vm/dirty_expire_centisecs; echo 360000 > /proc/sys/vm/dirty_writeback_centisecs; " +
 			"echo synced-1 > /data/synced; sync; mount -o remount,commit=600 /data; echo dirty-2 > /data/dirty; echo ready-$((6*7))\n");
@@ -3347,6 +3886,51 @@ console.log(stdout.trim());
 		await assert.rejects(boot(t, { kernel: module, vsock: false, restore: snap2, disks: [disk()], log: () => {} }),
 			/snapshot: disk wda \(.*data\.img\) was written after the snapshot \(generation \d+, the snapshot has \d+\)/);
 		await assert.rejects(boot(t, { kernel: module, vsock: false, restore: snap, disks: [disk()], log: () => {} }), /was written after the snapshot/);
+	});
+
+	for (const { worker, name } of MODES) test(`snapshot({ forkDisks }) restores three independent data disks (${name})`,
+		{ skip: !kernelHasVsock && "the kernel under test has no kwvsock" }, async (t) => {
+		const dir = mkdtempSync(path.join(tmpdir(), "unkernel-fork-"));
+		t.after(() => rmSync(dir, { recursive: true, force: true }));
+		const kernel = await compileTestKernel();
+		const file = path.join(dir, "data.img");
+		await createImageFromKwsparse(file, bundledBoot(kernel).datadisk!);
+		const options: BootOptions = { kernel, worker, memoryMiB: 256, disks: [{ kind: "file", path: file, snapshot: true }], log: () => {} };
+		const source = await boot(t, options);
+		const put = async (vm: Instance, marker: string) => {
+			assert.equal((await vm.exec("sh", ["-c", "echo \"$1\" > /data/fork-marker && sync", "sh", marker])).exitCode, 0);
+		};
+		const get = async (vm: Instance) => (await vm.exec("cat", ["/data/fork-marker"])).stdout;
+		await put(source, "template");
+		let captured: Awaited<ReturnType<Instance["snapshot"]>>;
+		for (let attempt = 0; ; attempt++) {
+			try {
+				captured = await source.snapshot({ forkDisks: true, dropCaches: true });
+				break;
+			} catch (e) {
+				// The exec response can arrive before the last vsock packets drain.
+				if (attempt >= 9 || !/vsock packets in flight/.test(String(e))) throw e;
+				await new Promise((r) => setTimeout(r, 20));
+			}
+		}
+		const snap = sdk.decodeSnapshot(sdk.encodeSnapshot(captured));
+		await put(source, "source");
+		const [first, second] = await Promise.all([
+			boot(t, { ...options, restore: snap }), boot(t, { ...options, restore: snap }),
+		]);
+		assert.deepEqual(await Promise.all([get(first), get(second)]), ["template\n", "template\n"]);
+		await Promise.all([put(first, "first"), put(second, "second")]);
+		const third = await boot(t, { ...options, restore: snap });
+		assert.deepEqual(await Promise.all([get(source), get(first), get(second), get(third)]), ["source\n", "first\n", "second\n", "template\n"]);
+		if (worker) return;
+		// A CowDisk the caller opened and passed in is the disk the restore writes to (not a copy).
+		const own = await sdk.openDisk(file, { snapshot: true });
+		assert.ok(own instanceof sdk.CowDisk);
+		const overlay = snap.disks[0]!.overlay!;
+		const fourth = await boot(t, { ...options, disks: [own], restore: snap });
+		assert.equal(await get(fourth), "template\n");
+		await put(fourth, "fourth");
+		assert.ok([...own.mem].some(([b, v]) => v !== overlay.get(b)), "the guest's write reached the caller's disk");
 	});
 
 	test("worker mode: snapshot() in the worker, resumed inline and in a worker (a 2 GiB memory is shared, not detached; transferRestore drops the caller's view)", async (t) => {
@@ -3513,7 +4097,8 @@ console.log(stdout.trim());
 
 		// Timed out: the signal aborts, the guest's monotonic clock jumped by the wait, its wall clock is the host's.
 		let aborted = false;
-		const u1 = await uptime(), h1 = performance.now();
+		// The host's interval starts before the guest's first read: a late answer to it must not shorten the interval.
+		const h1 = performance.now(), u1 = await uptime();
 		const e3 = await vm.snapshot({ commitTimeoutMs: 1500, commit: (_s, signal) => new Promise(() => signal.addEventListener("abort", () => { aborted = true; })) })
 			.catch((e: unknown) => e);
 		const u2 = await uptime(), h2 = performance.now();
@@ -3601,7 +4186,8 @@ console.log(stdout.trim());
 		let wallAhead = 0;
 		if (kernel) kernel.wallClock = () => Date.now() + wallAhead;
 		await sh("echo kw-hold-mark > /dev/kmsg");
-		const u1 = Number((await sh("cut -d' ' -f1 /proc/uptime")).trim()), h1 = performance.now();
+		// h0 and h2 are taken outside the guest's two reads (the upper bound), h1 and heldS's end between them (the lower one).
+		const h0 = performance.now(), u1 = Number((await sh("cut -d' ' -f1 /proc/uptime")).trim()), h1 = performance.now();
 		const n1 = await m.counter();
 		let bytes: Uint8Array | undefined, during: { sync?: boolean; syncMs?: number; second?: string } = {};
 		const snap = await m.quietly({
@@ -3638,8 +4224,8 @@ console.log(stdout.trim());
 		assert.equal((await sh("echo $X")).trim(), "kept");
 		// Clocks: the monotonic clock moved on by the hold (and, inline, by the wall clock's lag); the wall clock is the host's.
 		const u2 = Number((await sh("cut -d' ' -f1 /proc/uptime")).trim()), h2 = performance.now();
-		const span = (h2 - h1) / 1000 + lagMs / 1000;
-		assert.ok(u2 - u1 >= heldS - 1 + lagMs / 1000 && u2 - u1 <= span + 1, `guest uptime +${(u2 - u1).toFixed(1)} s over ${((h2 - h1) / 1000).toFixed(1)} s held ${heldS.toFixed(1)} s, lag ${lagMs / 1000} s`);
+		const span = (h2 - h0) / 1000 + lagMs / 1000;
+		assert.ok(u2 - u1 >= heldS - 1 + lagMs / 1000 && u2 - u1 <= span + 1, `guest uptime +${(u2 - u1).toFixed(1)} s over ${((h2 - h0) / 1000).toFixed(1)} s held ${heldS.toFixed(1)} s, lag ${lagMs / 1000} s`);
 		const skew = Number((await sh("date +%s")).trim()) - (Date.now() + lagMs) / 1000;
 		assert.ok(Math.abs(skew) < 3, `guest wall clock off by ${skew.toFixed(1)} s`);
 		// Timers that expired meanwhile have fired; RCU, NOHZ and the rest said nothing (an SMP stall would come within 21 s).
@@ -3943,6 +4529,30 @@ console.log(stdout.trim());
 		assert.ok(logs.some((l) => /this kernel is not SMP: 2 CPUs asked, it runs on one/.test(l)), logs.join("\n"));
 	});
 
+	test("SMP: boot() starts the other CPUs' threads before the kernel asks for them, but not those the command line keeps offline",
+		{ skip: (!hasSmpPatch && "the kernel under test carries no SMP kernel") || (!!process.env.UNKERNEL_DIST && "a platform from the sources") }, async (t) => {
+		const [{ createKernelOn }, { nodePlatform }] = await Promise.all([import("../js/core/create-kernel.ts"), import("../js/node/platform.ts")]);
+		const smp = smpTestKernel ?? await sdk.loadKernelModule(readFileSync(kernelFile), { smp: true });
+		const platform = nodePlatform(new URL(`file://${kernelFile}`));
+		const ahead = (n: number) => Array.from({ length: n }, (_, i) => ({ cpu: i + 1, waits: true }));
+		await Promise.all([
+			{ args: "", nproc: 3 }, { args: " nosmp", nproc: 1 }, { args: " maxcpus=1", nproc: 1 },
+			{ args: " maxcpus=2", nproc: 2 }, { args: " nr_cpus=2", nproc: 2 }, { args: " -- nosmp", nproc: 3 },
+		].map(async ({ args, nproc }) => {
+			const started: Array<{ cpu: number; waits: boolean }> = [];
+			const vm = await createKernelOn({ ...platform, spawnCpu: (init) => {
+				started.push({ cpu: init.cpu, waits: !!init.go });
+				return platform.spawnCpu!(init);
+			} }, { kernel: smp, cpus: 3, memoryMiB: 512, vsock: false, cmdline: bundledBoot(kernelModule).cmdline + args, log: () => {} });
+			t.after(() => vm.stop({ reason: "test cleanup" }));
+			assert.deepEqual(started, ahead(nproc - 1), `started by boot():${args}`);
+			const a = screen(vm as Instance);
+			await a.waitFor(PROMPT);
+			assert.equal((await shell(vm as Instance, a)(nprocAt(nproc), 30000)).trim(), String(nproc), args);
+			assert.deepEqual(started, ahead(nproc - 1), `started later:${args}`);
+		}));
+	});
+
 	for (const { worker, name } of MODES) test(`stats().cpus is what the guest runs on (${name}): 2 as asked; more than MAX_CPUS gives MAX_CPUS (nproc), with stats().cpuLimit${worker ? "" : ", and a snapshot records and restores that many"}`,
 		{ skip: (!hasSmpPatch && "the kernel under test carries no SMP kernel") || (!kernelHasVsock && "the kernel under test has no kwvsock") }, async (t) => {
 		const smp = smpTestKernel ?? await sdk.loadKernelModule(readFileSync(kernelFile), { smp: true });
@@ -3975,6 +4585,61 @@ console.log(stdout.trim());
 
 describe("api: worker-mode capture from a source on this thread, after the concurrent suite", { concurrency: CONCURRENCY }, () => {
 	for (const register of ownerThreadTests) register();
+});
+
+// Memory reclaim drops host files' dentries, whose fids it clunks: nothing in it may wait for a packet from the host.
+// After the concurrent suite: a guest that drops and reads its files over and over keeps this thread busy for seconds.
+for (const { worker, name } of MODES) describe(`host file systems in a guest short of memory (${name})`,
+	{ skip: (!kernelHasVsock && "the kernel under test has no kwvsock") || (!kernelHas9p && "the kernel under test has no 9p") }, () => {
+	/** `p`, or a rejection that names `what` after `ms`: a guest that lost its vsock answers nothing, an abort neither. */
+	const within = async <T>(ms: number, what: string, p: Promise<T>): Promise<T> => {
+		let timer: ReturnType<typeof setTimeout>;
+		p.catch(() => {});
+		return Promise.race([p, new Promise<never>((_, no) => { timer = setTimeout(() => no(new Error(`${what}: no answer in ${ms} ms`)), ms); })]).finally(() => clearTimeout(timer));
+	};
+	// kwtty is not for the OOM killer to take.
+	const spareKwtty = "for p in $(pidof kwtty); do echo -1000 > /proc/$p/oom_score_adj; done";
+	const echoes = async (vm: Instance) => assert.equal((await within(20000, "exec() afterwards", vm.exec("/bin/echo", ["ok"], { user: "root" }))).stdout, "ok\n");
+
+	test("reads 64 MiB of files twice with a few MiB free", async (t) => {
+		const fs = new MemoryFs();
+		const sum = createHash("md5");
+		fs.mkdir("/d", 0o755);
+		for (let i = 0; i < 4000; i++) {
+			const data = new Uint8Array(16384).fill(i);
+			new DataView(data.buffer).setUint32(8192, i);
+			fs.writeFile(`/d/${10000 + i}`, data);
+			sum.update(data);
+		}
+		const vm = await boot(t, { worker, memoryMiB: 96, log: () => {}, mounts: { "/u": { fs, readOnly: true } } });
+		const md5 = sum.digest("hex");
+		// The directory is listed first: that takes a 128 KiB buffer, which need not be there later.
+		const read = vm.exec("/bin/sh", ["-c", `${spareKwtty}; echo -1000 > /proc/$$/oom_score_adj; set -- /u/d/*; mount -t tmpfs -o size=100% t /mnt; f=$(awk '/MemAvailable/{print int($2/1024)}' /proc/meminfo); dd if=/dev/zero of=/mnt/z bs=1M count=$((f-8)) 2>/dev/null; cat "$@" | md5sum; cat "$@" | md5sum`], { user: "root" });
+		assert.equal((await within(90000, "reading", read)).stdout, `${md5}  -\n`.repeat(2));
+		await echoes(vm);
+	});
+
+	test("a program served over 9p that took all memory exits when it is killed, and the vsock goes on", async (t) => {
+		const vm = await boot(t, { worker, memoryMiB: 96, log: () => {}, mounts: { "/u": { fs: { f: "x".repeat(54600) }, readOnly: true } } });
+		await vm.exec("/bin/sh", ["-c", `cp /u/f /run/f; echo 4096 > /proc/sys/vm/min_free_kbytes; ${spareKwtty}`], { user: "root" });
+		const dec = new TextDecoder();
+		let printed = "";
+		vm.onOutput((b) => { printed += dec.decode(b, { stream: true }); });
+		const bin = new MemoryFs();
+		bin.writeFile("/busybox", (await vm.exec("/bin/cat", ["/bin/busybox"], { user: "root", encoding: "buffer" })).stdout, { mode: 0o755 });
+		await vm.mount("/bb", bin, { readOnly: true });
+		// 4 KiB strings until memory is gone, its own program's pages too: to exit it may need them again.
+		const grow = await vm.spawn("/bin/sh", ["-c", `echo 1000 > /proc/self/oom_score_adj; exec /bb/busybox awk 'BEGIN { s = "x"; for (i = 0; i < 12; i++) s = s s; while (1) a[n++] = s "" }'`], { pty: false, user: "root" });
+		for (const s of [grow.stdout, grow.stderr]) void s.cancel();
+		// The guest may sit out of memory without a kill: ask for one.
+		const sysrq = setTimeout(() => vm.write("echo f > /proc/sysrq-trigger\n"), 1000);
+		t.after(() => clearTimeout(sysrq));
+		const ended = await within(30000, "the killed program's exit", grow.ended);
+		assert.equal(ended.type === "signal" && ended.signal, 9);
+		await echoes(vm);
+		// The kernel takes the memory of a victim that has not exited after 2 s.
+		assert.doesNotMatch(printed, /oom_reaper: reaped/, "its exit got the pages it read");
+	});
 });
 
 // Not with the others: it replaces WebAssembly.Memory, which every boot uses.

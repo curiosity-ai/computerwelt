@@ -5,10 +5,10 @@
 import { getSimd } from "./simd.ts";
 
 function simdSum16(bytes: Uint8Array, off: number, length: number): number | undefined {
-	if (length < 512 || length > 65535 || off < 0 || off + length > bytes.length) return;
+	if (length < 128 || length > 65535 || off < 0 || off + length > bytes.length) return;
 	const host = getSimd();
 	if (!host) return;
-	host.scratch.set(bytes.subarray(off, off + length));
+	host.scratch.set(off === 0 && length === bytes.length ? bytes : bytes.subarray(off, off + length));
 	return host.sum16(length) >>> 0;
 }
 
@@ -18,12 +18,27 @@ export function sum16(bytes: Uint8Array, off: number, len: number, sum = 0): num
 	if (vectorSum !== undefined) return sum + vectorSum;
 	const end = off + len;
 	let i = off;
-	for (; i + 1 < end; i += 2) sum += (bytes[i]! << 8) | bytes[i + 1]!;
-	if (i < end) sum += bytes[i]! << 8;
-	return sum;
+	let hi = 0;
+	let lo = 0;
+	const end8 = end - 7;
+	for (; i < end8; i += 8) {
+		hi += bytes[i]! + bytes[i + 2]! + bytes[i + 4]! + bytes[i + 6]!;
+		lo += bytes[i + 1]! + bytes[i + 3]! + bytes[i + 5]! + bytes[i + 7]!;
+	}
+	for (; i + 1 < end; i += 2) {
+		hi += bytes[i]!;
+		lo += bytes[i + 1]!;
+	}
+	if (i < end) hi += bytes[i]!;
+	return sum + hi * 256 + lo;
 }
 
 export function fold(sum: number): number {
-	while (sum > 0xffff) sum = (sum & 0xffff) + Math.floor(sum / 65536);
+	if (sum > 0xffffffff) {
+		while (sum > 0xffff) sum = (sum & 0xffff) + Math.floor(sum / 65536);
+		return ~sum & 0xffff;
+	}
+	sum = (sum & 0xffff) + (sum >>> 16);
+	sum = (sum & 0xffff) + (sum >>> 16);
 	return ~sum & 0xffff;
 }

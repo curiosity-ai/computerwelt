@@ -228,6 +228,23 @@ public class TcpFlowControlTests
         Assert.Equal(seq, rig.LastAck[40001]);   // neither the byte nor the FIN after it
     }
 
+    /// <summary>A keepalive or zero-window probe: no data, one byte below the window. The guest resets a connection that never answers it.</summary>
+    [Fact]
+    public async Task AKeepaliveProbe_IsAcknowledged()
+    {
+        var rig = new StackRig();
+        const uint iss = 500;
+        uint s = await rig.Open(40003, iss);
+        rig.LastAck.Clear();
+        rig.Send(StackRig.Tcp(40003, StackRig.Remote, 5000, iss + 1, s + 1, NetStack.Ack, 65535, default));
+        await rig.Settle();
+        Assert.Empty(rig.LastAck);              // a plain ACK in the window is not answered
+        rig.Send(StackRig.Tcp(40003, StackRig.Remote, 5000, iss, s + 1, NetStack.Ack, 65535, default));
+        await rig.Settle();
+        Assert.Equal(iss + 1, rig.LastAck[40003]);
+        Assert.False(rig.Resets.ContainsKey(40003));
+    }
+
     [Fact]
     public async Task ABackendHoldingPastTheCap_ResetsTheConnection()
     {
@@ -426,7 +443,9 @@ public class AddressPolicyTests
     [InlineData("172.32.0.1", "Public")]
     [InlineData("100.128.0.1", "Public")]
     [InlineData("93.184.215.14", "Public")]
+    [InlineData("192.0.2.1", "Denied")]
     [InlineData("198.51.100.1", "Public")]
+    [InlineData("203.0.113.255", "Denied")]
     [InlineData("2606:2800:220:1::1", "Public")]
     public void Classify(string address, string expected) => Assert.Equal(expected, AddressPolicy.Classify(IPAddress.Parse(address)).ToString());
 

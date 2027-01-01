@@ -11,7 +11,7 @@
 # as .github/workflows/release.yml runs them) for the UP kernel only:
 #
 #   toolchain   LLVM 22.1.8's wasm-ld with kernel/patches/llvm (about an hour, once)
-#   kernel      Linux v7.3.8 + kernel/patches/linux, kwemu: vmlinux (wasm64), and
+#   kernel      Linux v7.4 + kernel/patches/linux, kwemu: vmlinux (wasm64), and
 #               vmlinux32.wasm, the same lowered to a 32-bit memory
 #   datadisk    the empty ext4 data disk template the bundle carries
 #   base        the base initramfs, and upstream's bundle of vmlinux32.wasm
@@ -44,15 +44,6 @@ mkdir -p "$work" "$out"
 find "$work" -mindepth 1 -maxdepth 1 ! -name vendor ! -name zig-out ! -name .zig-cache -exec rm -rf {} +
 cp -a "$src/." "$work/"
 
-# Upstream pins busybox-static 1.37.0-r31 from Alpine 3.24, which Alpine's CDN no
-# longer serves (it keeps only the latest revision of a branch). Pin the revision
-# it serves now, in the work copy only; .reference stays as upstream wrote it.
-# Override with BUSYBOX_STATIC_APK / BUSYBOX_STATIC_SHA256 when that moves again.
-bb_apk="${BUSYBOX_STATIC_APK:-busybox-static-1.37.0-r32.apk}"
-bb_sha="${BUSYBOX_STATIC_SHA256:-677be92640c267bb276d96701dbda9c771fcfea7a08a8b7b43d3b2c67e520834}"
-sed -i -e "s/^BUSYBOX_STATIC_APK=.*/BUSYBOX_STATIC_APK=\"$bb_apk\"/" \
-	-e "s/^BUSYBOX_STATIC_SHA256=.*/BUSYBOX_STATIC_SHA256=$bb_sha/" "$work/guest/base/pins.sh"
-
 # Computerwelt's own changes to the source, in the work copy only (build/kernel-patches;
 # each says what it changes and why).
 for p in "$repo"/build/kernel-patches/*.patch; do
@@ -65,26 +56,25 @@ if [ "${1:-}" = "--check" ]; then
 	exec ./setup.sh --check
 fi
 
-# KW_VK/KW_VA: the guest Vulkan ICD and VA-API driver serve the browser SDK's
-# vk and va options, which this host does not offer (and whose vk/, va/ trees
-# are not vendored), so the base layer leaves them out.
+# KW_VK/KW_VA: the guest Vulkan ICDs and the VA-API driver serve the browser SDK's
+# vk and va options, which this host does not offer (and whose graphics/kwvk and
+# graphics/kwva trees are not vendored), so graphics/guest/build.sh leaves them
+# out of the base layer.
 export KW_SMP="${KW_SMP:-1}" KW_RELEASE=1 KW_VK="${KW_VK:-0}" KW_VA="${KW_VA:-0}"
 kernel/build.sh toolchain
 
 # Upstream's kernel/build.sh applies kernel/patches/linux to the Linux tree only when it
-# makes the tree; the patches above may add to that series. Bring an existing tree up to
-# date: apply the series' patches past the commits it has (the series is applied in order).
+# makes the tree's branch. A tree from another base or series (a stamp of both, written
+# when the branch was made here) has its branch renamed, so that it is made again.
 ksrc=vendor/src/linux-wasm-kernel
-if [ -e "$ksrc/.git" ] && git -C "$ksrc" rev-parse -q --verify kw-arm64-user >/dev/null; then
-	base=$(sed -n 's/^LINUX_BASE=\(.*\)$/\1/p' kernel/build.sh | tr -d '"' | head -1)
-	have=$(git -C "$ksrc" rev-list --count "$base..kw-arm64-user")
-	want=$(wc -l <kernel/patches/linux/series)
-	if [ "$have" -lt "$want" ]; then
-		git -C "$ksrc" checkout -q kw-arm64-user
-		tail -n +"$((have + 1))" kernel/patches/linux/series | while read -r lp; do
-			git -C "$ksrc" -c user.name=build -c user.email=build@localhost am -q --keep-cr "$work/kernel/patches/linux/$lp"
-		done
+base=$(sed -n 's/^LINUX_BASE=\(.*\)$/\1/p' kernel/build.sh | tr -d '"' | head -1)
+series=$({ echo "$base"; cat kernel/patches/linux/series; (cd kernel/patches/linux && xargs cat <series); } | sha256sum | cut -d' ' -f1)
+if [ -e "$ksrc/.git" ] && [ "$(cat "$ksrc/.git/kw-series" 2>/dev/null)" != "$series" ]; then
+	if git -C "$ksrc" rev-parse -q --verify kw-arm64-user >/dev/null; then
+		git -C "$ksrc" branch -m kw-arm64-user "old-$(date +%s)"
 	fi
+	git -C "$ksrc" cat-file -e "$base^{commit}" 2>/dev/null || git -C "$ksrc" fetch --depth 1 origin "$base"
+	git -C "$ksrc" checkout -q -f --detach "$base"
 fi
 if [ "$KW_SMP" != 0 ]; then
 	# The SMP kernel is relinked every time, after the UP one: the kernels' banners carry a
@@ -94,9 +84,11 @@ if [ "$KW_SMP" != 0 ]; then
 	# library either. KW_SMP=2: the UP build's bundle step goes without the SMP patch.
 	rm -f vendor/build/kernel-smp/vmlinux vendor/build/kernel-smp/up.kwpatch vendor/build/kernel-smp/up64.kwpatch vendor/build/kernel-smp/vmlinux32.wasm
 	KW_SMP=2 kernel/build.sh kernel
+	echo "$series" >"$ksrc/.git/kw-series"
 	kernel/build.sh smp
 else
 	kernel/build.sh kernel
+	echo "$series" >"$ksrc/.git/kw-series"
 fi
 kernel/build.sh datadisk
 kernel/build.sh base

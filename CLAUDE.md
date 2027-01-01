@@ -105,7 +105,7 @@ deliberately absent.
 
 ### Linux — `src/Computerwelt.Unkernel/` (optional package, .NET 11)
 
-Upstream is [unkernel](https://github.com/curiosity-ai/unkernel) (vendored at
+Upstream is [unkernel](https://github.com/pithings/unkernel) (vendored at
 `.reference/unkernel/`): Linux compiled to one WebAssembly module, aarch64 user space run by
 kwemu inside it. Its `js/core/` is the specification for the host, as the Rust trees are
 for the other halves; `src/Computerwelt.WebAssembly/` is the engine (WACS and V8Sharp's

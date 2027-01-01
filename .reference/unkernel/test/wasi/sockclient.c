@@ -6,6 +6,12 @@
 //                               writing, print what comes back
 //   sockclient PORT go TEXT     the same, but wait for "go\n" before sending
 //   sockclient PORT udp TEXT    send TEXT as a datagram, print the answer
+//   sockclient PROG filter ARG  run PROG ARG with a UDP socket on stdin that has
+//                               a classic BPF filter of 64 instructions
+//   sockclient PROG realuid ARG run "PROG real ARG" with the real uid 1000 and
+//                               this one's effective uid (root's)
+//   sockclient PATH unix ARG    make the Unix socket PATH, and leave it there
+#define _GNU_SOURCE
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -13,8 +19,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+#include <linux/filter.h>
 
 static void nap(void)
 {
@@ -30,6 +38,28 @@ int main(int argc, char **argv)
 
 	if (argc != 4)
 		return 2;
+	if (!strcmp(argv[2], "filter")) {
+		struct sock_filter f[64] = { 0 }; /* 0: BPF_LD | BPF_IMM */
+		struct sock_fprog fp = { 64, f };
+
+		f[63].code = BPF_RET | BPF_K;
+		s = socket(AF_INET, SOCK_DGRAM, 0);
+		if (setsockopt(s, SOL_SOCKET, SO_ATTACH_FILTER, &fp, sizeof(fp)) || dup2(s, 0) < 0)
+			return 1;
+		execl(argv[1], argv[1], argv[3], NULL);
+		return 1;
+	}
+	if (!strcmp(argv[2], "realuid")) {
+		if (!setresuid(1000, -1, -1))
+			execl(argv[1], argv[1], "real", argv[3], NULL);
+		return 1;
+	}
+	if (!strcmp(argv[2], "unix")) {
+		struct sockaddr_un un = { .sun_family = AF_UNIX };
+
+		strncpy(un.sun_path, argv[1], sizeof(un.sun_path) - 1);
+		return bind(socket(AF_UNIX, SOCK_STREAM, 0), (struct sockaddr *)&un, sizeof(un)) != 0;
+	}
 	a.sin_port = htons(atoi(argv[1]));
 	if (!strcmp(argv[2], "udp")) {
 		struct pollfd p = { .events = POLLIN };

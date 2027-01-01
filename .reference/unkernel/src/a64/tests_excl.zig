@@ -386,7 +386,8 @@ test "a64 system: ID registers, read-only registers, FPCR/FPSR masks" {
     try t.expectEqual(branch.midr, m.regs.x[0]);
     try t.expectEqual(@as(u64, 0x8000_0000), m.regs.x[1]);
     try t.expectEqual(@as(u64, 0), m.regs.x[2]);
-    try t.expectEqual(@as(u64, 0x11), m.regs.x[3]);
+    // PFR0: FP = AdvSIMD = 1 (half precision) while FP16 is on
+    try t.expectEqual(@as(u64, if (m.cpu.priv.a64.isa & c.featureBit(.fp16) != 0) 0x11_0011 else 0x11), m.regs.x[3]);
     // ISAR0 follows the enabled features, like AT_HWCAP
     var isar0: u64 = 0;
     const isa = m.cpu.priv.a64.isa;
@@ -398,22 +399,44 @@ test "a64 system: ID registers, read-only registers, FPCR/FPSR masks" {
     if (isa & fb(.lse) != 0) isar0 |= 2 << 20;
     if (isa & fb(.sha3) != 0) isar0 |= 1 << 32;
     if (isa & fb(.dotprod) != 0) isar0 |= 1 << 44;
+    if (isa & fb(.flagm) != 0) isar0 |= 1 << 52;
     try t.expectEqual(isar0, m.regs.x[4]);
     try t.expectEqual(@as(u64, 0x0000_0111_ff00_0000), m.regs.x[5]);
     try t.expectEqual(@as(u64, 6), m.regs.x[6]);
     try t.expectEqual(@as(u64, 0), m.regs.x[7]);
     try t.expectEqual(@as(u64, 0), m.regs.x[8]);
-    try t.expectEqual(@as(u64, 0x07c0_0000), m.regs.x[10]); // AHP, DN, FZ, RMode
+    // AHP, DN, FZ, RMode, and FZ16 while FP16 is on
+    try t.expectEqual(@as(u64, if (m.cpu.priv.a64.isa & c.featureBit(.fp16) != 0) 0x07c8_0000 else 0x07c0_0000), m.regs.x[10]);
     try t.expectEqual(@as(u64, 0x0800_009f), m.regs.x[11]); // QC, IDC, IXC..IOC
     try t.expectEqual(@as(u64, 0xf000_0000), m.regs.x[12]);
     try t.expectEqual(@as(u64, 0), m.regs.x[13]);
     try t.expectEqual(branch.ctr, m.regs.x[14]);
     try t.expectEqual(@as(u64, 4), m.regs.x[15]);
-    // with every optional feature disabled ISAR0 is 0
+    // with every optional feature disabled ISAR0 is 0, PFR0 0x11 and FZ16 RES0
     _ = run.setIsa(m.cpu, 0);
-    m.code(0x11000, &.{ mrs(3, 0, 0, 6, 0, 4), svc0 });
+    m.code(0x11000, &.{ mrs(3, 0, 0, 6, 0, 4), mrs(3, 0, 0, 4, 0, 3), msr(3, 3, 4, 4, 0, 9), mrs(3, 3, 4, 4, 0, 10), svc0 });
     try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
     try t.expectEqual(@as(u64, 0), m.regs.x[4]);
+    try t.expectEqual(@as(u64, 0x11), m.regs.x[3]);
+    try t.expectEqual(@as(u64, 0x07c0_0000), m.regs.x[10]);
+}
+
+test "a64 system: the ID space reads for CRm = 2..7 only" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    for (1..16) |crm| for (0..8) |op2| {
+        const w = mrs(3, 0, 0, @intCast(crm), @intCast(op2), 0);
+        m.regs.x[0] = 0xa0;
+        m.code(0x10000, &.{ w, svc0 });
+        if (crm >= 2 and crm <= 7) {
+            try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+            try t.expect(m.regs.x[0] != 0xa0);
+        } else {
+            try t.expectEqual(@as(u32, mach.EV_ILLEGAL), m.run(10));
+            try t.expectEqual(@as(u64, w), m.cpu.ev.insn);
+            try t.expectEqual(@as(u64, 0xa0), m.regs.x[0]);
+        }
+    };
 }
 
 test "a64 system: hints and barriers are NOPs, IC IVAU and DC by VA" {
@@ -466,6 +489,45 @@ test "a64 system: hints and barriers are NOPs, IC IVAU and DC by VA" {
     try t.expectEqual(@as(u8, 0xee), m.bytes(ro)[0x3f]);
 }
 
+test "a64 system: CFINV, RMIF, SETF8, SETF16 (FEAT_FlagM)" {
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    const rmif = struct {
+        fn w(shift: u32, mask: u32) u32 {
+            return 0xba00_0400 | (shift << 15) | mask; // rmif x0, #shift, #mask
+        }
+    }.w;
+    const setf8 = 0x3a00_080d;
+    const setf16 = 0x3a00_480d;
+    // word, x0, NZCV before and after
+    const cases = [_][4]u64{
+        .{ 0xd500401f, 0, 0x0, 0x2 },             .{ 0xd500401f, 0, 0xf, 0xd },
+        .{ rmif(0, 15), 0xa, 0x5, 0xa },          .{ rmif(0, 0), 0xf, 0x5, 0x5 },
+        .{ rmif(63, 15), 0x8000_0000_0000_0003, 0, 0x7 }, .{ rmif(4, 2), 0x20, 0xd, 0xf },
+        .{ setf8, 0, 0xb, 0x6 },                  .{ setf8, 0x80, 0, 0x9 },
+        .{ setf8, 0x100, 0x2, 0x7 },              .{ setf8, 0x180, 0, 0x8 },
+        .{ setf8, 0xffff_ff7f, 0x9, 0x1 },        .{ setf16, 0x8000, 0x2, 0xb },
+        .{ setf16, 0x1_0000, 0, 0x5 },            .{ setf16, 0xffff_0000_0000_7fff, 0xf, 0x2 },
+    };
+    for (cases) |k| {
+        m.regs.x[0] = k[1];
+        m.regs.nzcv = @intCast(k[2] << 28);
+        m.code(0x10000, &.{ @intCast(k[0]), svc0 });
+        try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+        try t.expectEqual(@as(u32, @intCast(k[3] << 28)), m.regs.nzcv);
+    }
+    // ILLEGAL without the feature, and next to the encodings with it
+    for ([_]u32{ rmif(0, 15) | 0x10, rmif(0, 15) & 0x7fff_ffff, rmif(0, 15) ^ 0x4000_0000, rmif(0, 15) ^ 0x2000_0000, setf8 | 0x10, setf8 ^ 1, setf8 | 0x8000, setf8 | 0x8000_0000, setf8 | 0x400 }) |w| {
+        m.code(0x11000, &.{ w, svc0 });
+        try t.expectEqual(@as(u32, mach.EV_ILLEGAL), m.run(10));
+    }
+    _ = run.setIsa(m.cpu, ~c.featureBit(.flagm));
+    for ([_]u32{ 0xd500401f, rmif(0, 15), setf8, setf16 }) |w| {
+        m.code(0x12000, &.{ w, svc0 });
+        try t.expectEqual(@as(u32, mach.EV_ILLEGAL), m.run(10));
+    }
+}
+
 test "a64 system: what EL0 may not do is ILLEGAL" {
     var m = try Machine.init(t.allocator);
     defer m.deinit();
@@ -480,7 +542,8 @@ test "a64 system: what EL0 may not do is ILLEGAL" {
         0xd503307f, // tcommit
         0xd503301f, // barrier op2 = 0 (unallocated)
         0xd50340df, // msr daifset, #0
-        0xd500401f, // cfinv
+        0xd500403f, 0xd500405f, // xaflag, axflag (FEAT_FlagM2)
+        0xd500411f, // cfinv with CRm != 0
         0xd5031000, // wfet x0
         0xd503201e, // hint with Rt != 11111
         0xd5280000, // sysl

@@ -14,9 +14,45 @@ as after an IC IVAU of everything (another CPU may have changed code the
 saved CPU had not caught up with). A host without the bit gets upstream's
 behaviour.
 
+diff --git a/src/emu/jitcore.zig b/src/emu/jitcore.zig
+index 83d1df0..f8bb097 100644
+--- a/src/emu/jitcore.zig
++++ b/src/emu/jitcore.zig
+@@ -166,6 +166,12 @@ pub const cap_v2: u32 = 256;
+ pub const cap_chain: u32 = 512;
+ /// The engine compiles both WebAssembly wide multiply instructions.
+ pub const cap_wide_mul: u32 = 1024;
++/// Asked by kw_host_reset only: the new host installed into every slot the
++/// module the old host held there (it kept them with the snapshot), so
++/// kwemu keeps its slots and blocks (`keepHost`). Each slot's code may
++/// still be compiling: until then it runs as the stub would, which kwemu
++/// answers by interpreting the block.
++pub const cap_restored: u32 = 2048;
+ /// Exits that stay in compiled code (`chainOut`) cost little, so a region
+ /// grows along them only after 2^chain_grow_shift times as many exits as
+ /// along exits through `run` (each grow compiles the region again).
+@@ -615,6 +621,16 @@ pub fn costShift(st: *State, r: i32) void {
+     st.threshold = std.math.clamp(options.jit_threshold <<| sh, 1, ref_bit - 1);
+ }
+ 
++/// kw_host_reset: true if the new host put every slot back
++/// (`cap_restored`); then only its offer is read again, and the caller keeps
++/// the slots and the blocks naming them.
++pub fn keepHost(cpu: *Cpu) bool {
++    const caps = kw_host_jit_caps();
++    if (caps & cap_available == 0 or caps & cap_restored == 0) return false;
++    askHost(cpu);
++    return true;
++}
++
+ /// kw_host_reset: the host that compiled the slots is gone. Forget every
+ /// slot without kw_host_jit_free and ask the new host. The caller then
+ /// drops all blocks (resetCache), which finds no slot left to free.
+diff --git a/src/emu/kwemu.zig b/src/emu/kwemu.zig
+index a222662..c3e6cf6 100644
 --- a/src/emu/kwemu.zig
 +++ b/src/emu/kwemu.zig
-@@ -1232,8 +1232,15 @@
+@@ -2185,8 +2185,15 @@ pub fn clearReservation(cpu: *Cpu) void {
  
  /// kw_host_reset: the memory now belongs to a new module instance, whose
  /// table holds the stubs again. Forget compiled code without freeing it,
@@ -33,35 +69,3 @@ behaviour.
      if (jc.enabled) jc.forgetHost(cpu);
      cpu.resetCache();
  }
---- a/src/emu/jitcore.zig
-+++ b/src/emu/jitcore.zig
-@@ -126,6 +126,12 @@
- /// member, registers in kw_regs at function boundaries. Without it, a
- /// region is one function (a `loop` over a `br_table`).
- pub const cap_v2: u32 = 256;
-+/// Asked by kw_host_reset only: the new host installed into every slot the
-+/// module the old host held there (it kept them with the snapshot), so
-+/// kwemu keeps its slots and blocks (`keepHost`). Each slot's code may
-+/// still be compiling: until then it runs as the stub would, which kwemu
-+/// answers by interpreting the block.
-+pub const cap_restored: u32 = 2048;
- /// Transfers between modules stay in compiled code (`Emit.chainOut`): a
- /// module that leaves towards a compiled block enters that block's module
- /// itself, as `run` would (needs cap_tail and cap_table).
-@@ -358,6 +364,16 @@
-     st.threshold = std.math.clamp(options.jit_threshold <<| sh, 1, ref_bit - 1);
- }
- 
-+/// kw_host_reset: true if the new host put every slot back
-+/// (`cap_restored`); then only its offer is read again, and the caller keeps
-+/// the slots and the blocks naming them.
-+pub fn keepHost(cpu: *Cpu) bool {
-+    const caps = kw_host_jit_caps();
-+    if (caps & cap_available == 0 or caps & cap_restored == 0) return false;
-+    askHost(&cpu.priv.jit);
-+    return true;
-+}
-+
- /// kw_host_reset: the host that compiled the slots is gone. Forget every
- /// slot without kw_host_jit_free and ask the new host. The caller then
- /// drops all blocks (resetCache), which finds no slot left to free.

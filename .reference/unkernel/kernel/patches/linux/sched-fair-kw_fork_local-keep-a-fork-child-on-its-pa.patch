@@ -27,7 +27,7 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  #include <linux/mutex_api.h>
  #include <linux/profile.h>
  #include <linux/psi.h>
-@@ -9916,6 +9917,35 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu)
+@@ -9901,6 +9902,35 @@ static int find_energy_efficient_cpu(struct task_struct *p, int prev_cpu)
  	return target;
  }
  
@@ -63,7 +63,7 @@ diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
  /*
   * select_task_rq_fair: Select target runqueue for the waking task in domains
   * that have the relevant SD flag set. In practice, this is SD_BALANCE_WAKE,
-@@ -9941,6 +9971,10 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
+@@ -9926,6 +9956,10 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
  	 * required for stable ->cpus_allowed
  	 */
  	lockdep_assert_held(&p->pi_lock);

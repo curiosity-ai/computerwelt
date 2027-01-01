@@ -56,6 +56,51 @@ async function dataDisk(name: string): Promise<string> {
 	return file;
 }
 
+/**
+ * A minimal static x86 executable (x86-64 or i386, ET_EXEC at `base`) that writes `msg` to
+ * stdout and exits with `status`; with `interp` it names that loader (PT_INTERP), which the
+ * kernel then runs first.
+ */
+function x86Elf(bits: 64 | 32, msg: string, status: number, opts: { interp?: string; base?: number } = {}): Buffer {
+	const wide = bits === 64, ehsize = wide ? 64 : 52, phentsize = wide ? 56 : 32;
+	const base = opts.base ?? (wide ? 0x400000 : 0x8048000);
+	const nph = opts.interp ? 2 : 1, codeOff = ehsize + nph * phentsize, codeLen = wide ? 36 : 34;
+	const msgOff = codeOff + codeLen, interpOff = msgOff + msg.length;
+	const size = interpOff + (opts.interp ? opts.interp.length + 1 : 0);
+	const b = Buffer.alloc(size);
+	b.set([0x7f, 0x45, 0x4c, 0x46, wide ? 2 : 1, 1, 1]);
+	b.writeUInt16LE(2, 16); // ET_EXEC
+	b.writeUInt16LE(wide ? 0x3e : 3, 18);
+	b.writeUInt32LE(1, 20);
+	const u = (off: number, v: number) => wide ? b.writeBigUInt64LE(BigInt(v), off) : b.writeUInt32LE(v, off);
+	u(24, base + codeOff); // e_entry
+	u(wide ? 32 : 28, ehsize); // e_phoff
+	b.writeUInt16LE(ehsize, wide ? 52 : 40);
+	b.writeUInt16LE(phentsize, wide ? 54 : 42);
+	b.writeUInt16LE(nph, wide ? 56 : 44);
+	const ph = (i: number, type: number, flags: number, off: number, len: number, align: number) => {
+		const o = ehsize + i * phentsize;
+		b.writeUInt32LE(type, o);
+		if (wide) {
+			b.writeUInt32LE(flags, o + 4);
+			[off, base + off, base + off, len, len, align].forEach((v, j) => u(o + 8 + 8 * j, v));
+		} else {
+			[off, base + off, base + off, len, len, flags, align].forEach((v, j) => b.writeUInt32LE(v, o + 4 + 4 * j));
+		}
+	};
+	if (opts.interp) ph(0, 3, 4, interpOff, opts.interp.length + 1, 1); // PT_INTERP first
+	ph(nph - 1, 1, 5, 0, size, 0x1000); // PT_LOAD, R+X, the whole file
+	const le = (v: number) => [v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >>> 24) & 0xff];
+	b.set(wide
+		? [0xb8, ...le(1), 0xbf, ...le(1), 0x48, 0x8d, 0x35, ...le(msgOff - (codeOff + 17)), 0xba, ...le(msg.length),
+			0x0f, 0x05, 0xb8, ...le(231), 0xbf, ...le(status), 0x0f, 0x05] // write(1, msg, len), exit_group(status)
+		: [0xb8, ...le(4), 0xbb, ...le(1), 0xb9, ...le(base + msgOff), 0xba, ...le(msg.length),
+			0xcd, 0x80, 0xb8, ...le(1), 0xbb, ...le(status), 0xcd, 0x80], codeOff);
+	b.write(msg, msgOff, "latin1");
+	if (opts.interp) b.write(opts.interp, interpOff, "latin1");
+	return b;
+}
+
 type Vm = Awaited<ReturnType<typeof createKernel>>;
 /** A command in a session of the default user (the image's), or of `user`. */
 const sh = async (vm: Vm, cmd: string, user?: string) => {
@@ -470,6 +515,42 @@ for (const name of ["alpine", "debian"]) {
 					"0 update -q",
 				].join("\n"));
 			}
+			await poweroff(vm);
+		});
+
+		test("x86 programs run on the kernel's x86 front end, with no binfmt_misc entry; a dynamic one's stand-in loader says offline what it needs (exit 126), refuses to loop, and reruns the program once the loader is replaced", async (t) => {
+			const vm = await boot(t, { distro: img!.file });
+			const put = (file: string, bytes: Buffer) => asRoot(vm, `echo ${bytes.toString("base64")} | base64 -d > ${file} && chmod 755 ${file}`);
+			await put("/tmp/s64", x86Elf(64, "x86-64 ok\n", 7));
+			await put("/tmp/s32", x86Elf(32, "i386 ok\n", 7));
+			await put("/tmp/d64", x86Elf(64, "never\n", 1, { interp: "/lib64/ld-linux-x86-64.so.2" }));
+			await put("/tmp/d32", x86Elf(32, "never\n", 1, { interp: "/lib/ld-linux.so.2" }));
+			await put("/tmp/fake-ld", x86Elf(64, "fake loader\n", 3, { base: 0x10000000 }));
+			assert.equal(await sh(vm, "ls /proc/sys/fs/binfmt_misc"), name === "alpine" ? "arm\nregister\nriscv64\nstatus\nwasi" : "register\nstatus\nwasi");
+			for (const [prog, out] of [["/tmp/s64", "x86-64 ok\n"], ["/tmp/s32", "i386 ok\n"]]) {
+				const r = await vm.exec(prog!, [], EXEC);
+				assert.deepEqual([r.exitCode, r.stdout], [7, out], r.stderr);
+			}
+			// No network: as the user (through sudo) and as root, the message and nothing installed.
+			for (const [prog, arch, user] of [["/tmp/d64", "x86_64", undefined], ["/tmp/d32", "i386", "root"]]) {
+				const r = await vm.exec(prog!, [], { ...EXEC, user });
+				assert.equal(r.exitCode, 126, r.stderr);
+				assert.match(r.stderr, new RegExp(`^${prog}: ${arch} program, needs the .* with a network\\n$`));
+			}
+			assert.equal(await sh(vm, name === "alpine" ? "ls -d /usr/lib/kw-x86_64 /usr/lib/kw-i386 2>/dev/null | wc -l" : "dpkg --print-foreign-architectures | wc -l"), "0");
+			// An install that leaves the stand-in in place: no rerun, so no loop.
+			const script = "/usr/lib/kw/x86/install";
+			await asRoot(vm, `cp ${script} /tmp/install.orig && printf '%s\\n' '#!/bin/sh' 'echo "$(id -u) $*" >>/tmp/x86.log' 'exit 0' > ${script}`);
+			const loop = await vm.exec("/tmp/d64", [], EXEC);
+			assert.equal(loop.exitCode, 126);
+			assert.match(loop.stderr, /^\/tmp\/d64: kw-x86-ld: the install left the stand-in loader in place: \/lib64\/ld-linux-x86-64\.so\.2\n$/);
+			// One that replaces the loader (as root: the script runs with the caller's ids): the
+			// program runs again, through the new one.
+			await asRoot(vm, `printf '%s\\n' '#!/bin/sh' 'echo "$(id -u) $*" >>/tmp/x86.log' 'ln -sfn /tmp/fake-ld /lib64/ld-linux-x86-64.so.2' > ${script}`);
+			const rerun = await vm.exec("/tmp/d64", [], { ...EXEC, user: "root" });
+			assert.deepEqual([rerun.exitCode, rerun.stdout, rerun.stderr], [3, "fake loader\n", ""]);
+			assert.equal(await sh(vm, "cat /tmp/x86.log"), "1000 x86_64 /tmp/d64\n0 x86_64 /tmp/d64");
+			await asRoot(vm, `cat /tmp/install.orig > ${script} && ln -sfn /usr/lib/kw/x86/ld-x86_64 /lib64/ld-linux-x86-64.so.2`);
 			await poweroff(vm);
 		});
 

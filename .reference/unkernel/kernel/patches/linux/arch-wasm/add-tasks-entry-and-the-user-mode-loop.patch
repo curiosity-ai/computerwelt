@@ -1,0 +1,1497 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sun, 15 Nov 2026 10:16:09 +0000
+Subject: [PATCH] arch/wasm: add tasks, entry and the user-mode loop
+
+Every task runs on its own Wasm stack. __switch_to calls the suspending
+JSPI import wasm_switch_to; new tasks start at the ret_from_fork export.
+ARCH_NO_PREEMPT.
+
+clone and exec are arm64's: child x0 = 0, CLONE_SETTLS sets TPIDR_EL0,
+CLONE_BACKWARDS; exec zeroes every register including TPIDR_EL0 and FPCR.
+
+Without address randomisation mmap_base is an odd multiple of 32 MiB below
+the stack top (arch_setup_new_exec()), so the top 32 MiB of the stack and
+of the mmap area never share an entry of kwemu's direct-mapped data TLB (a
+64 MiB span).
+
+user_mode_loop() (traps.c) runs user code with kw_run(), in slices of 200k
+instructions, and handles what ends each run: a syscall, a page fault, a
+trap, an interrupt or the end of the slice. Between slices the timer, the
+host's interrupts and the host yield are checked, so a slice is cut to end
+about when the timer expires (kw_slice_cut()). The slice belongs to the
+CPU: each syscall and page fault charges it 1000 instructions, so a
+kernel-bound loop still sees timer ticks.
+
+Every entry to user mode clears the exclusive monitor, as ERET does on
+arm64, so an STXR after a syscall, a fault, an interrupt or a task switch
+fails and an LDXR/STXR loop retries.
+
+On SMP a task's stack lives in the thread that started it, so the task is
+held on that CPU (ARCH_TASKS_STAY_ON_CPU) except where nothing on the stack
+is needed again: a user task on its way to user mode, a kthread at a
+restart point. Switched in on another CPU it starts there on a fresh stack,
+and the CPU that holds the old one tells its host to drop it
+(wasm_stack_drop()). /proc/kwmove counts the moves.
+
+entry.S also has the entry points of the other CPUs and of a restored
+snapshot, whose code comes with SMP and parking.
+
+Co-developed-by: Joel Severin <joel.severin@icemanor.se>
+Signed-off-by: Pooya Parsa <pooya@pi0.io>
+---
+ arch/wasm/include/asm/current.h      |  29 ++
+ arch/wasm/include/asm/entry-common.h |  39 ++
+ arch/wasm/include/asm/entry.h        |  24 ++
+ arch/wasm/include/asm/processor.h    | 114 ++++++
+ arch/wasm/include/asm/stacktrace.h   |  16 +
+ arch/wasm/include/asm/thread_info.h  |  54 +++
+ arch/wasm/kernel/entry.S             | 174 +++++++++
+ arch/wasm/kernel/process.c           | 549 +++++++++++++++++++++++++++
+ arch/wasm/kernel/traps.c             | 391 +++++++++++++++++++
+ 9 files changed, 1390 insertions(+)
+ create mode 100644 arch/wasm/include/asm/current.h
+ create mode 100644 arch/wasm/include/asm/entry-common.h
+ create mode 100644 arch/wasm/include/asm/entry.h
+ create mode 100644 arch/wasm/include/asm/processor.h
+ create mode 100644 arch/wasm/include/asm/stacktrace.h
+ create mode 100644 arch/wasm/include/asm/thread_info.h
+ create mode 100644 arch/wasm/kernel/entry.S
+ create mode 100644 arch/wasm/kernel/process.c
+ create mode 100644 arch/wasm/kernel/traps.c
+
+diff --git a/arch/wasm/include/asm/current.h b/arch/wasm/include/asm/current.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/current.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_CURRENT_H
++#define _ASM_WASM_CURRENT_H
++
++#ifndef __ASSEMBLER__
++
++#include <linux/linkage.h>
++#include <asm/asm.h>
++#include <asm/thread_info.h>
++
++struct task_struct;
++
++static __always_inline struct task_struct *get_current(void)
++{
++	struct task_struct *current_task;
++
++	__asm__ ("global.get current					\n\t"
++		 "local.set %0						\n\t"
++		 : "=r"(current_task));
++
++	return current_task;
++}
++
++#define current (get_current())
++
++#endif /* !__ASSEMBLER__ */
++
++#endif /* _ASM_WASM_CURRENT_H */
+diff --git a/arch/wasm/include/asm/entry-common.h b/arch/wasm/include/asm/entry-common.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/entry-common.h
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_ENTRY_COMMON_H
++#define _ASM_WASM_ENTRY_COMMON_H
++
++#include <asm/stacktrace.h>
++
++#ifdef CONFIG_SMP
++/*
++ * A user task's stack lives in the host thread of its CPU; it may move to
++ * another CPU only at the reschedule on its way to user mode, and starts
++ * there on a fresh stack (process.c).
++ */
++void kw_exit_to_user_schedule(void);
++void kw_exit_to_user_move(void);
++static __always_inline void arch_exit_to_user_mode_schedule(void)
++{
++	kw_exit_to_user_schedule();
++}
++#define arch_exit_to_user_mode_schedule arch_exit_to_user_mode_schedule
++
++/*
++ * An affinity change that excludes the CPU (arch_stay_move()) or a better
++ * CPU named by the scheduler (arch_stay_move_to()) sets TIF_KW_MOVE.
++ */
++#define ARCH_EXIT_TO_USER_MODE_WORK	_TIF_KW_MOVE
++
++static inline void arch_exit_to_user_mode_work(struct pt_regs *regs,
++					       unsigned long ti_work)
++{
++	if (unlikely(ti_work & _TIF_KW_MOVE)) {
++		clear_thread_flag(TIF_KW_MOVE);
++		kw_exit_to_user_move();
++	}
++}
++#define arch_exit_to_user_mode_work arch_exit_to_user_mode_work
++#endif
++
++#endif /* _ASM_WASM_ENTRY_COMMON_H */
+diff --git a/arch/wasm/include/asm/entry.h b/arch/wasm/include/asm/entry.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/entry.h
+@@ -0,0 +1,24 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_ENTRY_H
++#define _ASM_WASM_ENTRY_H
++
++struct task_struct;
++struct pt_regs;
++
++struct task_struct *__switch_to(struct task_struct *prev,
++				struct task_struct *next);
++
++/* entry.S: suspend prev, run next; restores __stack_pointer and current. */
++struct task_struct *wasm_arch_switch(struct task_struct *prev,
++				     struct task_struct *next,
++				     int next_is_new, int prev_dead);
++
++asmlinkage void __ret_from_fork(struct task_struct *prev);
++void __noreturn user_mode_loop(struct pt_regs *regs);
++
++/* mm/fault.c: a KW_EV_FAULT from user mode; access is a KW_ACCESS_* value. */
++void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
++			unsigned int access);
++
++#endif /* _ASM_WASM_ENTRY_H */
+diff --git a/arch/wasm/include/asm/processor.h b/arch/wasm/include/asm/processor.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/processor.h
+@@ -0,0 +1,114 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_PROCESSOR_H
++#define _ASM_WASM_PROCESSOR_H
++
++#include <linux/const.h>
++
++/* Calling C code requires the stack to be 16-byte alignment (LLVM mandated). */
++#define STACK_ALIGN 16
++
++/*
++ * User address space: the whole 48 bits (256 TiB) that the four levels of
++ * the Sv48-format page tables kwemu walks index (kw_emu.h), as arm64 with
++ * 48-bit VAs gives user space. There is no sign-extended upper half: kernel
++ * memory is never mapped in these tables. User and kernel addresses overlap
++ * numerically; they are different address spaces (user memory is only
++ * reachable through page-table walks).
++ */
++#define TASK_SIZE		(_AC(1, UL) << 48)
++#define TASK_SIZE_MAX		TASK_SIZE
++#define DEFAULT_MAP_WINDOW	TASK_SIZE
++#define STACK_TOP		TASK_SIZE
++#define STACK_TOP_MAX		TASK_SIZE
++#define TASK_UNMAPPED_BASE	PAGE_ALIGN(TASK_SIZE / 3)
++
++#ifndef __ASSEMBLER__
++
++struct task_struct;
++struct pt_regs;
++
++#ifdef CONFIG_SMP
++/*
++ * A CPU spinning with interrupts on (a lock, a csd wait) takes pending
++ * IPIs here: the CPU it waits for may be waiting for this one's answer
++ * (a TLB shootdown from the lock holder). irq.c.
++ */
++void kw_cpu_relax(void);
++#define cpu_relax()	kw_cpu_relax()
++#else
++#define cpu_relax()	barrier()
++#endif
++
++/*
++ * A loop in the kernel sees its CPU's timer tick, and so lets other tasks
++ * run, only where it polls: cond_resched() does (irq.c).
++ */
++void kw_cond_resched_poll(void);
++#define arch_cond_resched_poll kw_cond_resched_poll
++
++/* ESR_EL1 values (arm64's asm/esr.h) that signal frames show. */
++#define KW_ESR_CLASS(ec)	((ec) << 26 | 1UL << 25)	/* a 32-bit instruction */
++#define KW_ESR_IABT_LOW		KW_ESR_CLASS(0x20UL)
++#define KW_ESR_PC_ALIGN		KW_ESR_CLASS(0x22UL)
++#define KW_ESR_DABT_LOW		KW_ESR_CLASS(0x24UL)
++#define KW_ESR_SP_ALIGN		KW_ESR_CLASS(0x26UL)
++#define KW_ESR_WNR		(1UL << 6)
++#define KW_ESR_FSC_FAULT_L3	0x07UL
++#define KW_ESR_FSC_PERM_L3	0x0fUL
++#define KW_ESR_FSC_ALIGN	0x21UL
++
++struct thread_struct {
++	/*
++	 * The syndrome of the last fault that raised a signal, for the ESR
++	 * record of the signal frame (signal.c); 0 after a trap without one.
++	 */
++	unsigned long fault_code;
++	int (*fn)(void *);	/* kernel thread entry (until first run) */
++	void *fn_arg;
++	/* Parking (kernel/park.c): how the task resumes on a fresh stack. */
++	int (*park_fn)(void *);	/* kernel thread: re-enters its loop */
++	void *park_arg;
++	int park_state;		/* KW_PARK_* (asm/park.h) */
++#ifdef CONFIG_SMP
++	/* The CPU whose host thread holds the task's wasm stack (process.c). */
++	int stack_cpu;
++	/*
++	 * Switched in on another CPU than stack_cpu, the task starts there on
++	 * a fresh stack: a user task switched out at the reschedule on its way
++	 * to user mode (movable) goes on to user mode, a kthread asleep at
++	 * arch_kthread_restart_point() (linux/kthread.h) runs
++	 * kthread_exit(restart_fn(restart_arg)).
++	 */
++	int movable;
++	/*
++	 * 1 + a CPU the scheduler named as better while the task was held
++	 * (arch_stay_move_to(): exec, a wakeup on a busy CPU), 0 for none.
++	 */
++	int move_to;
++	int (*restart_fn)(void *);
++	void *restart_arg;
++#endif
++};
++
++#define INIT_THREAD { }
++
++__visible unsigned long wasm_memory_size(void);
++__visible unsigned long wasm_memory_grow(unsigned long delta_pages);
++
++void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp);
++
++static inline unsigned long __get_wchan(struct task_struct *p)
++{
++	return 0;
++}
++
++#define task_pt_regs(task) \
++	((struct pt_regs *)(task_stack_page(task) + THREAD_SIZE) - 1)
++
++#define KSTK_EIP(tsk)	(task_pt_regs(tsk)->user.pc)
++#define KSTK_ESP(tsk)	(task_pt_regs(tsk)->user.sp)
++
++#endif /* __ASSEMBLER__ */
++
++#endif /* _ASM_WASM_PROCESSOR_H */
+diff --git a/arch/wasm/include/asm/stacktrace.h b/arch/wasm/include/asm/stacktrace.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/stacktrace.h
+@@ -0,0 +1,16 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_STACKTRACE_H
++#define _ASM_WASM_STACKTRACE_H
++
++#include <linux/sched.h>
++#include <asm/ptrace.h>
++
++#define WASM_STACKTRACE_MAX_SIZE 2000U
++
++static inline bool on_thread_stack(void)
++{
++	return true;
++}
++
++#endif /* _ASM_WASM_STACKTRACE_H */
+diff --git a/arch/wasm/include/asm/thread_info.h b/arch/wasm/include/asm/thread_info.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/thread_info.h
+@@ -0,0 +1,54 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_THREAD_INFO_H
++#define _ASM_WASM_THREAD_INFO_H
++
++#include <asm/page.h>
++#include <asm/cache.h>
++
++/*
++ * The kernel stack is the C "shadow" stack in linear memory, addressed by the
++ * __stack_pointer Wasm global. Wasm locals and return addresses live on the
++ * engine's own stack (one per task, switched with JSPI), so usage is modest,
++ * but the emulator and deep VFS paths share it: use 16 KiB.
++ */
++#define THREAD_SIZE_ORDER	(2)
++#define THREAD_SIZE		(PAGE_SIZE << THREAD_SIZE_ORDER)
++#define THREAD_MASK		(~(THREAD_SIZE - 1))
++
++#ifndef __ASSEMBLER__
++
++struct thread_info {
++	unsigned long		flags;		/* low level flags */
++	int			preempt_count;
++	unsigned int		cpu;
++	unsigned long		syscall_work;	/* SYSCALL_WORK_ flags */
++#ifdef CONFIG_SMP
++	unsigned int		mb;		/* __mb()'s own word (asm/barrier.h) */
++#endif
++};
++
++#define INIT_THREAD_INFO(tsk)			\
++{						\
++	.flags = 0,				\
++	.preempt_count = INIT_PREEMPT_COUNT,	\
++}
++
++void arch_setup_new_exec(void);
++#define arch_setup_new_exec	arch_setup_new_exec
++
++#endif /* !__ASSEMBLER__ */
++
++#include <asm-generic/thread_info_tif.h>
++
++/* Architecture specific bits (16-31): */
++#define TIF_NEVER_RUN		16	/* was never run by the scheduler */
++#define _TIF_NEVER_RUN		(1 << TIF_NEVER_RUN)
++/* SMP: the affinity excludes its CPU; move on the way to user mode */
++#define TIF_KW_MOVE		17
++#define _TIF_KW_MOVE		(1 << TIF_KW_MOVE)
++/* ptrace single-step: kw_run() one instruction at a time (traps.c) */
++#define TIF_SINGLESTEP		18
++#define _TIF_SINGLESTEP		(1 << TIF_SINGLESTEP)
++
++#endif /* _ASM_WASM_THREAD_INFO_H */
+diff --git a/arch/wasm/kernel/entry.S b/arch/wasm/kernel/entry.S
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/entry.S
+@@ -0,0 +1,174 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <asm/thread_info.h>
++#include <asm/asm.h>
++
++#include <asm/asm-offsets.h>
++
++.section .globals,"",@
++
++/* The running task (like a "tp" register). */
++.globl current
++.globaltype current, iLONG
++current:
++
++#ifdef CONFIG_SMP
++/* This CPU's interrupt flag (asm/irqflags.h); 0: disabled. */
++.globl kw_irq_flags
++.globaltype kw_irq_flags, i32
++kw_irq_flags:
++
++/* The address of this CPU's word of pending interrupts (asm/irq.h). */
++.globl kw_irq_word
++.globaltype kw_irq_word, iLONG
++kw_irq_word:
++#endif
++
++.section .text,"",@
++
++.functype wasm_switch_to(iLONG, iLONG, i32, i32) -> (iLONG)
++.import_module wasm_switch_to, unkernel
++.import_name wasm_switch_to, wasm_switch_to
++.functype __ret_from_fork(iLONG) -> ()
++
++/*
++ * struct task_struct *wasm_arch_switch(prev, next, next_is_new, prev_dead)
++ *
++ * The host import suspends this Wasm stack (JSPI) and runs next. When some
++ * task later switches back to prev, the import returns here: the Wasm locals
++ * (and so prev's __stack_pointer) were preserved on the suspended stack.
++ */
++.globl wasm_arch_switch
++wasm_arch_switch:
++	.functype wasm_arch_switch(iLONG, iLONG, i32, i32) -> (iLONG)
++	.local iLONG, iLONG /* 4: saved __stack_pointer, 5: last */
++
++	global.get __stack_pointer
++	local.set 4
++
++	local.get 1
++	global.set current
++
++	local.get 0
++	local.get 1
++	local.get 2
++	local.get 3
++	call wasm_switch_to
++	local.set 5
++
++	local.get 4
++	global.set __stack_pointer
++	local.get 0
++	global.set current
++
++	local.get 5
++	end_function
++
++#ifdef CONFIG_KW_PARK
++/*
++ * kw_resume(): entry point of a restored snapshot, called by the host on a
++ * fresh Wasm stack (JSPI "promising" export) instead of _start, after it
++ * copied the saved memory into the new instance's. Runs CPU 0's idle task
++ * (on SMP, __kw_resume() starts the other CPUs again: kw_secondary_resume).
++ */
++.functype __kw_resume() -> ()
++.globl kw_resume
++kw_resume:
++	.functype kw_resume() -> ()
++
++	iLONG.const init_task
++	global.set current
++
++	iLONG.const init_stack+THREAD_STACK_START
++	global.set __stack_pointer
++
++#ifdef CONFIG_SMP
++	/* A global of the instance, as _start (head.S) sets it. */
++	iLONG.const wasm_host_irqs
++	global.set kw_irq_word
++#endif
++
++	call __kw_resume
++	unreachable
++	end_function
++#endif
++
++#ifdef CONFIG_SMP
++/*
++ * kw_secondary_entry(idle): entry point of a secondary CPU, called by the
++ * host (JSPI "promising" export) on a fresh Wasm stack of a new instance
++ * of the module, in the CPU's own thread, with the idle task that
++ * __cpu_up() passed to wasm_cpu_start(). Never returns.
++ */
++.functype kw_secondary_start() -> ()
++.globl kw_secondary_entry
++kw_secondary_entry:
++	.functype kw_secondary_entry(iLONG) -> ()
++
++	local.get 0
++	global.set current
++
++	local.get 0
++	iLONG.const zeroptr+TASK_STRUCT_STACK
++	iLONG.add
++	iLONG.load 0
++	iLONG.const zeroptr+THREAD_STACK_START
++	iLONG.add
++	global.set __stack_pointer
++
++	call kw_secondary_start
++	unreachable
++	end_function
++
++#ifdef CONFIG_KW_PARK
++/*
++ * kw_secondary_resume(idle): as kw_secondary_entry, for a CPU of a
++ * restored snapshot: the host starts it again when __kw_resume() asks
++ * (wasm_cpu_start() in a restored kernel), and its idle task runs on in
++ * kw_secondary_restart() without the bring-up. Never returns.
++ */
++.functype kw_secondary_restart() -> ()
++.globl kw_secondary_resume
++kw_secondary_resume:
++	.functype kw_secondary_resume(iLONG) -> ()
++
++	local.get 0
++	global.set current
++
++	local.get 0
++	iLONG.const zeroptr+TASK_STRUCT_STACK
++	iLONG.add
++	iLONG.load 0
++	iLONG.const zeroptr+THREAD_STACK_START
++	iLONG.add
++	global.set __stack_pointer
++
++	call kw_secondary_restart
++	unreachable
++	end_function
++#endif
++#endif
++
++/*
++ * ret_from_fork(prev, next): entry point of every new task, called by the
++ * host on a fresh Wasm stack (JSPI "promising" export). Never returns.
++ */
++.globl ret_from_fork
++ret_from_fork:
++	.functype ret_from_fork(iLONG, iLONG) -> ()
++
++	local.get 1
++	global.set current
++
++	local.get 1
++	iLONG.const zeroptr+TASK_STRUCT_STACK
++	iLONG.add
++	iLONG.load 0
++	iLONG.const zeroptr+THREAD_STACK_START
++	iLONG.add
++	global.set __stack_pointer
++
++	local.get 0
++	call __ret_from_fork
++	unreachable
++	end_function
+diff --git a/arch/wasm/kernel/process.c b/arch/wasm/kernel/process.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/process.c
+@@ -0,0 +1,549 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Tasks and context switching.
++ *
++ * Every kernel task runs on its own Wasm stack. __switch_to() calls the host
++ * (wasm_switch_to, a JSPI suspending import) which suspends the current stack
++ * and resumes the next task's suspended stack, or starts a new one through
++ * the ret_from_fork export. The kernel C stack (__stack_pointer) and
++ * `current` are Wasm globals, saved/restored around the switch in entry.S.
++ */
++
++#include <linux/entry-common.h>
++#include <linux/kthread.h>
++#include <linux/mm.h>
++#include <linux/ptrace.h>
++#include <linux/sched.h>
++#include <linux/sched/debug.h>
++#include <linux/sched/stat.h>
++#include <linux/sched/task.h>
++#include <linux/sched/task_stack.h>
++#include <linux/printk.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <asm/entry.h>
++#include <asm/kw_emu.h>
++#include <asm/kwcpu.h>
++#include <asm/park.h>
++#include <asm/wasm.h>
++
++#ifdef CONFIG_SMP
++/*
++ * Moving tasks between CPUs. A task's wasm stack lives in the host thread
++ * of the CPU that started it (thread.stack_cpu), and only that thread can
++ * resume it, so the task is held on that CPU (migrate_disable() from its
++ * first run on) except where nothing on its stack is needed again:
++ *
++ * - a user task at the reschedule on its way to user mode
++ *   (kw_exit_to_user_schedule(), called by exit_to_user_mode_loop() after
++ *   a system call, a fault or an interrupt, the slice end among them): its
++ *   state is all in pt_regs and task_struct;
++ * - a kthread at a restart point (arch_kthread_restart_point()).
++ *
++ * There sched_stay_release() lets it go until it runs again. Switched in on
++ * its stack's CPU, it resumes that stack as usual and is held again.
++ * Switched in on another CPU (the load balancer pulled it, an affinity
++ * change sent it there), it starts on a fresh stack (__ret_from_fork()): a
++ * user task finishes the switch and runs the exit to user mode again from
++ * the top (kw_user_resume()), which finds whatever work the interrupted
++ * pass had left in the TIF flags; a kthread calls its restart function.
++ * The old stack never runs again: the CPU that holds it tells its host to
++ * drop it at its next switch or idle (kw_stack_drain()), before it could
++ * switch to that task again.
++ *
++ * An affinity change that excludes a held user task's CPU is recorded
++ * without waiting (kernel/sched/core.c): arch_stay_move() sets TIF_KW_MOVE,
++ * and the exit work (asm/entry-common.h) then releases the task, which the
++ * stopper moves as soon as it is off the CPU.
++ */
++#define KW_STACK_DROPS	32
++
++struct kw_stack_drops {
++	raw_spinlock_t lock;
++	unsigned int n;
++	struct task_struct *task[KW_STACK_DROPS];
++};
++
++static DEFINE_PER_CPU(struct kw_stack_drops, kw_stack_drops) = {
++	.lock = __RAW_SPIN_LOCK_UNLOCKED(kw_stack_drops.lock),
++};
++
++/* /proc/kwmove */
++struct kw_move_stats {
++	unsigned long released;		/* user tasks switched out where they may move */
++	unsigned long resumed;		/* ... and switched in on their stack's CPU */
++	unsigned long moved;		/* ... and started on another CPU */
++	unsigned long restarted;	/* kthreads started again on another CPU */
++	unsigned long dropped;		/* stacks this CPU's host was told to drop */
++	unsigned long lost;		/* drops that found the list full */
++	unsigned long hinted;		/* exits that found a better CPU named (exec, wakeup) */
++	unsigned long followed;		/* ... and moved to an idle one (this CPU was busy) */
++};
++
++static DEFINE_PER_CPU(struct kw_move_stats, kw_move_stats);
++
++/* @t started on a fresh stack here: @cpu's host must drop its old one. */
++static void kw_stack_drop(int cpu, struct task_struct *t)
++{
++	struct kw_stack_drops *d = per_cpu_ptr(&kw_stack_drops, cpu);
++
++	raw_spin_lock(&d->lock);
++	if (d->n < KW_STACK_DROPS) {
++		d->task[d->n] = t;
++		WRITE_ONCE(d->n, d->n + 1);
++	} else {
++		/* The host keeps that stack until the task's next fresh start there. */
++		this_cpu_inc(kw_move_stats.lost);
++	}
++	raw_spin_unlock(&d->lock);
++}
++
++/*
++ * Tell this CPU's host to drop the stacks that started again elsewhere.
++ * Called before every switch, so before this CPU could hold a newer stack
++ * of one of those tasks (or of a new task at the same address).
++ */
++void kw_stack_drain(void)
++{
++	struct kw_stack_drops *d = this_cpu_ptr(&kw_stack_drops);
++	unsigned long flags;
++	unsigned int i;
++
++	if (likely(!READ_ONCE(d->n)))
++		return;
++	raw_spin_lock_irqsave(&d->lock, flags);
++	for (i = 0; i < d->n; i++)
++		wasm_stack_drop(d->task[i]);
++	this_cpu_add(kw_move_stats.dropped, d->n);
++	WRITE_ONCE(d->n, 0);
++	raw_spin_unlock_irqrestore(&d->lock, flags);
++}
++
++/*
++ * A restored snapshot, on CPU 0 before the others start again: the stacks
++ * a CPU held at the snapshot point had still to drop were the old hosts',
++ * which are gone with all the others.
++ */
++void kw_stack_drops_reset(void)
++{
++	int cpu;
++
++	for_each_possible_cpu(cpu)
++		WRITE_ONCE(per_cpu_ptr(&kw_stack_drops, cpu)->n, 0);
++}
++
++static int kw_move_show(struct seq_file *m, void *v)
++{
++	struct kw_move_stats s = { };
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		struct kw_move_stats *c = per_cpu_ptr(&kw_move_stats, cpu);
++
++		s.released += READ_ONCE(c->released);
++		s.resumed += READ_ONCE(c->resumed);
++		s.moved += READ_ONCE(c->moved);
++		s.restarted += READ_ONCE(c->restarted);
++		s.dropped += READ_ONCE(c->dropped);
++		s.lost += READ_ONCE(c->lost);
++		s.hinted += READ_ONCE(c->hinted);
++		s.followed += READ_ONCE(c->followed);
++	}
++	seq_printf(m, "released %lu resumed %lu moved %lu restarted %lu dropped %lu lost %lu hinted %lu followed %lu\n",
++		   s.released, s.resumed, s.moved, s.restarted, s.dropped, s.lost, s.hinted, s.followed);
++	return 0;
++}
++
++static int __init kw_move_proc_init(void)
++{
++	proc_create_single("kwmove", 0444, NULL, kw_move_show);
++	return 0;
++}
++fs_initcall(kw_move_proc_init);
++#endif
++
++struct task_struct *__sched
++__switch_to(struct task_struct *prev, struct task_struct *next)
++{
++	int is_new = 0;
++
++#ifdef CONFIG_SMP
++	int cpu = smp_processor_id();
++
++	kw_stack_drain();
++	if (prev->thread.movable)
++		this_cpu_inc(kw_move_stats.released);
++	/* Atomic: other CPUs set flags of these tasks (need_resched). */
++	if (test_ti_thread_flag(task_thread_info(next), TIF_NEVER_RUN)) {
++		clear_ti_thread_flag(task_thread_info(next), TIF_NEVER_RUN);
++		/*
++		 * A parked task resumes where it is held, so its old stack is
++		 * this host's, which drops it now; were it elsewhere, that
++		 * CPU's host must learn it.
++		 */
++		if (unlikely(READ_ONCE(next->thread.park_state) == KW_PARK_RESUMING &&
++			     next->thread.stack_cpu != cpu))
++			kw_stack_drop(next->thread.stack_cpu, next);
++		is_new = 1;
++	} else if (unlikely(next->thread.stack_cpu != cpu)) {
++		/* Moved while released: start it here, drop the old stack there. */
++		WARN_ON_ONCE(!next->thread.movable && !next->thread.restart_fn);
++		kw_stack_drop(next->thread.stack_cpu, next);
++		if (next->thread.movable)
++			this_cpu_inc(kw_move_stats.moved);
++		else
++			this_cpu_inc(kw_move_stats.restarted);
++		is_new = 1;
++	} else if (next->thread.movable) {
++		this_cpu_inc(kw_move_stats.resumed);
++	}
++	if (is_new)
++		next->thread.stack_cpu = cpu;
++#else
++	if (task_thread_info(next)->flags & _TIF_NEVER_RUN) {
++		task_thread_info(next)->flags &= ~_TIF_NEVER_RUN;
++		is_new = 1;
++	}
++#endif
++
++	return wasm_arch_switch(prev, next, is_new,
++				READ_ONCE(prev->__state) == TASK_DEAD);
++}
++
++#ifdef CONFIG_SMP
++/*
++ * A kthread is about to sleep with nothing on its stack that it needs
++ * again (a new one waiting for its first wakeup, a park before its
++ * function, an idle workqueue worker), and may be bound to another CPU
++ * meanwhile: let it move until it runs again. Woken here, it returns from
++ * schedule() as usual; woken on another CPU, __switch_to() starts it on a
++ * fresh stack and __ret_from_fork() calls @fn.
++ */
++void arch_kthread_restart_point(int (*fn)(void *), void *arg)
++{
++	current->thread.restart_arg = arg;
++	WRITE_ONCE(current->thread.restart_fn, fn);
++	migrate_enable();
++}
++
++/* It woke without switching out: still on its stack, so it stays here. */
++void arch_kthread_restart_cancel(void)
++{
++	migrate_disable();
++	current->thread.restart_fn = NULL;
++}
++
++/*
++ * Let current go (sched_stay_release(), to @dest if >= 0) and reschedule:
++ * the task may move to another CPU while it is switched out here, and then
++ * never returns from this schedule() (kw_user_resume()).
++ */
++static void kw_stay_schedule(int dest)
++{
++	struct task_struct *p = current;
++
++	if (!sched_stay_release(dest)) {
++		schedule();
++		return;
++	}
++	p->thread.movable = 1;
++	schedule();
++	/* Not switched out, or switched in again on this CPU: held again. */
++	p->thread.movable = 0;
++	migrate_disable();
++}
++
++/* exit_to_user_mode_loop()'s reschedule (asm/entry-common.h). */
++void kw_exit_to_user_schedule(void)
++{
++	kw_stay_schedule(-1);
++}
++
++/*
++ * @cpu if it is idle, else another idle CPU that @p may use, else @cpu if
++ * it is about to go idle, else -1. A wakeup names the waker's CPU, and a
++ * woken task may get here before the waker has gone to sleep there; with
++ * two CPUs there is no other one to take.
++ */
++static int kw_move_idle_cpu(struct task_struct *p, int cpu)
++{
++	int dest;
++
++	for_each_cpu_wrap(dest, &p->cpus_mask, cpu)
++		if (cpu_active(dest) && idle_cpu(dest))
++			return dest;
++	if (cpumask_test_cpu(cpu, &p->cpus_mask) && cpu_active(cpu) &&
++	    sched_stay_idle_soon(cpu))
++		return cpu;
++	return -1;
++}
++
++/*
++ * TIF_KW_MOVE: an affinity change that excludes this CPU (arch_stay_move()),
++ * or a better CPU named while the task was held (arch_stay_move_to()). That
++ * one, or another if it is busy by now, is taken only if it is idle (or about
++ * to be) and this CPU has other work: a move costs a fresh stack, and the
++ * code the JIT compiled for the task here.
++ */
++void kw_exit_to_user_move(void)
++{
++	struct task_struct *p = current;
++	int dest = p->thread.move_to - 1;
++
++	p->thread.move_to = 0;
++	if (dest >= 0) {
++		this_cpu_inc(kw_move_stats.hinted);
++		dest = single_task_running() ? -1 : kw_move_idle_cpu(p, dest);
++		if (dest < 0) {
++			/* Unless an affinity change also wants it elsewhere. */
++			if (cpumask_test_cpu(smp_processor_id(), &p->cpus_mask))
++				return;
++		} else {
++			this_cpu_inc(kw_move_stats.followed);
++		}
++	}
++	kw_stay_schedule(dest);
++}
++
++/*
++ * The scheduler would have moved @p, held, to @cpu (sched_exec(), a wakeup
++ * on a busy CPU while @cpu was idle): let a user task try on its way to
++ * user mode (kw_exit_to_user_move()). Called with p->pi_lock held, for
++ * current or a task being woken, so no kick.
++ */
++void arch_stay_move_to(struct task_struct *p, int cpu)
++{
++	if (p->flags & (PF_KTHREAD | PF_USER_WORKER))
++		return;
++	p->thread.move_to = cpu + 1;
++	set_tsk_thread_flag(p, TIF_KW_MOVE);
++}
++
++/*
++ * A user task switched out in kw_exit_to_user_schedule() starts on this
++ * CPU on a fresh stack: finish that schedule() and run the exit to user
++ * mode again from the top. What the old pass had still to do (a signal,
++ * notify-resume work, another reschedule) is in the TIF flags, which only
++ * the task itself clears; its system call's exit work (tracing, a ptrace
++ * stop, audit) came before the reschedule and is not repeated; pt_regs
++ * (cause, x0 for a restart) are as the old pass left them.
++ */
++static void __noreturn kw_user_resume(struct task_struct *prev)
++{
++	struct pt_regs *regs = current_pt_regs();
++
++	sched_stay_switch_tail(prev);
++	local_irq_disable();
++	irqentry_exit_to_user_mode(regs);
++	user_mode_loop(regs);
++}
++
++/*
++ * An affinity change that excludes a held task's CPU (kernel/sched/core.c):
++ * a user task moves on its way to user mode, a kthread only as
++ * arch_kthread_move() moves itself. Others get EBUSY.
++ */
++bool arch_stay_may_move(struct task_struct *p)
++{
++	if (p->flags & PF_KTHREAD)
++		return p == current && p->thread.restart_fn;
++	return !(p->flags & PF_USER_WORKER);
++}
++
++void arch_stay_move(struct task_struct *p)
++{
++	if (p->flags & PF_KTHREAD)
++		return;
++	set_tsk_thread_flag(p, TIF_KW_MOVE);
++	/* In user mode on another CPU: make it enter the kernel and leave again. */
++	kick_process(p);
++}
++
++void arch_kthread_move(int cpu, int (*fn)(void *), void *arg)
++{
++	struct task_struct *p = current;
++
++	if (WARN_ON_ONCE(!(p->flags & PF_KTHREAD) || p->thread.restart_fn))
++		return;
++	p->thread.restart_arg = arg;
++	p->thread.restart_fn = fn;
++	/*
++	 * The affinity is recorded without waiting (arch_stay_may_move()),
++	 * and sched_stay_release() has the stopper move this thread once it
++	 * is off the CPU; switched in there, it starts on a fresh stack.
++	 */
++	if (!set_cpus_allowed_ptr(p, cpumask_of(cpu)) && sched_stay_release(-1)) {
++		schedule();
++		/* Picked again here: it did not move (cpu not active?). */
++		migrate_disable();
++	}
++	p->thread.restart_fn = NULL;
++}
++#endif
++
++/*
++ * Called from ret_from_fork (entry.S) on the new task's fresh Wasm stack:
++ * a task's first run, a task that moved to this CPU (SMP), or a parked
++ * task resuming (park.c).
++ */
++asmlinkage void __ret_from_fork(struct task_struct *prev)
++{
++	struct pt_regs *regs = current_pt_regs();
++
++#ifdef CONFIG_SMP
++	/* A parked task is still held here from before it parked (park.c). */
++	if (unlikely(READ_ONCE(current->thread.park_state) != KW_PARK_NONE))
++		kw_park_resume(prev);
++	/*
++	 * From now on the task's wasm stack lives in this CPU's thread, which
++	 * alone can resume it: hold it here (ARCH_TASKS_STAY_ON_CPU). Still
++	 * in the switch, with the runqueue locked, so nothing moved it yet.
++	 */
++	migrate_disable();
++	if (current->thread.restart_fn) {
++		int (*fn)(void *) = current->thread.restart_fn;
++
++		/* A kthread woken here from arch_kthread_restart_point(). */
++		current->thread.restart_fn = NULL;
++		schedule_tail(prev);
++		kthread_exit(fn(current->thread.restart_arg));
++	}
++	if (current->thread.movable) {
++		current->thread.movable = 0;
++		kw_user_resume(prev);
++	}
++#else
++	if (unlikely(READ_ONCE(current->thread.park_state) != KW_PARK_NONE))
++		kw_park_resume(prev);
++#endif
++
++	schedule_tail(prev);
++
++	if (current->thread.fn) {
++		/* Kernel thread. Returns only after a successful kernel_execve(). */
++		current->thread.fn(current->thread.fn_arg);
++		current->thread.fn = NULL;
++	}
++
++	syscall_exit_to_user_mode(regs);
++	user_mode_loop(regs);
++}
++
++void flush_thread(void)
++{
++}
++
++int copy_thread(struct task_struct *p, const struct kernel_clone_args *args)
++{
++	struct pt_regs *childregs = task_pt_regs(p);
++
++	task_thread_info(p)->flags |= _TIF_NEVER_RUN;
++
++	if (unlikely(args->fn)) {
++		/* Kernel thread (or user worker). */
++		memset(childregs, 0, sizeof(*childregs));
++		p->thread.fn = args->fn;
++		p->thread.fn_arg = args->fn_arg;
++	} else {
++		*childregs = *current_pt_regs();
++		childregs->user.x[0] = 0; /* child returns 0 */
++		if (args->stack)
++			childregs->user.sp = args->stack;
++		/* Otherwise the child keeps the parent's TPIDR_EL0, as on arm64. */
++		if (args->flags & CLONE_SETTLS)
++			childregs->user.tpidr_el0 = args->tls;
++		p->thread.fn = NULL;
++		p->thread.fn_arg = NULL;
++	}
++	childregs->kernel = 0;
++	childregs->cause = PT_CAUSE_NONE;
++	p->thread.park_fn = NULL;
++	p->thread.park_arg = NULL;
++	p->thread.park_state = KW_PARK_NONE;
++#ifdef CONFIG_SMP
++	p->thread.restart_fn = NULL;
++	p->thread.movable = 0;
++	p->thread.move_to = 0;
++	clear_ti_thread_flag(task_thread_info(p), TIF_KW_MOVE);
++	/*
++	 * Not the parent's hold (fork copies migration_disabled and, for a
++	 * migration-disabled parent, cpus_ptr): the child may start on any
++	 * CPU its affinity allows, and is held where it first runs.
++	 */
++	p->migration_disabled = 0;
++	p->cpus_ptr = &p->cpus_mask;
++#endif
++
++	return 0;
++}
++
++/*
++ * kwemu's data TLBs are direct-mapped and indexed by the virtual page number
++ * modulo their 16384 entries, so pages 64 MiB apart share an entry. Without
++ * randomisation the generic top-down layout puts mmap_base MIN_GAP (128 MiB)
++ * below STACK_TOP for any stack limit under 127 MiB, so the top pages of the
++ * stack would share entries with the first mappings below mmap_base (ld.so's
++ * data and RELRO page with the stack guard, the static TLS block) and evict
++ * them on every alternation. Lower mmap_base until the gap is an odd
++ * multiple of 32 MiB, half the TLB's span: the top 32 MiB of the stack and
++ * of the mmap area then never share an entry. The gap only grows, so the
++ * stack keeps its room. With randomisation, or in the legacy bottom-up
++ * layout, the generic choice stands. Keep KW_DTLB_SPAN at kwemu's data-TLB
++ * entries times PAGE_SIZE (src/emu/kwemu.zig, dtlb_n).
++ */
++#define KW_DTLB_SPAN	SZ_64M
++
++void arch_setup_new_exec(void)
++{
++	struct mm_struct *mm = current->mm;
++	unsigned long gap;
++
++	if ((current->flags & PF_RANDOMIZE) || !mm_flags_test(MMF_TOPDOWN, mm))
++		return;
++	gap = STACK_TOP - mm->mmap_base;
++	mm->mmap_base -= (KW_DTLB_SPAN / 2 - gap) & (KW_DTLB_SPAN - 1);
++}
++
++/*
++ * exec: every register zero (also TPIDR_EL0, FPCR and FPSR, as arm64's
++ * flush_thread() leaves them), PSTATE EL0t with NZCV clear.
++ */
++void start_thread(struct pt_regs *regs, unsigned long pc, unsigned long sp)
++{
++	memset(&regs->user, 0, sizeof(regs->user));
++	regs->user.pc = pc;
++	regs->user.sp = sp;
++	regs->kernel = 0;
++}
++
++void show_regs(struct pt_regs *regs)
++{
++	int i;
++
++	show_regs_print_info(KERN_DEFAULT);
++	pr_cont("pc : %016llx lr : %016llx sp : %016llx nzcv: %08x\n",
++		regs->user.pc, regs->user.x[30], regs->user.sp,
++		regs->user.nzcv);
++	for (i = 0; i < 30; i += 3)
++		pr_cont(" x%-2d %016llx x%-2d %016llx x%-2d %016llx\n",
++			i, regs->user.x[i], i + 1, regs->user.x[i + 1],
++			i + 2, regs->user.x[i + 2]);
++}
++
++void show_stack(struct task_struct *task, unsigned long *stack,
++		const char *loglvl)
++{
++	char *stack_trace;
++
++	if (task && task != current)
++		return;
++
++	stack_trace = kmalloc(WASM_STACKTRACE_MAX_SIZE, GFP_ATOMIC);
++	if (stack_trace) {
++		wasm_dump_stacktrace(stack_trace, WASM_STACKTRACE_MAX_SIZE);
++		printk("%sCall trace (host):\n%s\n", loglvl, stack_trace);
++	}
++	kfree(stack_trace);
++}
+diff --git a/arch/wasm/kernel/traps.c b/arch/wasm/kernel/traps.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/traps.c
+@@ -0,0 +1,391 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * User mode: the "return to user" path of every user task is a loop around
++ * kw_run(), which executes arm64 user code until it traps back into the
++ * kernel (syscall, page fault, illegal instruction, budget/interrupt).
++ */
++
++#include <linux/entry-common.h>
++#include <linux/irq-entry-common.h>
++#include <linux/kw_park.h>
++#include <linux/math64.h>
++#include <linux/nospec.h>
++#include <linux/ptrace.h>
++#include <linux/sched.h>
++#include <linux/sched/debug.h>
++#include <linux/signal.h>
++#include <linux/syscalls.h>
++#include <asm/entry.h>
++#include <asm/irq.h>
++#include <asm/kw_emu.h>
++#include <asm/kwcpu.h>
++#include <asm/kwprof.h>
++#include <asm/park.h>
++#include <asm/syscall.h>
++#include <asm/time.h>
++#include <asm/tlbflush.h>
++#include <asm/wasm.h>
++
++/*
++ * Instructions per slice; timers, host IRQs and the host yield are checked
++ * between slices. The slice belongs to the CPU, not to one kw_run() call:
++ * it runs on across kernel entries and task switches, and each syscall or
++ * page fault is charged KW_ENTRY_COST instructions. Otherwise a loop that
++ * keeps entering the kernel never ends a slice, so the timer never fires,
++ * nothing is preempted and the host never runs: apt polls dpkg's status
++ * pipe with pselect() after EOF until dpkg exits, and dpkg never ran again.
++ */
++#define KW_SLICE	200000ULL
++#define KW_ENTRY_COST	1000ULL
++
++/*
++ * The CPU's timer is only checked between slices, so a slice is cut to end
++ * about when the timer expires: from the time left and the rate at which
++ * this CPU used its budget lately (user instructions, and KW_ENTRY_COST for
++ * each syscall and fault). The rate is the highest one measured, lowered by
++ * 1/16 at each measurement, so that one slice with a sleep in it hardly
++ * lowers it. When it is too high the slice ends late (at most as late as an
++ * uncut one), when it is too low the slice ends early and the rest of the
++ * wait gets a slice of its own. On a coarse clock (100 us in a page that is
++ * not cross-origin isolated) a slice cut to a timer less than one step away
++ * is cut the same way again at each refill until the clock steps.
++ */
++#define KW_SLICE_MIN	2000ULL
++/* Slices are added up until they last this long, then measure the rate. */
++#define KW_SLICE_RATED_NS	(20 * NSEC_PER_USEC)
++/*
++ * The lowest rate assumed, a budget of about 50 million a second, so that
++ * a rate measured in a slow phase does not cut the slices of faster code
++ * after it far too short, each at the cost of a clock read. Code slower
++ * than that ends its slices late.
++ */
++#define KW_RATE_MIN	50
++
++struct kw_slice {
++	u64 start_ns;
++	u64 start_budget;
++	/* start_* belong to the running slice. */
++	bool measuring;
++	/* Slices measured so far, not yet KW_SLICE_RATED_NS long together. */
++	u64 sum_ns;
++	u64 sum_used;
++	/* Budget used per 1024 ns. */
++	u32 rate;
++};
++static DEFINE_PER_CPU(struct kw_slice, kw_slice) = { .rate = 400 };
++
++DEFINE_PER_CPU(u8, kw_slice_recut);
++
++/* The slice, or the part of it since the last cut, ended at @now: what it says about the rate. */
++static void kw_slice_rate(struct kw_cpu *cpu, u64 now)
++{
++	struct kw_slice *slice = this_cpu_ptr(&kw_slice);
++	u64 used = slice->start_budget - min(slice->start_budget, cpu->budget);
++	u64 rate;
++
++	if (!slice->measuring)
++		return;
++	slice->measuring = false;
++	/* A clock that went back has nothing to count; equal readings (a coarse clock) do. */
++	if ((s64)(now - slice->start_ns) < 0) {
++		slice->sum_ns = 0;
++		slice->sum_used = 0;
++		return;
++	}
++	slice->sum_ns += now - slice->start_ns;
++	slice->sum_used += used;
++	if (slice->sum_ns < KW_SLICE_RATED_NS)
++		return;
++	slice->rate = max_t(u32, slice->rate - slice->rate / 16, KW_RATE_MIN);
++	rate = div64_u64(slice->sum_used << 10, slice->sum_ns);
++	if (rate > slice->rate)
++		slice->rate = min_t(u64, rate, 1U << 20);
++	slice->sum_ns = 0;
++	slice->sum_used = 0;
++}
++
++/*
++ * Lower cpu->budget to what fits before the timer expires, but not below
++ * KW_SLICE_MIN unless less is left. Cut anew after the timer was set, the
++ * slice keeps the work it did so far for the rate; after an idle wait, a
++ * wait for another CPU or a host yield, neither it nor the slices summed so
++ * far count. A recut never lengthens a slice: after the timer moved later
++ * the slice ends early once, and the refill cuts afresh. @now: a clock
++ * reading still current, or 0 to read the clock (also after any recut).
++ */
++static void kw_slice_cut(struct kw_cpu *cpu, u64 now)
++{
++	struct kw_slice *slice = this_cpu_ptr(&kw_slice);
++	long long expiry = READ_ONCE(wasm_timer_expiry);
++	u8 recut = __this_cpu_read(kw_slice_recut);
++
++	__this_cpu_write(kw_slice_recut, 0);
++	if (recut & KW_RECUT_GAP) {
++		slice->measuring = false;
++		slice->sum_ns = 0;
++		slice->sum_used = 0;
++	}
++	/* No timer, or nothing left to cut (the refill cuts). */
++	if (expiry < 0 || !cpu->budget)
++		return;
++	if (!now || recut)
++		now = wasm_cpu_clock_get_monotonic();
++	kw_slice_rate(cpu, now);
++	if ((long long)now >= expiry)
++		cpu->budget = min(cpu->budget, KW_SLICE_MIN);
++	/* Not cut for a timer this far away, which also bounds the product. */
++	else if ((u64)expiry - now < 20 * NSEC_PER_MSEC)
++		cpu->budget = min(cpu->budget, max((((u64)expiry - now) * slice->rate) >> 10,
++						   KW_SLICE_MIN));
++	slice->start_ns = now;
++	slice->start_budget = cpu->budget;
++	slice->measuring = true;
++}
++
++int show_unhandled_signals = 1;
++
++asmlinkage long sys_ni_syscall(void);
++
++asmlinkage long __wasm_sys_ni_syscall(const struct pt_regs *__unused)
++{
++	return sys_ni_syscall();
++}
++
++static void do_syscall(struct pt_regs *regs)
++{
++	/* The low 32 bits, as arm64's el0_svc_common() takes an int. */
++	long nr = (int)regs->user.x[8];
++
++	regs->orig_x0 = regs->user.x[0];
++	regs->syscallno = nr;
++	regs->cause = PT_CAUSE_SYSCALL;
++
++	/*
++	 * As arm64's el0_svc_common(): x0 keeps the first argument for a
++	 * tracer's entry stop, and only a user's syscall(-1) presets -ENOSYS,
++	 * since a tracer skips a syscall by setting its number to -1 and x0
++	 * to the result.
++	 */
++	if (nr == NO_SYSCALL)
++		regs->user.x[0] = -ENOSYS;
++
++	/* False: skip the call and keep x0 (a tracer or seccomp may have set it). */
++	if (syscall_enter_from_user_mode_randomize_stack(regs, &nr) &&
++	    nr != NO_SYSCALL) {
++		if (nr >= 0 && nr < NR_syscalls) {
++			nr = array_index_nospec(nr, NR_syscalls);
++			regs->user.x[0] = ((syscall_t)sys_call_table[nr])(regs);
++		} else {
++			regs->user.x[0] = -ENOSYS;
++		}
++	}
++
++	syscall_exit_to_user_mode(regs);
++}
++
++static void do_user_trap(struct pt_regs *regs, int signo, int code,
++			 unsigned long addr)
++{
++	irqentry_enter_from_user_mode(regs);
++	local_irq_enable();
++	if (show_unhandled_signals && unhandled_signal(current, signo))
++		pr_info_ratelimited("%s[%d]: unhandled trap sig=%d pc=%llx addr=%lx insn=%llx\n",
++				    current->comm, task_pid_nr(current), signo,
++				    regs->user.pc, addr,
++				    (unsigned long long)wasm_kw_cpu->ev.insn);
++	force_sig_fault(signo, code, (void __user *)addr);
++	local_irq_disable();
++	irqentry_exit_to_user_mode(regs);
++}
++
++static void do_user_fault(struct pt_regs *regs, unsigned long addr,
++			  unsigned int access)
++{
++	irqentry_enter_from_user_mode(regs);
++	local_irq_enable();
++	do_user_page_fault(regs, addr, access);
++	local_irq_disable();
++	irqentry_exit_to_user_mode(regs);
++}
++
++/* Returns its clock reading if it took no interrupt, else 0. */
++static u64 do_user_interrupt(struct pt_regs *regs)
++{
++	u64 now = wasm_cpu_clock_get_monotonic();
++	bool yield = kw_yield_due(now);
++	bool took;
++
++	/* Before another task can run on this CPU's slice. */
++	kw_slice_rate(wasm_kw_cpu, now);
++
++	/*
++	 * SMP: every CPU yields to its own host. CPU 0's serves the devices;
++	 * the others' event loops run the engine's housekeeping, without
++	 * which modules the JIT freed are never collected (finalizers and
++	 * the collector's last pass run as tasks there). That can take
++	 * milliseconds, so on SMP it comes after the pending interrupts are
++	 * taken (an IPI's sender may be waiting), and TLB flushes sent during
++	 * it do not wait for it (tlb.c).
++	 */
++	if (yield && !IS_ENABLED(CONFIG_SMP))
++		kw_yield_now();
++
++	irqentry_enter_from_user_mode(regs);
++	took = wasm_poll_irqs(regs);
++	/* A time sample of user code, which needs task context (prof.c). */
++	kw_prof_user_tick();
++	irqentry_exit_to_user_mode(regs);
++
++	if (yield && IS_ENABLED(CONFIG_SMP))
++		kw_yield_now();
++	return took ? 0 : now;
++}
++
++void __noreturn user_mode_loop(struct pt_regs *regs)
++{
++	struct kw_cpu *cpu = wasm_kw_cpu;
++	unsigned int ev;
++
++	for (;;) {
++		u64 prof_rest, step_rest = 0;
++		bool prof, step;
++
++		regs->cause = PT_CAUSE_NONE;
++
++		/*
++		 * The exit work is done: the task's whole state is in *regs, and
++		 * it can park here (park.c) to resume on a fresh stack. A vfork
++		 * child parks only once it has exec'd or exited: its parent waits
++		 * for that in wait_for_vfork_done(), where it cannot park.
++		 */
++		if (kw_park_users_pending() && !READ_ONCE(current->vfork_done))
++			kw_park_user();
++
++		if (unlikely(__this_cpu_read(kw_slice_recut)))
++			kw_slice_cut(cpu, 0);
++
++		/*
++		 * Each entry to user mode is an exception return, and on arm64
++		 * ERET clears the local exclusive monitor (qemu-user does the
++		 * same): an STXR after a syscall, a fault, an interrupt or a
++		 * task switch fails, whatever the kernel ran meanwhile. This is
++		 * the only call of kw_run() and nothing runs in between, so a
++		 * task switch, signal delivery or sigreturn need not clear it.
++		 */
++		kw_clear_reservation(cpu);
++
++		/*
++		 * ptrace single-step: one instruction of the slice per kw_run().
++		 * With the slice used up nothing runs, and the tick comes first.
++		 */
++		step = unlikely(test_thread_flag(TIF_SINGLESTEP)) && cpu->budget;
++		if (unlikely(step)) {
++			step_rest = cpu->budget - 1;
++			cpu->budget = 1;
++		}
++
++		/* Guest PC sampling (prof.c): may lower the budget to its period's end. */
++resume:
++		prof = !step && kw_prof_active();
++		prof_rest = unlikely(prof) ? kw_prof_enter(cpu) : 0;
++
++		/*
++		 * As after ERET, user mode runs with interrupts enabled. On SMP
++		 * without taking what is pending here: kw_run() sees it at once
++		 * (KW_EV_INTERRUPT), and do_user_interrupt() then takes it on
++		 * the way to user mode, where a reschedule is honoured.
++		 */
++#ifdef CONFIG_SMP
++		trace_hardirqs_on();
++		kw_irq_flags_set(ARCH_IRQ_ENABLED);
++#else
++		local_irq_enable();
++#endif
++		ev = kw_run(cpu, &regs->user);
++		local_irq_disable();
++		if (unlikely(cpu->cache_ask))
++			kw_cache_ask(cpu);
++
++		/*
++		 * A stop only for an instruction sample: user code goes on, as if
++		 * it had not stopped (the exclusive monitor stays).
++		 */
++		if (unlikely(prof) && kw_prof_leave(cpu, regs, ev, prof_rest))
++			goto resume;
++
++		/*
++		 * A step that retired its instruction (the budget of 1 used)
++		 * traps with pc at the next one, as arm64's software step:
++		 * SIGTRAP, TRAP_TRACE. kwemu may also see an interrupt then; it
++		 * stays pending for the next kw_run(). A stepped SVC stops at
++		 * the syscall's exit instead (SYSCALL_EXIT_TRAP); a fault or a
++		 * trap retired nothing.
++		 */
++		if (unlikely(step)) {
++			bool retired = !cpu->budget;
++
++			cpu->budget += step_rest;
++			if (retired && (ev == KW_EV_BUDGET || ev == KW_EV_INTERRUPT)) {
++				do_user_trap(regs, SIGTRAP, TRAP_TRACE, regs->user.pc);
++				continue;
++			}
++		}
++
++		/* A budget of 0 ends the next kw_run() at once (KW_EV_BUDGET). */
++		if (ev == KW_EV_SYSCALL || ev == KW_EV_FAULT)
++			cpu->budget -= min(cpu->budget, KW_ENTRY_COST);
++
++		switch (ev) {
++		case KW_EV_SYSCALL:
++			do_syscall(regs);
++			break;
++		case KW_EV_FAULT:
++			do_user_fault(regs, cpu->ev.addr, cpu->ev.access);
++			break;
++		/*
++		 * regs->badaddr, the signal frame's fault_address, as arm64
++		 * sets it: the address of a data alignment fault, 0 for an
++		 * undefined instruction or a misaligned pc or SP, and
++		 * unchanged by BRK and single-step. Page faults:
++		 * do_user_page_fault().
++		 */
++		case KW_EV_ILLEGAL:
++			regs->badaddr = 0;
++			current->thread.fault_code = 0;
++			do_user_trap(regs, SIGILL, ILL_ILLOPC, regs->user.pc);
++			break;
++		case KW_EV_BREAKPOINT:
++			do_user_trap(regs, SIGTRAP, TRAP_BRKPT, regs->user.pc);
++			break;
++		case KW_EV_MISALIGNED:
++			regs->badaddr = ((regs->user.pc & 3) || cpu->ev.access) ? 0 : cpu->ev.addr;
++			current->thread.fault_code =
++				(regs->user.pc & 3) ? KW_ESR_PC_ALIGN :
++				cpu->ev.access ? KW_ESR_SP_ALIGN :
++				KW_ESR_DABT_LOW | KW_ESR_FSC_ALIGN;
++			do_user_trap(regs, SIGBUS, BUS_ADRALN, cpu->ev.addr);
++			break;
++		case KW_EV_BUDGET:
++		case KW_EV_INTERRUPT: {
++			unsigned long switches = current->nvcsw + current->nivcsw;
++			u64 now = do_user_interrupt(regs);
++
++			/* Another task's slice may have run meanwhile: not measured across the refill. */
++			this_cpu_ptr(&kw_slice)->measuring = false;
++			cpu->budget = KW_SLICE;
++			/*
++			 * Its clock reading, unless it took an interrupt or this
++			 * task was switched out meanwhile (kw_slice_cut() also
++			 * reads anew after a recut was asked for).
++			 */
++			kw_slice_cut(cpu, current->nvcsw + current->nivcsw == switches ? now : 0);
++			break;
++		}
++		default:
++			regs->badaddr = 0;
++			current->thread.fault_code = 0;
++			do_user_trap(regs, SIGILL, ILL_ILLTRP, regs->user.pc);
++			break;
++		}
++	}
++}

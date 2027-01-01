@@ -134,8 +134,8 @@ export interface Fs {
 	readdir(path: string): MaybePromise<FsDirEntry[]>;
 	/** Open a regular file. */
 	open(path: string, flags: FsOpenFlags): MaybePromise<FsFile>;
-	/** Create a regular file (EEXIST if the name exists) and return it open for reading and writing. */
-	create?(path: string, mode: number): MaybePromise<FsFile>;
+	/** Create a regular file (EEXIST if the name exists) and return it open for reading and writing. `append` as for open. */
+	create?(path: string, mode: number, flags: Pick<FsOpenFlags, "append">): MaybePromise<FsFile>;
 	mkdir?(path: string, mode: number): MaybePromise<void>;
 	symlink?(path: string, target: string): MaybePromise<void>;
 	readlink?(path: string): MaybePromise<string>;

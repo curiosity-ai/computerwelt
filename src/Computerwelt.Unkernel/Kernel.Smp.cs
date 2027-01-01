@@ -59,15 +59,21 @@ public sealed partial class Kernel
     /// <summary>The most CPUs the SMP kernel runs on (cpu.ts MAX_CPUS, NR_CPUS of kw_smp.config).</summary>
     public const int MaxCpus = 16;
 
-    /// <summary>kwemu's state for each CPU past the first, out of the guest's memory (KW_CPU_SIZE, 48 MiB).</summary>
-    public const int KwCpuMiB = 48;
+    /// <summary>
+    /// What each CPU past the first takes of the guest's memory with the smallest code caches: kwemu's
+    /// state (KW_CPU_SIZE, 9 MiB), the kernel's own per-CPU data, and room to run in.
+    /// </summary>
+    public const int KwCpuMiB = MinCodeCacheMiB + 3;
 
     /// <summary>
     /// The CPUs a kernel of <paramref name="memoryMiB"/> boots on: the kernel with one CPU needs about
-    /// 80 MiB, and each further CPU <see cref="KwCpuMiB"/>. Past it the boot fails or a CPU never comes
-    /// up (200 MiB with four CPUs trapped, measured: todo.md), so fewer are started, with the reason.
+    /// 48 MiB, and each further CPU <see cref="KwCpuMiB"/>, or more when the command line asks for larger
+    /// code caches (<see cref="KernelOptions.CodeCacheMiB"/>; the kernel's own default is larger only
+    /// where memory is plenty). Past it little or nothing is left for programs, or the boot fails
+    /// (measured: todo.md), so fewer are started, with the reason.
     /// </summary>
-    public static int CpusThatFit(int memoryMiB) => 1 + Math.Max(0, (memoryMiB - 80) / KwCpuMiB);
+    public static int CpusThatFit(int memoryMiB, int codeCacheMiB = MinCodeCacheMiB) =>
+        1 + Math.Max(0, (memoryMiB - 39 - codeCacheMiB) / (codeCacheMiB + KwCpuMiB - MinCodeCacheMiB));
 
     /// <summary>A secondary CPU cannot serve a kwblk request: kwblk hands it to CPU 0 (block.ts SUBMIT_DEFER).</summary>
     const int SubmitDefer = 2;
@@ -98,8 +104,8 @@ public sealed partial class Kernel
     long _initFlag;
     /// <summary>The CPUs offered to the kernel (wasm_cpu_count).</summary>
     int _cpuCount = 1;
-    /// <summary>CPUs being instantiated ahead of their turn (startCpu's standby threads).</summary>
-    Dictionary<int, Task<KernelCpu>>? _standby;
+    /// <summary>CPUs instantiated ahead of their turn (<see cref="PrestartCpus"/>).</summary>
+    readonly Dictionary<int, Task<KernelCpu>> _standby = [];
 
     /// <summary>The mapped region guest memory lives in (null: a managed array).</summary>
     internal MappedMemory? Mapping { get; private set; }
@@ -165,12 +171,12 @@ public sealed partial class Kernel
                     cpus = MaxCpus;
                     Log($"[host] {asked} CPUs asked: the SMP kernel runs on at most {MaxCpus}");
                 }
-                int fit = CpusThatFit(_opts.MemoryMiB);
+                int cache = CodeCacheOf(_cmdline), fit = CpusThatFit(_opts.MemoryMiB, cache);
                 if (_opts.Restore is null && cpus > fit)
                 {
                     limit = CpuLimitReason.Memory;
                     cpus = fit;
-                    Log($"[host] {asked} CPUs asked: {_opts.MemoryMiB} MiB of memory holds kwemu's state for {fit} (each CPU past the first takes {KwCpuMiB} MiB)");
+                    Log($"[host] {asked} CPUs asked: {_opts.MemoryMiB} MiB of memory holds kwemu's state for {fit} (each CPU past the first takes {cache + KwCpuMiB - MinCodeCacheMiB} MiB)");
                 }
             }
         }
@@ -285,34 +291,53 @@ public sealed partial class Kernel
     long _wrapMask;
 
     /// <summary>
-    /// wasm_cpu_start(cpu, idle): start CPU <paramref name="index"/> on its idle task (startCpu).
-    /// The first call instantiates the CPUs after it too, in the background, so that each is
-    /// ready at its turn (the kernel brings them up one after another, each waiting for the
-    /// last). A restored kernel starts its CPUs only to resume them (kw_secondary_resume).
+    /// Instantiates every CPU past the first in the background as the kernel starts (prestartCpus),
+    /// so that it overlaps CPU 0's early boot or resume and each is ready at its turn (the kernel
+    /// brings them up one after another, each waiting for the last). Not those
+    /// <paramref name="cmdline"/> keeps offline (null at a restore: the kernel does not read one).
+    /// </summary>
+    void PrestartCpus(string? cmdline)
+    {
+        int cpus = Math.Min(_cpuCount, cmdline is null ? int.MaxValue : CmdlineMaxCpus(cmdline));
+        if (cpus <= 1) return;
+        lock (_cpusLock)
+        {
+            for (int c = 1; c < cpus; c++)
+            {
+                int n = c;
+                Task<KernelCpu> t = _standby[n] = Task.Run(() => InstantiateCpu(n));
+                _ = t.ContinueWith(static t => _ = t.Exception, CancellationToken.None, TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+            }
+        }
+    }
+
+    /// <summary>
+    /// wasm_cpu_start(cpu, idle): start CPU <paramref name="index"/> on its idle task (startCpu),
+    /// on the instance <see cref="PrestartCpus"/> made, or a new one without it. A restored kernel
+    /// starts its CPUs only to resume them (kw_secondary_resume).
     /// </summary>
     int StartCpu(int index, long idle)
     {
         const int Enosys = 38;
         if (t_stack is { Cpu.Index: > 0 }) return -Enosys; // only CPU 0 starts CPUs
         if (_module is null || index < 1 || index >= _cpuCount || _result is not null) return -Enosys;
-        Task<KernelCpu> ready;
-        lock (_cpusLock)
+        Task<KernelCpu>? ready;
+        lock (_cpusLock) _standby.Remove(index, out ready);
+        KernelCpu? cpu = null;
+        if (ready is not null)
         {
-            if (_standby is null)
+            try
             {
-                _standby = [];
-                for (int c = index; c < _cpuCount; c++)
-                {
-                    int n = c;
-                    _standby[n] = n == index ? Task.FromResult(InstantiateCpu(n)) : Task.Run(() => InstantiateCpu(n));
-                }
+                cpu = ready.GetAwaiter().GetResult();
             }
-            if (!_standby.Remove(index, out ready!)) ready = Task.FromResult(InstantiateCpu(index));
+            catch (Exception e) when (e is not StackDroppedException)
+            {
+                Log($"[host] CPU {index}: preparing it ahead of its turn failed ({e.Message}); starting it afresh");
+            }
         }
-        KernelCpu cpu;
         try
         {
-            cpu = ready.GetAwaiter().GetResult();
+            cpu ??= InstantiateCpu(index);
         }
         catch (Exception e) when (e is not StackDroppedException)
         {

@@ -13,7 +13,9 @@
  * offset (EINVAL), the signal frame (fpsimd record, V8, FPCR, x8, pstate,
  * sp alignment, the {x29, x30} frame record), sigreturn (x19, V9 and FPCR
  * from the frame), the return to sa_restorer and, without SA_RESTORER, to
- * [sigpage] (its two instructions), a read() interrupted without
+ * [sigpage] (its two instructions), also after mremap() moved it, the
+ * heap and the stack without execute permission unless READ_IMPLIES_EXEC is
+ * set, which exec clears, a read() interrupted without
  * SA_RESTART (EINTR) and restarted with it, fork by clone(SIGCHLD) with the
  * child's x0 = 0 and wait4's status, and clone(CLONE_SETTLS) setting the
  * thread's TPIDR_EL0 with CLONE_CHILD_CLEARTID.
@@ -50,7 +52,7 @@ static long sys6(long n, long a, long b, long c, long d, long e, long f)
 enum { NR_write = 64, NR_exit_group = 94, NR_kill = 129, NR_rt_sigaction = 134, NR_rt_sigreturn = 139,
        NR_getpid = 172, NR_clone = 220, NR_execve = 221, NR_wait4 = 260, NR_mmap = 222, NR_munmap = 215,
        NR_reboot = 142, NR_uname = 160, NR_pipe2 = 59, NR_read = 63, NR_setitimer = 103, NR_exit = 93,
-       NR_futex = 98, NR_personality = 92, NR_nanosleep = 101 };
+       NR_futex = 98, NR_personality = 92, NR_nanosleep = 101, NR_brk = 214, NR_mremap = 216 };
 
 void *memset(void *d, int c, unsigned long n) { char *p = d; while (n--) *p++ = c; return d; }
 void *memcpy(void *d, const void *s, unsigned long n) { char *p = d; const char *q = s; while (n--) *p++ = *q++; return d; }
@@ -73,6 +75,7 @@ struct ksa { void *handler; u64 flags; void *restorer; u64 mask; };
 #define SA_SIGINFO 4UL
 #define SA_RESTART 0x10000000UL
 #define SA_RESTORER 0x04000000UL
+#define SIGSEGV 11
 #define SIGUSR2 12
 #define SIGALRM 14
 #define SIGCHLD 17
@@ -162,6 +165,51 @@ static void handler(int sig, void *si, void *ucv)
 	fp->v[9] = 0xa5a5a5a5deadbeefUL;
 	fp->fpcr = (fp->fpcr & ~(3U << 22)) | (3U << 22);
 	uc->mc.regs[19] = 0x1919;	/* sigreturn restores x19 from the frame */
+}
+
+/* Call a function (a ret) written to p; SIGSEGV when p may not execute. */
+static void call_ret(u32 *p)
+{
+	*(volatile u32 *)p = 0xd65f03c0;	/* ret */
+	__asm__ volatile("dc cvau, %0\n\tdsb ish\n\tic ivau, %0\n\tdsb ish\n\tisb" : : "r"(p) : "memory");
+	((void (*)(void))p)();
+}
+
+/* Exit status 0 if a new page of the heap (what = 'h') or the stack ('s') executes. */
+__attribute__((noreturn)) static void exec_data(int what)
+{
+	u64 p = sys(NR_brk, 0);
+	u32 insn[4];
+
+	if (what == 's') {
+		call_ret(insn);
+	} else {
+		p = (p + 4095) & ~4095UL;
+		if (sys(NR_brk, p + 4096) != (long)(p + 4096))
+			sys(NR_exit_group, 1);
+		call_ret((u32 *)p);
+	}
+	sys(NR_exit_group, 0);
+	__builtin_unreachable();
+}
+
+/* The wait status of a child that ran exec_data(what), under personality per, after an exec if path. */
+static int exec_data_status(int what, u64 per, const char *path, char **envp)
+{
+	const char *av[3] = { path, what == 's' ? "stack" : "heap", 0 };
+	int st = -1;
+	long pid = sys(NR_clone, SIGCHLD, 0, 0, 0, 0);
+
+	if (pid == 0) {
+		if (per)
+			sys(NR_personality, per);
+		if (path) {
+			sys(NR_execve, path, av, envp);
+			sys(NR_exit_group, 1);
+		}
+		exec_data(what);
+	}
+	return sys(NR_wait4, pid, &st, 0, 0) == pid ? st : -1;
 }
 
 static volatile int alarms;
@@ -289,6 +337,27 @@ static void tests(const struct entry_regs *entry, const char *self, char **envp)
 	      ((u32 *)lr_seen)[0] == 0xd2801168 && ((u32 *)lr_seen)[1] == 0xd4000001,
 	      "no SA_RESTORER: handler returns to [sigpage] (mov x8, #139; svc #0)");
 
+	/* mremap() of [sigpage]: the next handler returns to its new place */
+	pid = sys(NR_clone, SIGCHLD, 0, 0, 0, 0);
+	if (pid == 0) {
+		u64 to = sys(NR_mmap, 0, 4096, 0, 0x22, -1, 0);
+		long at = sys(NR_mremap, lr_seen, 4096, 4096, 3 /* MAYMOVE | FIXED */, to);
+
+		sys(NR_kill, sys(NR_getpid, 0), SIGUSR2);
+		sys(NR_exit_group, at == (long)to && lr_seen == to ? 0 : 1);
+	}
+	st = -1;
+	w = sys(NR_wait4, pid, &st, 0, 0);
+	check(w == pid && st == 0, "mremap() of [sigpage]: handlers return to where it is now");
+
+	/* the heap and the stack: no execute permission, as on arm64 */
+	check(exec_data_status('h', 0, 0, 0) == SIGSEGV && exec_data_status('s', 0, 0, 0) == SIGSEGV,
+	      "heap and stack are not executable (SIGSEGV)");
+	check(exec_data_status('h', 0x0400000 /* READ_IMPLIES_EXEC */, 0, 0) == 0,
+	      "personality(READ_IMPLIES_EXEC): new heap is executable");
+	check(exec_data_status('h', 0x0400000, self, envp) == SIGSEGV && exec_data_status('s', 0x0400000, self, envp) == SIGSEGV,
+	      "exec clears READ_IMPLIES_EXEC: heap and stack are not executable");
+
 	/* syscall restart: read() on an empty pipe, SIGALRM with and without SA_RESTART */
 	int pfd[2];
 	sys(NR_pipe2, pfd, 0);
@@ -346,6 +415,9 @@ __attribute__((used)) void cstart(const struct entry_regs *entry, u64 *sp)
 	/* exec'd by exec_dirty(): the exit status says whether it started clean */
 	if (argc > 1 && seq(argv[1], "exec"))
 		sys(NR_exit_group, entry_dirty(entry) ? 1 : 0);
+	/* exec'd by exec_data_status() */
+	if (argc > 1 && (seq(argv[1], "heap") || seq(argv[1], "stack")))
+		exec_data(argv[1][0]);
 	puts_("abitest: arm64 ABI on unkernel\n");
 	tests(entry, argv[0], envp);
 	puts_(failures ? "abitest: FAILED\n" : "abitest: 0 failure(s)\n");

@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sun, 29 Nov 2026 23:26:04 +0000
+Subject: [PATCH] eventpoll: pack the events of arch/wasm's x86-64 tasks
+
+arch/wasm runs x86-64 programs beside arm64 ones (CONFIG_WASM_X86).
+x86-64 packs struct epoll_event (12 bytes), arm64 does not: for a task
+with TIF_X86, epoll_put_uevent() writes the packed layout, as it does
+for ARM OABI tasks. epoll_ctl's copy-in is the arch's (x86_sys.c).
+---
+ include/linux/eventpoll.h | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/include/linux/eventpoll.h b/include/linux/eventpoll.h
+--- a/include/linux/eventpoll.h
++++ b/include/linux/eventpoll.h
+@@ -10,6 +10,9 @@
+ 
+ #include <uapi/linux/eventpoll.h>
+ #include <uapi/linux/kcmp.h>
++#ifdef CONFIG_WASM_X86
++#include <linux/thread_info.h>
++#endif
+ 
+ 
+ /* Forward declarations to avoid compiler errors */
+@@ -94,6 +97,21 @@ static inline struct epoll_event __user *
+ epoll_put_uevent(__poll_t revents, __u64 data,
+ 		 struct epoll_event __user *uevent)
+ {
++#ifdef CONFIG_WASM_X86
++	/* arch/wasm's x86-64 tasks have x86-64's packed (12-byte) events. */
++	if (test_thread_flag(TIF_X86)) {
++		struct x86_epoll_uevent {
++			__poll_t events;
++			__u64 data;
++		} __packed __user *x = (void __user *)uevent;
++
++		scoped_user_write_access_size(x, sizeof(*x), efault) {
++			unsafe_put_user(revents, &x->events, efault);
++			unsafe_put_user(data, &x->data, efault);
++		}
++		return (void __user *)(x + 1);
++	}
++#endif
+ 	scoped_user_write_access_size(uevent, sizeof(*uevent), efault) {
+ 		unsafe_put_user(revents, &uevent->events, efault);
+ 		unsafe_put_user(data, &uevent->data, efault);

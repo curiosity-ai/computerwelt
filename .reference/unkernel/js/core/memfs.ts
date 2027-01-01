@@ -160,7 +160,12 @@ export class MemoryFs implements Fs {
 	#ensure(n: MemNode, size: number): void {
 		const cur = n.data ?? EMPTY;
 		if (size <= cur.length) return;
-		const b = new Uint8Array(Math.max(size, cur.length * 2, 4096));
+		let b: Uint8Array;
+		try {
+			b = new Uint8Array(Math.max(size, cur.length * 2, 4096));
+		} catch {
+			throw new FsError("EFBIG");
+		}
 		b.set(cur.subarray(0, n.size ?? cur.length));
 		n.data = b;
 	}

@@ -1,0 +1,25 @@
+{
+  "_license": "SPDX-License-Identifier: MIT",
+  "_copyright": "Copyright (C) 2026 Jeremy Su",
+  "rounds": 3,
+  "inputManifest": "vendor/build/x86-perf/inputs.sha256",
+  "initrd": "vendor/build/initramfs/base.cpio",
+  "kernels": [
+    { "name": "before", "file": "vendor/perf-baseline/kernel.wasm" },
+    { "name": "after", "file": "vendor/build/kernel/vmlinux32.wasm" }
+  ],
+  "engines": [
+    { "name": "native" }
+  ],
+  "mounts": { "/mnt/assets": "vendor/build/x86-perf/assets" },
+  "setup": [["sh", "-c", "cp -a /mnt/assets/lib/. /lib/ && cp -a /mnt/assets/usr/bin/. /usr/bin/ && cp -a /mnt/assets/bench /bench"]],
+  "env": {},
+  "workloads": [
+    { "name": "mem", "argv": ["/bench/kbench-x64", "mem", "2"], "host": { "file": "vendor/build/x86-perf/assets/bench/kbench-x64", "args": ["mem", "2"] } },
+    { "name": "fib", "argv": ["/bench/kbench-x64", "fib", "27"], "host": { "file": "vendor/build/x86-perf/assets/bench/kbench-x64", "args": ["fib", "27"] } },
+    { "name": "sha", "argv": ["/bench/kbench-x64", "sha", "1"], "host": { "file": "vendor/build/x86-perf/assets/bench/kbench-x64", "args": ["sha", "1"] } },
+    { "name": "interp", "argv": ["/bench/kbench-x64", "interp", "5"], "host": { "file": "vendor/build/x86-perf/assets/bench/kbench-x64", "args": ["interp", "5"] } },
+    { "name": "fp", "argv": ["/bench/kbench-x64", "fp", "1"], "host": { "file": "vendor/build/x86-perf/assets/bench/kbench-x64", "args": ["fp", "1"] } },
+    { "name": "coremark3000", "argv": ["/bench/coremark-x64", "0", "0", "0x66", "3000"], "host": { "file": "vendor/build/x86-perf/assets/bench/coremark-x64", "args": ["0", "0", "0x66", "3000"] }, "compareLines": "^Iterations +:|crc(list|matrix|state|final)|Correct operation validated" }
+  ]
+}

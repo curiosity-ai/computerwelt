@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sun, 29 Nov 2026 23:26:04 +0000
+Subject: [PATCH] seccomp: let an arch pick a task's strict-mode syscalls
+
+SECCOMP_MODE_STRICT allows read, write, exit and sigreturn by number,
+which differ between the syscall ABIs a task may use. Compat tasks get
+get_compat_mode1_syscalls(); arch_seccomp_mode1_syscalls(), if the arch
+defines it, picks the list for another ABI without CONFIG_COMPAT
+(arch/wasm's x86-64 tasks).
+---
+ kernel/seccomp.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/kernel/seccomp.c b/kernel/seccomp.c
+--- a/kernel/seccomp.c
++++ b/kernel/seccomp.c
+@@ -1074,6 +1074,10 @@ static void __secure_computing_strict(int this_syscall)
+ #ifdef CONFIG_COMPAT
+ 	if (in_compat_syscall())
+ 		allowed_syscalls = get_compat_mode1_syscalls();
++#endif
++#ifdef arch_seccomp_mode1_syscalls
++	/* Another syscall ABI of the task's (without CONFIG_COMPAT). */
++	allowed_syscalls = arch_seccomp_mode1_syscalls(allowed_syscalls);
+ #endif
+ 	do {
+ 		if (*allowed_syscalls == this_syscall)

@@ -1,0 +1,654 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sun, 15 Nov 2026 10:16:09 +0000
+Subject: [PATCH] arch/wasm: add atomics, barriers and other low-level headers
+
+The headers that generic code needs before anything else: atomics,
+barriers, cmpxchg, string (memory.copy and memory.fill), I/O memory, which
+is just memory, linkage and delays, with the 128-bit multiplication that
+clang calls (__multi3).
+
+atomic.h, cmpxchg.h and barrier.h use the __atomic builtins, which are
+atomic instructions in a build with the wasm atomics feature
+(KW_ATOMICS=1). atomic_read() and atomic_set() stay plain accesses, as in
+asm-generic: V8 compiles a seq_cst atomic store to xchg on x86.
+On SMP a barrier is a seq_cst store and load of a word of the running
+task, not atomic.fence, which V8 compiles to mfence on x86.
+
+Co-developed-by: Joel Severin <joel.severin@icemanor.se>
+Signed-off-by: Pooya Parsa <pooya@pi0.io>
+---
+ arch/wasm/include/asm/asm.h              |  44 +++++++++
+ arch/wasm/include/asm/atomic.h           |  86 ++++++++++++++++
+ arch/wasm/include/asm/barrier.h          | 119 +++++++++++++++++++++++
+ arch/wasm/include/asm/cache.h            |  12 +++
+ arch/wasm/include/asm/cmpxchg.h          | 111 +++++++++++++++++++++
+ arch/wasm/include/asm/delay.h            |  30 ++++++
+ arch/wasm/include/asm/io.h               |  23 +++++
+ arch/wasm/include/asm/linkage.h          |  15 +++
+ arch/wasm/include/asm/string.h           |  30 ++++++
+ arch/wasm/include/uapi/asm/bitsperlong.h |  14 +++
+ arch/wasm/include/uapi/asm/byteorder.h   |  12 +++
+ arch/wasm/lib/delay.c                    |  20 ++++
+ arch/wasm/lib/multi3.c                   |  25 +++++
+ 13 files changed, 541 insertions(+)
+ create mode 100644 arch/wasm/include/asm/asm.h
+ create mode 100644 arch/wasm/include/asm/atomic.h
+ create mode 100644 arch/wasm/include/asm/barrier.h
+ create mode 100644 arch/wasm/include/asm/cache.h
+ create mode 100644 arch/wasm/include/asm/cmpxchg.h
+ create mode 100644 arch/wasm/include/asm/delay.h
+ create mode 100644 arch/wasm/include/asm/io.h
+ create mode 100644 arch/wasm/include/asm/linkage.h
+ create mode 100644 arch/wasm/include/asm/string.h
+ create mode 100644 arch/wasm/include/uapi/asm/bitsperlong.h
+ create mode 100644 arch/wasm/include/uapi/asm/byteorder.h
+ create mode 100644 arch/wasm/lib/delay.c
+ create mode 100644 arch/wasm/lib/multi3.c
+
+diff --git a/arch/wasm/include/asm/asm.h b/arch/wasm/include/asm/asm.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/asm.h
+@@ -0,0 +1,44 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_ASM_H
++#define _ASM_WASM_ASM_H
++
++#include <linux/stringify.h>
++#include <asm/linkage.h>
++
++#if __SIZEOF_POINTER__ == 8
++#ifdef __ASSEMBLER__
++#define iLONG				i64
++#define INSN_32_64(insn32, insn64)	insn64
++#else
++#define iLONG				"i64"
++#endif
++#elif __SIZEOF_POINTER__ == 4
++#ifdef __ASSEMBLER__
++#define iLONG				i32
++#define INSN_32_64(insn32, insn64)	insn32
++#else
++#define iLONG				"i32"
++#endif
++#else
++#error "Unexpected __SIZEOF_POINTER__"
++#endif
++
++#ifdef __ASSEMBLER__
++#define __ASM_DECL(name, type) .globaltype name, type
++#else
++#define __ASM_DECL(name, type) __asm__ (".globaltype " #name ", " type "\n\t");
++#endif
++
++__ASM_DECL(__stack_pointer, iLONG)
++__ASM_DECL(current, iLONG)
++
++/* Workaround for old LLVM that does not fully support polymorphic memory.*. */
++#ifdef __ASSEMBLER__
++.functype wasm_memory_size() -> (iLONG)
++.functype wasm_memory_grow(iLONG) -> (iLONG)
++#define WASM_MEMORY_SIZE	INSN_32_64(memory.size 0, call wasm_memory_size)
++#define WASM_MEMORY_GROW	INSN_32_64(memory.grow 0, call wasm_memory_grow)
++#endif
++
++#endif /* _ASM_WASM_ASM_H */
+diff --git a/arch/wasm/include/asm/atomic.h b/arch/wasm/include/asm/atomic.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/atomic.h
+@@ -0,0 +1,86 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_ATOMIC_H
++#define _ASM_WASM_ATOMIC_H
++
++#include <linux/compiler.h>
++#include <asm/cmpxchg.h>
++#include <asm/rwonce.h>
++
++/*
++ * atomic_read() and atomic_set() are relaxed, so they are READ_ONCE() and
++ * WRITE_ONCE(), which SMP relies on being single-copy atomic anyway. With
++ * wasm atomics a seq_cst store would be an xchg on x86 hosts (about 4 ns
++ * in V8, against 0.2 for a plain store).
++ */
++#define arch_atomic_read(v)			READ_ONCE((v)->counter)
++#define arch_atomic_set(v, i)			WRITE_ONCE((v)->counter, (i))
++
++#define arch_atomic_cmpxchg(v, old, new)	arch_cmpxchg(&((v)->counter), old, new)
++#define arch_atomic_xchg(v, new)		arch_xchg(&((v)->counter), new)
++
++#define arch_atomic_fetch_add(i, v)		__atomic_fetch_add(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++#define arch_atomic_fetch_add_relaxed(i, v)	__atomic_fetch_add(&((v)->counter), (i), __ATOMIC_RELAXED)
++#define arch_atomic_add_return(i, v)		__atomic_add_fetch(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++#define arch_atomic_add_return_relaxed(i, v)	__atomic_add_fetch(&((v)->counter), (i), __ATOMIC_RELAXED)
++#define arch_atomic_add				arch_atomic_add_return
++
++#define arch_atomic_fetch_sub(i, v)		__atomic_fetch_sub(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++#define arch_atomic_fetch_sub_relaxed(i, v)	__atomic_fetch_sub(&((v)->counter), (i), __ATOMIC_RELAXED)
++#define arch_atomic_sub_return(i, v)		__atomic_sub_fetch(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++#define arch_atomic_sub_return_relaxed(i, v)	__atomic_sub_fetch(&((v)->counter), (i), __ATOMIC_RELAXED)
++#define arch_atomic_sub				arch_atomic_sub_return
++
++#define arch_atomic_fetch_and(i, v)		__atomic_fetch_and(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++#define arch_atomic_fetch_and_relaxed(i, v)	__atomic_fetch_and(&((v)->counter), (i), __ATOMIC_RELAXED)
++#define arch_atomic_and(i, v)			__atomic_and_fetch(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++
++#define arch_atomic_fetch_or(i, v)		__atomic_fetch_or(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++#define arch_atomic_fetch_or_relaxed(i, v)	__atomic_fetch_or(&((v)->counter), (i), __ATOMIC_RELAXED)
++#define arch_atomic_or(i, v)			__atomic_or_fetch(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++
++#define arch_atomic_fetch_xor(i, v)		__atomic_fetch_xor(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++#define arch_atomic_fetch_xor_relaxed(i, v)	__atomic_fetch_xor(&((v)->counter), (i), __ATOMIC_RELAXED)
++#define arch_atomic_xor(i, v)			__atomic_xor_fetch(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++
++/*
++ * Every Wasm RMW is seq_cst, so also acquire and release: the _acquire and
++ * _release forms made from _relaxed ones (linux/atomic/atomic-arch-fallback.h)
++ * need no fence of their own.
++ */
++#define __atomic_acquire_fence()		barrier()
++#define __atomic_release_fence()		barrier()
++
++#define ATOMIC64_INIT(i) { (i) }
++
++#define arch_atomic64_read(v)			READ_ONCE((v)->counter)
++#define arch_atomic64_set(v, i)			WRITE_ONCE((v)->counter, (i))
++
++#define arch_atomic64_cmpxchg(v, old, new)	arch_cmpxchg(&((v)->counter), old, new)
++#define arch_atomic64_xchg(v, new)		arch_xchg(&((v)->counter), new)
++
++#define arch_atomic64_fetch_add(i, v)		__atomic_fetch_add(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++#define arch_atomic64_fetch_add_relaxed(i, v)	__atomic_fetch_add(&((v)->counter), (i), __ATOMIC_RELAXED)
++#define arch_atomic64_add_return(i, v)		__atomic_add_fetch(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++#define arch_atomic64_add_return_relaxed(i, v)	__atomic_add_fetch(&((v)->counter), (i), __ATOMIC_RELAXED)
++#define arch_atomic64_add			arch_atomic64_add_return
++
++#define arch_atomic64_fetch_sub(i, v)		__atomic_fetch_sub(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++#define arch_atomic64_fetch_sub_relaxed(i, v)	__atomic_fetch_sub(&((v)->counter), (i), __ATOMIC_RELAXED)
++#define arch_atomic64_sub_return(i, v)		__atomic_sub_fetch(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++#define arch_atomic64_sub_return_relaxed(i, v)	__atomic_sub_fetch(&((v)->counter), (i), __ATOMIC_RELAXED)
++#define arch_atomic64_sub			arch_atomic64_sub_return
++
++#define arch_atomic64_fetch_and(i, v)		__atomic_fetch_and(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++#define arch_atomic64_fetch_and_relaxed(i, v)	__atomic_fetch_and(&((v)->counter), (i), __ATOMIC_RELAXED)
++#define arch_atomic64_and(i, v)			__atomic_and_fetch(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++
++#define arch_atomic64_fetch_or(i, v)		__atomic_fetch_or(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++#define arch_atomic64_fetch_or_relaxed(i, v)	__atomic_fetch_or(&((v)->counter), (i), __ATOMIC_RELAXED)
++#define arch_atomic64_or(i, v)			__atomic_or_fetch(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++
++#define arch_atomic64_fetch_xor(i, v)		__atomic_fetch_xor(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++#define arch_atomic64_fetch_xor_relaxed(i, v)	__atomic_fetch_xor(&((v)->counter), (i), __ATOMIC_RELAXED)
++#define arch_atomic64_xor(i, v)			__atomic_xor_fetch(&((v)->counter), (i), __ATOMIC_SEQ_CST)
++
++#endif /* _ASM_WASM_ATOMIC_H */
+diff --git a/arch/wasm/include/asm/barrier.h b/arch/wasm/include/asm/barrier.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/barrier.h
+@@ -0,0 +1,119 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_BARRIER_H
++#define _ASM_WASM_BARRIER_H
++
++/*
++ * Inspired by:
++ * https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2020/p0124r7.html
++ */
++#ifndef CONFIG_SMP
++#define __mb()	__atomic_thread_fence(__ATOMIC_SEQ_CST)
++#define __rmb()	__atomic_thread_fence(__ATOMIC_ACQ_REL)
++#define __wmb()	__atomic_thread_fence(__ATOMIC_ACQ_REL)
++#elif !defined(__ASSEMBLER__)
++#include <asm/asm.h>
++
++/*
++ * A full barrier without atomic.fence, which V8 compiles to mfence on
++ * x86-64: a seq_cst store, then a seq_cst load, of a word only this task
++ * uses (thread_info's mb, in the task that runs; its value is always 0).
++ *
++ * - x86-64: the store is an xchg, a full barrier by itself, as the locked
++ *   add to the stack is in Linux's own smp_mb(); the load is a mov.
++ * - arm64: the store is a stlr (V8) or an RMW with release semantics
++ *   (JavaScriptCore) and the load an ldar. Every earlier access is ordered
++ *   before the stlr, the stlr before the ldar (RCsc), and the ldar before
++ *   every later access; the order is transitive, so this is a dmb ish. An
++ *   RMW alone would not do: without LSE it is ldaxr/stlxr, and a later load
++ *   may pass the stlxr. Nor would the store or the load alone.
++ * - SpiderMonkey follows the store with an mfence or a dmb ish.
++ * - The compilers (clang, Binaryen, the engines) move no access down past
++ *   the store, none up past the load, and do not reorder the two.
++ *
++ * Wasm has nothing weaker that orders plain loads (or stores) among
++ * themselves, so __rmb() and __wmb() are the same.
++ */
++#define KW_THREAD_INFO_MB	24	/* offsetof(struct thread_info, mb) */
++
++/* In asm, as clang does not fold the offset into an atomic access. */
++#define __kw_mb()							\
++	__asm__ __volatile__ (						\
++		"global.get current\n\t"				\
++		"i32.const 0\n\t"					\
++		"i32.atomic.store %0\n\t"				\
++		"global.get current\n\t"				\
++		"i32.atomic.load %0\n\t"				\
++		"drop\n\t"						\
++		: : "i" (KW_THREAD_INFO_MB) : "memory")
++
++#define __mb()	__kw_mb()
++#define __rmb()	__kw_mb()
++#define __wmb()	__kw_mb()
++#endif
++
++#if defined(CONFIG_SMP) && !defined(__ASSEMBLER__)
++/*
++ * Wasm atomic loads and stores are seq_cst, so they are acquire and release
++ * by themselves (on x86-64 a plain mov and an xchg, on arm64 ldar and stlr),
++ * without the barrier that asm-generic adds.
++ *
++ * smp_mb__before_atomic() and smp_mb__after_atomic() stay asm-generic's full
++ * barriers, although a Wasm RMW is seq_cst: that orders it among the atomic
++ * accesses, not the plain ones around it. On x86-64 every RMW is a full
++ * barrier, but on arm64 a compare-and-swap that fails is only an acquire
++ * (__wake_q_add() relies on the barrier then), and without LSE engines emit
++ * ldaxr/stlxr, which lets a later load pass an earlier store. The _acquire
++ * and _release RMWs need no barrier (asm/atomic.h).
++ */
++#define __smp_load_acquire(p)						\
++({									\
++	typeof(p) ___p = (p);						\
++	__unqual_scalar_typeof(*___p) ___v;				\
++	compiletime_assert_atomic_type(*___p);				\
++	___v = __atomic_load_n(						\
++		(const volatile __unqual_scalar_typeof(*___p) *)___p,	\
++		__ATOMIC_SEQ_CST);					\
++	(typeof(*___p))___v;						\
++})
++
++#define __smp_store_release(p, v)					\
++do {									\
++	typeof(p) ___p = (p);						\
++	compiletime_assert_atomic_type(*___p);				\
++	__atomic_store_n(						\
++		(volatile __unqual_scalar_typeof(*___p) *)___p,		\
++		(__unqual_scalar_typeof(*___p))(v),			\
++		__ATOMIC_SEQ_CST);					\
++} while (0)
++
++/*
++ * SMP: a spin until another CPU changes memory (try_to_wake_up() waiting
++ * for a task to leave the other CPU, qrwlock, csd waits) steps through
++ * wait.c, which spins for kw_spin_us= and then blocks the host thread for
++ * up to kw_spin_sleep_us= at a time: the CPU it waits for may be a
++ * descheduled host thread.
++ */
++struct kw_spin {
++	unsigned long long t0;
++	unsigned int n;
++};
++void kw_spin_step(struct kw_spin *s);
++
++#define smp_cond_load_relaxed(ptr, cond_expr) ({		\
++	typeof(ptr) __PTR = (ptr);				\
++	__unqual_scalar_typeof(*ptr) VAL;			\
++	struct kw_spin __kws = { 0, 0 };			\
++	for (;;) {						\
++		VAL = READ_ONCE(*__PTR);			\
++		if (cond_expr)					\
++			break;					\
++		kw_spin_step(&__kws);				\
++	}							\
++	(typeof(*ptr))VAL;					\
++})
++#endif
++
++#include <asm-generic/barrier.h>
++
++#endif /* _ASM_WASM_BARRIER_H */
+diff --git a/arch/wasm/include/asm/cache.h b/arch/wasm/include/asm/cache.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/cache.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_CACHE_H
++#define _ASM_WASM_CACHE_H
++
++/*
++ * Most architectures executing Wasm code have a cache line size of 64 bytes.
++ */
++#define L1_CACHE_SHIFT		(6)
++#define L1_CACHE_BYTES		(1 << L1_CACHE_SHIFT)
++
++#endif /* _ASM_WASM_CACHE_H */
+diff --git a/arch/wasm/include/asm/cmpxchg.h b/arch/wasm/include/asm/cmpxchg.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/cmpxchg.h
+@@ -0,0 +1,111 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_CMPXCHG_H
++#define _ASM_WASM_CMPXCHG_H
++
++#include <linux/types.h>
++#include <linux/irqflags.h>
++
++/*
++ * Inspired by:
++ * https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2020/p0124r7.html
++ * https://git.kernel.org/pub/scm/linux/kernel/git/dhowells/linux-fs.git/tree/include/asm-generic/iso-cmpxchg.h?h=iso-atomic
++ *
++ * TODO: McKenney et. al. above mention that atomic operations that return a
++ * value should be marked with __ATOMIC_RELAXED and wrapped with
++ * smp_mb__before_atomic()/smp_mb__after_atomic() calls. Howells above,
++ * however, just applies __ATOMIC_SEQ_CST. What is the best approach?
++ */
++
++/*
++ * This function doesn't exist, so you'll get a linker error if
++ * something tries to do an invalidly-sized xchg().
++ */
++extern unsigned long long __generic_xchg_called_with_bad_pointer(void);
++
++static __always_inline unsigned long long __generic_xchg(
++	unsigned long long val, volatile void *ptr, int size)
++{
++	switch (size) {
++	case 1:
++		return __atomic_exchange_n(
++			(volatile u8 *)ptr, (u8)val, __ATOMIC_SEQ_CST);
++
++	case 2:
++		return __atomic_exchange_n(
++			(volatile u16 *)ptr, (u16)val, __ATOMIC_SEQ_CST);
++
++	case 4:
++		return __atomic_exchange_n(
++			(volatile u32 *)ptr, (u32)val, __ATOMIC_SEQ_CST);
++
++	case 8:
++		return __atomic_exchange_n(
++			(volatile u64 *)ptr, (u64)val, __ATOMIC_SEQ_CST);
++
++	default:
++		return __generic_xchg_called_with_bad_pointer();
++	}
++}
++
++#define arch_xchg(ptr, x) ({							\
++	((__typeof__(*(ptr))) __generic_xchg((unsigned long long)(x), (ptr),	\
++			sizeof(*(ptr))));					\
++})
++
++static __always_inline unsigned long long __generic_cmpxchg(volatile void *ptr,
++	unsigned long long oldVal, unsigned long long newVal, int size)
++{
++	/*
++	 * Unlike this functions' signature, __atomic_compare_exchange_n will
++	 * modify oldVal with the actual value if the compare fails.
++	 */
++	u8 expected8;
++	u16 expected16;
++	u32 expected32;
++	u64 expected64;
++
++	switch (size) {
++	case 1:
++		expected8 = (u8)oldVal;
++		__atomic_compare_exchange_n(
++			(volatile u8 *)ptr, &expected8, (u8)newVal,
++			false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
++		return expected8;
++
++	case 2:
++		expected16 = (u16)oldVal;
++		__atomic_compare_exchange_n(
++			(volatile u16 *)ptr, &expected16, (u16)newVal,
++			false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
++		return expected16;
++
++	case 4:
++		expected32 = (u32)oldVal;
++		__atomic_compare_exchange_n(
++			(volatile u32 *)ptr, &expected32, (u32)newVal,
++			false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
++		return expected32;
++
++	case 8:
++		expected64 = (u64)oldVal;
++		__atomic_compare_exchange_n(
++			(volatile u64 *)ptr, &expected64, (u64)newVal,
++			false, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
++		return expected64;
++
++	default:
++		return __generic_xchg_called_with_bad_pointer();
++	}
++}
++
++#define arch_cmpxchg(ptr, o, n) ({						\
++	((__typeof__(*(ptr)))__generic_cmpxchg((ptr), (unsigned long long)(o),	\
++			(unsigned long long)(n), sizeof(*(ptr))));			\
++})
++
++#define arch_cmpxchg64		arch_cmpxchg
++#define arch_cmpxchg_local	arch_cmpxchg
++#define arch_cmpxchg64_local	arch_cmpxchg
++
++#endif /* _ASM_WASM_CMPXCHG_H */
+diff --git a/arch/wasm/include/asm/delay.h b/arch/wasm/include/asm/delay.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/delay.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * Implementation based on asm-generic/delay.h. Wasm does not actually use loops
++ * to delay and can simplify quite a bit by using 1 loop = 1 nanosecond. We can
++ * thus also get rid of the __const_udelay complexity.
++ */
++
++#ifndef _ASM_WASM_DELAY_H
++#define _ASM_WASM_DELAY_H
++
++#include <vdso/time64.h>
++
++extern void __delay(unsigned long loops);
++
++/* Undefined function to get compile-time errors on too high constant delays. */
++extern void __bad_delay(void);
++
++/*
++ * The maximum constant ndelay value picked out of thin air to prevent too long
++ * constant ndelays (and udelays).
++ */
++					/* 20 ms */
++#define DELAY_CONST_MAX_NDELAY		(20 * 1000 * 1000)
++
++#define ndelay(n) (__builtin_constant_p(n) && (n) > DELAY_CONST_MAX_NDELAY ? \
++			__bad_delay() : __delay(n))
++
++#define udelay(n) ndelay((n) * NSEC_PER_USEC)
++
++#endif /* _ASM_WASM_DELAY_H */
+diff --git a/arch/wasm/include/asm/io.h b/arch/wasm/include/asm/io.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/io.h
+@@ -0,0 +1,23 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_IO_H
++#define _ASM_WASM_IO_H
++
++/* asm-generic/io.h defines this as NULL which leads to compiler warnings. */
++#define PCI_IOBASE ((void __iomem *)sizeof(long))
++
++/* No MMIO devices; "I/O memory" is just memory. */
++static inline void __iomem *ioremap(phys_addr_t addr, size_t size)
++{
++	return (void __iomem *)(unsigned long)addr;
++}
++#define ioremap ioremap
++
++static inline void iounmap(volatile void __iomem *addr)
++{
++}
++#define iounmap iounmap
++
++#include <asm-generic/io.h>
++
++#endif /* _ASM_WASM_IO_H */
+diff --git a/arch/wasm/include/asm/linkage.h b/arch/wasm/include/asm/linkage.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/linkage.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_LINKAGE_H
++#define _ASM_WASM_LINKAGE_H
++
++#define cond_syscall(x) __asm__ (".weak " #x "\n\t"			\
++				 ".type " #x ", @function\n\t"		\
++				 ".set " #x ", sys_ni_syscall\n\t")
++
++/* Not supported in Wasm. */
++#define _THIS_IP_ (0)
++
++#define ASM_NL \n
++
++#endif /* _ASM_WASM_LINKAGE_H */
+diff --git a/arch/wasm/include/asm/string.h b/arch/wasm/include/asm/string.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/string.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_STRING_H
++#define _ASM_WASM_STRING_H
++
++#define __HAVE_ARCH_MEMSET
++static inline void *memset(void *dst, int value, size_t size)
++{
++	/* memory.fill */
++	__builtin_memset(dst, value, size);
++	return dst;
++}
++
++#define __HAVE_ARCH_MEMCPY
++static inline void *memcpy(void *dst, const void *src, size_t size)
++{
++	/* memory.copy */
++	__builtin_memcpy(dst, src, size);
++	return dst;
++}
++
++#define __HAVE_ARCH_MEMMOVE
++static inline void *memmove(void *dst, const void *src, size_t size)
++{
++	/* memory.copy */
++	__builtin_memmove(dst, src, size);
++	return dst;
++}
++
++#endif /* _ASM_WASM_STRING_H */
+diff --git a/arch/wasm/include/uapi/asm/bitsperlong.h b/arch/wasm/include/uapi/asm/bitsperlong.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/uapi/asm/bitsperlong.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
++/*
++ * Copyright (C) 2012 ARM Ltd.
++ * Copyright (C) 2015 Regents of the University of California
++ */
++
++#ifndef _UAPI_ASM_WASM_BITSPERLONG_H
++#define _UAPI_ASM_WASM_BITSPERLONG_H
++
++#define __BITS_PER_LONG (__SIZEOF_POINTER__ * 8)
++
++#include <asm-generic/bitsperlong.h>
++
++#endif /* _UAPI_ASM_WASM_BITSPERLONG_H */
+diff --git a/arch/wasm/include/uapi/asm/byteorder.h b/arch/wasm/include/uapi/asm/byteorder.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/uapi/asm/byteorder.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
++/*
++ * Copyright (C) 2012 ARM Ltd.
++ * Copyright (C) 2015 Regents of the University of California
++ */
++
++#ifndef _UAPI_ASM_WASM_BYTEORDER_H
++#define _UAPI_ASM_WASM_BYTEORDER_H
++
++#include <linux/byteorder/little_endian.h>
++
++#endif /* _UAPI_ASM_WASM_BYTEORDER_H */
+diff --git a/arch/wasm/lib/delay.c b/arch/wasm/lib/delay.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/lib/delay.c
+@@ -0,0 +1,20 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <linux/delay.h>
++#include <linux/export.h>
++#include <asm/wasm.h>
++
++void calibrate_delay(void)
++{
++	/* Wasm convention: lpj = nanoseconds per jiffy */
++	loops_per_jiffy = 1000000000 / HZ;
++}
++
++void __delay(unsigned long ns)
++{
++	unsigned long long end = wasm_cpu_clock_get_monotonic() + ns;
++
++	while (wasm_cpu_clock_get_monotonic() < end)
++		barrier();
++}
++EXPORT_SYMBOL(__delay);
+diff --git a/arch/wasm/lib/multi3.c b/arch/wasm/lib/multi3.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/lib/multi3.c
+@@ -0,0 +1,25 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <linux/export.h>
++#include <linux/types.h>
++
++/* Wasm has no i128 but LLVM supports it as 2x i64, normally via compiler-rt. */
++__visible u128 __multi3(u128 a, u128 b);
++__visible u128 __multi3(u128 a, u128 b)
++{
++    u128 aa = a;
++    u128 bb = b;
++    u128 acc = 0;
++
++    /* TODO: This could be made much more efficiently with u64:s... */
++    while (aa) {
++        if (aa & 1) {
++            acc += bb;
++        }
++        aa >>= 1;
++        bb <<= 1;
++    }
++
++    return acc;
++}
++EXPORT_SYMBOL(__multi3);

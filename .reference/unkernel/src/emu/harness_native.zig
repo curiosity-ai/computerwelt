@@ -5,7 +5,7 @@
 
 const std = @import("std");
 const kw = @import("kw_h");
-const harness = @import("harness.zig");
+const harness = if (@import("harness_options").x64) @import("harness_x64.zig") else @import("harness.zig");
 
 var io: std.Io = undefined;
 
@@ -21,6 +21,17 @@ fn discard(fd: i32, bytes: []const u8) void {
 
 fn nowNs() u64 {
     return @intCast(@max(0, std.Io.Clock.awake.now(io).toNanoseconds()));
+}
+
+fn entropy(bytes: []u8) bool {
+    io.randomSecure(bytes) catch return false;
+    return true;
+}
+
+fn makeHost(write: *const fn (i32, []const u8) void) harness.Host {
+    var host: harness.Host = .{ .write = write, .now_ns = nowNs };
+    if (comptime @import("harness_options").x64) host.entropy = entropy;
+    return host;
 }
 
 var cpu_block: [kw.KW_CPU_SIZE]u8 align(8) = undefined;
@@ -61,7 +72,7 @@ pub fn main(init: std.process.Init) !u8 {
     const mem = try std.heap.page_allocator.alignedAlloc(u8, .fromByteUnits(4096), mem_mib << 20);
     defer std.heap.page_allocator.free(mem);
 
-    var m = harness.Machine.init(.{ .write = hostWrite, .now_ns = nowNs }, opt, mem, &cpu_block);
+    var m = harness.Machine.init(makeHost(hostWrite), opt, mem, &cpu_block);
     const env: []const []const u8 = &.{ "HOME=/", "PATH=/bin", "TERM=dumb" };
     m.load(image, args[i..], env) catch |e| {
         hostWrite(2, @errorName(e));
@@ -74,7 +85,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer std.heap.page_allocator.free(mem2);
     const cpu2 = try gpa.alignedAlloc(u8, .fromByteUnits(8), kw.KW_CPU_SIZE);
     defer gpa.free(cpu2);
-    var r = harness.Machine.init(.{ .write = discard, .now_ns = nowNs }, opt, mem2, cpu2[0..kw.KW_CPU_SIZE]);
+    var r = harness.Machine.init(makeHost(discard), opt, mem2, cpu2[0..kw.KW_CPU_SIZE]);
     try r.load(image, args[i..], env);
     return harness.lockstep(&m, &r, seed);
 }

@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Mon, 14 Dec 2026 23:13:43 +0000
+Subject: [PATCH] mm: flush the dcache of pages process_vm_writev() wrote
+
+process_vm_writev() copies into the target's pages through the kernel's
+mapping and calls nothing after it, unlike the other writes into pages
+user space may map (generic_perform_write(), copy_to_user_page(), the
+page-cache writes), which call flush_dcache_page() or
+flush_dcache_folio(). An architecture whose instruction fetch does not
+see the kernel's writes on its own (arch/wasm's emulated x86 tasks keep
+decoded code) then runs the old bytes. Call flush_dcache_page() after
+each page written, as those paths do.
+---
+ mm/process_vm_access.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/mm/process_vm_access.c b/mm/process_vm_access.c
+--- a/mm/process_vm_access.c
++++ b/mm/process_vm_access.c
+@@ -39,9 +39,10 @@ static int process_vm_rw_pages(struct page **pages,
+ 		if (copy > len)
+ 			copy = len;
+ 
+-		if (vm_write)
++		if (vm_write) {
+ 			copied = copy_page_from_iter(page, offset, copy, iter);
+-		else
++			flush_dcache_page(page);
++		} else
+ 			copied = copy_page_to_iter(page, offset, copy, iter);
+ 
+ 		len -= copied;

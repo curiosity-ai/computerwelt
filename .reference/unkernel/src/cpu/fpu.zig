@@ -239,7 +239,7 @@ pub fn Fmt(comptime B: type) type {
         // ---- add / sub ------------------------------------------------------
 
         pub fn add(a: B, b: B, rm: u32, fl: *u32) B {
-            if (rm == RNE) {
+            if (rm == RNE and B != u16) {
                 if (B == u64) {
                     const x = h(a);
                     const y = h(b);
@@ -317,7 +317,7 @@ pub fn Fmt(comptime B: type) type {
         // ---- mul ------------------------------------------------------------
 
         pub fn mul(a: B, b: B, rm: u32, fl: *u32) B {
-            if (rm == RNE) {
+            if (rm == RNE and B != u16) {
                 if (B == u64) {
                     const rb: B = @bitCast(h(a) * h(b));
                     const ef = expf(rb);
@@ -378,7 +378,7 @@ pub fn Fmt(comptime B: type) type {
         // ---- div ------------------------------------------------------------
 
         pub fn div(a: B, b: B, rm: u32, fl: *u32) B {
-            if (rm == RNE) {
+            if (rm == RNE and B != u16) {
                 if (B == u64) {
                     const rb: B = @bitCast(h(a) / h(b));
                     const ef = expf(rb);
@@ -462,6 +462,7 @@ pub fn Fmt(comptime B: type) type {
                 return qnan;
             }
             if (isInf(a)) return a;
+            if (B == u16) return sqrt16(a, rm, fl);
             const rb: B = @bitCast(@sqrt(h(a))); // correctly rounded (RNE), always normal
             const or_ = oddSig(rb);
             const exact = bitLen(or_) <= (mb + 2) / 2 and or_ * or_ == oddSig(a);
@@ -480,6 +481,20 @@ pub fn Fmt(comptime B: type) type {
                 RUP => if (above) rb else rb + 1,
                 else => if (above) rb - 1 else rb, // RTZ, RDN (result positive)
             };
+        }
+
+        /// Half sqrt (a positive, finite, non-zero) through f64: the f64
+        /// square root rounded to nearest never lands on, or crosses, a
+        /// half or the midpoint between two halves unless it is exact (a
+        /// half has 11 significant bits, so sqrt(a) differs from any 12-bit
+        /// value by far more than 2^-53 relative), so rounding it to half
+        /// with `rm` is correctly rounded with exact NX. The result is
+        /// always normal. Integer conversions only (no f16 host ops, which
+        /// are compiler-rt calls on wasm).
+        fn sqrt16(a: B, rm: u32, fl: *u32) B {
+            var exact: u32 = 0;
+            const x: f64 = @bitCast(Fmt(u64).fromOther(u16, a, RNE, &exact));
+            return Fmt(u16).fromOther(u64, @bitCast(@sqrt(x)), rm, fl);
         }
 
         // ---- fused multiply-add: a*b + c --------------------------------------
@@ -814,8 +829,8 @@ pub fn Fmt(comptime B: type) type {
 
 pub const F32 = Fmt(u32);
 pub const F64 = Fmt(u64);
-/// Half precision: no arithmetic here, only the conversions to and from
-/// F32/F64 (`fromOther`, which is exact for these formats).
+/// Half precision: the integer paths only (no host f16 arithmetic: on wasm
+/// that is compiler-rt calls); sqrt goes through f64 (`sqrt16`).
 pub const F16 = Fmt(u16);
 
 // ---- tests -----------------------------------------------------------------------

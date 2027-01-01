@@ -11,23 +11,11 @@ public sealed partial class LinuxSandbox
     /// <see cref="LinuxSandboxBuilder.FromSnapshot"/> or <see cref="Fork"/>.
     /// Programs running at the snapshot point are saved too, but their
     /// connections to this host (an exec in progress) are reset in a restored machine.
-    /// A refusal for packets still in flight at the snapshot point (an exec
-    /// that just ended) is retried a few times.
     /// </summary>
     public async Task<KernelSnapshot> SnapshotAsync(SnapshotOptions? options = null, CancellationToken cancellationToken = default)
     {
         Kernel k = await Ready(cancellationToken).ConfigureAwait(false);
-        for (int attempt = 1; ; attempt++)
-        {
-            try
-            {
-                return await k.SnapshotAsync(options, cancellationToken).ConfigureAwait(false);
-            }
-            catch (SnapshotException e) when (e.InFlight && attempt < 5)
-            {
-                await Task.Delay(20 * attempt, cancellationToken).ConfigureAwait(false);
-            }
-        }
+        return await k.SnapshotAsync(options, cancellationToken).ConfigureAwait(false);
     }
 
     /// <summary>

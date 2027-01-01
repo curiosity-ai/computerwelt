@@ -1,0 +1,625 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sun, 15 Nov 2026 10:16:09 +0000
+Subject: [PATCH] arch/wasm: add uaccess, futexes and page faults
+
+The kernel cannot address user memory, so uaccess walks the page tables in
+software and faults pages in as kwemu's page faults do (mm/fault.c has
+both).
+
+get_user() and put_user() of an aligned 1, 2, 4 or 8 bytes are one load or
+store, single-copy atomic on a shared memory as memcpy's memory.copy is
+not. Futex operations are atomic instructions on the user word where the
+build has them.
+
+The nofault kernel accessors check against the size of the linear memory
+first: an access past its end would trap the whole instance.
+
+Co-developed-by: Joel Severin <joel.severin@icemanor.se>
+Signed-off-by: Pooya Parsa <pooya@pi0.io>
+---
+ arch/wasm/include/asm/futex.h   |  70 ++++++
+ arch/wasm/include/asm/uaccess.h | 118 ++++++++++
+ arch/wasm/mm/fault.c            | 394 ++++++++++++++++++++++++++++++++
+ 3 files changed, 582 insertions(+)
+ create mode 100644 arch/wasm/include/asm/futex.h
+ create mode 100644 arch/wasm/include/asm/uaccess.h
+ create mode 100644 arch/wasm/mm/fault.c
+
+diff --git a/arch/wasm/include/asm/futex.h b/arch/wasm/include/asm/futex.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/futex.h
+@@ -0,0 +1,70 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_FUTEX_H
++#define _ASM_WASM_FUTEX_H
++
++#include <linux/futex.h>
++#include <linux/uaccess.h>
++#include <asm/errno.h>
++
++/*
++ * Read-modify-write of a user word through its kernel address
++ * (kw_user_addr(), valid until the next poll point). On SMP user code on
++ * other CPUs updates the same word with exclusives (LDXR/STXR; kwemu's
++ * atomics are wasm atomics on the same memory), so these are wasm atomics
++ * too, fully ordered as arm64's LDAXR/STLXR loops with a DMB. Without wasm atomics
++ * (UP) the compiler makes them plain loads and stores, which suffices:
++ * one CPU, no preemption, and user code only runs inside kw_run().
++ */
++static inline int futex_atomic_cmpxchg_inatomic(u32 *uval, u32 __user *uaddr,
++						u32 oldval, u32 newval)
++{
++	u32 *p;
++
++	if (!access_ok(uaddr, sizeof(u32)))
++		return -EFAULT;
++	p = kw_user_addr(uaddr, sizeof(u32), true);
++	if (!p)
++		return -EFAULT;
++
++	*uval = oldval;
++	__atomic_compare_exchange_n(p, uval, newval, false, __ATOMIC_SEQ_CST,
++				    __ATOMIC_SEQ_CST);
++	return 0;
++}
++
++static inline int arch_futex_atomic_op_inuser(int op, u32 oparg, int *oval,
++					      u32 __user *uaddr)
++{
++	u32 *p, old;
++
++	if (!access_ok(uaddr, sizeof(u32)))
++		return -EFAULT;
++	p = kw_user_addr(uaddr, sizeof(u32), true);
++	if (!p)
++		return -EFAULT;
++
++	switch (op) {
++	case FUTEX_OP_SET:
++		old = __atomic_exchange_n(p, oparg, __ATOMIC_SEQ_CST);
++		break;
++	case FUTEX_OP_ADD:
++		old = __atomic_fetch_add(p, oparg, __ATOMIC_SEQ_CST);
++		break;
++	case FUTEX_OP_OR:
++		old = __atomic_fetch_or(p, oparg, __ATOMIC_SEQ_CST);
++		break;
++	case FUTEX_OP_ANDN:
++		old = __atomic_fetch_and(p, ~oparg, __ATOMIC_SEQ_CST);
++		break;
++	case FUTEX_OP_XOR:
++		old = __atomic_fetch_xor(p, oparg, __ATOMIC_SEQ_CST);
++		break;
++	default:
++		return -ENOSYS;
++	}
++	*oval = old;
++	return 0;
++}
++
++#endif /* _ASM_WASM_FUTEX_H */
+diff --git a/arch/wasm/include/asm/uaccess.h b/arch/wasm/include/asm/uaccess.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/uaccess.h
+@@ -0,0 +1,118 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_UACCESS_H
++#define _ASM_WASM_UACCESS_H
++
++/*
++ * User memory is not addressable by the kernel: every access walks the
++ * current task's page tables in software (arch/wasm/mm/uaccess.c), faulting
++ * pages in through handle_mm_fault() like a hardware page fault would.
++ */
++
++#include <linux/compiler.h>
++#include <linux/types.h>
++#include <linux/unaligned.h>
++#include <asm/errno.h>
++
++unsigned long raw_copy_from_user(void *to, const void __user *from,
++				 unsigned long n);
++unsigned long raw_copy_to_user(void __user *to, const void *from,
++			       unsigned long n);
++
++unsigned long __clear_user(void __user *to, unsigned long n);
++#define __clear_user __clear_user
++
++/*
++ * Translate a user address to a kernel pointer valid for @len bytes (which
++ * must not cross a page). Returns NULL when the page is not mapped with the
++ * required access and may not be faulted in (pagefault_disabled()).
++ */
++void *kw_user_addr(const void __user *uaddr, size_t len, bool write);
++
++/*
++ * get_user() and put_user(): an aligned 1, 2, 4 or 8 bytes never crosses a
++ * page, so it is one load or store through kw_user_addr(), single-copy
++ * atomic as an arm64 user expects (a futex word beside another CPU's
++ * stores). raw_copy_*_user()'s memcpy is memory.copy, which the Wasm spec
++ * does not make atomic on a shared memory. An unaligned access may cross
++ * a page and goes through raw_copy_*_user().
++ */
++static inline int __get_user_fn(size_t size, const void __user *from, void *to)
++{
++	if (likely(!((unsigned long)from & (size - 1)))) {
++		const void *p = kw_user_addr(from, size, false);
++
++		if (unlikely(!p))
++			return -EFAULT;
++		switch (size) {
++		case 1:
++			*(u8 *)to = READ_ONCE(*(const u8 *)p);
++			return 0;
++		case 2:
++			*(u16 *)to = READ_ONCE(*(const u16 *)p);
++			return 0;
++		case 4:
++			*(u32 *)to = READ_ONCE(*(const u32 *)p);
++			return 0;
++		case 8:
++			*(u64 *)to = READ_ONCE(*(const u64 *)p);
++			return 0;
++		}
++	}
++	return unlikely(raw_copy_from_user(to, from, size)) ? -EFAULT : 0;
++}
++#define __get_user_fn(sz, u, k)	__get_user_fn(sz, u, k)
++
++static inline int __put_user_fn(size_t size, void __user *to, void *from)
++{
++	if (likely(!((unsigned long)to & (size - 1)))) {
++		void *p = kw_user_addr(to, size, true);
++
++		if (unlikely(!p))
++			return -EFAULT;
++		switch (size) {
++		case 1:
++			WRITE_ONCE(*(u8 *)p, *(const u8 *)from);
++			return 0;
++		case 2:
++			WRITE_ONCE(*(u16 *)p, *(const u16 *)from);
++			return 0;
++		case 4:
++			WRITE_ONCE(*(u32 *)p, *(const u32 *)from);
++			return 0;
++		case 8:
++			WRITE_ONCE(*(u64 *)p, *(const u64 *)from);
++			return 0;
++		}
++	}
++	return unlikely(raw_copy_to_user(to, from, size)) ? -EFAULT : 0;
++}
++#define __put_user_fn(sz, u, k)	__put_user_fn(sz, u, k)
++
++/*
++ * An access past the end of the linear memory traps the whole instance, so
++ * these check for it and fail where another architecture's would fault. There
++ * is no lower bound: low addresses do not trap, and the kernel's data may
++ * start in the first page.
++ */
++#define __kernel_nofault_ok(p, size)					\
++	((unsigned long)(p) <=						\
++	 __builtin_wasm_memory_size(0) * 65536UL - (size))
++
++#define __get_kernel_nofault(dst, src, type, err_label)			\
++do {									\
++	if (!__kernel_nofault_ok(src, sizeof(type)))			\
++		goto err_label;						\
++	*((type *)dst) = get_unaligned((type *)(src));			\
++} while (0)
++
++#define __put_kernel_nofault(dst, src, type, err_label)			\
++do {									\
++	if (!__kernel_nofault_ok(dst, sizeof(type)))			\
++		goto err_label;						\
++	put_unaligned(*((type *)src), (type *)(dst));			\
++} while (0)
++
++#include <asm-generic/uaccess.h>
++
++#endif /* _ASM_WASM_UACCESS_H */
+diff --git a/arch/wasm/mm/fault.c b/arch/wasm/mm/fault.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/mm/fault.c
+@@ -0,0 +1,394 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Page faults and user memory access.
++ *
++ * User memory is reachable only through the Sv39 page tables. Faults come
++ * from two places: the kwemu CPU (KW_EV_FAULT while running user code) and
++ * the uaccess helpers below, which walk the tables in software and fault
++ * pages in as a hardware page-table walker + fault handler would.
++ */
++
++#include <linux/mm.h>
++#include <linux/mman.h>
++#include <linux/perf_event.h>
++#include <linux/ratelimit.h>
++#include <linux/sched/signal.h>
++#include <linux/uaccess.h>
++#include <linux/hugetlb.h>
++#include <asm/entry.h>
++#include <asm/kw_emu.h>
++#include <asm/kwcpu.h>
++#include <asm/pgtable.h>
++#include <asm/tlbflush.h>
++
++/*
++ * Find the PTE for @addr in @mm, or NULL if no page table covers it. Runs
++ * without the mmap lock or the PTE lock, as a hardware walker: another CPU
++ * may clear an entry meanwhile (free_pgtables() after munmap() downgraded
++ * to a read lock), so each level is read once and the next table found
++ * from that value (as gup-fast does); the table itself stays allocated
++ * until that CPU's flush, which waits for this one (kw_user_addr()).
++ */
++static pte_t *kw_walk(struct mm_struct *mm, unsigned long addr)
++{
++	pgd_t *pgd = pgd_offset(mm, addr);
++	p4d_t p4d = __p4d(READ_ONCE(p4d_val(*p4d_offset(pgd, addr))));
++	pud_t pud;
++	pmd_t pmd;
++
++	if (p4d_none(p4d) || !p4d_present(p4d))
++		return NULL;
++	pud = __pud(READ_ONCE(pud_val(*(p4d_pgtable(p4d) + pud_index(addr)))));
++	if (pud_none(pud) || !pud_present(pud))
++		return NULL;
++	pmd = __pmd(READ_ONCE(pmd_val(*(pud_pgtable(pud) + pmd_index(addr)))));
++	if (pmd_none(pmd) || !(pmd_val(pmd) & _PAGE_PRESENT))
++		return NULL;
++	return (pte_t *)pmd_page_vaddr(pmd) + pte_index(addr);
++}
++
++static bool access_error(unsigned int access, struct vm_area_struct *vma)
++{
++	switch (access) {
++	case KW_ACCESS_EXEC:
++		return !(vma->vm_flags & VM_EXEC);
++	case KW_ACCESS_WRITE:
++		return !(vma->vm_flags & VM_WRITE);
++	default:
++		return !(vma->vm_flags & (VM_READ | VM_WRITE));
++	}
++}
++
++/*
++ * Set A/D (@bits) in the PTE at @ptep, which held @v. On SMP atomically, as
++ * a hardware walker does: the generic code changes PTEs under the PTE lock
++ * but this runs without it, so a plain store could bring back a PTE that
++ * another CPU just cleared or write-protected (pgtable.h makes those
++ * atomic too). False if the PTE changed meanwhile.
++ */
++static bool kw_set_ad(pte_t *ptep, unsigned long v, unsigned long bits)
++{
++#ifdef CONFIG_SMP
++	return try_cmpxchg((unsigned long *)ptep, &v, v | bits);
++#else
++	set_pte(ptep, __pte(v | bits));
++	return true;
++#endif
++}
++
++/*
++ * What a hardware walker with Svadu would do: the mapping allows the access
++ * but A (or D for a store) is clear. Returns true if fixed.
++ */
++static bool kw_fixup_ad(struct mm_struct *mm, unsigned long addr,
++			unsigned int access)
++{
++	pte_t *ptep = kw_walk(mm, addr);
++	unsigned long v, need;
++
++	if (!ptep)
++		return false;
++	v = pte_val(READ_ONCE(*ptep));
++	if (!(v & _PAGE_PRESENT) || !(v & _PAGE_USER))
++		return false;
++	need = access == KW_ACCESS_WRITE ? _PAGE_WRITE :
++	       access == KW_ACCESS_EXEC ? _PAGE_EXEC : _PAGE_READ;
++	if (!(v & need))
++		return false;
++	need = _PAGE_ACCESSED | (access == KW_ACCESS_WRITE ? _PAGE_DIRTY : 0);
++	if ((v & need) != need && !kw_set_ad(ptep, v, need))
++		return false;	/* changed under us: the full fault path decides */
++	kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
++			   (addr & PAGE_MASK) + PAGE_SIZE);
++	return true;
++}
++
++/*
++ * Fault in @addr for @access. Returns 0 on success, otherwise the
++ * VM_FAULT_* error (or VM_FAULT_SIGSEGV with *code set) for the caller.
++ */
++static vm_fault_t kw_handle_fault(struct pt_regs *regs, unsigned long addr,
++				  unsigned int access, bool user, int *code)
++{
++	struct mm_struct *mm = current->mm;
++	unsigned int flags = FAULT_FLAG_DEFAULT;
++	struct vm_area_struct *vma;
++	vm_fault_t fault;
++
++	*code = SEGV_MAPERR;
++	/*
++	 * Only a fatal signal ends a kernel access (the uaccess walk, below),
++	 * so it also waits killable only, as GUP without FOLL_INTERRUPTIBLE:
++	 * with FAULT_FLAG_INTERRUPTIBLE any pending signal would end each
++	 * wait at once (handle_userfault()) and the retries would spin, and
++	 * the kernel does not poll the tick in such a loop, so on UP the task
++	 * that would resolve the fault might never run.
++	 */
++	if (user)
++		flags |= FAULT_FLAG_USER;
++	else
++		flags &= ~FAULT_FLAG_INTERRUPTIBLE;
++	if (access == KW_ACCESS_WRITE)
++		flags |= FAULT_FLAG_WRITE;
++	else if (access == KW_ACCESS_EXEC)
++		flags |= FAULT_FLAG_INSTRUCTION;
++
++	perf_sw_event(PERF_COUNT_SW_PAGE_FAULTS, 1, regs, addr);
++
++retry:
++	vma = lock_mm_and_find_vma(mm, addr, regs);
++	if (unlikely(!vma))
++		return VM_FAULT_SIGSEGV;
++
++	if (unlikely(access_error(access, vma))) {
++		mmap_read_unlock(mm);
++		*code = SEGV_ACCERR;
++		return VM_FAULT_SIGSEGV;
++	}
++
++	fault = handle_mm_fault(vma, addr, flags, regs);
++
++	/*
++	 * fault_signal_pending(), with @user for user_mode(regs): the uaccess
++	 * walk passes no regs. Only a fatal signal ends a kernel access (it
++	 * fails with EFAULT); any signal ends a user fault, which comes again
++	 * if the instruction runs again after the handler.
++	 */
++	if (unlikely((fault & VM_FAULT_RETRY) &&
++		     (fatal_signal_pending(current) ||
++		      (user && signal_pending(current)))))
++		return user ? 0 : VM_FAULT_SIGSEGV;
++
++	if (fault & VM_FAULT_COMPLETED)
++		return 0;
++
++	if (unlikely(fault & VM_FAULT_RETRY)) {
++		flags |= FAULT_FLAG_TRIED;
++		goto retry;
++	}
++
++	mmap_read_unlock(mm);
++	return fault & VM_FAULT_ERROR;
++}
++
++/*
++ * The line for an unhandled SIGSEGV (show_unhandled_signals), as arm64's:
++ * ratelimited first, then pc with the file and file offset it is in
++ * (print_vma_addr()), so the instruction can be found in the binary
++ * without a debugger.
++ */
++static void kw_show_segv(struct pt_regs *regs, const char *what,
++			 unsigned long addr, unsigned int access)
++{
++	static DEFINE_RATELIMIT_STATE(rs, DEFAULT_RATELIMIT_INTERVAL,
++				      DEFAULT_RATELIMIT_BURST);
++
++	if (!show_unhandled_signals || !unhandled_signal(current, SIGSEGV) ||
++	    !__ratelimit(&rs))
++		return;
++	pr_info("%s[%d]: %s at %lx pc %llx", current->comm,
++		task_pid_nr(current), what, addr, regs->user.pc);
++	print_vma_addr(KERN_CONT " in ", regs->user.pc);
++	pr_cont(" sp %llx lr %llx (%s)\n", regs->user.sp, regs->user.x[30],
++		access == KW_ACCESS_WRITE ? "write" :
++		access == KW_ACCESS_EXEC ? "exec" : "read");
++}
++
++/*
++ * ESR_EL1 as arm64 has it for a fault at EL0: the exception class, WnR of a
++ * data abort, and a level 3 translation or permission fault.
++ */
++static unsigned long kw_fault_esr(unsigned long addr, unsigned int access)
++{
++	pte_t *ptep = addr < TASK_SIZE ? kw_walk(current->mm, addr) : NULL;
++	bool present = ptep && (pte_val(READ_ONCE(*ptep)) & _PAGE_PRESENT);
++
++	return (access == KW_ACCESS_EXEC ? KW_ESR_IABT_LOW : KW_ESR_DABT_LOW) |
++	       (access == KW_ACCESS_WRITE ? KW_ESR_WNR : 0) |
++	       (present ? KW_ESR_FSC_PERM_L3 : KW_ESR_FSC_FAULT_L3);
++}
++
++/*
++ * A user fault that raises a signal. Only these set badaddr and
++ * thread.fault_code, the signal frame's fault_address and ESR record (as arm64's set_thread_esr()): a fault that is
++ * handled must not show in a later signal's frame.
++ */
++static void kw_fault_signal(struct pt_regs *regs, int signo, int code,
++			    unsigned long addr, unsigned int access)
++{
++	regs->badaddr = addr;
++	current->thread.fault_code = kw_fault_esr(addr, access);
++	force_sig_fault(signo, code, (void __user *)addr);
++}
++
++void do_user_page_fault(struct pt_regs *regs, unsigned long addr,
++			unsigned int access)
++{
++	struct mm_struct *mm = current->mm;
++	vm_fault_t fault;
++	int code;
++
++	if (addr < TASK_SIZE && kw_fixup_ad(mm, addr, access))
++		return;
++
++	if (addr >= TASK_SIZE) {
++		kw_show_segv(regs, "fault above TASK_SIZE", addr, access);
++		kw_fault_signal(regs, SIGSEGV, SEGV_MAPERR, addr, access);
++		return;
++	}
++
++	fault = kw_handle_fault(regs, addr, access, true, &code);
++	if (likely(!fault))
++		return;
++
++	if (fault & VM_FAULT_OOM)
++		pagefault_out_of_memory();
++	else if (fault & (VM_FAULT_SIGBUS | VM_FAULT_HWPOISON |
++			  VM_FAULT_HWPOISON_LARGE))
++		kw_fault_signal(regs, SIGBUS, BUS_ADRERR, addr, access);
++	else {
++		kw_show_segv(regs, "segfault", addr, access);
++		kw_fault_signal(regs, SIGSEGV, code, addr, access);
++	}
++}
++
++/* ---------------------------------------------------------------------- */
++
++/*
++ * The kernel address of @len bytes (within one page) at user @uaddr, faulted
++ * in. SMP: valid until the caller's next poll point (an interrupt enable,
++ * cpu_relax(), idle), which the copies below do not reach: a CPU that
++ * unmaps the page or frees the page table waits for this CPU's answer to
++ * its TLB shootdown first (tlb.c), as gup-fast relies on interrupts being
++ * off.
++ */
++void *kw_user_addr(const void __user *uaddr, size_t len, bool write)
++{
++	unsigned long addr = (unsigned long)uaddr;
++	struct mm_struct *mm = current->mm;
++	int rounds = 0, code;
++
++	/*
++	 * As a hardware MMU retries the access after every fault it took,
++	 * walk again for as long as the fault handler succeeds: another
++	 * thread of the mm may take the access away again before the walk
++	 * (on SMP: MADV_DONTNEED zaps under the mmap read lock, fork
++	 * write-protects for COW, mprotect(), migration), or change the PTE
++	 * while the fault sleeps, which then succeeds without mapping it.
++	 * Only a real error (SIGSEGV, SIGBUS, OOM), a fatal signal (checked
++	 * each time round, as GUP does, so that the loop stays killable) or
++	 * pagefault_disable() ends it. The 10000 rounds are a backstop for a
++	 * fault handler that reports success without ever mapping the page:
++	 * on UP nothing else would end the loop (no other task runs, and the
++	 * kernel does not poll the tick). Under host load other threads were
++	 * seen to take the page away up to 17 times in a row.
++	 */
++	if (!mm || addr >= TASK_SIZE || TASK_SIZE - addr < len)
++		return NULL;
++
++	for (;;) {
++		pte_t *ptep = kw_walk(mm, addr);
++		unsigned long v = ptep ? pte_val(READ_ONCE(*ptep)) : 0;
++		unsigned long need = _PAGE_PRESENT | _PAGE_USER |
++				     (write ? _PAGE_WRITE : _PAGE_READ);
++
++		if ((v & need) == need) {
++			unsigned long ad = _PAGE_ACCESSED |
++					   (write ? _PAGE_DIRTY : 0);
++
++			if ((v & ad) != ad) {
++				if (!kw_set_ad(ptep, v, ad))
++					continue;	/* changed under us: walk again */
++				kw_flush_tlb_range(wasm_kw_cpu, addr & PAGE_MASK,
++						   (addr & PAGE_MASK) + PAGE_SIZE);
++			}
++			return (void *)((__page_val_to_pfn(v) << PAGE_SHIFT) |
++					(addr & ~PAGE_MASK));
++		}
++
++		if (faulthandler_disabled())
++			return NULL;
++		if (rounds) {
++			/* Lost the page again since the last fault. */
++			if (fatal_signal_pending(current))
++				return NULL;
++			if (rounds >= 10000) {
++				pr_warn_once("%s[%d]: %d faults at %lx did not map it (pte %lx)\n",
++					     current->comm, task_pid_nr(current),
++					     rounds, addr, v);
++				return NULL;
++			}
++			cond_resched();
++		}
++		rounds++;
++		if (kw_handle_fault(NULL, addr,
++				    write ? KW_ACCESS_WRITE : KW_ACCESS_READ,
++				    false, &code))
++			return NULL;
++	}
++}
++
++static inline unsigned long chunk_len(unsigned long addr, unsigned long n)
++{
++	unsigned long left = PAGE_SIZE - (addr & ~PAGE_MASK);
++
++	return n < left ? n : left;
++}
++
++unsigned long raw_copy_from_user(void *to, const void __user *from,
++				 unsigned long n)
++{
++	unsigned long addr = (unsigned long)from;
++
++	while (n) {
++		unsigned long len = chunk_len(addr, n);
++		void *p = kw_user_addr((void __user *)addr, len, false);
++
++		if (!p)
++			break;
++		memcpy(to, p, len);
++		to += len;
++		addr += len;
++		n -= len;
++	}
++	return n;
++}
++EXPORT_SYMBOL(raw_copy_from_user);
++
++unsigned long raw_copy_to_user(void __user *to, const void *from,
++			       unsigned long n)
++{
++	unsigned long addr = (unsigned long)to;
++
++	while (n) {
++		unsigned long len = chunk_len(addr, n);
++		void *p = kw_user_addr((void __user *)addr, len, true);
++
++		if (!p)
++			break;
++		memcpy(p, from, len);
++		from += len;
++		addr += len;
++		n -= len;
++	}
++	return n;
++}
++EXPORT_SYMBOL(raw_copy_to_user);
++
++unsigned long __clear_user(void __user *to, unsigned long n)
++{
++	unsigned long addr = (unsigned long)to;
++
++	while (n) {
++		unsigned long len = chunk_len(addr, n);
++		void *p = kw_user_addr((void __user *)addr, len, true);
++
++		if (!p)
++			break;
++		memset(p, 0, len);
++		addr += len;
++		n -= len;
++	}
++	return n;
++}
++EXPORT_SYMBOL(__clear_user);

@@ -1,4 +1,4 @@
-// Port of js/core/virtio-gpu.ts: a virtio-gpu device model (virtio spec 5.7)
+// Port of graphics/js/virtio-gpu.ts: a virtio-gpu device model (virtio spec 5.7)
 // for the guest's stock drivers/gpu/drm/virtio driver over kwvirtio
 // (Virtio.cs): /dev/dri/card0 (driver name "virtio_gpu") with KMS on one
 // scanout, shown on the host's display (Display.cs) instead of kwfb's pixels
@@ -886,6 +886,8 @@ public sealed class VirtioGpu : IVirtioDeviceModel
             if (direct) Gather(res, mem, offset + (long)h * stride, host.AsSpan(dst, row));
             else
             {
+                // Past the end of the backing a converted pixel is black, not the row before's.
+                tmp!.AsSpan().Clear();
                 Gather(res, mem, offset + (long)h * stride, tmp);
                 for (int i = 0; i < row; i += 4)
                 {

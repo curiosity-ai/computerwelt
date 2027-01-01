@@ -196,6 +196,8 @@ internal sealed partial class MountTable
     readonly Kernel _kernel;
     readonly object _gate = new();
     readonly Dictionary<string, Mount> _mounts = new(StringComparer.Ordinal);
+    /// <summary>Paths of the mounts that wait for a snapshot in progress (guarded by <see cref="_gate"/>).</summary>
+    readonly HashSet<string> _waiting = new(StringComparer.Ordinal);
     P9Server? _server;
     Task? _boot;
     volatile bool _down;
@@ -259,14 +261,19 @@ internal sealed partial class MountTable
         _boot.ContinueWith(static t => _ = t.Exception, TaskScheduler.Default); // reported to the execs that waited
     }
 
+    /// <summary>All at once, but one inside others after them: mounted first, it would be hidden by them (mounts.ts mountAll()).</summary>
     async Task MountAllAsync(IReadOnlyList<MountSpec> list)
     {
+        var paths = new string[list.Count];
+        for (int i = 0; i < list.Count; i++) paths[i] = NormalizeMountPath(list[i].Path);
         var runs = new Task[list.Count];
-        for (int i = 0; i < list.Count; i++)
+        foreach (int i in Enumerable.Range(0, list.Count).OrderBy(i => paths[i].Length))
         {
-            MountSpec m = list[i];
-            MountOptions o = m.Options ?? new MountOptions();
-            runs[i] = MountAsync(m.Path, m.FileSystem, o with { Timeout = o.Timeout ?? BootTimeout }, CancellationToken.None);
+            // Every outer path is shorter, so its run is there.
+            var outer = new List<Task>();
+            for (int j = 0; j < list.Count; j++)
+                if (runs[j] is { } t && paths[i].StartsWith(paths[j] + "/", StringComparison.Ordinal)) outer.Add(t);
+            runs[i] = MountAfterAsync(list[i], outer);
         }
         try
         {
@@ -282,6 +289,55 @@ internal sealed partial class MountTable
         }
     }
 
+    async Task MountAfterAsync(MountSpec m, List<Task> outer)
+    {
+        // An outer mount that failed fails the boot on its own.
+        if (outer.Count > 0) await Task.WhenAll(outer).ContinueWith(static t => _ = t.Exception, TaskScheduler.Default).ConfigureAwait(false);
+        MountOptions o = m.Options ?? new MountOptions();
+        await MountAsync(m.Path, m.FileSystem, o with { Timeout = o.Timeout ?? BootTimeout }, CancellationToken.None).ConfigureAwait(false);
+    }
+
+    /// <summary>A mount that waits for the snapshot in progress, or null: the next snapshot is refused until it is made.</summary>
+    internal string? WaitingMount()
+    {
+        lock (_gate) return _waiting.Count == 0 ? null : _waiting.First();
+    }
+
+    /// <summary>
+    /// Waits for the snapshots in progress, at most until <paramref name="end"/>: the guest runs on between
+    /// two tries of a busy snapshot point, where a mount half made would keep it busy (mounts.ts #afterSnapshots).
+    /// </summary>
+    async Task AfterSnapshots(string p, long end, CancellationToken ct)
+    {
+        if (_kernel.SnapshotInProgress is null) return;
+        lock (_gate)
+            if (_mounts.ContainsKey(p) || !_waiting.Add(p)) throw new MountException("EBUSY", $"{p}: already mounted by this host");
+        try
+        {
+            while (_kernel.SnapshotInProgress is { } snapshot)
+            {
+                TimeSpan left = TimeSpan.FromMilliseconds(Math.Max(1, end - Environment.TickCount64));
+                try
+                {
+                    await snapshot.WaitAsync(left, ct).ConfigureAwait(false);
+                }
+                catch (TimeoutException e) when (!snapshot.IsCompleted)
+                {
+                    throw new MountException("ETIMEDOUT", $"mount {p}: a snapshot is in progress and did not finish within the time given", e);
+                }
+                catch (Exception) when (snapshot.IsCompleted)
+                {
+                    // Refused or given up: whoever asked for it is told; the mount goes on.
+                }
+            }
+        }
+        finally
+        {
+            lock (_gate) _waiting.Remove(p);
+        }
+        if (_down) throw new MountException("ECONNABORTED", $"mount {p}: the kernel exited");
+    }
+
     public async Task<Mount> MountAsync(string path, IFileSystem fs, MountOptions? options, CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(fs);
@@ -289,10 +345,14 @@ internal sealed partial class MountTable
         if (!_kernel.VsockDev.Enabled) throw new MountException("ENODEV", "host file systems need the vsock device, which this kernel has not: it was created with Vsock = false");
         if (_down) throw new MountException("ECONNABORTED", "the kernel exited");
         string p = NormalizeMountPath(path);
+        TimeSpan timeout = options.Timeout ?? DefaultTimeout;
+        long end = Environment.TickCount64 + (long)timeout.TotalMilliseconds;
+        await AfterSnapshots(p, end, cancellationToken).ConfigureAwait(false);
+        timeout = TimeSpan.FromMilliseconds(Math.Max(1, end - Environment.TickCount64));
         Mount h;
         lock (_gate)
         {
-            if (_mounts.ContainsKey(p)) throw new MountException("EBUSY", $"{p}: already mounted by this host");
+            if (_mounts.ContainsKey(p) || _waiting.Contains(p)) throw new MountException("EBUSY", $"{p}: already mounted by this host");
             try
             {
                 _server ??= new P9Server(_kernel.Vsock, _kernel.Log, _kernel.HostWork);
@@ -307,7 +367,6 @@ internal sealed partial class MountTable
             _mounts.Add(p, h);
         }
         Watch(h);
-        TimeSpan timeout = options.Timeout ?? DefaultTimeout;
         GuestExecResult r;
         try
         {

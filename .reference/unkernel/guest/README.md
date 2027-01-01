@@ -25,11 +25,12 @@ kernel/build.sh distro [NAME...]     # the same as guest/build.sh distro
 | Path | What |
 | --- | --- |
 | `build.sh` | the driver; it finds the distros as `distro/*/build.sh` |
-| `lib/` | bash, sourced only: `env.sh` (paths, `cc_guest`; sources `kernel/tools/env.sh`), `stage.sh` (`distro_unpack`, `install_tree`, `install_common`, `install_user`, `install_readme`), `image.sh` (`distro_images`: the erofs and ext4 images) |
+| `lib/` | bash, sourced only: `env.sh` (the guest's paths; sources the repository's `tools/env.sh`: `cc_guest`, `need_zig`), `stage.sh` (`distro_unpack`, `install_common`, `install_user`, `install_readme`; sources `tools/install-tree.sh`: `install_tree`), `image.sh` (`distro_images`: the erofs and ext4 images) |
 | `common/` | what every distro image has from a source of its own: `README` (the user's `/home/user/README`, rendered per distro by `install_readme`: `@KEY@` values, `@if DISTRO` ... `@end` blocks) |
 | `tools/` | host tools: `mkcpio.py` (cpio archives), `mktree.py` (an image's tar stream and id), `erofs-utils.sh` (pinned mkfs.erofs, with `erofs-utils-patches/`), `erofs-trace.py` (the files a traced boot read), `distros-json.mjs` (the index), `vm-run.ts` (run a command in an image at build time); `pins.sh` (erofs-utils, lz4, zstd) |
 | `src/` | the guest programs in the base's kw layer: `kwtty`, `kw9p`, `kwvsock`, `kwshm`, `kwwasi`, `kwcmd`, `kwhotplug`, linked as one program with `kwbox.c` (`/usr/bin/kwbox`: `kwbox TOOL ARGS`); `glimmer`, which every distro image gets (`install_common`, `lib/stage.sh`); `src/test/`: `kwtest`, `kwbench`, `abitest` (base-test.cpio) |
-| `base/` | `build.sh`, `pins.sh` (static busybox), `initramfs/` (the cpio root: `/init`, the base shell), `rootfs/` (the kw layer, `/kw/layer`: on top of every distro's root; `build.sh` adds guest Vulkan's ICD to it from `vk/icd/build.sh`: `/usr/lib/kw/libvulkan_kw.so` and `/usr/share/vulkan/icd.d/kw_icd.json`) |
+| `base/` | `build.sh`, `pins.sh` (static busybox), `initramfs/` (the cpio root: `/init`, the base shell), `rootfs/` (the kw layer, `/kw/layer`: on top of every distro's root; `build.sh` adds the graphics layer's files to it, which `graphics/guest/build.sh` builds and lists: guest Vulkan's ICDs, the VA-API driver, `kw-gl.sh`, `kw-kms.conf`, and `kwbox`'s GL forwarder) |
+| `wine/` | the page's Wine (.agents/wine.md, On the page): `recipe.sh`, how the page makes it out of the upstream releases (`upstream.py`, `web/src/apps/wine/`), and `programs.sh`, our Windows programs for it, which the page's build runs (`vendor/build/wine/wine-programs.bin`) |
 | `distro/NAME/` | `build.sh`, `pins.sh`, `rootfs/` (files added to the image); Debian: `tools/` (apt-lz4) |
 
 `distros.json` (written by `guest/build.sh distro` and `index`, and
@@ -39,7 +40,7 @@ refreshed by `kernel/build.sh base`, `kernel`, `smp`, `lower` and
 release publishes it with the images and the bundle:
 
 ```json
-{ "abi": 6, "base": "base-<hash>",
+{ "abi": 8, "base": "base-<hash>",
   "distros": [{ "name": "alpine", "file": "alpine.erofs", "size": 4317184, "sha256": "<hex>", "image": "alpine-3.24.4-<hash>" }] }
 ```
 
@@ -49,8 +50,8 @@ base id (`/kw/layer/usr/lib/kw-base`), `image` the image id from `NAME.id`.
 
 ## Conventions
 
-- `initramfs/`, `base/rootfs/` and `distro/*/rootfs/` are mirror trees:
-  each file at its installed path and name. `install_tree` copies one
+- `initramfs/`, `base/rootfs/`, `distro/*/rootfs/` and `graphics/guest/rootfs/`
+  are mirror trees: each file at its installed path and name. `install_tree` copies one
   into a staged root without the file's leading header (an optional `#!`
   line, then the comment block with the SPDX line, ended by an empty
   line; `#` or `//` comments), so images carry none; a file without

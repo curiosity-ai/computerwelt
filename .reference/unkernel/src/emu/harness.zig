@@ -105,7 +105,7 @@ pub const Machine = struct {
 
     pub fn init(host: Host, opt: Options, mem: []align(4096) u8, cpu_block: *align(8) [kw.KW_CPU_SIZE]u8) Machine {
         var m: Machine = .{ .host = host, .opt = opt, .mem = mem, .cpu = @ptrCast(cpu_block) };
-        kw.kw_cpu_init(m.cpu);
+        kw.kw_cpu_init(m.cpu, kw.KW_CPU_SIZE);
         m.cpu.phys_base = @intFromPtr(mem.ptr) -% pa_base;
         m.root = m.allocFrame();
         kw.kw_set_pgd(m.cpu, m.root);
@@ -442,8 +442,8 @@ pub const Machine = struct {
         m.print("\n", .{});
         // JitStats: insns, handbacks, hb[192] (jc.Cx from 160), hb_gen[40], jx[64] (jc.Jx)
         const j = st[11 + 192 ..];
-        m.print("[kwemu-jx] entries={d} handbacks={d} region_hops={d} chained={d} chain_left={d} v2_xfer={d}\n", .{
-            j[2 + 192 + 40 + 0], j[2 + 192 + 40 + 1], j[2 + 192 + 40 + 15], j[2 + 160], j[2 + 161], j[2 + 162],
+        m.print("[kwemu-jx] entries={d} handbacks={d} region_hops={d} chained={d} chain_left={d} v2_xfer={d} split={d} fill={d}\n", .{
+            j[2 + 192 + 40 + 0], j[2 + 192 + 40 + 1], j[2 + 192 + 40 + 15], j[2 + 160], j[2 + 161], j[2 + 162], j[2 + 163], j[2 + 164],
         });
     }
 

@@ -14,6 +14,18 @@
 //! single-stepped through the reference interpreter), faults are precise
 //! (pc from `pcAt`, the op had no effect), *irq_pending is polled at every
 //! block end.
+//!
+//! SP alignment (common.zig `checkSp`) is checked once per block, not per
+//! access. An instruction that may leave SP misaligned (`ops.spUse`) either
+//! is a `mov_sp` op, which stops the block if it does (ADD and SUB
+//! immediate: the MOV SP, X29 of an epilogue), or ends its block (`decode`),
+//! so SP is a multiple of 16 at every access of a block that starts with an
+//! aligned SP. A block with such an access (Block.sp_mask) that starts with a
+//! misaligned one is single-stepped through the reference interpreter, which
+//! raises the fault. Compiled code runs only while SP is aligned: `run` does
+//! not enter it otherwise, a `mov_sp` that would misalign it is handed back,
+//! and after another such instruction the block's `goto` (Op.a = 1) tests SP
+//! and is handed back.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -72,9 +84,19 @@ pub const Blocks = struct {
         var cur = pc;
         var end = false;
         var mask: u64 = 0;
+        var sp_mask: u8 = 0;
+        var breaks = false; // the block ends as its last instruction may leave SP misaligned
         while (n < max_block) {
             const inst = Cpu.hostRead(u32, page + (cur & page_mask));
             var d = ops.decode(inst, cur);
+            const su = ops.spUse(inst);
+            const sp_ends = su.breaks and d.h() != .mov_sp;
+            // Not right before the block's own start (reached through a
+            // followed branch): the block would be a self-loop, whose next
+            // pass checks nothing. Nor as the last of `max_block`: the
+            // `goto` would be op 64, which compiled code cannot hand back
+            // (jc.code_done).
+            if (sp_ends and (cur +% 4 == pc or n == max_block - 1)) break;
             raw[n] = inst;
             mask |= @as(u64, 1) << @intCast((cur & page_mask) >> 6);
             const next = cur +% 4;
@@ -106,11 +128,13 @@ pub const Blocks = struct {
             const slot: *[2]u64 = @ptrCast(&o[n]);
             slot.* = .{ d.lo, d.imm };
             n += 1;
-            if (end or cur & page_mask == 0 or cur & ~page_mask != vpage) break;
+            if (su.base) sp_mask = 15;
+            breaks = sp_ends;
+            if (end or breaks or cur & page_mask == 0 or cur & ~page_mask != vpage) break;
         }
         const ninsn = n;
         if (!end or o[n - 1].h == .generic) {
-            o[n] = .{ .h = .goto, .imm = cur };
+            o[n] = .{ .h = .goto, .a = @intFromBool(breaks), .imm = cur };
             n += 1;
         }
         // Volatile: a plain copy loop becomes a memcpy call (an import).
@@ -125,6 +149,7 @@ pub const Blocks = struct {
             .end_pc = cur,
             .op = start,
             .n = @intCast(n),
+            .sp_mask = sp_mask,
             .ninsn = @intCast(ninsn),
             .mask = mask,
         };
@@ -179,8 +204,14 @@ inline fn epochNow() u64 {
     return @as(*const volatile u64, &code_epoch.v).*;
 }
 
+/// Static linear-memory address of `code_epoch.v`, constant for the lifetime
+/// of a kernel instance (used by compiled SMP `poll()` outside unit tests).
+pub inline fn epochAddr() u64 {
+    return @intFromPtr(&code_epoch.v);
+}
+
 /// Called by kw_cpu_init and kw_host_reset: this CPU has seen every change
-/// so far; compiled code finds the epoch through a64.epoch_ptr.
+/// so far; unit tests redirect `a64.epoch_ptr` to a fake epoch.
 pub fn epochInit(cpu: *Cpu) void {
     if (!multi_cpu) return;
     cpu.priv.a64.seen_epoch = epochNow();
@@ -245,7 +276,7 @@ pub fn stopEvent(cpu: *Cpu, kind: core.Kind, tier_: StopTier, block_pc: u64) u32
 /// pc moves past it (the caller charges it).
 pub fn trapEvent(cpu: *Cpu, regs: *Regs) u32 {
     const h = &cpu.priv.hart;
-    cpu.priv.smc = 0;
+    cpu.finishSmc();
     return switch (h.trap) {
         .syscall => blk: {
             regs.pc +%= 4;
@@ -253,6 +284,7 @@ pub fn trapEvent(cpu: *Cpu, regs: *Regs) u32 {
         },
         .breakpoint => event(cpu, .breakpoint, 0, regs.pc, h.trap_val),
         .misaligned => event(cpu, .misaligned, 0, h.trap_val, 0),
+        .sp_misaligned => event(cpu, .misaligned, 1, h.trap_val, 0),
         else => event(cpu, .illegal, 0, regs.pc, h.trap_val),
     };
 }
@@ -280,19 +312,27 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
     const irq = cpu.irq_pending;
     if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .entry, 0);
     const x: [*]u64 = @ptrCast(&regs.x);
+    if (jc.enabled) cpu.priv.jit.run_regs = @intFromPtr(regs);
+    defer if (jc.enabled) {
+        cpu.priv.jit.run_regs = 0;
+    };
+    if (jc.enabled) jit.C.fpRelevel(cpu);
     const h = &cpu.priv.hart;
     const s: c.St = .{ .r = regs, .h = h, .m = cpu };
-    const arena = cpu.opArena(Op);
+    var arena = cpu.opArena(Op);
     // JIT: pool entry of the region entered last, and whether its code left
     // through an exit (not a hand-back) towards the block looked up next.
-    var xs: u32 = 0;
+    var xs: u32 = std.math.maxInt(u32);
     var left_region = false;
     // -Dkwemu-stats: how the last compiled pass left (jit.C.countExit), and
     // from which block, for jit.C.countNext.
     var xk: u32 = 0;
     var xb: *const Block = undefined;
     while (true) {
-        if (left == 0) return stopEvent(cpu, .budget, .budget, 0);
+        if (left == 0) {
+            if (jc.enabled) jit.C.fpSample(cpu, xs);
+            return stopEvent(cpu, .budget, .budget, 0);
+        }
         const b = cpu.lookupIn(Blocks, regs.pc) catch |e| return switch (e) {
             error.Misaligned => event(cpu, .misaligned, 0, regs.pc, 0),
             error.PageFault => event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0),
@@ -304,14 +344,15 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
             // up again (jitcore.zig, windowClose).
             if (jit.C.noteExit(cpu, xs, b)) continue;
         }
-        if (b.ninsn > left) {
-            // Single-step: the budget ends inside this block.
+        if (b.ninsn > left or regs.sp & b.sp_mask != 0) {
+            // Single-step: the budget ends inside this block, or it uses SP
+            // as a base while SP is misaligned.
             kwemu.count(cpu, "single_steps", 1);
             const e = decode.step(s) catch {
-                cpu.priv.smc = 0;
+                cpu.finishSmc();
                 return event(cpu, .fault, cpu.priv.fault_access, cpu.priv.fault_addr, 0);
             };
-            cpu.priv.smc = 0;
+            cpu.finishSmc();
             switch (e) {
                 .next => left -= 1,
                 .jump => {
@@ -332,35 +373,52 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         }
         kwemu.count(cpu, "blocks", 1);
         kwemu.count(cpu, "block_insns", b.ninsn);
-        left -= b.ninsn;
+        const charged = b.ninsn;
+        left -= charged;
         var blk = b;
         var first: [*]const Op = arena + cpu.opIndex(blk.op);
         var o = first;
         // Budget runOps may spend on further self-loop passes.
         var cap = left;
         if (kwemu.stats_on) axReason(cpu, Ax.never);
-        if (jc.enabled) {
+        if (jc.enabled and regs.sp & 15 == 0) {
             const go = jit.C.ready(cpu, blk);
             if (go == .again) {
-                // It compiled, and a flush came during the compile: blk may
-                // be gone. Nothing of it ran; take it back and look it up
-                // again (jitcore.zig, windowClose).
-                left += blk.ninsn;
+                // It compiled, and a flush came during the compile, or the
+                // caches grew instead (the block table and the op arena
+                // moved): blk may be gone. Nothing of it ran; take it back
+                // and look it up again (jitcore.zig, windowClose and
+                // `compile`).
+                left += charged;
+                arena = cpu.opArena(Op);
                 continue;
             }
             if (go == .compiled) {
-                const jl = @min(left, jc.max_jl);
-                const ret = jc.enter(cpu, blk, x, jl);
-                // The module that returned (with chaining, maybe not blk's).
-                xs = jc.lastSlot(cpu);
-                left = left - jl + (ret >> 8);
-                // A region charges every further member in full before it
-                // runs (like blk above); `code` refers to the last one.
-                blk = jc.lastBlock(cpu);
+                var entered = blk;
+                var jl: u64 = undefined;
+                var ret: u64 = undefined;
+                while (true) {
+                    jl = @min(left, jc.max_jl);
+                    ret = jc.enter(cpu, entered, x, jl);
+                    // The module that returned (with chaining, maybe not blk's).
+                    xs = jc.lastSlot(cpu);
+                    left = left - jl + (ret >> 8);
+                    // A region charges every further member in full before it
+                    // runs (like blk above); `code` refers to the last one.
+                    blk = jc.lastBlock(cpu);
+                    // A page-window probe of blk's self-loop (its own module)
+                    // missed and filled the TLB before the pass ran
+                    // (jc.code_retry): enter it again at once, charged as
+                    // above; no interrupt or epoch check, as nothing ran.
+                    if (ret & 0xff != jc.code_retry) break;
+                    if (kwemu.stats_on) jit.C.countNext(cpu, jitStats(cpu, entered, blk, jl -% (ret >> 8), jc.code_retry), blk, blk, xs);
+                    left -= blk.ninsn;
+                    entered = blk;
+                }
                 first = arena + cpu.opIndex(blk.op);
                 const code: u32 = @intCast(ret & 0xff);
                 if (kwemu.stats_on) {
-                    xk = jitStats(cpu, b, blk, jl -% (ret >> 8), code);
+                    xk = jitStats(cpu, entered, blk, jl -% (ret >> 8), code);
                     xb = blk;
                 }
                 if (code >= jc.code_done) {
@@ -376,12 +434,20 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                         left += blk.ninsn - (code - jc.code_side + 1);
                     }
                     left_region = true;
-                    if (irq) |p| if (p.* != 0) return stopEvent(cpu, .interrupt, .compiled, blk.pc);
+                    if (irq) |p| if (p.* != 0) {
+                        jit.C.fpSample(cpu, xs);
+                        return stopEvent(cpu, .interrupt, .compiled, blk.pc);
+                    };
                     _ = epochCheck(cpu);
                     continue;
                 }
                 // Handed back before op `code`: the ops finish the pass.
                 jc.handedBack(cpu);
+                // A failed FP check is no page-window hand-back, and the
+                // reverse (both may hand op 0 back).
+                const fp_fail = jc.fpHandBack(cpu, xs, blk, cpu.icount +% (start - left));
+                jc.ivHandBack(cpu, xs, blk, jc.missedOp(cpu, code), fp_fail);
+                jc.spanHandBack(cpu, xs, blk, code, cpu.icount +% (start - left), false);
                 o = first + code;
                 cap = 0;
                 if (kwemu.stats_on) {
@@ -392,6 +458,9 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
                 }
             } else if (blk.jx.st != jc.never) {
                 cap = @min(left, blk.jx.st);
+                // A self-loop's passes per entry, for page windows (SIMD);
+                // a block that is none pays one compare (jc.ivEnter).
+                if (jc.simd_ok) jc.ivEnter(blk, jit.selfLoop, first);
                 if (kwemu.stats_on) axReason(cpu, Ax.countdown);
             }
         }
@@ -400,7 +469,10 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         const r = opexec.runOps(o, x, cpu, blk.end_pc, blk.pc, blk.ninsn, cap);
         const passes = cap - r.left;
         left -= passes;
-        if (jc.enabled and passes != 0) jc.loopDone(blk, passes);
+        if (jc.enabled and passes != 0) {
+            if (jc.simd_ok and blk.jx.st != jc.never and blk.jx.st < jc.compiled and blk.jx.hits != jc.iv_not_loop) jc.ivCount(blk, 0, passes);
+            jc.loopDone(blk, passes);
+        }
         if (kwemu.stats_on and jc.enabled) countdownHist(cpu, blk, passes);
         if (r.next == .done or r.next == .side) {
             if (r.next == .side) {
@@ -415,7 +487,7 @@ pub fn run(cpu: *Cpu, regs: *Regs) u32 {
         // Left the block early: k instructions before r.op retired.
         const k: usize = (@intFromPtr(r.op) - @intFromPtr(first)) / @sizeOf(Op);
         left += blk.ninsn - k;
-        cpu.priv.smc = 0;
+        cpu.finishSmc();
         switch (r.next) {
             .done, .cont, .side => unreachable,
             .fault => {
@@ -617,7 +689,7 @@ pub fn fpForm(raw: u32) usize {
 pub fn axReset(cpu: *Cpu) void {
     if (!kwemu.stats_on) return;
     ar(cpu, Ar.nursery_resets, 1);
-    for (&cpu.priv.blocks) |*b| {
+    for (cpu.blocks()) |*b| {
         if (b.pc == std.math.maxInt(u64) or b.op == kwemu.op_gone) continue;
         const n = @as(u64, b.n) + (@as(u64, b.ninsn) + 3) / 4;
         if (b.op < cpu.priv.nursery) {

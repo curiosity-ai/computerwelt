@@ -14,9 +14,17 @@ import { Worker } from "node:worker_threads";
 import type { Vsock } from "../core/vsock.ts";
 import { serveWasiProgramsWith, type WasiExecOptions, type WasiExecServer } from "../core/wasi-exec.ts";
 import type { WasiFromProgram, WasiProgramEndpoint } from "../core/wasi-program.ts";
+import { workerExecArgv } from "./exec-argv.ts";
 
-export function spawnNodeWasi(): WasiProgramEndpoint {
-	const w = new Worker(new URL("./wasi-entry.ts", import.meta.url), { name: "unkernel-wasi" });
+/**
+ * WasiExecOptions.stackSizeMb's default. Node's own, 4 MiB, ends programs that
+ * run natively on a thread's 8 MiB: the engine's frames are larger. The worker's
+ * thread maps it, and the system gives it memory as it is used.
+ */
+const STACK_MB = 64;
+
+export function spawnNodeWasi(stackSizeMb = STACK_MB): WasiProgramEndpoint {
+	const w = new Worker(new URL("./wasi-entry.ts", import.meta.url), { name: "unkernel-wasi", resourceLimits: { stackSizeMb }, ...workerExecArgv() });
 	return {
 		post: (msg, transfer) => w.postMessage(msg, transfer),
 		listen(h) {
@@ -35,5 +43,7 @@ export function spawnNodeWasi(): WasiProgramEndpoint {
 
 /** Run the guest's WASI programs (kwwasi, vsock port 1021) on this host, each in a worker thread. */
 export function serveWasiPrograms(vsock: Vsock, opts: WasiExecOptions = {}): WasiExecServer {
-	return serveWasiProgramsWith(vsock, { ...opts, spawn: spawnNodeWasi });
+	const { stackSizeMb } = opts;
+	if (stackSizeMb !== undefined && !(stackSizeMb >= 1 && stackSizeMb <= 1024)) throw new RangeError(`serveWasiPrograms: a stackSizeMb of ${stackSizeMb}; it is 1 to 1024`);
+	return serveWasiProgramsWith(vsock, { ...opts, spawn: () => spawnNodeWasi(stackSizeMb) });
 }

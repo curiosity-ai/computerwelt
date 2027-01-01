@@ -1,0 +1,442 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sun, 15 Nov 2026 10:16:09 +0000
+Subject: [PATCH] arch/wasm: add arm64's signal frames
+
+Signals are delivered with arm64's rt_sigframe, with an fpsimd_context
+record and a frame record. There is no vDSO: handlers return to sa_restorer
+when SA_RESTORER is set, else to the [sigpage] trampoline (mov x8, #139;
+svc #0), which mm/sigpage.c maps into every process at exec.
+
+Co-developed-by: Joel Severin <joel.severin@icemanor.se>
+Signed-off-by: Pooya Parsa <pooya@pi0.io>
+---
+ arch/wasm/kernel/signal.c | 337 ++++++++++++++++++++++++++++++++++++++
+ arch/wasm/mm/sigpage.c    |  76 +++++++++
+ 2 files changed, 413 insertions(+)
+ create mode 100644 arch/wasm/kernel/signal.c
+ create mode 100644 arch/wasm/mm/sigpage.c
+
+diff --git a/arch/wasm/kernel/signal.c b/arch/wasm/kernel/signal.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/signal.c
+@@ -0,0 +1,337 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Signal delivery with arm64's rt_sigframe. Based on
++ * arch/arm64/kernel/signal.c.
++ *
++ * The frame: siginfo, then a ucontext whose sigcontext holds x0..x30, sp,
++ * pc and pstate (NZCV, EL0t) and, in __reserved[], an fpsimd_context record
++ * (FPSR, FPCR, V0..V31), after a fault that raised a signal an ESR record
++ * with its syndrome (Wine and FEX tell a store from a load by its WnR bit),
++ * and the null terminator; above the frame a frame record {x29, x30} that
++ * the handler's x29 points to. There is no SVE, SME, GCS, POE, TPIDR2 or
++ * FPMR state, so the frame has a fixed size.
++ *
++ * There is no vDSO: a handler returns (x30) to sa_restorer when SA_RESTORER
++ * is set (musl always sets it, glibc only passes on the caller's), else to
++ * the [sigpage] trampoline mapped into every process at exec ("mov x8, #139;
++ * svc #0", arch/wasm/mm/sigpage.c).
++ */
++
++#include <linux/signal.h>
++#include <linux/uaccess.h>
++#include <linux/syscalls.h>
++#include <linux/resume_user_mode.h>
++#include <linux/linkage.h>
++#include <linux/entry-common.h>
++#include <linux/rseq.h>
++#include <asm/sigcontext.h>
++#include <asm/ucontext.h>
++#include <asm/syscall.h>
++#include <asm/kw_emu.h>
++#include <asm/kwcpu.h>
++
++struct rt_sigframe {
++	struct siginfo info;
++	struct ucontext uc;
++};
++
++struct frame_record {
++	u64 fp;
++	u64 lr;
++};
++
++/* Records in uc.uc_mcontext.__reserved[]: FPSIMD at 0, ESR if any, the terminator. */
++#define KW_SIG_ESR_OFFSET	round_up(sizeof(struct fpsimd_context), 16)
++
++unsigned long signal_minsigstksz __ro_after_init;
++
++static size_t sigframe_size(void)
++{
++	return round_up(sizeof(struct rt_sigframe), 16);
++}
++
++/*
++ * Walk __reserved[] as arm64's parse_user_sigframe() does: 16-byte aligned
++ * records within the area, exactly one FPSIMD record of the right size, ESR
++ * ignored, a zero terminator. Everything else (SVE, ZA, ZT, TPIDR2, FPMR,
++ * POE, GCS, EXTRA) is state this CPU does not have: invalid.
++ */
++static int parse_user_sigframe(struct sigcontext __user *sc,
++			       struct fpsimd_context __user **fpsimd)
++{
++	char __user *base = (char __user *)&sc->__reserved;
++	size_t limit = sizeof(sc->__reserved);
++	size_t offset = 0;
++
++	*fpsimd = NULL;
++	for (;;) {
++		struct _aarch64_ctx __user *head;
++		u32 magic, size;
++
++		if (limit - offset < sizeof(*head) || !IS_ALIGNED(offset, 16))
++			return -EINVAL;
++		head = (struct _aarch64_ctx __user *)(base + offset);
++		if (__get_user(magic, &head->magic) ||
++		    __get_user(size, &head->size))
++			return -EFAULT;
++		if (limit - offset < size)
++			return -EINVAL;
++
++		switch (magic) {
++		case 0:
++			if (size)
++				return -EINVAL;
++			return *fpsimd ? 0 : -EINVAL;
++		case FPSIMD_MAGIC:
++			if (*fpsimd || size != sizeof(struct fpsimd_context))
++				return -EINVAL;
++			*fpsimd = (struct fpsimd_context __user *)head;
++			break;
++		case ESR_MAGIC:
++			break;
++		default:
++			return -EINVAL;
++		}
++		if (size < sizeof(*head))
++			return -EINVAL;
++		offset += size;
++	}
++}
++
++static int restore_sigframe(struct pt_regs *regs,
++			    struct rt_sigframe __user *sf)
++{
++	struct sigcontext __user *sc = &sf->uc.uc_mcontext;
++	struct fpsimd_context __user *fpsimd;
++	u64 x[31], sp, pc, pstate, v[32][2];
++	u32 fpsr, fpcr;
++	sigset_t set;
++	int err;
++
++	BUILD_BUG_ON(sizeof(x) != sizeof(sc->regs));
++	BUILD_BUG_ON(sizeof(v) != sizeof(fpsimd->vregs));
++	BUILD_BUG_ON(sizeof(v) != sizeof(regs->user.v));
++
++	if (__copy_from_user(&set, &sf->uc.uc_sigmask, sizeof(set)))
++		return -EFAULT;
++	set_current_blocked(&set);
++
++	if (__copy_from_user(x, sc->regs, sizeof(x)) ||
++	    __get_user(sp, &sc->sp) || __get_user(pc, &sc->pc) ||
++	    __get_user(pstate, &sc->pstate))
++		return -EFAULT;
++	/* valid_user_regs(): AArch64 EL0t only; kwemu keeps NZCV alone. */
++	if (pstate & (PSR_MODE32_BIT | PSR_MODE_MASK))
++		return -EINVAL;
++
++	err = parse_user_sigframe(sc, &fpsimd);
++	if (err)
++		return err;
++	if (__get_user(fpsr, &fpsimd->fpsr) || __get_user(fpcr, &fpsimd->fpcr) ||
++	    __copy_from_user(v, fpsimd->vregs, sizeof(v)))
++		return -EFAULT;
++
++	memcpy(regs->user.x, x, sizeof(x));
++	regs->user.sp = sp;
++	regs->user.pc = pc;
++	regs->user.nzcv = pstate & (PSR_N_BIT | PSR_Z_BIT | PSR_C_BIT | PSR_V_BIT);
++	regs->user.fpsr = fpsr & KW_FPSR_MASK;
++	regs->user.fpcr = fpcr & KW_FPCR_MASK;
++	memcpy(regs->user.v, v, sizeof(v));
++	return 0;
++}
++
++SYSCALL_DEFINE0(rt_sigreturn)
++{
++	struct pt_regs *regs = current_pt_regs();
++	struct rt_sigframe __user *frame;
++
++	/* Always make any pending restarted system calls return -EINTR */
++	current->restart_block.fn = do_no_restart_syscall;
++
++	/*
++	 * Since we stacked the signal on a 128-bit boundary, then 'sp' should
++	 * be word aligned here.
++	 */
++	if (regs->user.sp & 15)
++		goto badframe;
++
++	frame = (struct rt_sigframe __user *)regs->user.sp;
++
++	if (!access_ok(frame, sizeof(*frame)))
++		goto badframe;
++
++	if (restore_sigframe(regs, frame))
++		goto badframe;
++
++	if (restore_altstack(&frame->uc.uc_stack))
++		goto badframe;
++
++	/* Avoid sys_rt_sigreturn() restarting. */
++	regs->cause = PT_CAUSE_NONE;
++
++	return regs->user.x[0];
++
++badframe:
++	if (show_unhandled_signals)
++		pr_info_ratelimited("%s[%d]: bad frame in %s: frame=%p pc=%llx sp=%llx\n",
++				    current->comm, task_pid_nr(current), __func__,
++				    frame, regs->user.pc, regs->user.sp);
++	force_sig(SIGSEGV);
++	return 0;
++}
++
++static int setup_sigframe(struct rt_sigframe __user *sf, struct pt_regs *regs,
++			  sigset_t *set)
++{
++	struct sigcontext __user *sc = &sf->uc.uc_mcontext;
++	struct fpsimd_context __user *fpsimd =
++		(struct fpsimd_context __user *)&sc->__reserved;
++	struct _aarch64_ctx __user *end =
++		(struct _aarch64_ctx __user *)(sc->__reserved + KW_SIG_ESR_OFFSET);
++	int err = 0;
++
++	err |= __copy_to_user(sc->regs, regs->user.x, sizeof(sc->regs));
++	err |= __put_user(regs->user.sp, &sc->sp);
++	err |= __put_user(regs->user.pc, &sc->pc);
++	err |= __put_user((u64)regs->user.nzcv, &sc->pstate);
++	/*
++	 * As arm64's thread.fault_address: set by the last fault or trap that
++	 * raised a signal (user_mode_loop(), do_user_page_fault()).
++	 */
++	err |= __put_user(regs->badaddr, &sc->fault_address);
++	err |= __copy_to_user(&sf->uc.uc_sigmask, set, sizeof(*set));
++
++	err |= __put_user(FPSIMD_MAGIC, &fpsimd->head.magic);
++	err |= __put_user(sizeof(struct fpsimd_context), &fpsimd->head.size);
++	err |= __put_user(regs->user.fpsr, &fpsimd->fpsr);
++	err |= __put_user(regs->user.fpcr, &fpsimd->fpcr);
++	err |= __copy_to_user(fpsimd->vregs, regs->user.v, sizeof(regs->user.v));
++
++	if (current->thread.fault_code) {
++		struct esr_context __user *esr = (struct esr_context __user *)end;
++
++		err |= __put_user(ESR_MAGIC, &esr->head.magic);
++		err |= __put_user(sizeof(*esr), &esr->head.size);
++		err |= __put_user(current->thread.fault_code, &esr->esr);
++		end = (struct _aarch64_ctx __user *)(esr + 1);
++	}
++
++	err |= __put_user(0, &end->magic);
++	err |= __put_user(0, &end->size);
++
++	return err ? -EFAULT : 0;
++}
++
++static int setup_rt_frame(struct ksignal *ksig, sigset_t *set,
++			  struct pt_regs *regs)
++{
++	struct rt_sigframe __user *frame;
++	struct frame_record __user *next_frame;
++	unsigned long sp, sp_top, sigtramp;
++	int err = 0;
++
++	/* get_sigframe(): the frame record, then the frame below it. */
++	sp = sp_top = sigsp(regs->user.sp, ksig);
++	sp = round_down(sp - sizeof(struct frame_record), 16);
++	next_frame = (struct frame_record __user *)sp;
++	sp = round_down(sp, 16) - sigframe_size();
++	frame = (struct rt_sigframe __user *)sp;
++	if (!access_ok(frame, sp_top - sp))
++		return -EFAULT;
++
++	err |= __put_user(0, &frame->uc.uc_flags);
++	err |= __put_user(NULL, &frame->uc.uc_link);
++	err |= __save_altstack(&frame->uc.uc_stack, regs->user.sp);
++	err |= setup_sigframe(frame, regs, set);
++	err |= __put_user(regs->user.x[29], &next_frame->fp);
++	err |= __put_user(regs->user.x[30], &next_frame->lr);
++	if (ksig->ka.sa.sa_flags & SA_SIGINFO)
++		err |= copy_siginfo_to_user(&frame->info, &ksig->info);
++	if (err)
++		return -EFAULT;
++
++	if (ksig->ka.sa.sa_flags & SA_RESTORER)
++		sigtramp = (unsigned long)ksig->ka.sa.sa_restorer;
++	else
++		sigtramp = current->mm->context.sigpage;
++
++	regs->user.x[0] = ksig->sig;
++	if (ksig->ka.sa.sa_flags & SA_SIGINFO) {
++		regs->user.x[1] = (unsigned long)&frame->info;
++		regs->user.x[2] = (unsigned long)&frame->uc;
++	}
++	regs->user.sp = (unsigned long)frame;
++	regs->user.x[29] = (unsigned long)&next_frame->fp;
++	regs->user.x[30] = sigtramp;
++	regs->user.pc = (unsigned long)ksig->ka.sa.sa_handler;
++
++	return 0;
++}
++
++static void handle_signal(struct ksignal *ksig, struct pt_regs *regs)
++{
++	sigset_t *oldset = sigmask_to_save();
++	int ret;
++
++	rseq_signal_deliver(ksig, regs);
++	ret = setup_rt_frame(ksig, oldset, regs);
++	/* A stepping tracee stops at the handler's first instruction. */
++	signal_setup_done(ret, ksig, test_thread_flag(TIF_SINGLESTEP));
++}
++
++void arch_do_signal_or_restart(struct pt_regs *regs)
++{
++	unsigned long continue_addr = 0, restart_addr = 0;
++	int retval = 0;
++	struct ksignal ksig;
++	bool syscall = (regs->cause == PT_CAUSE_SYSCALL);
++
++	if (syscall) {
++		continue_addr = regs->user.pc;
++		restart_addr = continue_addr - 4;	/* SVC */
++		retval = regs->user.x[0];
++
++		/* Avoid additional syscall restarting */
++		regs->cause = PT_CAUSE_NONE;
++
++		switch (retval) {
++		case -ERESTARTNOHAND:
++		case -ERESTARTSYS:
++		case -ERESTARTNOINTR:
++		case -ERESTART_RESTARTBLOCK:
++			regs->user.x[0] = regs->orig_x0;
++			regs->user.pc = restart_addr;
++			break;
++		}
++	}
++
++	if (get_signal(&ksig)) {
++		if (regs->user.pc == restart_addr &&
++		    (retval == -ERESTARTNOHAND ||
++		     retval == -ERESTART_RESTARTBLOCK ||
++		     (retval == -ERESTARTSYS &&
++		      !(ksig.ka.sa.sa_flags & SA_RESTART)))) {
++			regs->user.x[0] = -EINTR;
++			regs->user.pc = continue_addr;
++		}
++
++		handle_signal(&ksig, regs);
++		return;
++	}
++
++	if (syscall && regs->user.pc == restart_addr &&
++	    retval == -ERESTART_RESTARTBLOCK)
++		regs->user.x[8] = __NR_restart_syscall;
++
++	restore_saved_sigmask();
++}
++
++/* AT_MINSIGSTKSZ: the frame, the frame record and alignment padding. */
++static int __init init_signal_minsigstksz(void)
++{
++	signal_minsigstksz = sigframe_size() +
++		round_up(sizeof(struct frame_record), 16) + 16;
++	return 0;
++}
++arch_initcall(init_signal_minsigstksz);
+diff --git a/arch/wasm/mm/sigpage.c b/arch/wasm/mm/sigpage.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/mm/sigpage.c
+@@ -0,0 +1,76 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * The signal return trampoline page (there is no vDSO). Mapped read+exec
++ * into every process at exec; a handler whose sigaction has no
++ * SA_RESTORER returns to it through x30 (signal.c).
++ */
++
++#include <linux/binfmts.h>
++#include <linux/elf.h>
++#include <linux/err.h>
++#include <linux/init.h>
++#include <linux/mm.h>
++#include <linux/mman.h>
++
++static struct page *sigpage;
++
++static int sigpage_mremap(const struct vm_special_mapping *sm,
++			  struct vm_area_struct *new_vma)
++{
++	current->mm->context.sigpage = new_vma->vm_start;
++	return 0;
++}
++
++static const struct vm_special_mapping sigpage_mapping = {
++	.name = "[sigpage]",
++	.pages = &sigpage,
++	.mremap = sigpage_mremap,
++};
++
++static int __init sigpage_init(void)
++{
++	u32 *insn;
++
++	sigpage = alloc_page(GFP_KERNEL | __GFP_ZERO);
++	if (!sigpage)
++		return -ENOMEM;
++	insn = page_address(sigpage);
++	insn[0] = 0xd2801168;	/* mov x8, #139 (__NR_rt_sigreturn) */
++	insn[1] = 0xd4000001;	/* svc #0 */
++	return 0;
++}
++arch_initcall(sigpage_init);
++
++int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
++{
++	struct mm_struct *mm = current->mm;
++	struct vm_area_struct *vma;
++	unsigned long addr;
++	int ret = 0;
++
++	if (mmap_write_lock_killable(mm))
++		return -EINTR;
++
++	addr = get_unmapped_area(NULL, 0, PAGE_SIZE, 0, 0);
++	if (IS_ERR_VALUE(addr)) {
++		ret = addr;
++		goto out;
++	}
++
++	/*
++	 * VM_MAYWRITE lets a debugger set a breakpoint here, as in arm64's
++	 * vDSO: the mapping is private, so the write goes to a copy.
++	 */
++	vma = _install_special_mapping(mm, addr, PAGE_SIZE,
++				       VM_READ | VM_EXEC |
++				       VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC,
++				       &sigpage_mapping);
++	if (IS_ERR(vma)) {
++		ret = PTR_ERR(vma);
++		goto out;
++	}
++	mm->context.sigpage = addr;
++out:
++	mmap_write_unlock(mm);
++	return ret;
++}

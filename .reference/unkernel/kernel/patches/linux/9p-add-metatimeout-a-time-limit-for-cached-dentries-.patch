@@ -172,7 +172,7 @@ diff --git a/fs/9p/vfs_inode.c b/fs/9p/vfs_inode.c
 diff --git a/fs/9p/vfs_inode_dotl.c b/fs/9p/vfs_inode_dotl.c
 --- a/fs/9p/vfs_inode_dotl.c
 +++ b/fs/9p/vfs_inode_dotl.c
-@@ -447,6 +447,17 @@ v9fs_vfs_getattr_dotl(struct mnt_idmap *idmap,
+@@ -447,6 +447,17 @@ v9fs_vfs_getattr_dotl(const struct mnt_idmap *idmap,
  	p9_debug(P9_DEBUG_VFS, "dentry: %p\n", dentry);
  	v9ses = v9fs_dentry2v9ses(dentry);
  	if (v9ses->cache & (CACHE_META|CACHE_LOOSE)) {
@@ -190,7 +190,7 @@ diff --git a/fs/9p/vfs_inode_dotl.c b/fs/9p/vfs_inode_dotl.c
  		generic_fillattr(&nop_mnt_idmap, request_mask, inode, stat);
  		return 0;
  	} else if (v9ses->cache) {
-@@ -699,6 +710,8 @@ v9fs_stat2inode_dotl(struct p9_stat_dotl *stat, struct inode *inode,
+@@ -702,6 +713,8 @@ v9fs_stat2inode_dotl(struct p9_stat_dotl *stat, struct inode *inode,
  	 * because the inode structure does not have fields for them.
  	 */
  	v9inode->cache_validity &= ~V9FS_INO_INVALID_ATTR;
@@ -199,7 +199,7 @@ diff --git a/fs/9p/vfs_inode_dotl.c b/fs/9p/vfs_inode_dotl.c
  }
  
  static int
-@@ -952,20 +965,33 @@ v9fs_vfs_get_link_dotl(struct dentry *dentry,
+@@ -955,20 +968,33 @@ v9fs_vfs_get_link_dotl(struct dentry *dentry,
  
  int v9fs_refresh_inode_dotl(struct p9_fid *fid, struct inode *inode)
  {
@@ -235,7 +235,7 @@ diff --git a/fs/9p/vfs_inode_dotl.c b/fs/9p/vfs_inode_dotl.c
  	/*
  	 * We don't want to refresh inode->i_size,
  	 * because we may have cached data
-@@ -973,6 +999,10 @@ int v9fs_refresh_inode_dotl(struct p9_fid *fid, struct inode *inode)
+@@ -976,6 +1002,10 @@ int v9fs_refresh_inode_dotl(struct p9_fid *fid, struct inode *inode)
  	flags = (v9ses->cache & CACHE_LOOSE) ?
  		V9FS_STAT2INODE_KEEP_ISIZE : 0;
  	v9fs_stat2inode_dotl(st, inode, flags);
@@ -274,7 +274,7 @@ diff --git a/fs/9p/vfs_super.c b/fs/9p/vfs_super.c
 diff --git a/include/net/9p/client.h b/include/net/9p/client.h
 --- a/include/net/9p/client.h
 +++ b/include/net/9p/client.h
-@@ -193,6 +193,7 @@ struct p9_rdma_opts {
+@@ -197,6 +197,7 @@ struct p9_rdma_opts {
   * @uid: if %V9FS_ACCESS_SINGLE, the numeric uid which mounted the hierarchy
   * @session_lock_timeout: retry interval for blocking locks
   * @ndentry_timeout_ms: Negative dentry lookup cache retention time in ms
@@ -282,7 +282,7 @@ diff --git a/include/net/9p/client.h b/include/net/9p/client.h
   *
   * This strucure holds options which are parsed and will be transferred
   * to the v9fs_session_info structure when mounted, and therefore largely
-@@ -205,6 +206,7 @@ struct p9_session_opts {
+@@ -209,6 +210,7 @@ struct p9_session_opts {
  	unsigned int afid;
  	unsigned int cache;
  	unsigned int ndentry_timeout_ms;

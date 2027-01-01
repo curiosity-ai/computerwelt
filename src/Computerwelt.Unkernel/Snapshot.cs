@@ -82,6 +82,12 @@ public static class SnapshotLimits
     /// <summary>SNAPSHOT_COMMIT_TIMEOUT_MS.</summary>
     public static readonly TimeSpan CommitTimeout = TimeSpan.FromSeconds(30);
 
+    /// <summary>SNAPSHOT_BUSY_RETRIES: how often a snapshot point with host I/O in flight is tried again before the snapshot is refused.</summary>
+    public const int BusyRetries = 10;
+
+    /// <summary>SNAPSHOT_BUSY_RETRY_MS: how long the guest runs on between two tries.</summary>
+    public static readonly TimeSpan BusyRetryDelay = TimeSpan.FromMilliseconds(10);
+
     /// <summary>
     /// HOLD_CLOCK_LAG_MS: the host's wall clock ran ahead of its monotonic clock by
     /// this much over a hold before the guest's monotonic clock is advanced to match.
@@ -102,7 +108,7 @@ public class SnapshotException : InvalidOperationException
     {
     }
 
-    /// <summary>Refused at the snapshot point for I/O in flight there: the same request may succeed a moment later.</summary>
+    /// <summary>Refused for I/O in flight at each snapshot point tried, or for a mount being made: the same request may succeed a moment later.</summary>
     public bool InFlight { get; init; }
 }
 

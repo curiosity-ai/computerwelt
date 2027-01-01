@@ -1,0 +1,971 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Pooya Parsa <pooya@pi0.io>
+Date: Sun, 15 Nov 2026 10:16:09 +0000
+Subject: [PATCH] arch/wasm: add the host interface, boot and reboot
+
+The host of the module provides two sets of imports. WASI preview 1 has the
+generic services: clocks, random_get, console fd_write/fd_read, poll_oneoff
+for idle, sched_yield, proc_exit for power-off, halt, restart and panic,
+the command line, and the initrd read from the file "initrd" in a
+preopened directory. Preview 1 is a wasm32 ABI, so pointer arguments go
+through wasi_ptr() or static buffers below 4 GiB. The rest is module
+"unkernel" (asm/wasm.h), including the imports of later patches: task
+switching, snapshots, the console window size and the other CPUs.
+
+The host enters at _start (head.S), which sets up the stack of the initial
+task and calls start_kernel().
+
+Co-developed-by: Joel Severin <joel.severin@icemanor.se>
+Signed-off-by: Pooya Parsa <pooya@pi0.io>
+---
+ arch/wasm/include/asm/panic.h      |  15 ++
+ arch/wasm/include/asm/random.h     |   8 +
+ arch/wasm/include/asm/wasi.h       | 143 +++++++++++
+ arch/wasm/include/asm/wasm.h       | 134 ++++++++++
+ arch/wasm/include/uapi/asm/setup.h |   8 +
+ arch/wasm/kernel/head.S            |  45 ++++
+ arch/wasm/kernel/random.c          |  19 ++
+ arch/wasm/kernel/reboot.c          |  46 ++++
+ arch/wasm/kernel/setup.c           |  72 ++++++
+ arch/wasm/kernel/wasi.c            | 389 +++++++++++++++++++++++++++++
+ 10 files changed, 879 insertions(+)
+ create mode 100644 arch/wasm/include/asm/panic.h
+ create mode 100644 arch/wasm/include/asm/random.h
+ create mode 100644 arch/wasm/include/asm/wasi.h
+ create mode 100644 arch/wasm/include/asm/wasm.h
+ create mode 100644 arch/wasm/include/uapi/asm/setup.h
+ create mode 100644 arch/wasm/kernel/head.S
+ create mode 100644 arch/wasm/kernel/random.c
+ create mode 100644 arch/wasm/kernel/reboot.c
+ create mode 100644 arch/wasm/kernel/setup.c
+ create mode 100644 arch/wasm/kernel/wasi.c
+
+diff --git a/arch/wasm/include/asm/panic.h b/arch/wasm/include/asm/panic.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/panic.h
+@@ -0,0 +1,15 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_PANIC_H
++#define _ASM_WASM_PANIC_H
++
++#include <asm/wasm.h>
++
++static inline void arch_panic_notify(const char *msg)
++{
++	wasm_panic(msg);
++}
++
++#include <asm-generic/panic.h>
++
++#endif /* _ASM_WASM_PANIC_H */
+diff --git a/arch/wasm/include/asm/random.h b/arch/wasm/include/asm/random.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/random.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_RANDOM_H
++#define _ASM_WASM_RANDOM_H
++
++void __init setup_boot_rng(void);
++
++#endif /* _ASM_WASM_RANDOM_H */
+diff --git a/arch/wasm/include/asm/wasi.h b/arch/wasm/include/asm/wasi.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/wasi.h
+@@ -0,0 +1,143 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * WASI preview 1 (module "wasi_snapshot_preview1") imports used by the kernel.
++ *
++ * The preview 1 ABI is the wasm32 one: every pointer and size argument is a
++ * u32 offset into linear memory and structs use the wasm32 layout, also in
++ * the wasm64 build. Pass pointers through wasi_ptr(), which stops the kernel
++ * if an address does not fit (only possible with a memory64 kernel and more
++ * than 4 GiB of RAM). Buffers that may live anywhere in RAM go through the
++ * bounce buffer in arch/wasm/kernel/wasi.c instead; fixed-size arguments use
++ * static storage in the kernel image, which is always below 4 GiB.
++ */
++
++#ifndef _ASM_WASM_WASI_H
++#define _ASM_WASM_WASI_H
++
++#include <linux/build_bug.h>
++#include <linux/compiler.h>
++#include <linux/limits.h>
++#include <linux/stddef.h>
++#include <linux/types.h>
++
++#define __wasi_import(name) \
++	__attribute__((import_module("wasi_snapshot_preview1"), import_name(#name)))
++
++/* errno */
++#define WASI_ESUCCESS		0
++#define WASI_EAGAIN		6
++#define WASI_EBADF		8
++#define WASI_EINVAL		28
++#define WASI_ENOENT		44
++
++/* clockid */
++#define WASI_CLOCK_REALTIME	0
++#define WASI_CLOCK_MONOTONIC	1
++
++/* eventtype (subscription tag / event type) */
++#define WASI_EVENTTYPE_CLOCK	0
++#define WASI_EVENTTYPE_FD_READ	1
++#define WASI_EVENTTYPE_FD_WRITE	2
++
++/* eventrwflags */
++#define WASI_EVENT_FD_READWRITE_HANGUP	1
++
++/* preopentype */
++#define WASI_PREOPENTYPE_DIR	0
++
++/* filetype */
++#define WASI_FILETYPE_REGULAR_FILE	4
++
++/* lookupflags */
++#define WASI_LOOKUP_SYMLINK_FOLLOW	1
++
++/* rights */
++#define WASI_RIGHT_FD_READ		(1ULL << 1)
++#define WASI_RIGHT_FD_FILESTAT_GET	(1ULL << 21)
++
++struct wasi_iovec {
++	u32 buf;
++	u32 buf_len;
++};
++
++struct wasi_subscription {
++	u64 userdata;
++	u8 tag;				/* WASI_EVENTTYPE_* */
++	union {
++		struct {
++			u32 id;		/* clockid */
++			u64 timeout;	/* ns */
++			u64 precision;	/* ns */
++			u16 flags;	/* bit 0: timeout is absolute */
++		} clock;
++		struct {
++			u32 fd;
++		} fd_readwrite;
++	} u;
++};
++
++struct wasi_event {
++	u64 userdata;
++	u16 error;
++	u8 type;
++	struct {
++		u64 nbytes;
++		u16 flags;		/* WASI_EVENT_FD_READWRITE_* */
++	} fd_readwrite;
++};
++
++struct wasi_prestat {
++	u8 tag;				/* WASI_PREOPENTYPE_* */
++	u32 dir_name_len;
++};
++
++struct wasi_filestat {
++	u64 dev;
++	u64 ino;
++	u8 filetype;
++	u64 nlink;
++	u64 size;
++	u64 atim;
++	u64 mtim;
++	u64 ctim;
++};
++
++static_assert(sizeof(struct wasi_iovec) == 8);
++static_assert(sizeof(struct wasi_subscription) == 48);
++static_assert(offsetof(struct wasi_subscription, u.clock.timeout) == 24);
++static_assert(offsetof(struct wasi_subscription, u.clock.flags) == 40);
++static_assert(sizeof(struct wasi_event) == 32);
++static_assert(offsetof(struct wasi_event, fd_readwrite.flags) == 24);
++static_assert(sizeof(struct wasi_prestat) == 8);
++static_assert(sizeof(struct wasi_filestat) == 64);
++static_assert(offsetof(struct wasi_filestat, size) == 32);
++
++int wasi_args_sizes_get(u32 argc, u32 argv_buf_size) __wasi_import(args_sizes_get);
++int wasi_args_get(u32 argv, u32 argv_buf) __wasi_import(args_get);
++int wasi_clock_time_get(u32 id, u64 precision, u32 time) __wasi_import(clock_time_get);
++int wasi_random_get(u32 buf, u32 buf_len) __wasi_import(random_get);
++int wasi_fd_write(u32 fd, u32 iovs, u32 iovs_len, u32 nwritten) __wasi_import(fd_write);
++int wasi_fd_read(u32 fd, u32 iovs, u32 iovs_len, u32 nread) __wasi_import(fd_read);
++int wasi_fd_close(u32 fd) __wasi_import(fd_close);
++int wasi_fd_filestat_get(u32 fd, u32 buf) __wasi_import(fd_filestat_get);
++int wasi_fd_prestat_get(u32 fd, u32 buf) __wasi_import(fd_prestat_get);
++int wasi_fd_prestat_dir_name(u32 fd, u32 path, u32 path_len) __wasi_import(fd_prestat_dir_name);
++int wasi_path_open(u32 fd, u32 dirflags, u32 path, u32 path_len, u32 oflags,
++		   u64 fs_rights_base, u64 fs_rights_inheriting, u32 fdflags,
++		   u32 opened_fd) __wasi_import(path_open);
++int wasi_poll_oneoff(u32 in, u32 out, u32 nsubscriptions, u32 nevents) __wasi_import(poll_oneoff);
++int wasi_sched_yield(void) __wasi_import(sched_yield);
++void __noreturn wasi_proc_exit(u32 rval) __wasi_import(proc_exit);
++
++void __noreturn wasi_bad_ptr(const void *p);
++
++static __always_inline u32 wasi_ptr(const void *p)
++{
++	unsigned long addr = (unsigned long)p;
++
++	if (unlikely(addr > U32_MAX))
++		wasi_bad_ptr(p);
++	return addr;
++}
++
++#endif /* _ASM_WASM_WASI_H */
+diff --git a/arch/wasm/include/asm/wasm.h b/arch/wasm/include/asm/wasm.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/asm/wasm.h
+@@ -0,0 +1,134 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef _ASM_WASM_WASM_H
++#define _ASM_WASM_WASM_H
++
++#include <linux/compiler.h>
++#include <linux/init.h>
++#include <linux/types.h>
++
++/*
++ * The host interface has two parts:
++ *
++ *  - Generic services (clocks, randomness, the console, idle, exit, the
++ *    command line and the initrd) are WASI preview 1 imports (asm/wasi.h).
++ *    The wrappers below are in arch/wasm/kernel/wasi.c.
++ *  - Everything else is imported from module "unkernel" (__unkernel_import),
++ *    which only an unkernel host provides (js/core/kernel.ts in unkernel):
++ *    task switching, kwblk, kwnet, the console window size and a host stack
++ *    trace.
++ *  - When kwemu is built with its JIT tier (unkernel's default), the kwemu
++ *    library itself also imports kw_host_jit_caps, kw_host_jit_compile and
++ *    kw_host_jit_free from module "unkernel" (contract in asm/kw_emu.h).
++ *    The kernel never calls them; a host without a JIT returns 0 from
++ *    kw_host_jit_caps(), and kwemu then only interprets.
++ *
++ * Functions marked (JSPI) may suspend the current Wasm stack: in the
++ * JavaScript host they are WebAssembly.Suspending imports.
++ */
++#define __unkernel_import(name) \
++	__attribute__((import_module("unkernel"), import_name(#name)))
++
++struct task_struct;
++
++/* WASI wrappers (wasi.c). */
++u64 wasm_cpu_clock_get_monotonic(void);
++u64 wasm_clock_get_realtime(void);
++/* Power off (0), halt (1) or restart (2): proc_exit(code). */
++void __noreturn wasm_halt(int code);
++/* Panic text to stderr, then proc_exit(253). */
++void __noreturn wasm_panic(const char *msg);
++/* (JSPI) Sleep until @timeout_ns passes (-1: forever) or a host event. */
++void wasm_idle(long long timeout_ns);
++/* (JSPI) Let the host event loop run (input, timers) and come back. */
++void wasm_yield(void);
++/* Console (fds 1 and 0). wasm_console_read() never blocks. */
++ssize_t wasm_console_write(const u8 *buf, size_t count);
++ssize_t wasm_console_read(u8 *buf, size_t count);
++/* Fill boot_command_line from the WASI arguments (argv[1..], joined). */
++void __init wasm_setup_cmdline(void);
++/* Read the file "initrd" of a preopened directory, if any (CONFIG_BLK_DEV_INITRD). */
++void __init wasm_load_initrd(void);
++
++void wasm_dump_stacktrace(char *buffer, unsigned long max_size)
++	__unkernel_import(wasm_dump_stacktrace);
++
++/*
++ * A snapshot the host asked for (WASM_IRQ_SNAPSHOT) reached its end:
++ * result 0 means every task is parked and this is the consistent point
++ * (park.c), where the host copies the memory during the call; otherwise
++ * it is the error, with @blocker naming the task that did not park. At
++ * the consistent point, @free_map (or NULL) has a bit set for each free
++ * pfn below @free_bits, pages the host may leave out (they restore as
++ * zeros). The host returns 0 if it saved the snapshot, or a negative errno.
++ */
++int wasm_snapshot_point(int result, const char *blocker,
++			const unsigned long *free_map, unsigned long free_bits)
++	__unkernel_import(wasm_snapshot_point);
++
++/*
++ * Console window size, rows << 16 | cols, or 0 if unknown. hvc_wasm reads it
++ * when the tty is opened and on each input poll; the host raises
++ * WASM_IRQ_CONSOLE after a change.
++ */
++u32 wasm_driver_console_size(void)
++	__unkernel_import(wasm_driver_console_size);
++
++/*
++ * (JSPI) Suspend @prev, then run @next: resume it, or if @next has never run,
++ * start it on a fresh Wasm stack via the ret_from_fork export. Returns the
++ * task that switched back to @prev. When @prev_dead is set, @prev will never
++ * be resumed and the host may drop its stack. Called from entry.S.
++ */
++struct task_struct *wasm_switch_to(struct task_struct *prev,
++				   struct task_struct *next,
++				   int next_is_new, int prev_dead)
++	__unkernel_import(wasm_switch_to);
++
++#ifdef CONFIG_SMP
++/*
++ * Address of the module's __wasm_init_memory_flag (wasm-ld's guard of the
++ * passive data segments of a shared memory; setup.c), or 0.
++ */
++unsigned long wasm_init_flag(void)
++	__unkernel_import(wasm_init_flag);
++
++/* How many CPUs the host offers (at least 1: this one). */
++int wasm_cpu_count(void)
++	__unkernel_import(wasm_cpu_count);
++
++/*
++ * Start CPU @cpu: the host creates another instance of this module on the
++ * same memory, in its own thread (a worker), and calls the export
++ * kw_secondary_entry(@idle) there, or kw_secondary_resume(@idle) in a
++ * restored snapshot (the host knows it restored one). Returns 0, or a
++ * negative errno if it cannot. Called on CPU 0 from __cpu_up(), and from
++ * __kw_resume() for each CPU that was online (park.c).
++ */
++int wasm_cpu_start(int cpu, struct task_struct *idle)
++	__unkernel_import(wasm_cpu_start);
++
++/*
++ * @task's suspended stack in this CPU's thread will never run: the task
++ * started on a fresh stack on another CPU (process.c). The host forgets
++ * it, if it still holds one for @task. Called on this CPU only.
++ */
++void wasm_stack_drop(struct task_struct *task)
++	__unkernel_import(wasm_stack_drop);
++
++/*
++ * The host's device imports answer on CPU 0 alone (its devices live in
++ * CPU 0's thread; another CPU's host ends the session if one is called
++ * there), but for kwblk's reads of a disk the host marks KWBLK_F_ANY_CPU
++ * (wasm_driver_block_submit(), kwblk.c). Run @fn(@arg) on CPU 0 and
++ * return its result: at once on CPU 0, else in a work item there while
++ * the caller sleeps (smp.c). Process context only; the caller may hold
++ * locks that @fn does not take.
++ */
++long kw_host_call(long (*fn)(void *), void *arg);
++#endif
++
++/* Bits set by the host in wasm_host_irqs (see irq.h). */
++extern u32 wasm_host_irqs;
++
++#endif /* _ASM_WASM_WASM_H */
+diff --git a/arch/wasm/include/uapi/asm/setup.h b/arch/wasm/include/uapi/asm/setup.h
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/include/uapi/asm/setup.h
+@@ -0,0 +1,8 @@
++/* SPDX-License-Identifier: GPL-2.0-only WITH Linux-syscall-note */
++
++#ifndef _UAPI_ASM_WASM_SETUP_H
++#define _UAPI_ASM_WASM_SETUP_H
++
++#define COMMAND_LINE_SIZE	512
++
++#endif /* _UAPI_ASM_WASM_SETUP_H */
+diff --git a/arch/wasm/kernel/head.S b/arch/wasm/kernel/head.S
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/head.S
+@@ -0,0 +1,45 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <asm/processor.h>
++#include <asm/asm.h>
++
++#include <asm/asm-offsets.h>
++
++.functype start_kernel() -> ()
++
++#ifdef CONFIG_SMP
++.globaltype kw_irq_word, iLONG
++#endif
++
++/*
++ * vmlinux entry point, called by the host (as a JSPI "promising" export) once
++ * linear memory has been sized. The command line and the initrd come from
++ * WASI (wasm_setup_cmdline(), wasm_load_initrd()).
++ */
++.globl _start
++_start:
++	.functype _start() -> ()
++
++	iLONG.const init_task
++	global.set current
++
++	iLONG.const init_stack+THREAD_STACK_START
++	global.set __stack_pointer
++
++#ifdef CONFIG_SMP
++	iLONG.const wasm_host_irqs
++	global.set kw_irq_word
++#endif
++
++	iLONG.const memory_start
++	iLONG.const CONFIG_KERNEL_START
++	iLONG.store 0
++
++	iLONG.const memory_end
++	WASM_MEMORY_SIZE
++	iLONG.const _WASM_PAGE_SIZE
++	iLONG.mul
++	iLONG.store 0
++
++	call start_kernel
++	end_function
+diff --git a/arch/wasm/kernel/random.c b/arch/wasm/kernel/random.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/random.c
+@@ -0,0 +1,19 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <linux/random.h>
++#include <linux/string.h>
++#include <asm/random.h>
++#include <asm/wasi.h>
++
++/* In the kernel image: below 4 GiB, as WASI needs (asm/wasi.h). */
++static u8 rng_seed[32] __initdata;
++
++void __init setup_boot_rng(void)
++{
++	int err = wasi_random_get(wasi_ptr(rng_seed), sizeof(rng_seed));
++
++	if (WARN_ON(err))
++		return;
++	add_bootloader_randomness(rng_seed, sizeof(rng_seed));
++	memzero_explicit(rng_seed, sizeof(rng_seed));
++}
+diff --git a/arch/wasm/kernel/reboot.c b/arch/wasm/kernel/reboot.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/reboot.c
+@@ -0,0 +1,46 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <linux/reboot.h>
++#include <linux/irqflags.h>
++#include <linux/printk.h>
++#include <asm/wasm.h>
++
++void machine_restart(char *cmd)
++{
++	local_irq_disable();
++	do_kernel_restart(cmd);
++	wasm_halt(2);
++	for (;;)
++		;
++}
++
++void machine_halt(void)
++{
++	local_irq_disable();
++	wasm_halt(1);
++	for (;;)
++		;
++}
++
++void machine_power_off(void)
++{
++	local_irq_disable();
++	do_kernel_power_off();
++	wasm_halt(0);
++	for (;;)
++		;
++}
++
++static int wasm_power_off(struct sys_off_data *data)
++{
++	wasm_halt(0);
++	return NOTIFY_DONE;
++}
++
++static int __init wasm_power_off_init(void)
++{
++	register_sys_off_handler(SYS_OFF_MODE_POWER_OFF, SYS_OFF_PRIO_DEFAULT,
++				 wasm_power_off, NULL);
++	return 0;
++}
++device_initcall(wasm_power_off_init);
+diff --git a/arch/wasm/kernel/setup.c b/arch/wasm/kernel/setup.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/setup.c
+@@ -0,0 +1,72 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#include <linux/init.h>
++#include <linux/initrd.h>
++#include <linux/memblock.h>
++#include <linux/module.h>
++#include <linux/mm.h>
++#include <linux/sched/task.h>
++#include <asm/kwcpu.h>
++#include <asm/processor.h>
++#include <asm/random.h>
++#include <asm/sections.h>
++#include <asm/smp.h>
++#include <asm/wasm.h>
++
++unsigned long memory_start;
++EXPORT_SYMBOL(memory_start);
++
++unsigned long memory_end;
++EXPORT_SYMBOL(memory_end);
++
++__visible unsigned long wasm_memory_size(void)
++{
++	return __builtin_wasm_memory_size(0);
++}
++
++__visible unsigned long wasm_memory_grow(unsigned long delta_pages)
++{
++	return __builtin_wasm_memory_grow(0, delta_pages);
++}
++
++void __init setup_arch(char **cmdline_p)
++{
++	unsigned long kernel_end = PAGE_ALIGN(__pa(_end));
++
++	setup_initial_init_mm(_stext, _etext, _edata, _end);
++
++	wasm_setup_cmdline();
++	*cmdline_p = boot_command_line;
++	parse_early_param();
++
++	memblock_add(memory_start, memory_end - memory_start);
++	memblock_reserve(memory_start, kernel_end - memory_start);
++#ifdef CONFIG_SMP
++	/*
++	 * With a shared memory the data segments are passive, and the start
++	 * function (__wasm_init_memory) of every instance of the module
++	 * initialises them only if a word that wasm-ld places after all the
++	 * data, past _end, is 0; it leaves it at 2. The other CPUs' instances
++	 * start later, so it must stay 2: keep it from the allocator. Only the
++	 * host can see where it is (the module exports its address).
++	 */
++	if (wasm_init_flag())
++		memblock_reserve(wasm_init_flag(), sizeof(u32));
++#endif
++
++#ifdef CONFIG_BLK_DEV_INITRD
++	wasm_load_initrd();
++#endif
++
++	max_pfn = PFN_DOWN(memory_end);
++	min_low_pfn = PFN_DOWN(memory_start);
++	max_low_pfn = max_pfn;
++	high_memory = __va(memory_end);
++
++	memblock_dump_all();
++
++	paging_init();
++	setup_boot_rng();
++	kw_cpu_alloc_boot();
++	kw_smp_init_cpus();
++}
+diff --git a/arch/wasm/kernel/wasi.c b/arch/wasm/kernel/wasi.c
+new file mode 100644
+--- /dev/null
++++ b/arch/wasm/kernel/wasi.c
+@@ -0,0 +1,389 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Host services through WASI preview 1: clocks, the console (fds 0-2), idle
++ * and yield (poll_oneoff, sched_yield), exit (proc_exit), the command line
++ * (the program arguments) and the initrd (a file in a preopened directory).
++ *
++ * A CPU runs nothing else while a host call is in progress (a suspended
++ * call only lets the host event loop run), so the static argument buffers
++ * below are never used by two calls at once: the clock and write ones are
++ * per CPU, and the rest (console input, idle, yield) is used by CPU 0
++ * alone on SMP. They are in the kernel image, below 4 GiB, as the wasm32
++ * ABI of preview 1 requires; console data that may be anywhere in RAM is
++ * copied through the bounce buffer when it is not.
++ */
++
++#include <linux/init.h>
++#include <linux/initrd.h>
++#include <linux/kernel.h>
++#include <linux/memblock.h>
++#include <linux/minmax.h>
++#include <linux/printk.h>
++#include <linux/sizes.h>
++#include <linux/smp.h>
++#include <linux/string.h>
++#include <linux/atomic.h>
++#include <linux/time64.h>
++#include <asm/irq.h>
++#include <asm/page.h>
++#include <asm/setup.h>
++#include <asm/wasi.h>
++#include <asm/wasm.h>
++
++#define WASI_EXIT_PANIC		253
++
++/* Subscription userdata, and the bits wasi_poll() returns. */
++#define WASI_POLL_CLOCK		BIT(0)
++#define WASI_POLL_STDIN		BIT(1)
++
++static struct wasi_cpu_buf {
++	u8 bounce[512];
++	struct wasi_iovec iov;
++	u32 nbytes;
++	u64 time;
++} ____cacheline_aligned wasi_cpu_bufs[NR_CPUS];
++
++#define wasi_buf	(&wasi_cpu_bufs[raw_smp_processor_id()])
++#define wasi_bounce	(wasi_buf->bounce)
++#define wasi_iov	(wasi_buf->iov)
++#define wasi_nbytes	(wasi_buf->nbytes)
++#define wasi_time	(wasi_buf->time)
++static struct wasi_subscription wasi_subs[2];
++static struct wasi_event wasi_events[2];
++static u32 wasi_nevents;
++
++/* stdin is closed, at end of file or not pollable: stop polling it. */
++static bool wasi_stdin_gone;
++
++/*
++ * A poll reported stdin readable and nothing has read it since, so one
++ * fd_read will not block. Needed because some hosts (uvwasi in node:wasi)
++ * answer a zero-timeout poll_oneoff with the clock event alone, without
++ * looking at ready descriptors, so re-probing before the read would never
++ * see the input the idle poll just reported.
++ *
++ * That report raised the console interrupt, and until the read nothing asks
++ * about stdin again: input can wait for long (the tty is throttled or not
++ * open, or hvc_wasm's FIFO is full), and an idle poll that includes it would
++ * return at once each time. What ends the wait reads by itself: opening or
++ * unthrottling the tty kicks khvcd, and room in the FIFO raises the
++ * interrupt.
++ */
++static bool wasi_stdin_readable;
++
++void __noreturn wasi_bad_ptr(const void *p)
++{
++	panic("wasi: argument at %px is above 4 GiB\n", p);
++}
++
++static bool wasi_low(const void *p, size_t len)
++{
++	return (unsigned long)p + len <= (unsigned long)U32_MAX + 1;
++}
++
++static u64 notrace wasi_clock(u32 id)
++{
++	if (wasi_clock_time_get(id, 1, wasi_ptr(&wasi_time)))
++		return 0;
++	return READ_ONCE(wasi_time);
++}
++
++u64 notrace wasm_cpu_clock_get_monotonic(void)
++{
++	return wasi_clock(WASI_CLOCK_MONOTONIC);
++}
++
++u64 wasm_clock_get_realtime(void)
++{
++	return wasi_clock(WASI_CLOCK_REALTIME);
++}
++
++void __noreturn wasm_halt(int code)
++{
++	wasi_proc_exit(code);
++}
++
++static ssize_t wasi_write(u32 fd, const u8 *buf, size_t count)
++{
++	size_t done = 0;
++
++	while (done < count) {
++		const u8 *p = buf + done;
++		size_t n = count - done;
++
++		if (!wasi_low(p, n)) {
++			n = min(n, sizeof(wasi_bounce));
++			memcpy(wasi_bounce, p, n);
++			p = wasi_bounce;
++		}
++		wasi_iov.buf = wasi_ptr(p);
++		wasi_iov.buf_len = n;
++		if (wasi_fd_write(fd, wasi_ptr(&wasi_iov), 1, wasi_ptr(&wasi_nbytes)))
++			return done ? done : -EIO;
++		if (!wasi_nbytes)
++			break;
++		done += wasi_nbytes;
++	}
++	return done;
++}
++
++void __noreturn wasm_panic(const char *msg)
++{
++	wasi_write(2, msg, strlen(msg));
++	wasi_write(2, "\n", 1);
++	wasi_proc_exit(WASI_EXIT_PANIC);
++}
++
++ssize_t wasm_console_write(const u8 *buf, size_t count)
++{
++	return wasi_write(1, buf, count);
++}
++
++/*
++ * poll_oneoff on the first @n entries of wasi_subs (stdin and/or a clock,
++ * tagged with WASI_POLL_* in userdata). Returns the WASI_POLL_* bits that
++ * fired. A host may also return no event at all (a spurious wakeup).
++ */
++static unsigned int wasi_poll(unsigned int n)
++{
++	unsigned int fired = 0;
++	u32 i;
++
++	if (wasi_poll_oneoff(wasi_ptr(wasi_subs), wasi_ptr(wasi_events), n,
++			     wasi_ptr(&wasi_nevents))) {
++		/* E.g. a host that cannot poll stdin: stop asking. */
++		for (i = 0; i < n; i++)
++			if (wasi_subs[i].userdata == WASI_POLL_STDIN)
++				wasi_stdin_gone = true;
++		return 0;
++	}
++	for (i = 0; i < min_t(u32, wasi_nevents, ARRAY_SIZE(wasi_events)); i++) {
++		struct wasi_event *ev = &wasi_events[i];
++
++		if (ev->userdata == WASI_POLL_STDIN && ev->error) {
++			wasi_stdin_gone = true;
++			continue;
++		}
++		fired |= ev->userdata;
++	}
++	if (fired & WASI_POLL_STDIN)
++		wasi_stdin_readable = true;
++	return fired;
++}
++
++static void wasi_sub_stdin(struct wasi_subscription *s)
++{
++	*s = (struct wasi_subscription){
++		.userdata = WASI_POLL_STDIN,
++		.tag = WASI_EVENTTYPE_FD_READ,
++		.u.fd_readwrite.fd = 0,
++	};
++}
++
++static void wasi_sub_clock(struct wasi_subscription *s, u64 timeout_ns)
++{
++	*s = (struct wasi_subscription){
++		.userdata = WASI_POLL_CLOCK,
++		.tag = WASI_EVENTTYPE_CLOCK,
++		.u.clock = {
++			.id = WASI_CLOCK_MONOTONIC,
++			.timeout = timeout_ns,
++			.precision = 1,
++		},
++	};
++}
++
++/* Is console input waiting? Never blocks. */
++static bool wasi_stdin_ready(void)
++{
++	if (wasi_stdin_gone)
++		return false;
++	wasi_sub_stdin(&wasi_subs[0]);
++	wasi_sub_clock(&wasi_subs[1], 0);
++	return wasi_poll(2) & WASI_POLL_STDIN;
++}
++
++static void wasi_raise_console_irq(void)
++{
++#ifdef CONFIG_SMP
++	/* Other CPUs set IPI bits in the same word. */
++	atomic_or(BIT(WASM_IRQ_CONSOLE), (atomic_t *)&wasm_host_irqs);
++#else
++	WRITE_ONCE(wasm_host_irqs,
++		   READ_ONCE(wasm_host_irqs) | BIT(WASM_IRQ_CONSOLE));
++#endif
++}
++
++ssize_t wasm_console_read(u8 *buf, size_t count)
++{
++	int err;
++
++	if (!count || (!wasi_stdin_readable && !wasi_stdin_ready()))
++		return 0;
++	wasi_stdin_readable = false;
++	wasi_iov.buf = wasi_ptr(wasi_bounce);
++	wasi_iov.buf_len = min(count, sizeof(wasi_bounce));
++	err = wasi_fd_read(0, wasi_ptr(&wasi_iov), 1, wasi_ptr(&wasi_nbytes));
++	if (err == WASI_EAGAIN)
++		return 0;
++	if (err || !wasi_nbytes) {
++		/* End of file: a closed stdin stays readable forever. */
++		wasi_stdin_gone = true;
++		return 0;
++	}
++	memcpy(buf, wasi_bounce, wasi_nbytes);
++	return wasi_nbytes;
++}
++
++void wasm_idle(long long timeout_ns)
++{
++	unsigned int n = 0;
++
++	if (!wasi_stdin_gone && !wasi_stdin_readable)
++		wasi_sub_stdin(&wasi_subs[n++]);
++	if (timeout_ns >= 0)
++		wasi_sub_clock(&wasi_subs[n++], timeout_ns);
++	else if (!n)
++		/* Nothing to wait for: poll_oneoff needs a subscription. */
++		wasi_sub_clock(&wasi_subs[n++], 60 * NSEC_PER_SEC);
++
++	if (wasi_poll(n) & WASI_POLL_STDIN)
++		wasi_raise_console_irq();
++}
++
++void wasm_yield(void)
++{
++	wasi_sched_yield();
++#ifdef CONFIG_SMP
++	/* Only CPU 0's host has stdin (and takes the console interrupt). */
++	if (smp_processor_id())
++		return;
++#endif
++	/* A host that cannot raise WASM_IRQ_CONSOLE by itself (plain WASI). */
++	if (!wasi_stdin_readable && wasi_stdin_ready())
++		wasi_raise_console_irq();
++}
++
++/*
++ * The command line is the program arguments after argv[0], joined with
++ * spaces: `wasmtime run vmlinux32.wasm console=hvc0 rdinit=/init`, or one
++ * argument holding the whole line (what the unkernel host passes).
++ */
++static char wasi_argv_buf[4 * COMMAND_LINE_SIZE] __initdata;
++static u32 wasi_argv[64] __initdata;
++static u32 wasi_argc __initdata;
++static u32 wasi_argv_size __initdata;
++
++void __init wasm_setup_cmdline(void)
++{
++	unsigned long lo = (unsigned long)wasi_argv_buf;
++	unsigned long hi = lo + sizeof(wasi_argv_buf);
++	size_t len = 0;
++	u32 i;
++
++	if (wasi_args_sizes_get(wasi_ptr(&wasi_argc), wasi_ptr(&wasi_argv_size)))
++		return;
++	if (wasi_argc > ARRAY_SIZE(wasi_argv) ||
++	    wasi_argv_size > sizeof(wasi_argv_buf)) {
++		pr_warn("wasi: command line too long (%u arguments, %u bytes), ignored\n",
++			wasi_argc, wasi_argv_size);
++		return;
++	}
++	if (wasi_args_get(wasi_ptr(wasi_argv), wasi_ptr(wasi_argv_buf)))
++		return;
++
++	boot_command_line[0] = '\0';
++	for (i = 1; i < wasi_argc; i++) {
++		unsigned long arg = wasi_argv[i];
++
++		if (arg < lo || arg >= hi)
++			continue;
++		len += scnprintf(boot_command_line + len, COMMAND_LINE_SIZE - len,
++				 "%s%.*s", len ? " " : "", (int)(hi - arg),
++				 (const char *)arg);
++	}
++	if (len >= COMMAND_LINE_SIZE - 1)
++		pr_warn("wasi: command line truncated to %d bytes\n",
++			COMMAND_LINE_SIZE - 1);
++}
++
++#ifdef CONFIG_BLK_DEV_INITRD
++/*
++ * The initrd is the file "initrd" in the first preopened directory (fd 3
++ * and up) that has one: `wasmtime run --dir boot::/ vmlinux32.wasm ...`
++ * with the image at boot/initrd. The unkernel host preopens "/" with the
++ * bundled or given initramfs as "initrd". The file is read into memory
++ * that memblock reserves, below 4 GiB.
++ */
++static const char wasi_initrd_name[] __initconst = "initrd";
++static struct wasi_prestat wasi_prestat __initdata;
++static struct wasi_filestat wasi_filestat __initdata;
++static u32 wasi_initrd_fd __initdata;
++
++static int __init wasi_read_initrd(u32 fd)
++{
++	phys_addr_t base;
++	u64 size, done = 0;
++
++	if (wasi_fd_filestat_get(fd, wasi_ptr(&wasi_filestat)))
++		return -EIO;
++	if (wasi_filestat.filetype != WASI_FILETYPE_REGULAR_FILE)
++		return -EINVAL;
++	size = wasi_filestat.size;
++	if (!size)
++		return 0;
++
++	base = memblock_phys_alloc_range(size, PAGE_SIZE, 0,
++					 min_t(phys_addr_t, memory_end, SZ_4G));
++	if (!base) {
++		pr_err("initrd: cannot allocate %llu MiB\n", size >> 20);
++		return -ENOMEM;
++	}
++	while (done < size) {
++		wasi_iov.buf = wasi_ptr(__va(base + done));
++		wasi_iov.buf_len = min_t(u64, size - done, SZ_1G);
++		if (wasi_fd_read(fd, wasi_ptr(&wasi_iov), 1,
++				 wasi_ptr(&wasi_nbytes)) || !wasi_nbytes) {
++			memblock_phys_free(base, size);
++			return -EIO;
++		}
++		done += wasi_nbytes;
++	}
++
++	initrd_start = (unsigned long)__va(base);
++	initrd_end = initrd_start + size;
++	initrd_below_start_ok = 1;
++	return 0;
++}
++
++void __init wasm_load_initrd(void)
++{
++	u32 dir;
++	int err;
++
++	for (dir = 3; dir < 3 + 64; dir++) {
++		err = wasi_fd_prestat_get(dir, wasi_ptr(&wasi_prestat));
++		if (err == WASI_EBADF)
++			break;
++		if (err || wasi_prestat.tag != WASI_PREOPENTYPE_DIR)
++			continue;
++		err = wasi_path_open(dir, WASI_LOOKUP_SYMLINK_FOLLOW,
++				     wasi_ptr(wasi_initrd_name),
++				     strlen(wasi_initrd_name), 0,
++				     WASI_RIGHT_FD_READ | WASI_RIGHT_FD_FILESTAT_GET,
++				     0, 0, wasi_ptr(&wasi_initrd_fd));
++		if (err == WASI_ENOENT)
++			continue;
++		if (err) {
++			pr_warn("initrd: cannot open it in preopen %u (WASI errno %d)\n",
++				dir, err);
++			continue;
++		}
++		err = wasi_read_initrd(wasi_initrd_fd);
++		wasi_fd_close(wasi_initrd_fd);
++		if (err)
++			pr_err("initrd: cannot read it (%d)\n", err);
++		return;
++	}
++}
++#endif

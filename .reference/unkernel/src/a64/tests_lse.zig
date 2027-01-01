@@ -4,7 +4,8 @@
 //! assembler, known answers of every operation and size at the edges,
 //! register aliasing (Rs == Rt, Rn == SP, XZR forms), CAS and CASP results,
 //! alignment and precise faults (write permission also for a failing CAS),
-//! the feature switch, ILLEGAL neighbours, the exclusive monitor, and the
+//! the feature switch, ILLEGAL neighbours, the exclusive monitor, LDAPR and
+//! LDAPUR/STLUR (FEAT_LRCPC, FEAT_LRCPC2), and the
 //! shared-memory (SMP) paths on host threads. test/guest/a64/lsetest.c compares
 //! every form with qemu.
 
@@ -144,9 +145,9 @@ test "a64 lse: register aliasing: Rs == Rt, Rn == SP, XZR as Rs and Rt (ST<op>),
     defer m.deinit();
     m.mapData(0x20000, 1);
     put64(&m, 0x20000, 10);
-    put64(&m, 0x20008, 0x8000_0000_0000_0005);
+    put64(&m, 0x20020, 0x8000_0000_0000_0005);
     put64(&m, 0x20010, 0xffff_ffff_0000_0003);
-    m.regs.sp = 0x20008;
+    m.regs.sp = 0x20020;
     m.regs.x[0] = 0x20000;
     m.regs.x[5] = 7;
     m.regs.x[6] = 0x20010;
@@ -166,13 +167,13 @@ test "a64 lse: register aliasing: Rs == Rt, Rn == SP, XZR as Rs and Rt (ST<op>),
     try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(20));
     try t.expectEqual(@as(u64, 10), m.regs.x[5]);
     try t.expectEqual(@as(u64, 0x8000_0000_0000_0005), m.regs.x[7]);
-    try t.expectEqual(@as(u64, 0x8000_0000_0002_0005), get64(&m, 0x20008));
+    try t.expectEqual(@as(u64, 0x8000_0000_0002_0005), get64(&m, 0x20020));
     try t.expectEqual(@as(u64, 17), m.regs.x[8]);
     try t.expectEqual(@as(u64, 3), m.regs.x[6]); // the old low word, zero-extended
     try t.expectEqual(@as(u64, 0xffff_ffff_0002_0010), get64(&m, 0x20010));
     try t.expectEqual(@as(u64, 27), m.regs.x[9]);
     try t.expectEqual(@as(u64, 0x9abc_def0), get64(&m, 0x20000)); // W store into a zero word
-    try t.expectEqual(@as(u64, 0x20008), m.regs.sp);
+    try t.expectEqual(@as(u64, 0x20020), m.regs.sp);
 }
 
 test "a64 lse: CAS of every size writes Rs zero-extended, passes on the low bits only" {
@@ -537,4 +538,141 @@ test "a64 lrcpc: LDAPR loads like LDAR (X, W, B), also while LSE is off" {
     m.code(0x12000, &.{ ldapr_x, svc0 });
     try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
     try t.expectEqual(@as(u64, 0x5a), m.regs.x[2]);
+}
+
+/// LDAPUR/STLUR (FEAT_LRCPC2): size 011001 opc 0 imm9 00 Rn Rt
+fn rcpc2(size: u32, opc: u32, off: i32, rn: u32, rt: u32) u32 {
+    const imm9: u32 = @as(u32, @bitCast(off)) & 0x1ff;
+    return (size << 30) | 0x1900_0000 | (opc << 22) | (imm9 << 12) | (rn << 5) | rt;
+}
+
+test "a64 lrcpc2: LDAPUR, STLUR every size and extension, offsets, alignment, gating, ID_AA64ISAR1_EL1" {
+    // llvm-mc -triple=aarch64 -mattr=+v8.4a -show-encoding
+    try t.expectEqual(@as(u32, 0xd94003e0), rcpc2(3, 1, 0, 31, 0)); // ldapur x0, [sp]
+    try t.expectEqual(@as(u32, 0xd9500041), rcpc2(3, 1, -256, 2, 1)); // ldapur x1, [x2, #-256]
+    try t.expectEqual(@as(u32, 0x994ff083), rcpc2(2, 1, 255, 4, 3)); // ldapur w3, [x4, #255]
+    try t.expectEqual(@as(u32, 0x59c00149), rcpc2(1, 3, 0, 10, 9)); // ldapursh w9, [x10]
+    try t.expectEqual(@as(u32, 0x9980418b), rcpc2(2, 2, 4, 12, 11)); // ldapursw x11, [x12, #4]
+    try t.expectEqual(@as(u32, 0xd91f81cd), rcpc2(3, 0, -8, 14, 13)); // stlur x13, [x14, #-8]
+    try t.expectEqual(@as(u32, 0x190033ef), rcpc2(0, 0, 3, 31, 15)); // stlurb w15, [sp, #3]
+
+    var m = try Machine.init(t.allocator);
+    defer m.deinit();
+    m.mapData(0x20000, 1);
+    put64(&m, 0x20008, 0xf1e2_d3c4_b5a6_9788);
+    put64(&m, 0x20010, 0x1122_3344_5566_7788);
+    for (0..31) |r| m.regs.x[r] = 0xa0 + r;
+    m.regs.x[3] = 0x20010;
+    m.regs.x[12] = 0x0102_0304_0506_0708;
+    m.regs.x[13] = 0x1ab;
+    m.regs.x[14] = 0x1_2345;
+    m.regs.x[15] = 0xdead_beef_cafe_f00d;
+    m.regs.sp = 0x20040;
+    m.code(0x10000, &.{
+        rcpc2(3, 1, -8, 3, 2), // ldapur x2, [x3, #-8]
+        rcpc2(2, 1, 0, 3, 4), // ldapur w4, [x3]
+        rcpc2(0, 1, -1, 3, 5), // ldapurb w5, [x3, #-1]
+        rcpc2(0, 2, -1, 3, 6), // ldapursb x6, [x3, #-1]
+        rcpc2(0, 3, -1, 3, 7), // ldapursb w7, [x3, #-1]
+        rcpc2(1, 2, -2, 3, 8), // ldapursh x8, [x3, #-2]
+        rcpc2(1, 3, -2, 3, 9), // ldapursh w9, [x3, #-2]
+        rcpc2(2, 2, -4, 3, 10), // ldapursw x10, [x3, #-4]
+        rcpc2(1, 1, 2, 3, 11), // ldapurh w11, [x3, #2]
+        rcpc2(3, 0, 8, 3, 12), // stlur x12, [x3, #8]
+        rcpc2(0, 0, 255, 3, 13), // stlurb w13, [x3, #255]
+        rcpc2(1, 0, 16, 3, 14), // stlurh w14, [x3, #16]
+        rcpc2(2, 0, -4, 31, 15), // stlur w15, [sp, #-4]
+        rcpc2(2, 1, -4, 31, 16), // ldapur w16, [sp, #-4]
+        rcpc2(3, 1, 0, 3, 31), // ldapur xzr, [x3]: loads, writes nothing
+        rcpc2(3, 1, 0, 3, 3), // ldapur x3, [x3]: Rt == Rn
+        svc0,
+    });
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(100));
+    try t.expectEqual(@as(u64, 0xf1e2_d3c4_b5a6_9788), m.regs.x[2]);
+    try t.expectEqual(@as(u64, 0x5566_7788), m.regs.x[4]);
+    try t.expectEqual(@as(u64, 0xf1), m.regs.x[5]);
+    try t.expectEqual(@as(u64, 0xffff_ffff_ffff_fff1), m.regs.x[6]);
+    try t.expectEqual(@as(u64, 0xffff_fff1), m.regs.x[7]);
+    try t.expectEqual(@as(u64, 0xffff_ffff_ffff_f1e2), m.regs.x[8]);
+    try t.expectEqual(@as(u64, 0xffff_f1e2), m.regs.x[9]);
+    try t.expectEqual(@as(u64, 0xffff_ffff_f1e2_d3c4), m.regs.x[10]);
+    try t.expectEqual(@as(u64, 0x5566), m.regs.x[11]);
+    try t.expectEqual(@as(u64, 0x0102_0304_0506_0708), get64(&m, 0x20018));
+    try t.expectEqual(@as(u8, 0xab), m.at(0x2010f)[0]);
+    try t.expectEqual(@as(u64, 0x2345), get64(&m, 0x20020));
+    try t.expectEqual(@as(u64, 0xcafe_f00d), get64(&m, 0x20038) >> 32);
+    try t.expectEqual(@as(u64, 0xcafe_f00d), m.regs.x[16]);
+    try t.expectEqual(@as(u64, 0x20040), m.regs.sp);
+    try t.expectEqual(@as(u64, 0x1122_3344_5566_7788), m.regs.x[3]);
+
+    // aligned to the access (no FEAT_LSE2): KW_EV_MISALIGNED at the
+    // address, no effect
+    const mis = [_]struct { inst: u32, addr: u64 }{
+        .{ .inst = rcpc2(3, 1, 4, 3, 2), .addr = 0x20014 }, // ldapur x2, [x3, #4]
+        .{ .inst = rcpc2(2, 2, -2, 3, 2), .addr = 0x2000e }, // ldapursw
+        .{ .inst = rcpc2(1, 3, 1, 3, 2), .addr = 0x20011 }, // ldapursh w
+        .{ .inst = rcpc2(1, 0, -1, 3, 2), .addr = 0x2000f }, // stlurh
+        .{ .inst = rcpc2(3, 0, 12, 3, 2), .addr = 0x2001c }, // stlur x
+    };
+    for (mis) |cs| {
+        m.regs.x[2] = 0xa2;
+        m.regs.x[3] = 0x20010;
+        m.code(0x11000, &.{cs.inst});
+        try t.expectEqual(@as(u32, mach.EV_MISALIGNED), m.run(10));
+        try t.expectEqual(cs.addr, m.cpu.ev.addr);
+        try t.expectEqual(@as(u64, 0x11000), m.regs.pc);
+        try t.expectEqual(@as(u64, 0xa2), m.regs.x[2]);
+    }
+    try t.expectEqual(@as(u64, 0x1122_3344_5566_7788), get64(&m, 0x20010));
+    try t.expectEqual(@as(u64, 0x0102_0304_0506_0708), get64(&m, 0x20018));
+
+    // a read-only page: loads run, a store is a write fault with no effect
+    const ro = m.frame();
+    m.map(0x30000, ro, 2); // R
+    m.bytes(ro)[8] = 0x80;
+    m.regs.x[3] = 0x30010;
+    m.code(0x12000, &.{ rcpc2(0, 2, -8, 3, 2), svc0 }); // ldapursb x2, [x3, #-8]
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expectEqual(@as(u64, 0xffff_ffff_ffff_ff80), m.regs.x[2]);
+    m.code(0x13000, &.{rcpc2(3, 0, -8, 3, 2)}); // stlur x2, [x3, #-8]
+    try t.expectEqual(@as(u32, mach.EV_FAULT), m.run(10));
+    try t.expectEqual(@as(u32, 1), m.cpu.ev.access);
+    try t.expectEqual(@as(u64, 0x30008), m.cpu.ev.addr);
+    try t.expectEqual(@as(u8, 0x80), m.bytes(ro)[8]);
+
+    // unallocated neighbours: size 10 opc 11, size 11 opc 1x, bit 21,
+    // bits 11..10 != 00 and V = 1 (FEAT_LRCPC3)
+    const mrs_isar1: u32 = 0xd538_0620; // mrs x0, id_aa64isar1_el1
+    const reserved = [_]u32{
+        rcpc2(2, 3, 0, 3, 2),
+        rcpc2(3, 2, 0, 3, 2),
+        rcpc2(3, 3, 0, 3, 2),
+        rcpc2(3, 1, 0, 3, 2) | (1 << 21),
+        rcpc2(3, 1, 0, 3, 2) | (1 << 10),
+        rcpc2(3, 1, 0, 3, 2) | (2 << 10),
+        rcpc2(3, 0, 0, 3, 2) | (3 << 10),
+        rcpc2(3, 1, 0, 3, 2) | (1 << 26),
+    };
+    m.regs.x[3] = 0x20010;
+    for (reserved, 0..) |w, k| {
+        m.code(0x14000 + 0x1000 * k, &.{w});
+        try t.expectEqual(@as(u32, mach.EV_ILLEGAL), m.run(10));
+        try t.expectEqual(@as(u64, w), m.cpu.ev.insn);
+    }
+
+    // ID_AA64ISAR1_EL1.LRCPC = 2 while enabled; disabled, LDAPUR and STLUR
+    // are ILLEGAL and the field reads 0 (LDAPR still runs)
+    m.code(0x20000 - 0x1000, &.{ mrs_isar1, svc0 });
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expectEqual(@as(u64, 2), (m.regs.x[0] >> 20) & 0xf);
+    _ = run.setIsa(m.cpu, c.implemented & ~c.featureBit(.lrcpc));
+    m.code(0x40000, &.{ mrs_isar1, ldop(3, 1, 0, .add, 31, 3, 2) | (1 << 15) | (4 << 12), svc0 }); // ldapr x2, [x3]
+    try t.expectEqual(@as(u32, mach.EV_SYSCALL), m.run(10));
+    try t.expectEqual(@as(u64, 0), (m.regs.x[0] >> 20) & 0xf);
+    try t.expectEqual(@as(u64, 0x1122_3344_5566_7788), m.regs.x[2]);
+    for ([_]u32{ rcpc2(3, 1, 0, 3, 2), rcpc2(0, 0, 0, 3, 2), rcpc2(1, 3, 0, 3, 2) }) |w| {
+        m.code(0x41000, &.{w});
+        try t.expectEqual(@as(u32, mach.EV_ILLEGAL), m.run(10));
+        try t.expectEqual(@as(u64, w), m.cpu.ev.insn);
+    }
 }

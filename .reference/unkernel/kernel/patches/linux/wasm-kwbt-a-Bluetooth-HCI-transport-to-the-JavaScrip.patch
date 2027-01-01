@@ -40,14 +40,14 @@ WASM_IRQ_BT on CPU 0, whose handler sends it.
 ---
  drivers/bluetooth/Kconfig  |  11 +
  drivers/bluetooth/Makefile |   1 +
- drivers/bluetooth/kwbt.c   | 501 +++++++++++++++++++++++++++++++++++++
- 3 files changed, 513 insertions(+)
+ drivers/bluetooth/kwbt.c   | 502 +++++++++++++++++++++++++++++++++++++
+ 3 files changed, 514 insertions(+)
  create mode 100644 drivers/bluetooth/kwbt.c
 
 diff --git a/drivers/bluetooth/Kconfig b/drivers/bluetooth/Kconfig
 --- a/drivers/bluetooth/Kconfig
 +++ b/drivers/bluetooth/Kconfig
-@@ -472,4 +472,15 @@ config BT_INTEL_PCIE
+@@ -486,4 +486,15 @@ config BT_INTEL_PCIE
  
  	  Say Y here to compiler support for Intel Bluetooth PCIe device into
  	  the kernel or say M to compile it as module (btintel_pcie)
@@ -78,7 +78,7 @@ diff --git a/drivers/bluetooth/kwbt.c b/drivers/bluetooth/kwbt.c
 new file mode 100644
 --- /dev/null
 +++ b/drivers/bluetooth/kwbt.c
-@@ -0,0 +1,501 @@
+@@ -0,0 +1,502 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * kwbt: a Bluetooth HCI transport to the JavaScript host (unkernel).
@@ -398,7 +398,10 @@ new file mode 100644
 +	return 0;
 +}
 +
-+/* Process context (the hci workqueue), on any CPU. */
++/*
++ * Process context (the hci workqueue), on any CPU. On an error the skb stays
++ * the caller's: hci_send_frame() frees it.
++ */
 +static int kwbt_send(struct hci_dev *hdev, struct sk_buff *skb)
 +{
 +	unsigned long flags;
@@ -416,7 +419,6 @@ new file mode 100644
 +	case HCI_ISODATA_PKT:
 +		break;
 +	default:
-+		kfree_skb(skb);
 +		return -EILSEQ;
 +	}
 +	memcpy(skb_push(skb, 1), &hci_skb_pkt_type(skb), 1);
@@ -425,7 +427,6 @@ new file mode 100644
 +	if (kwbt_hdev != hdev || !kwbt_hdev_id) {
 +		/* Detached or stale: the device is on its way out. */
 +		spin_unlock_irqrestore(&kwbt_lock, flags);
-+		kfree_skb(skb);
 +		return -ENODEV;
 +	}
 +	__skb_queue_tail(&kwbt_txq, skb);

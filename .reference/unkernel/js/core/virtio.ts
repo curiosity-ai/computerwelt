@@ -7,7 +7,7 @@
 // The kernel runs in the direct map (virtual = physical = linear address)
 // and the transport offers no VIRTIO_F_ACCESS_PLATFORM, so every address in
 // a ring or a command is an offset into the kernel's memory. The device
-// model (VirtioDeviceModel; virtio-gpu.ts) pops descriptor chains, reads the
+// model (VirtioDeviceModel; graphics/js/virtio-gpu.ts) pops descriptor chains, reads the
 // driver's buffers and writes its answers in place, and pushes each chain to
 // the used ring, during the notify import or any time later from this
 // thread (the response path is asynchronous: complete() may run from a
@@ -26,6 +26,8 @@
 //
 // Features: VIRTIO_F_VERSION_1 always, plus the model's; no indirect
 // descriptors, no event index, no packed rings, no ACCESS_PLATFORM.
+
+import type { DisplayHost } from "./display.ts";
 
 const VIRTIO_F_VERSION_1 = 1n << 32n;
 
@@ -98,6 +100,12 @@ export class Virtqueue {
 	alive = true;
 	#mem: () => WebAssembly.Memory;
 	#onPush: (q: Virtqueue) => void;
+	#buf: ArrayBufferLike | null = null;
+	#dvCache!: DataView;
+	#u8Cache!: Uint8Array;
+	#isShared = false;
+	#availU16: Uint16Array | null = null;
+	#usedU16: Uint16Array | null = null;
 
 	constructor(index: number, num: number, desc: number, avail: number, used: number,
 		mem: () => WebAssembly.Memory, onPush: (q: Virtqueue) => void) {
@@ -110,21 +118,32 @@ export class Virtqueue {
 		this.#onPush = onPush;
 	}
 
-	#dv(): DataView {
-		return new DataView(this.#mem().buffer);
-	}
-
-	#shared(): boolean {
-		// Not `instanceof SharedArrayBuffer`: a page that is not cross-origin
-		// isolated hides that global, yet an SMP kernel's memory is shared (jit.ts, caps()).
-		return !(this.#mem().buffer instanceof ArrayBuffer);
+	/** The views of the memory, made anew when it has another buffer (it grew). */
+	#views(): DataView {
+		const buf = this.#mem().buffer;
+		if (buf !== this.#buf) {
+			this.#buf = buf;
+			this.#dvCache = new DataView(buf);
+			this.#u8Cache = new Uint8Array(buf);
+			// Not `instanceof SharedArrayBuffer`: a page that is not cross-origin
+			// isolated hides that global, yet an SMP kernel's memory is shared (jit.ts, caps()).
+			this.#isShared = !(buf instanceof ArrayBuffer);
+			if (this.#isShared) {
+				this.#availU16 = new Uint16Array(buf, this.avail + 2, 1);
+				this.#usedU16 = new Uint16Array(buf, this.used + 2, 1);
+			} else {
+				this.#availU16 = null;
+				this.#usedU16 = null;
+			}
+		}
+		return this.#dvCache;
 	}
 
 	/** avail->idx (the driver's), read with acquire semantics on a shared memory. */
 	#availIdx(): number {
-		const a = this.avail + 2;
-		if (this.#shared()) return Atomics.load(new Uint16Array(this.#mem().buffer, a, 1), 0);
-		return this.#dv().getUint16(a, true);
+		const dv = this.#views();
+		if (this.#isShared) return Atomics.load(this.#availU16!, 0);
+		return dv.getUint16(this.avail + 2, true);
 	}
 
 	/** Chains made available and not popped yet. */
@@ -134,51 +153,62 @@ export class Virtqueue {
 
 	/** The driver asked for no used-buffer interrupts (virtqueue_disable_cb). */
 	noInterrupt(): boolean {
-		return (this.#dv().getUint16(this.avail, true) & VIRTQ_AVAIL_F_NO_INTERRUPT) !== 0;
+		return (this.#views().getUint16(this.avail, true) & VIRTQ_AVAIL_F_NO_INTERRUPT) !== 0;
 	}
 
 	/** Take the next available chain, or null. Throws on a malformed chain (the device is then broken). */
 	pop(): VirtqChain | null {
 		if (!this.alive || !this.pending()) return null;
-		const dv = this.#dv();
+		const dv = this.#dvCache;
 		const size = dv.byteLength;
 		const head = dv.getUint16(this.avail + 4 + 2 * (this.lastAvail % this.num), true);
 		this.lastAvail = (this.lastAvail + 1) & 0xffff;
 		if (head >= this.num) throw new Error(`queue ${this.index}: head ${head} out of range`);
-		const chain: VirtqChain = { head, readable: [], writable: [], writableLen: 0 };
+		const readable: VirtqBuffer[] = [];
+		const writable: VirtqBuffer[] = [];
+		let writableLen = 0;
 		let i = head;
 		for (let n = 0; ; n++) {
 			if (n >= this.num) throw new Error(`queue ${this.index}: descriptor loop at ${head}`);
 			const d = this.desc + 16 * i;
-			const addr = Number(dv.getBigUint64(d, true));
+			const addr = dv.getUint32(d, true) + dv.getUint32(d + 4, true) * 0x100000000;
 			const len = dv.getUint32(d + 8, true);
 			const flags = dv.getUint16(d + 12, true);
 			const next = dv.getUint16(d + 14, true);
 			if (flags & VIRTQ_DESC_F_INDIRECT) throw new Error(`queue ${this.index}: indirect descriptor (not negotiated)`);
 			if (addr + len > size) throw new Error(`queue ${this.index}: buffer 0x${addr.toString(16)}+${len} outside memory`);
 			if (flags & VIRTQ_DESC_F_WRITE) {
-				chain.writable.push({ addr, len });
-				chain.writableLen += len;
+				writable.push({ addr, len });
+				writableLen += len;
 			} else {
-				if (chain.writable.length) throw new Error(`queue ${this.index}: readable descriptor after a writable one`);
-				chain.readable.push({ addr, len });
+				if (writable.length) throw new Error(`queue ${this.index}: readable descriptor after a writable one`);
+				readable.push({ addr, len });
 			}
 			if (!(flags & VIRTQ_DESC_F_NEXT)) break;
 			if (next >= this.num) throw new Error(`queue ${this.index}: next ${next} out of range`);
 			i = next;
 		}
-		return chain;
+		return { head, readable, writable, writableLen };
 	}
 
 	/** Copy of the chain's readable bytes (at most `max`). */
 	read(chain: VirtqChain, max = Infinity): Uint8Array {
-		const total = Math.min(max, chain.readable.reduce((n, b) => n + b.len, 0));
+		this.#views();
+		const mem = this.#u8Cache;
+		const readable = chain.readable;
+		if (readable.length === 1) {
+			const b = readable[0]!;
+			const n = b.len < max ? b.len : max;
+			return mem.slice(b.addr, b.addr + n);
+		}
+		let sum = 0;
+		for (let i = 0; i < readable.length; i++) sum += readable[i]!.len;
+		const total = sum < max ? sum : max;
 		const out = new Uint8Array(total);
-		const mem = new Uint8Array(this.#mem().buffer);
 		let off = 0;
-		for (const b of chain.readable) {
-			if (off >= total) break;
-			const n = Math.min(b.len, total - off);
+		for (let i = 0; i < readable.length && off < total; i++) {
+			const b = readable[i]!;
+			const n = b.len < total - off ? b.len : total - off;
 			out.set(mem.subarray(b.addr, b.addr + n), off);
 			off += n;
 		}
@@ -187,11 +217,19 @@ export class Virtqueue {
 
 	/** Write `data` into the chain's writable buffers; returns the bytes written. */
 	write(chain: VirtqChain, data: Uint8Array): number {
-		const mem = new Uint8Array(this.#mem().buffer);
+		this.#views();
+		const mem = this.#u8Cache;
+		const writable = chain.writable;
+		if (writable.length === 1) {
+			const b = writable[0]!;
+			const n = b.len < data.length ? b.len : data.length;
+			mem.set(n === data.length ? data : data.subarray(0, n), b.addr);
+			return n;
+		}
 		let off = 0;
-		for (const b of chain.writable) {
-			if (off >= data.length) break;
-			const n = Math.min(b.len, data.length - off);
+		for (let i = 0; i < writable.length && off < data.length; i++) {
+			const b = writable[i]!;
+			const n = b.len < data.length - off ? b.len : data.length - off;
 			mem.set(data.subarray(off, off + n), b.addr);
 			off += n;
 		}
@@ -201,14 +239,14 @@ export class Virtqueue {
 	/** Return the chain to the driver with `len` bytes written, and tell the transport. */
 	push(chain: VirtqChain, len: number): void {
 		if (!this.alive) return;
-		const dv = this.#dv();
+		const dv = this.#views();
 		const idx = dv.getUint16(this.used + 2, true);
 		const e = this.used + 4 + 8 * (idx % this.num);
 		dv.setUint32(e, chain.head, true);
 		dv.setUint32(e + 4, len, true);
 		const next = (idx + 1) & 0xffff;
 		// The element before the index: on a shared memory the store is a release.
-		if (this.#shared()) Atomics.store(new Uint16Array(this.#mem().buffer, this.used + 2, 1), 0, next);
+		if (this.#isShared) Atomics.store(this.#usedU16!, 0, next);
 		else dv.setUint16(this.used + 2, next, true);
 		this.#onPush(this);
 	}
@@ -224,6 +262,10 @@ export class Virtqueue {
  * its queues.
  */
 export interface VirtioDeviceModel {
+	/** Its key in VirtioHost.deviceStats() (InstanceStats) and for device(). */
+	readonly name?: string;
+	/** Its counters. */
+	readonly stats?: object;
 	/** Virtio device ID (16: GPU). */
 	readonly deviceId: number;
 	/** Device feature bits (VIRTIO_F_VERSION_1 is added by the transport). */
@@ -246,7 +288,26 @@ export interface VirtioDeviceModel {
 	blocker?(): string;
 	/** The part of blocker() that lasts while a guest program runs (not commands in flight), or "". */
 	held?(): string;
+	/**
+	 * DisplayHost.wantedSize() may have changed: a device that offers the
+	 * guest a display tells it when it did (`force`: anyway). True when told.
+	 */
+	displayChanged?(force?: boolean): boolean;
 }
+
+/** What a device gets from its kernel. */
+export interface VirtioDeviceContext {
+	/** The kernel's memory, read at call time. */
+	memory: () => WebAssembly.Memory;
+	/** The size wanted, and the scanout that takes the display over from kwfb. */
+	display: DisplayHost;
+	/** The device's config space changed (VirtioHost.configChanged()). */
+	configChanged: () => void;
+	log: (msg: string) => void;
+}
+
+/** Makes a device for a kernel (KernelConfig.virtioDevices). */
+export type VirtioDeviceFactory = (ctx: VirtioDeviceContext) => VirtioDeviceModel;
 
 interface DeviceSlot {
 	model: VirtioDeviceModel;
@@ -294,6 +355,23 @@ export class VirtioHost {
 
 	get enabled(): boolean {
 		return this.#devices.length > 0;
+	}
+
+	/** The device of that name (VirtioDeviceModel.name), or undefined. */
+	device(name: string): VirtioDeviceModel | undefined {
+		return this.#devices.find((d) => d.model.name === name)?.model;
+	}
+
+	/** A copy of each device's counters, by its name. */
+	deviceStats(): Record<string, object> {
+		const out: Record<string, object> = {};
+		for (const { model } of this.#devices) if (model.name && model.stats) out[model.name] = { ...model.stats };
+		return out;
+	}
+
+	/** The size the host's display wants may have changed (VirtioDeviceModel.displayChanged()). */
+	displayChanged(force = false): void {
+		for (const { model } of this.#devices) model.displayChanged?.(force);
 	}
 
 	/** The model's configuration changed: tell the driver (config interrupt). */
@@ -431,7 +509,7 @@ export class VirtioHost {
 		return this.#devices.map((d) => d.model.blocker?.() ?? "").filter(Boolean).join(", ");
 	}
 
-	/** State only the host holds while a guest program runs (VirtioGpu.held()): a snapshot is refused before the guest parks. */
+	/** State only the host holds while a guest program runs (VirtioDeviceModel.held()): a snapshot is refused before the guest parks. */
 	held(): string {
 		return this.#devices.map((d) => d.model.held?.() ?? "").filter(Boolean).join(", ");
 	}

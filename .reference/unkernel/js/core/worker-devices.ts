@@ -268,15 +268,20 @@ export class FrameClient {
 	/** A fresh frame: a round trip to the worker, answered at its next chance even if unchanged. */
 	read(out?: Uint8ClampedArray): Promise<DisplayFrame | null> {
 		if (this.#closed) return Promise.resolve(this.frame(out));
-		if (this.#viaShared) {
-			const id = this.#nextId++;
-			return new Promise((resolve) => {
-				this.#waiters.set(id, () => resolve(this.mode && this.#viaShared ? this.#shared!.frames.frame(out) : null));
-				this.#shared!.wantFrameNow(id);
-			});
-		}
+		const viaShared = this.#viaShared;
 		return new Promise((resolve) => {
-			this.#waiters.set(this.#want(true), () => resolve(this.#latest && this.mode ? this.frame(out) : null));
+			const answer = () => {
+				// Console text comes through shared memory and can overtake the "frame-buffer" message of a display
+				// the guest opened before it. That message is here by the answer, which then came the other way: ask again.
+				if (!this.#closed && this.#viaShared !== viaShared) return resolve(this.read(out));
+				if (viaShared) return resolve(this.mode && this.#viaShared ? this.#shared!.frames.frame(out) : null);
+				resolve(this.#latest && this.mode ? this.frame(out) : null);
+			};
+			if (viaShared) {
+				const id = this.#nextId++;
+				this.#waiters.set(id, answer);
+				this.#shared!.wantFrameNow(id);
+			} else this.#waiters.set(this.#want(true), answer);
 		});
 	}
 

@@ -83,6 +83,20 @@ async function diskHandle(id: string, create: boolean): Promise<DirHandle | null
 
 /** An OpfsDiskDir over a directory handle (files opened with createSyncAccessHandle()). */
 export function opfsDir(h: DirHandle): OpfsDiskDir {
+	// File handles are only names, not open access handles or locks. The size
+	// scan normally finds them first; retain them so the first I/O skips a lookup.
+	const files = new Map<string, FileHandle>();
+	async function file(name: string, create = false): Promise<FileHandle> {
+		const known = files.get(name);
+		if (known) return known;
+		const f = await h.getFileHandle(name, { create });
+		files.set(name, f);
+		return f;
+	}
+	async function open(f: FileHandle): Promise<OpfsSyncFile> {
+		if (typeof f.createSyncAccessHandle !== "function") throw new OpfsUnavailableError("no FileSystemSyncAccessHandle here (it exists only in dedicated workers)");
+		return f.createSyncAccessHandle();
+	}
 	return {
 		async list() {
 			const out: string[] = [];
@@ -90,16 +104,20 @@ export function opfsDir(h: DirHandle): OpfsDiskDir {
 			return out;
 		},
 		async open(name, create) {
-			const f = await h.getFileHandle(name, { create });
-			if (typeof f.createSyncAccessHandle !== "function") throw new OpfsUnavailableError("no FileSystemSyncAccessHandle here (it exists only in dedicated workers)");
+			const known = files.get(name);
 			try {
-				return await f.createSyncAccessHandle();
+				if (known) {
+					try { return await open(known); }
+					catch (e) { if (!isNotFound(e)) throw e; files.delete(name); }
+				}
+				return await open(await file(name, create));
 			} catch (e) {
 				if (inUse(e)) throw new DiskInUseError(`${name}: open elsewhere`, { cause: e });
 				throw e;
 			}
 		},
 		async remove(name) {
+			files.delete(name);
 			try {
 				await h.removeEntry(name);
 			} catch (e) {
@@ -109,7 +127,7 @@ export function opfsDir(h: DirHandle): OpfsDiskDir {
 			}
 		},
 		async size(name) {
-			return (await (await h.getFileHandle(name)).getFile()).size;
+			return (await (await file(name)).getFile()).size;
 		},
 	};
 }

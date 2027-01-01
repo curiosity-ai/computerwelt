@@ -137,6 +137,8 @@ public class TerminalTests(TerminalSandbox fixture, ITestOutputHelper output) : 
         Assert.Equal(first.Pid, second.Pid);
         Assert.Equal(first.Pts, second.Pts);
         Assert.Equal(first.SessionId, second.SessionId);
+        Assert.Null(first.ReplayBytes);
+        Assert.True(second.ReplayBytes > 0, $"replay: {second.ReplayBytes}");
         // The replay, then output the program goes on printing.
         string seen = await ReadUntil(second, "tick 1\r\n");
         int last = int.Parse(seen.TrimEnd()[(seen.TrimEnd().LastIndexOf(' ') + 1)..], System.Globalization.CultureInfo.InvariantCulture);
