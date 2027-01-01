@@ -648,9 +648,8 @@ public sealed class LinuxSandboxBuilder
     /// <summary>
     /// Guest RAM in MiB: 16 to 16384 with the bundled kernel, the wasm64 one (guest memory is
     /// mapped, not a managed array); at most 4096 with a 32-bit kernel. Default 256. The bundled
-    /// kernel boots in 88 MiB or more: each guest CPU's emulator takes 48 MiB of it for its
-    /// decoded-code arena and block table (build/kernel-patches/kwemu-larger-op-arena.patch,
-    /// kwemu-wider-block-table.patch).
+    /// kernel boots in 48 MiB or more; each guest CPU's emulator takes 9 to 24 MiB of it for its
+    /// caches of decoded and compiled code (<see cref="WithCodeCache"/>).
     /// </summary>
     public LinuxSandboxBuilder WithMemory(int mebibytes)
     {

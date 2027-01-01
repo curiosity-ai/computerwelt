@@ -712,8 +712,14 @@ Upstream moved on at [pithings/unkernel](https://github.com/pithings/unkernel); 
 `curiosity-ai/unkernel` fork is behind it. Linux v7.4 (was v7.3.8), KW_ABI_VERSION 10 (11
 with our patch), x86-64 programs beside arm64 ones, kwwasi protocol 12.
 
+`kernel/unkernel.wasm` is built from it, with four of our patches (`kernel/README.md`); three are
+superseded upstream (the larger op arena, the wider block table, scalar FP in vector registers).
+
 Ported to the host:
 
+- [x] `CpusThatFit`, measured again: kwemu's state is 9 MiB a CPU by default (it was 48), so a CPU is counted
+      as 12 MiB (its cache + 3) past the 48 MiB the first needs. Booted and run at each boundary: 48 / 60 / 72 /
+      84 MiB with 1 / 2 / 3 / 4 CPUs, 228 MiB with 16; with `CodeCacheMiB` 24, 63 / 90 / 117 / 144 / 468 MiB.
 - [x] `cdfbc80` `d5947d1` `f14505e` `b09f162` the code caches' size: `KernelOptions.CodeCacheMiB` /
       `WithCodeCache` (`kw.cache=`, 9 to 24 MiB a CPU), and the boot's memory check counts it.
 - [x] `c509229` the secondary CPUs instantiated during the boot (`PrestartCpus`), as many as the
@@ -725,8 +731,8 @@ Ported to the host:
 - [x] `a3e2f1f` a 9p create keeps O_APPEND: writes go to the file's end on the host.
 - [x] `b078c0f` TCP keepalives and zero-window probes are answered.
 - [x] `9ef069f` (the host's part) an attach tells how much of its output is replay (`GuestPty.ReplayBytes`).
-- [x] `4b9faa3` the documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) are `Denied`;
-      the rest of upstream's list already was denied or private.
+- [x] `4b9faa3` the documentation ranges 192.0.2.0/24 and 203.0.113.0/24 are `Denied`; the rest of upstream's
+      list already was denied or private. Not 198.51.100.0/24: `NetRoutes` gives its addresses to routed names.
 - [x] `91567d7` `e4155be` (the wire format alone) kwwasi's START at version 12. WASI programs themselves do
       not run here: the host uses kwwasi only as its file server.
 - [x] `6a1d57d` the imports `wasm_sync_begin` / `wasm_sync_end`, which the kernel now has; nothing here
@@ -3068,7 +3074,7 @@ confirmed by running it or by reading; the critical ones checked again before fi
     with it); the generation bump lacked a full barrier; and switching to an mm while this CPU's
     TLB was marked stale cleared the mark without flushing. Kernel rebuilt (kwemu's suite passes in
     every configuration).
-  - CPUs beyond what guest memory holds (48 MiB of kwemu state each past the first) left the guest
+  - CPUs beyond what guest memory holds (48 MiB of kwemu state each past the first, then) left the guest
     out of memory at boot: capped, reason `memory` (`CpuLimit_CapsCpusByMemory`). Docker's minimum
     `-m` is the container's (96 MiB), and a refused option releases its machine slot.
   - A restore refused by its checks left the mapped memory held: the boot now holds its use only

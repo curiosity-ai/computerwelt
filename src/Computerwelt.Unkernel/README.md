@@ -46,6 +46,7 @@ code 124, a missing program 127).
 | `LinuxSandboxBuilder.WithDisplay(DisplayOptions)`, `WithInput()` | `/dev/fb0` read by the host, and `/dev/input/event0..2` fed by it: `Kernel.Display`, `Kernel.Input` |
 | `LinuxSandboxBuilder.WithGpu(GpuOptions)`, `WithGl(GlOptions)`, `WithVulkan(VulkanOptions)` | a virtio-gpu (`/dev/dri/card0`, KMS, shown on `Kernel.Display`), and guest GL / Vulkan links to renderers the host supplies: `Kernel.Gpu`, `Kernel.Gl`, `Kernel.Vulkan` |
 | `LinuxSandboxBuilder.WithCpus(n)` | several CPUs: the SMP kernel, a host thread per CPU (below) |
+| `LinuxSandboxBuilder.WithCodeCache(mib)` | how large each CPU's caches of decoded and compiled guest code may grow, 9 to 24 MiB of guest memory (`kw.cache=`); left out, the kernel picks 24 where memory is plenty, else 9 |
 | `LinuxSandboxBuilder.WithMemoryAccess(GuestMemoryAccess.Wrapped)` | opt-in: the guest's compiled code reaches its memory without bounds checks, wrapping inside its own reservation (below, "Guest memory") |
 | `Kernel` | the low level: console, vsock (`Kernel.Vsock`: connect, listen), exit status, stats |
 

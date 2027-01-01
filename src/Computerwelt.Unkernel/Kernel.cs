@@ -434,15 +434,17 @@ public sealed partial class Kernel : IDisposable, IAsyncDisposable
     /// </summary>
     internal (WasmRuntime Runtime, ModuleInstance Instance, ReadOnlyMemory<byte>? Initrd) Instantiate(Stopwatch started)
     {
-        KernelModule kmod = ChooseModule(_opts.Module ?? KernelModules.Bundled);
+        KernelModule given = _opts.Module ?? KernelModules.Bundled;
+        // First: the CPUs that fit in the memory depend on it.
+        string cmdline = _opts.Cmdline ?? given.BundledCmdline ?? "";
+        if (_opts.AppendCmdline is { Length: > 0 } extra) cmdline = cmdline.Length == 0 ? extra : cmdline + " " + extra;
+        cmdline = WithCodeCache(cmdline, _opts.CodeCacheMiB);
+        _cmdline = cmdline;
+        KernelModule kmod = ChooseModule(given);
 
         // A restore takes neither an initrd nor the configured memory size: the snapshot's memory is the machine.
         if (_opts.Restore is { } restore) CheckRestore(restore, kmod);
         ReadOnlyMemory<byte>? initrd = _opts.Restore is null ? _opts.Initrd ?? kmod.BundledInitrd : null;
-        string cmdline = _opts.Cmdline ?? kmod.BundledCmdline ?? "";
-        if (_opts.AppendCmdline is { Length: > 0 } extra) cmdline = cmdline.Length == 0 ? extra : cmdline + " " + extra;
-        cmdline = WithCodeCache(cmdline, _opts.CodeCacheMiB);
-        _cmdline = cmdline;
 
         WasmModule module = kmod.Decode();
         DecodeTime = started.Elapsed;

@@ -43,7 +43,7 @@ public sealed class ContainerBuilder
     /// against 35.8 s on two, an edit build 18.0 s against 23.9 s (todo.md, the sixteenth round). Two
     /// lost to four until kwemu's compile threshold went up, when its compiles competed with the CPUs
     /// for the host's cores. A container whose memory holds fewer CPUs' state gets fewer, with the
-    /// reason in its stats (Kernel.CpusThatFit: 224 MiB holds four).
+    /// reason in its stats (Kernel.CpusThatFit: 96 MiB holds four).
     /// </summary>
     public static int DefaultCpus => Environment.ProcessorCount >= 4 ? 4 : 1;
     int? _writableMiB;
@@ -186,7 +186,7 @@ public sealed class ContainerBuilder
     }
 
     /// <summary>
-    /// Guest memory in MiB; default 1024, at least 96 (the bundled kernel boots in 88 MiB or
+    /// Guest memory in MiB; default 1024, at least 96 (the bundled kernel boots in 48 MiB or
     /// more; see <see cref="LinuxSandboxBuilder.WithMemory(int)"/> for the range).
     /// </summary>
     public ContainerBuilder WithMemory(int mebibytes)

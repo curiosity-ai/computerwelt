@@ -444,9 +444,8 @@ public class AddressPolicyTests
     [InlineData("100.128.0.1", "Public")]
     [InlineData("93.184.215.14", "Public")]
     [InlineData("192.0.2.1", "Denied")]
-    [InlineData("198.51.100.1", "Denied")]
+    [InlineData("198.51.100.1", "Public")]
     [InlineData("203.0.113.255", "Denied")]
-    [InlineData("198.51.101.1", "Public")]
     [InlineData("2606:2800:220:1::1", "Public")]
     public void Classify(string address, string expected) => Assert.Equal(expected, AddressPolicy.Classify(IPAddress.Parse(address)).ToString());
 

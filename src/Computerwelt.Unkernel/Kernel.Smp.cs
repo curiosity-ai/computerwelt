@@ -59,15 +59,21 @@ public sealed partial class Kernel
     /// <summary>The most CPUs the SMP kernel runs on (cpu.ts MAX_CPUS, NR_CPUS of kw_smp.config).</summary>
     public const int MaxCpus = 16;
 
-    /// <summary>kwemu's state for each CPU past the first, out of the guest's memory (KW_CPU_SIZE, 48 MiB).</summary>
-    public const int KwCpuMiB = 48;
+    /// <summary>
+    /// What each CPU past the first takes of the guest's memory with the smallest code caches: kwemu's
+    /// state (KW_CPU_SIZE, 9 MiB), the kernel's own per-CPU data, and room to run in.
+    /// </summary>
+    public const int KwCpuMiB = MinCodeCacheMiB + 3;
 
     /// <summary>
     /// The CPUs a kernel of <paramref name="memoryMiB"/> boots on: the kernel with one CPU needs about
-    /// 80 MiB, and each further CPU <see cref="KwCpuMiB"/>. Past it the boot fails or a CPU never comes
-    /// up (200 MiB with four CPUs trapped, measured: todo.md), so fewer are started, with the reason.
+    /// 48 MiB, and each further CPU <see cref="KwCpuMiB"/>, or more when the command line asks for larger
+    /// code caches (<see cref="KernelOptions.CodeCacheMiB"/>; the kernel's own default is larger only
+    /// where memory is plenty). Past it little or nothing is left for programs, or the boot fails
+    /// (measured: todo.md), so fewer are started, with the reason.
     /// </summary>
-    public static int CpusThatFit(int memoryMiB) => 1 + Math.Max(0, (memoryMiB - 80) / KwCpuMiB);
+    public static int CpusThatFit(int memoryMiB, int codeCacheMiB = MinCodeCacheMiB) =>
+        1 + Math.Max(0, (memoryMiB - 39 - codeCacheMiB) / (codeCacheMiB + KwCpuMiB - MinCodeCacheMiB));
 
     /// <summary>A secondary CPU cannot serve a kwblk request: kwblk hands it to CPU 0 (block.ts SUBMIT_DEFER).</summary>
     const int SubmitDefer = 2;
@@ -165,12 +171,12 @@ public sealed partial class Kernel
                     cpus = MaxCpus;
                     Log($"[host] {asked} CPUs asked: the SMP kernel runs on at most {MaxCpus}");
                 }
-                int fit = CpusThatFit(_opts.MemoryMiB);
+                int cache = CodeCacheOf(_cmdline), fit = CpusThatFit(_opts.MemoryMiB, cache);
                 if (_opts.Restore is null && cpus > fit)
                 {
                     limit = CpuLimitReason.Memory;
                     cpus = fit;
-                    Log($"[host] {asked} CPUs asked: {_opts.MemoryMiB} MiB of memory holds kwemu's state for {fit} (each CPU past the first takes {KwCpuMiB} MiB)");
+                    Log($"[host] {asked} CPUs asked: {_opts.MemoryMiB} MiB of memory holds kwemu's state for {fit} (each CPU past the first takes {cache + KwCpuMiB - MinCodeCacheMiB} MiB)");
                 }
             }
         }
