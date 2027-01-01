@@ -755,8 +755,29 @@ Not applicable:
   (`d5a8075`, `b5bf4ab`), two machines writing one `FileDisk` after a restore (`f529533`: a writable
   `FileDisk` is refused in a snapshot).
 
+Measured against the kernel before (each with its own host code and code images, 4 vCPU, other load on the
+machine at times; medians, ms unless said):
+
+| | before | now |
+|---|---|---|
+| first boot to first exec | 729 | 703 |
+| shell loop 20k | 2141 | 1914 |
+| seq\|sort\|md5sum 100k | 3850 | 3320 |
+| gzip 4 MB | 435 | 393 |
+| stdin 16 MB | 608 | 483 |
+| fork+exec 50x (21 runs) | 40 | 44 |
+| sha256 20 MB (14 to 18 runs) | 1165 | 1038 |
+| `dotnet build`, no-op, 4 CPUs (3 runs) | 34.1 s (30.9 to 35.7) | 37.5 s (33.4 to 39.6) |
+| `dotnet build`, edit, 4 CPUs (3 runs) | 39.5 s (38.8 to 41.1) | 34.2 s (30.1 to 35.3) |
+
+So the three patches upstream superseded are not missed in a `dotnet build` beyond its noise (three runs
+each cannot tell the no-op rows apart); fork+exec is about a tenth slower.
+
 Left:
 
+- [ ] fork+exec: where the 10 % went (not looked into).
+- [ ] `ImageContentOnDiskTests.A_built_image_holds_its_tree_in_memory_not_its_bytes` fails, as it did before this
+      change (3 of 3 runs on the old tree): "on disk: 65 MiB held for a 64 MiB image".
 - [ ] `294f213` batching fragmented kwblk reads and writes (speed only).
 - [ ] Snapshot encoding version 2 (disk overlays inside the file): refused by version, with a message.
 - [ ] x86-64 programs run by the bundled kernel: nothing here tests them with a real x86-64 image, and
