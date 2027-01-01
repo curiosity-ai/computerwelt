@@ -3,7 +3,7 @@
 // EGL_KHR_no_config_context), so it needs no display server, no window and no
 // GPU (Mesa's llvmpipe renders on the CPU; a real GPU's driver renders there
 // when present), and Silk.NET.OpenGLES for the calls. It stands where
-// upstream's WebGL2 context on an OffscreenCanvas does (js/core/gl.ts).
+// upstream's WebGL2 context on an OffscreenCanvas does (graphics/js/gl.ts).
 //
 // Native libraries are the host's, loaded only when the host calls TryCreate:
 // libEGL.so.1 by that fixed name (the system's loader search path, which only

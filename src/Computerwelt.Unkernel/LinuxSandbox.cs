@@ -621,6 +621,17 @@ public sealed class LinuxSandboxBuilder
 
     GuestMemoryAccess _memoryAccess;
 
+    int? _codeCacheMiB;
+
+    /// <summary>The most memory kwemu's code caches may take on each CPU (<see cref="KernelOptions.CodeCacheMiB"/>).</summary>
+    public LinuxSandboxBuilder WithCodeCache(int mib)
+    {
+        ArgumentOutOfRangeException.ThrowIfLessThan(mib, Kernel.MinCodeCacheMiB);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(mib, Kernel.MaxCodeCacheMiB);
+        _codeCacheMiB = mib;
+        return this;
+    }
+
     /// <summary>
     /// The guest's memory in anonymous memory with transparent huge pages (<see cref="KernelOptions.HugePages"/>):
     /// faster, at the cost of memory the OS can page out without swap and of copy-on-write restores.
@@ -960,6 +971,7 @@ public sealed class LinuxSandboxBuilder
             Module = _module,
             MemoryMiB = _memoryMiB,
             Cpus = _cpus > 0 ? _cpus : _restore is null ? 1 : 0,
+            CodeCacheMiB = _codeCacheMiB,
             AppendCmdline = _gl is null ? _appendCmdline : string.IsNullOrEmpty(_appendCmdline) ? "kw.gl=1" : _appendCmdline + " kw.gl=1",
             Disks = _restore is not null && _disks.Count == 0 && _distro is null ? _restore.ForkDisks() : _distro is null ? [.. _disks] : [_distro, .. _disks],
             Restore = _restore,

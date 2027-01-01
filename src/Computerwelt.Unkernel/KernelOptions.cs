@@ -18,6 +18,16 @@ public sealed record KernelOptions
     /// <summary>Appended to the command line.</summary>
     public string? AppendCmdline { get; init; }
 
+    /// <summary>
+    /// The most memory kwemu's caches of decoded and compiled guest code may take on each CPU, in
+    /// MiB (kw.cache=, js/core/instance.ts codeCacheMiB): <see cref="Kernel.MinCodeCacheMiB"/> to
+    /// <see cref="Kernel.MaxCodeCacheMiB"/>. They start with 9 MiB; a CPU that keeps compiling again
+    /// what they dropped takes the rest, which the guest uses until then. Null (the default) leaves
+    /// it to the kernel: 24 where the guest's memory is large enough, else 9. Ignored with
+    /// <see cref="Restore"/>, whose caches are the snapshot's.
+    /// </summary>
+    public int? CodeCacheMiB { get; init; }
+
     /// <summary>The initramfs; default: the module's bundled one.</summary>
     public ReadOnlyMemory<byte>? Initrd { get; init; }
 

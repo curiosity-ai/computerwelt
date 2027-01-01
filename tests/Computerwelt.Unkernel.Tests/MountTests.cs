@@ -169,6 +169,39 @@ public class MountTests(MountedSandbox fixture, ITestOutputHelper output) : ICla
         Assert.Equal("ENOTDIR", file.Code);
     }
 
+    /// <summary>A mount given before the one it is in is mounted after it, at boot, and so is not hidden by it.</summary>
+    [Fact]
+    public async Task NestedBootMounts_AreMountedOuterFirst_WhateverTheirOrder()
+    {
+        InMemoryFileSystem outer = new(), inner = new(), deepest = new();
+        await outer.WriteFileAsync("/name", "outer\n"u8.ToArray());
+        await inner.WriteFileAsync("/name", "inner\n"u8.ToArray());
+        await deepest.WriteFileAsync("/name", "deepest\n"u8.ToArray());
+        await using LinuxSandbox linux = LinuxSandbox.CreateBuilder().WithLog(_ => { })
+            .WithMount("/mnt/a/b/c", deepest).WithMount("/mnt/a/b", inner).WithMount("/mnt/a", outer).Build();
+        await linux.StartAsync();
+        ExecResult r = await linux.ExecAsync("cat /mnt/a/name /mnt/a/b/name /mnt/a/b/c/name");
+        Assert.Equal("outer\ninner\ndeepest\n", r.Stdout.ToString());
+    }
+
+    /// <summary>A mount asked for while a snapshot is in progress waits for it, and a snapshot does not start in the middle of a mount.</summary>
+    [Fact]
+    public async Task AMount_WaitsForASnapshotInProgress()
+    {
+        var fs = new InMemoryFileSystem();
+        await fs.WriteFileAsync("/f", "there\n"u8.ToArray());
+        await using LinuxSandbox linux = LinuxSandbox.CreateBuilder().WithLog(_ => { }).Build();
+        await linux.StartAsync();
+        Task<KernelSnapshot> snap = linux.Kernel!.SnapshotAsync();
+        Task<Mount> mount = linux.MountAsync("/mnt/late", fs);
+        KernelSnapshot s = await snap;
+        await mount;
+        Assert.Equal("there\n", (await linux.ExecAsync("cat /mnt/late/f")).Stdout.ToString());
+        // Taken before the mount: it restores without it.
+        await using LinuxSandbox restored = LinuxSandbox.CreateBuilder().WithLog(_ => { }).FromSnapshot(s).Build();
+        Assert.Equal(1, (await restored.ExecAsync("grep -q /mnt/late /proc/mounts")).ExitCode);
+    }
+
     [Fact]
     public async Task AnUnmountInTheGuest_EndsTheMount()
     {

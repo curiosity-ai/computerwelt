@@ -28,9 +28,14 @@ public sealed partial class Kernel
     const int Ebusy = 16;
 
     /// <summary>A SnapshotAsync waiting for the kernel's consistent point.</summary>
-    sealed class SnapshotWaiter(SnapshotOptions options)
+    sealed class SnapshotWaiter(SnapshotOptions options, CancellationToken cancellation)
     {
         public readonly SnapshotOptions Options = options;
+        public readonly CancellationToken Cancellation = cancellation;
+        /// <summary>The IRQ bits that ask for it (with IrqDropCaches or not), raised again for a retry.</summary>
+        public int Bits;
+        /// <summary>Snapshot points refused so far for host queues (<see cref="SnapshotLimits.BusyRetries"/>).</summary>
+        public int Retries;
         public readonly TaskCompletionSource<KernelSnapshot> Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public bool Stop => Options.Stop || Options.Commit is not null;
     }
@@ -38,6 +43,11 @@ public sealed partial class Kernel
     readonly object _snapshotLock = new();
     SnapshotWaiter? _snapshotWaiter;
     volatile bool _snapshotHeld;
+    Task? _snapshotSettled;
+
+    /// <summary>The snapshot in progress, until it settles; null without one (a mount waits for it).</summary>
+    internal Task? SnapshotInProgress => Volatile.Read(ref _snapshotSettled) is { IsCompleted: false } t ? t : null;
+
     /// <summary>Cancelled at the exit: a held commit's (or hold's) token.</summary>
     readonly CancellationTokenSource _exitCts = new();
     bool _canResume;
@@ -70,7 +80,9 @@ public sealed partial class Kernel
     /// next write to a disk makes the snapshot unrestorable with that disk
     /// (a fork of it is not affected: <see cref="KernelSnapshot.ForkDisks"/>).
     /// Fails if a task does not park within 2 s (the error names it), if I/O
-    /// is in flight, or if a disk cannot be part of a snapshot. vsock
+    /// is still in flight at the snapshot point after
+    /// <see cref="SnapshotLimits.BusyRetries"/> more tries (the guest runs on
+    /// in between), or if a disk cannot be part of a snapshot. vsock
     /// connections do not survive a restore (the guest's get reset).
     /// </summary>
     /// <param name="options">Stop, commit, hold, drop caches.</param>
@@ -85,6 +97,8 @@ public sealed partial class Kernel
         // runs: refused at once, as the snapshot point would, instead of after parking the guest.
         if (Virtio?.Held() is { Length: > 0 } held)
             return Task.FromException<KernelSnapshot>(new SnapshotException($"snapshot: {held} in flight (a program holds them)"));
+        if (_mountTable?.WaitingMount() is { } mounting)
+            return Task.FromException<KernelSnapshot>(new SnapshotException($"snapshot: {mounting} is being mounted") { InFlight = true });
         for (int i = 0; i < Block.Disks.Count; i++)
         {
             string why = "";
@@ -102,31 +116,59 @@ public sealed partial class Kernel
             }
             if (why.Length > 0) return Task.FromException<KernelSnapshot>(new SnapshotException($"snapshot: disk {SnapshotChecks.DiskName(i)}: {why}"));
         }
-        var w = new SnapshotWaiter(options);
+        var w = new SnapshotWaiter(options, cancellationToken);
+        // Both bits at once: the kernel takes them together (one it does not know is ignored).
+        w.Bits = 1 << IrqSnapshot | ((options.DropCaches ?? w.Stop) ? 1 << IrqDropCaches : 0);
         lock (_snapshotLock)
         {
             if (_snapshotWaiter is not null || _snapshotHeld) return Task.FromException<KernelSnapshot>(new SnapshotException("snapshot: one is in progress"));
             _snapshotWaiter = w;
+            Volatile.Write(ref _snapshotSettled, w.Done.Task);
         }
         if (cancellationToken.CanBeCanceled)
         {
             // Given up before the consistent point: the kernel's call then finds
             // no waiter and answers EBUSY, and every task resumes.
-            cancellationToken.Register(() =>
-            {
-                lock (_snapshotLock)
-                {
-                    if (_snapshotWaiter != w) return;
-                    _snapshotWaiter = null;
-                }
-                w.Done.TrySetCanceled(cancellationToken);
-            });
+            cancellationToken.Register(() => GiveUpSnapshot(w));
         }
-        bool drop = options.DropCaches ?? w.Stop;
-        // Both bits at once: the kernel takes them together (one it does not know is ignored).
-        if (_result is null) Memory.OrU32(_irqAddr, 1 << IrqSnapshot | (drop ? 1 << IrqDropCaches : 0));
-        Wake();
+        AskForSnapshot(w);
         return w.Done.Task;
+    }
+
+    void AskForSnapshot(SnapshotWaiter w)
+    {
+        if (_result is null) Memory.OrU32(_irqAddr, w.Bits);
+        Wake();
+    }
+
+    /// <summary>The request was cancelled: gives it up unless the kernel is at its consistent point.</summary>
+    void GiveUpSnapshot(SnapshotWaiter w)
+    {
+        lock (_snapshotLock)
+        {
+            if (_snapshotWaiter != w) return;
+            _snapshotWaiter = null;
+        }
+        w.Done.TrySetCanceled(w.Cancellation);
+    }
+
+    /// <summary>
+    /// The snapshot point was busy with what the host has queued: the kernel resumes every task and
+    /// takes it, and the same request, still in progress, is raised again a moment later.
+    /// </summary>
+    void RetrySnapshot(SnapshotWaiter w)
+    {
+        w.Retries++;
+        lock (_snapshotLock) _snapshotWaiter = w;
+        // While the point had the waiter, a cancellation or the exit found none to end.
+        if (w.Cancellation.IsCancellationRequested) GiveUpSnapshot(w);
+        if (_result is { } ended) SnapshotOnExit(ended);
+        _ = Task.Delay(SnapshotLimits.BusyRetryDelay, CancellationToken.None).ContinueWith(_ =>
+        {
+            lock (_snapshotLock)
+                if (_snapshotWaiter != w) return;
+            AskForSnapshot(w);
+        }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
     }
 
     /// <summary>The exit: a snapshot asked for that never reached its consistent point fails, a held commit is told.</summary>
@@ -176,6 +218,12 @@ public sealed partial class Kernel
         string busy = string.Join(", ", new[] { NetDev.Blocker(), VsockDev.Blocker(), Virtio?.Blocker() ?? "" }.Where(s => s.Length > 0));
         if (busy.Length > 0)
         {
+            // Not for state a guest program holds on a device, which lasts while it runs.
+            if (w.Retries < SnapshotLimits.BusyRetries && Virtio?.Held() is not { Length: > 0 })
+            {
+                RetrySnapshot(w);
+                return -Ebusy;
+            }
             w.Done.TrySetException(new SnapshotException($"snapshot: {busy} in flight") { InFlight = true });
             return -Ebusy;
         }

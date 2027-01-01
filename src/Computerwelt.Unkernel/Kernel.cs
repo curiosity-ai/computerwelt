@@ -400,9 +400,10 @@ public sealed partial class Kernel : IDisposable, IAsyncDisposable
         {
             long memSize = Memory.Length;
             long start = (memSize - r2.Length) / 4096 * 4096;
-            long kernelEnd = Global("_end");
-            if (start < kernelEnd + 32 * 1024 * 1024)
-                throw new InvalidOperationException($"not enough memory for the {r2.Length / 1048576.0:F1} MiB initrd (have {memSize / 1048576} MiB)");
+            // Beside the kernel: 32 MiB, and CPU 0's kwemu state (Cmdline.cs).
+            long needed = Global("_end") + ((32L + CodeCacheOf(_cmdline)) << 20);
+            if (start < needed)
+                throw new InvalidOperationException($"not enough memory for the {r2.Length / 1048576.0:F1} MiB initrd (have {memSize / 1048576} MiB, need at least {(needed + r2.Length + 1048575) / 1048576 + 1} MiB)");
         }
         KernelSnapshot? restore = _opts.Restore;
         if (restore is not null) LoadSnapshot(restore, Global("_end"));
@@ -421,6 +422,7 @@ public sealed partial class Kernel : IDisposable, IAsyncDisposable
         string entryName = restore is null ? "_start" : "kw_resume";
         FuncAddr entry = Func(entryName);
         InstantiateTime = started.Elapsed;
+        PrestartCpus(restore is null ? _cmdline : null);
         StartStack(_cpu0, new KernelStack(_cpu0, Stats), () => runtime.Invoke(entry, []), entryName);
     }
 
@@ -439,6 +441,8 @@ public sealed partial class Kernel : IDisposable, IAsyncDisposable
         ReadOnlyMemory<byte>? initrd = _opts.Restore is null ? _opts.Initrd ?? kmod.BundledInitrd : null;
         string cmdline = _opts.Cmdline ?? kmod.BundledCmdline ?? "";
         if (_opts.AppendCmdline is { Length: > 0 } extra) cmdline = cmdline.Length == 0 ? extra : cmdline + " " + extra;
+        cmdline = WithCodeCache(cmdline, _opts.CodeCacheMiB);
+        _cmdline = cmdline;
 
         WasmModule module = kmod.Decode();
         DecodeTime = started.Elapsed;
@@ -700,6 +704,11 @@ public sealed partial class Kernel : IDisposable, IAsyncDisposable
         _imports.Add(U, "wasm_cpu_count", (a, r) => r[0] = new Value(k.CpuCount));
         _imports.Add(U, "wasm_cpu_start", (a, r) => r[0] = new Value(k.StartCpu(a[0].Data.Int32, a[1].Data.Int64)));
         _imports.Add(U, "wasm_stack_drop", (a, r) => k.DropStack(a[0].Data.Int64));
+        // IRQ_SYNC's work item reports the start and the end of its ksys_sync() (sync.c), which upstream's
+        // requestSync() waits for before it asks whether the disks' stores are durable. Nothing here raises
+        // IRQ_SYNC: a disk takes its writes synchronously, and a snapshot seals the disks at its own point.
+        _imports.Add(U, "wasm_sync_begin", static (_, _) => { });
+        _imports.Add(U, "wasm_sync_end", static (_, _) => { });
         // kwemu's JIT tier (JitHost.cs).
         JitHost.Register(_imports);
         // kwnet: without a network (KernelOptions.Network) the guest has no interface.

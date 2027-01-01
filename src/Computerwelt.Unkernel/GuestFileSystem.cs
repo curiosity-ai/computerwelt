@@ -70,7 +70,7 @@ namespace Computerwelt.Unkernel;
 /// </summary>
 internal sealed class GuestFileSystem : IRandomAccessFileSystem, IAsyncDisposable
 {
-    // kwwasi.c's ops (protocol version 3).
+    // kwwasi.c's ops (protocol version 12, of which a file server uses what version 3 had).
     const uint OpModule = 4;
     const uint RRead = 16, RPread = 17, RWrite = 18, RPwrite = 19, RClose = 21, RFstat = 22, ROpenat = 25, RStatat = 26, RReaddir = 27,
         RMkdirat = 28, RUnlinkat = 29, RRenameat = 30, RReadlinkat = 31, RSymlinkat = 32, RFtruncate = 33, RUtimens = 35;
@@ -1325,14 +1325,19 @@ internal sealed class GuestFileServers(Kernel kernel)
     /// <summary>The largest START frame taken: its arguments and environment (which hold the token), as an exec's are bounded.</summary>
     const int MaxStartFrame = 1 << 20;
 
+    /// <summary>kwwasi.c's VERSION: the only one it speaks, and it ships in the base with the kernel.</summary>
+    internal const uint KwwasiVersion = 12;
+
     /// <summary>The token among START's environment strings, if any.</summary>
-    static string? TokenOf(ReadOnlySpan<byte> s)
+    internal static string? TokenOf(ReadOnlySpan<byte> s)
     {
-        // u32 version, argc, envc, preopens, the module's identity (6 x u64), two clocks (u64), then strings.
-        if (s.Length < 80 || BinaryPrimitives.ReadUInt32LittleEndian(s) != 3) return null;
+        // u32 version, argc, envc, preopens, the module's identity (6 x u64), two clocks (u64),
+        // u32 pid, ppid, uid, euid, gid, egid, then strings.
+        const int Strings = 104;
+        if (s.Length < Strings || BinaryPrimitives.ReadUInt32LittleEndian(s) != KwwasiVersion) return null;
         uint argc = BinaryPrimitives.ReadUInt32LittleEndian(s[4..]), envc = BinaryPrimitives.ReadUInt32LittleEndian(s[8..]);
-        int at = 80;
-        for (uint i = 0; i < argc + envc; i++)
+        int at = Strings;
+        for (ulong i = 0; i < (ulong)argc + envc; i++)
         {
             if (at + 4 > s.Length) return null;
             uint n32 = BinaryPrimitives.ReadUInt32LittleEndian(s[at..]);

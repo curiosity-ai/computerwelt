@@ -40,7 +40,7 @@ and run through the shell's `python` command, and 5 covering what happens to a c
 the script that opened it stops caring. See "The browser add-on" below.
 
 **Current state — linux:** `Computerwelt.Unkernel` is a separate, optional package (.NET 11)
-that runs unkernel (Linux 7.3 compiled to wasm, aarch64 user space) on a managed wasm
+that runs unkernel (Linux 7.4 compiled to wasm, aarch64 user space) on a managed wasm
 engine, `Computerwelt.WebAssembly`. It boots the bundled base shell, runs programs through
 kwtty over vsock, and takes `Bash`'s shapes (`ExecResult`, `ExecutionLimits`, `IFileSystem`,
 `WithLinux`), with pty sessions, streaming subprocesses, snapshots (save, restore,
@@ -605,9 +605,8 @@ matching any value; an absent attribute has no value to match and still fails.
 
 ## The Linux sandbox  (`src/Computerwelt.Unkernel/`, `src/Computerwelt.WebAssembly/`)
 
-Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
-`.reference/unkernel/` (commit `60e46a0`, curiosity-ai/unkernel PR #1 on top of `8d0d14a`;
-`VENDORED.md` says what was kept). Its
+Upstream: [unkernel](https://github.com/pithings/unkernel), vendored at
+`.reference/unkernel/` (commit `9734344`; `VENDORED.md` says what was kept). Its
 `js/core/` is the specification for the host.
 
 ### Done
@@ -706,6 +705,56 @@ Upstream: [unkernel](https://github.com/curiosity-ai/unkernel), vendored at
       toolchain, kernel, datadisk, base; UP only), and the MSBuild embedding (built kernel,
       else the committed kernel/unkernel.wasm, SHA-256 checked). The from-source build runs on
       a developer machine and its bundle is committed; no pipeline builds the kernel.
+
+### Re-vendored to `9734344` (pithings/unkernel, 143 commits on `60e46a0`'s upstream)
+
+Upstream moved on at [pithings/unkernel](https://github.com/pithings/unkernel); the
+`curiosity-ai/unkernel` fork is behind it. Linux v7.4 (was v7.3.8), KW_ABI_VERSION 10 (11
+with our patch), x86-64 programs beside arm64 ones, kwwasi protocol 12.
+
+Ported to the host:
+
+- [x] `cdfbc80` `d5947d1` `f14505e` `b09f162` the code caches' size: `KernelOptions.CodeCacheMiB` /
+      `WithCodeCache` (`kw.cache=`, 9 to 24 MiB a CPU), and the boot's memory check counts it.
+- [x] `c509229` the secondary CPUs instantiated during the boot (`PrestartCpus`), as many as the
+      command line lets the kernel start (`nosmp`, `maxcpus=`, `nr_cpus=`).
+- [x] `ae628c3` a snapshot point that host queues keep busy is asked for again by the kernel
+      (ten times, 10 ms apart), instead of by `LinuxSandbox` after the fact.
+- [x] `0a77c9b` a mount waits for a snapshot in progress, and a snapshot is refused while a mount is.
+- [x] `8de8ee5` boot mounts inside other mounts are mounted after them, whatever their order.
+- [x] `a3e2f1f` a 9p create keeps O_APPEND: writes go to the file's end on the host.
+- [x] `b078c0f` TCP keepalives and zero-window probes are answered.
+- [x] `9ef069f` (the host's part) an attach tells how much of its output is replay (`GuestPty.ReplayBytes`).
+- [x] `4b9faa3` the documentation ranges (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) are `Denied`;
+      the rest of upstream's list already was denied or private.
+- [x] `91567d7` `e4155be` (the wire format alone) kwwasi's START at version 12. WASI programs themselves do
+      not run here: the host uses kwwasi only as its file server.
+- [x] `6a1d57d` the imports `wasm_sync_begin` / `wasm_sync_end`, which the kernel now has; nothing here
+      waits on a guest sync (disks take writes synchronously).
+- [x] `9cf4f18` (one behaviour) a virtio-gpu transfer in a converted format is black past its backing.
+
+Arrive with the rebuilt kernel, nothing to port: every `kernel:`, `kwemu:`, `a64:`, `a64/jit:`, `jit:`,
+`jitcore:`, `x64 jit:`, `smp:`, `guest:` and `kwtest:` commit (`a07e870` x86-64, `1239788` v7.4, `e38d275`
+FP16, off unless `kw.isa=+fp16`, `954fb7e` busybox r35 among them).
+
+Not applicable:
+
+- Already so here: `00fc8eb` (`KernelSnapshot.ForkDisks`), `1a240f4` an offline backend (a network with no allowed
+  hosts), `4088b53` file transfer helpers (`IFileSystem` import and export), `c9b4a84` `fbfe227` `f14432f` `e4ac8d8`
+  `ca031c2` `20964c9` `41c0da8` `12893dd` (JavaScript's allocations, views and async writes).
+- Features this host does not have: WASI programs (`wasi:`), the browser page, its workers and its WebGL/WebGPU
+  renderers (`web:`, `gl:`, `vk:`, `d5006d3`, `982f296`, `56e03f9`, `9ed4458`, `9869d86`, `2fb4987`, `d2489fc`), camera and
+  VA-API (`daab3ee`, `04ee0ec`), Tailscale (`73f66ae`), Wine (`242405b`), `vm.fetch()` (`6e96290`, `0e50c3d`, `dcefafe`,
+  `201a834`), the guest WebSocket client (`c0475a8`), split HTTP images (`82f377e`), the Node CLI
+  (`d5a8075`, `b5bf4ab`), two machines writing one `FileDisk` after a restore (`f529533`: a writable
+  `FileDisk` is refused in a snapshot).
+
+Left:
+
+- [ ] `294f213` batching fragmented kwblk reads and writes (speed only).
+- [ ] Snapshot encoding version 2 (disk overlays inside the file): refused by version, with a message.
+- [ ] x86-64 programs run by the bundled kernel: nothing here tests them with a real x86-64 image, and
+      `Computerwelt.Containers` still pulls `linux/arm64` only.
 
 ### Re-vendored to `60e46a0` (upstream PR #1, twelve commits on `8d0d14a`)
 

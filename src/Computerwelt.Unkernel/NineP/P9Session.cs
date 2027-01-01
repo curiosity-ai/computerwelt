@@ -355,7 +355,7 @@ internal sealed class P9Session(P9Export exp, int msize)
                     // so a user's new file would otherwise be a setuid program of that owner (root,
                     // under a host root). Setting the bits takes a chmod, which the guest kernel
                     // allows the owner only.
-                    file = await _fs.Create(path, (int)(mode & 0x3FF)).ConfigureAwait(false);
+                    file = await _fs.Create(path, (int)(mode & 0x3FF), (flags & P9.OAppend) != 0).ConfigureAwait(false);
                 }
                 catch (P9Exception e) when (e.Errno == P9.EEXIST && (flags & P9.OExcl) == 0)
                 {

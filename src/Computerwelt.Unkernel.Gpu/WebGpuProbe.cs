@@ -1,7 +1,7 @@
 // What WebGPU the host has, through Silk.NET.WebGPU over wgpu-native (the
 // webgpu.h implementation in Rust; on Linux it renders through Vulkan, so a
 // server with no GPU needs Mesa's lavapipe). Upstream's guest Vulkan renderer
-// (js/core/vk-host.ts, vk-exec.ts) replays the guest's Vulkan subset on a
+// (graphics/js/vk-host.ts, vk-exec.ts) replays the guest's Vulkan subset on a
 // WebGPU device; this answers whether such a device exists here, and what it
 // is, before anything is built on it.
 //

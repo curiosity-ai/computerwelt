@@ -81,6 +81,21 @@ public class NinePTests
         return (new Client(new P9Session(exp, P9.MSize)), exp);
     }
 
+    /// <summary>A file created with O_APPEND takes every write at its end, whatever offset the guest sends (upstream #468).</summary>
+    [Fact]
+    public async Task AFileCreatedToAppend_TakesWritesAtItsEnd()
+    {
+        var fs = new InMemoryFileSystem();
+        (Client c, _) = Session(fs);
+        await c.Ok(P9.Tattach, Attach(0));
+        await c.Ok(P9.Twalk, Walk(0, 1));
+        await c.Ok(P9.Tlcreate, w => w.U32(1).Str("log").U32(0x402).U32(0x1a4).U32(0));   // O_RDWR | O_APPEND
+        await c.Ok(P9.Twrite, w => w.U32(1).U64(0).U32(3).Bytes("one"u8));
+        await fs.WriteFileAsync("/log", "one host "u8.ToArray());
+        await c.Ok(P9.Twrite, w => w.U32(1).U64(3).U32(3).Bytes("two"u8));
+        Assert.Equal("one host two", Encoding.UTF8.GetString(await fs.ReadFileAsync("/log")));
+    }
+
     static Action<P9Writer> Attach(uint fid) => w => w.U32(fid).U32(uint.MaxValue).Str("root").Str("fs1").U32(0);
 
     static Action<P9Writer> Walk(uint fid, uint newfid, params string[] names) => w =>

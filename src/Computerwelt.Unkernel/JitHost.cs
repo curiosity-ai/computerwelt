@@ -55,7 +55,7 @@ public sealed class JitStats
     public long Compiled;
     /// <summary>Compiled blocks currently installed.</summary>
     public long Live;
-    /// <summary>Most blocks installed at once (kwemu's pool has 1024 slots).</summary>
+    /// <summary>Most blocks installed at once (kwemu's pool grows to 4096 slots with its caches).</summary>
     public long MaxLive;
     /// <summary>Slots kwemu released.</summary>
     public long Freed;

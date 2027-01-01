@@ -143,13 +143,13 @@ internal sealed class P9Backend(IFileSystem fs, Action<string> log)
     }
 
     /// <summary>Creates a regular file (EEXIST if the name exists) and returns it open for reading and writing.</summary>
-    public async ValueTask<P9File> Create(string path, int mode)
+    public async ValueTask<P9File> Create(string path, int mode, bool append)
     {
         CheckCreate(path);
         if (await TryGetAttr(path).ConfigureAwait(false) is not null) throw new P9Exception(P9.EEXIST);
         await fs.WriteFileAsync(path, ReadOnlyMemory<byte>.Empty).ConfigureAwait(false);
         await fs.ChangeModeAsync(path, mode & 0xFFF).ConfigureAwait(false);
-        return new P9File(path, true, true, false);
+        return new P9File(path, true, true, append);
     }
 
     public async ValueTask Mkdir(string path, int mode)
